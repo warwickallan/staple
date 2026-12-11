@@ -169,7 +169,7 @@ import {
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../agent-invokability.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
-import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
+import { isHeartbeatSelfWakeOnly, isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import {
   DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
@@ -2946,6 +2946,8 @@ export function recoveryService(
     actionId: string;
     agentId: string;
   }, database: DbOrTransaction = db) {
+    const agent = await getAgent(input.agentId, database);
+    if (agent && isHeartbeatSelfWakeOnly(agent)) return null;
     const existing = await database
       .select()
       .from(heartbeatRuns)
@@ -3481,6 +3483,8 @@ export function recoveryService(
   }) {
     const agentId = input.issue.assigneeAgentId;
     if (!agentId) return null;
+    const agent = await getAgent(agentId);
+    if (agent && isHeartbeatSelfWakeOnly(agent)) return null;
     // Preserve the initiating identity on the durable row, including while a
     // delayed repair is waiting to dispatch. Never substitute the issue owner.
     const sourceRun = input.latestRun?.id ? await db.select()
@@ -4209,6 +4213,7 @@ export function recoveryService(
 
     const ownerAgentId = current.assigneeAgentId;
     const ownerAgent = ownerAgentId ? await getAgent(ownerAgentId) : null;
+    if (ownerAgent && isHeartbeatSelfWakeOnly(ownerAgent)) return "skipped";
     const ownerInvokable =
       ownerAgent && ownerAgent.companyId === current.companyId
         ? (await isAgentInvokable(ownerAgent)) &&

@@ -1,0 +1,34 @@
+name: Staple tests
+# Runs on GitHub's machines so the HP's disk isn't needed. Only the tests a change touches, plus the list below.
+on:
+  pull_request:
+    paths: ['app/**', '.github/workflows/staple-tests.yml']
+permissions:
+  contents: read
+concurrency:
+  group: staple-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: pnpm/action-setup@v4
+        with: { package_json_file: app/package.json }
+      - uses: actions/setup-node@v4
+        with: { node-version-file: app/.nvmrc, cache: pnpm, cache-dependency-path: app/pnpm-lock.yaml }
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/ensure-workspace-package-links.mjs && node scripts/ensure-plugin-build-deps.mjs
+      - run: pnpm --filter @paperclipai/server typecheck
+      - name: Run the tests
+        run: |
+          changed=$(git diff --name-only --diff-filter=d --relative origin/${{ github.base_ref }}...HEAD -- '*.test.ts' '*.test.tsx')
+          listed=$(grep -vE '^\s*(#|$)' staple-tests.txt || true)
+          files=$(printf '%s\n' $changed $listed | sort -u)
+          echo "$files"
+          npx vitest run $files

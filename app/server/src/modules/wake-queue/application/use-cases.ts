@@ -297,6 +297,11 @@ async function runReleaseDrain(
     }
 
     let workingCandidate = candidate;
+    if (deferredAgent?.selfWakeOnly) {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id,
+        agentId: candidate.agentId, reason: "heartbeat.selfWakeOnly", now: input.now });
+      continue;
+    }
     if (commentAction.kind === "normalize") {
       const normalized = await ports.transaction.normalizeDeferredWakeCommentIds({
         companyId: run.companyId,
@@ -587,6 +592,9 @@ async function runReleaseRecoveryTail(
     companyId: issue.companyId,
     agentId: run.agentId,
   });
+  if (recoveryAgent?.selfWakeOnly) {
+    return { outcome: { kind: "released" }, postCommitEffects };
+  }
 
   const currentParticipant = currentAgentParticipant(issue);
   const reviewParticipantApplies =

@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { isHeartbeatSelfWakeOnly } from "../heartbeat-policy.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -1658,11 +1659,13 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           id: agents.id,
           companyId: agents.companyId,
           status: agents.status,
+          runtimeConfig: agents.runtimeConfig,
         })
         .from(agents)
         .where(eq(agents.id, run.agentId))
         .then((rows) => rows[0] ?? null),
     ]);
+    if (agent && isHeartbeatSelfWakeOnly(agent)) return;
 
     const budgetBlock =
       issue && agent
@@ -2547,6 +2550,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     agent: typeof agents.$inferSelect,
     issueId: string,
   ) {
+    if (isHeartbeatSelfWakeOnly(agent)) return null;
     const invokability = await getAgentInvokability(agent);
     if (!invokability.invokable) {
       await appendRunEvent(run, {
@@ -2728,6 +2732,13 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     presentationDecision?: RunPresentationDecision | null,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
+    if (isHeartbeatSelfWakeOnly(agent)) {
+      if (run.issueCommentStatus !== "not_applicable") await patchRunIssueCommentStatus(run.id, {
+        issueCommentStatus: "not_applicable", issueCommentSatisfiedByCommentId: null,
+        issueCommentRetryQueuedAt: null,
+      });
+      return { outcome: "not_applicable" as const, queuedRun: null };
+    }
     // The explicit receipt admitted one turn. A prose-only follow-up cannot
     // reuse it or renew it under the separate transient-failure retry policy.
     if (

@@ -58,6 +58,7 @@ export type IssueSnapshot = {
 export type IssueAttributionSnapshot = Pick<IssueSnapshot, "id" | "responsibleUserId" | "parentId" | "originKind" | "originId" | "originRunId">;
 
 export type InvokableAgentSnapshot = {
+  selfWakeOnly?: boolean;
   id: string;
   companyId: string;
   name: string | null;

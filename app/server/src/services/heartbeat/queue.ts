@@ -207,7 +207,7 @@ import {
   shouldCancelRunsForNonInvokableAgent,
   type AgentOrgRow,
 } from "../agent-invokability.js";
-import { supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
+import { isHeartbeatSelfWakeOnly, supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 
@@ -1042,6 +1042,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // do once another run finished or cancelled the task before this one
     // started. A person's message on a done task is not one of these reasons.
     const runContext = parseObject(run.contextSnapshot);
+    const runAgent = await getAgent(run.agentId);
+    if (runAgent && isHeartbeatSelfWakeOnly(runAgent) && runContext.selfWakeOnly !== true) {
+      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(),
+        errorCode: "heartbeat.selfWakeOnly", error: "Only this agent's manual wake may start a run." });
+      if (cancelled) {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", {
+          finishedAt: cancelled.finishedAt!, error: "heartbeat.selfWakeOnly",
+        });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
+      return null;
+    }
     const systemContinuationReason = readNonEmptyString(runContext.wakeReason);
     const continuedIssueId = readNonEmptyString(runContext.issueId);
     if (systemContinuationReason === ONBOARDING_CHAT_GREETING_REASON && !run.startedAt) {
@@ -2795,17 +2807,38 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     admission?: { saved(): void }) {
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
+    let agent = await getAgent(agentId);
+    if (!agent) throw notFound("Agent not found");
+    const selfWakeOnly = isHeartbeatSelfWakeOnly(agent);
+    const authorizedSelfWake = opts.selfWake && opts.requestedByActorType === "agent" &&
+      opts.requestedByActorId === agentId && source === "on_demand" && triggerDetail === "manual";
+    if (selfWakeOnly && opts.failedRunId) {
+      throw conflict("A self-wake agent cannot retry a failed run; a retry can restore its task scope.");
+    }
+    // Construct the unscoped wake before enrichment can derive a task from a
+    // comment, failed run, deferred context or nested caller payload.
+    const selfWakeContext = (input: Record<string, unknown> | undefined): Record<string, unknown> =>
+      Object.fromEntries(["triggeredBy", "actorId", "responsibleUserId", "originIdentityContextId"]
+        .filter(key => input && (typeof input[key] === "string" || input[key] === null))
+        .map(key => [key, input![key]]));
     const contextSnapshot: Record<string, unknown> = {
-      ...(opts.contextSnapshot ?? {}),
+      ...(selfWakeOnly && authorizedSelfWake ? selfWakeContext(opts.contextSnapshot) : opts.contextSnapshot ?? {}),
     };
+    delete contextSnapshot.selfWakeOnly;
     const reason = opts.reason ?? null;
-    let payload = opts.payload ? { ...opts.payload } : null;
+    let payload: Record<string, unknown> | null = selfWakeOnly && authorizedSelfWake ? {} : opts.payload ? { ...opts.payload } : null;
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
       delete payload.queuedCommentInterrupt;
       delete payload.manualUserWake;
       delete payload.taskRetry;
+      delete payload.selfWakeOnly;
+      const deferred = payload[DEFERRED_WAKE_CONTEXT_KEY];
+      if (deferred && typeof deferred === "object" && !Array.isArray(deferred)) {
+        payload[DEFERRED_WAKE_CONTEXT_KEY] = { ...deferred };
+        delete (payload[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown>).selfWakeOnly;
+      }
     }
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
@@ -2819,7 +2852,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const {
       contextSnapshot: enrichedContextSnapshot,
       issueIdFromPayload,
-      taskKey,
+      taskKey: derivedTaskKey,
       wakeCommentId,
     } = enrichWakeContextSnapshot({
       contextSnapshot,
@@ -2861,8 +2894,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } },
       opts.requestedByActorType, opts.requestedByActorId, savedInteractionOrigin, opts.requestedByActorCompanyId,
     );
+    delete enrichedContextSnapshot.selfWakeOnly;
+    delete payload.selfWakeOnly;
+    delete (payload[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown>).selfWakeOnly;
     let issueId =
       readNonEmptyString(enrichedContextSnapshot.issueId) ?? issueIdFromPayload;
+    let taskKey = derivedTaskKey;
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
@@ -2889,8 +2926,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
 
 
-    let agent = await getAgent(agentId);
-    if (!agent) throw notFound("Agent not found");
+    if (selfWakeOnly && !authorizedSelfWake) {
+      opts.onSkip?.("heartbeat.selfWakeOnly");
+      await db.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail,
+        reason: "heartbeat.selfWakeOnly", payload, status: "skipped",
+        requestedByActorType: opts.requestedByActorType ?? null,
+        requestedByActorId: opts.requestedByActorId ?? null,
+        idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() }).onConflictDoNothing();
+      return null;
+    }
+    if (selfWakeOnly && authorizedSelfWake) {
+      enrichedContextSnapshot.selfWakeOnly = true;
+      issueId = null;
+      taskKey = null;
+      payload[DEFERRED_WAKE_CONTEXT_KEY] = { ...enrichedContextSnapshot };
+    }
     if (issueId && await hasAutomaticInteractionDeliveryHold(db, {
       companyId: agent.companyId, issueId, agentId, payload, context: enrichedContextSnapshot,
       actorType: opts.requestedByActorType, actorId: opts.requestedByActorId,
@@ -3480,7 +3530,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await writeSkippedRequest("heartbeat.disabled", {}, { enabled: false });
       return null;
     }
-    if (source !== "timer" && !policy.wakeOnDemand) {
+    if (source !== "timer" && !policy.wakeOnDemand && !selfWakeOnly) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
       return null;
     }
@@ -5364,7 +5414,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
     // Unscoped manual wakes need their own receipt and execution identity too.
     const rawCoalescedTarget =
-      opts.allowRunCoalescing === false || opts.manualUserWake
+      opts.allowRunCoalescing === false || opts.manualUserWake || (selfWakeOnly && authorizedSelfWake)
         ? null
         : (sameScopeQueuedRun ??
           sameScopeScheduledRetryRun ??
@@ -5390,6 +5440,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             coalescedTargetRun.status === "scheduled_retry",
         },
       );
+      // This marker is server authority, never inherited from an earlier
+      // caller-supplied context during coalescing.
+      delete mergedContextSnapshot.selfWakeOnly;
       const mergedRun = await db
         .update(heartbeatRuns)
         .set({

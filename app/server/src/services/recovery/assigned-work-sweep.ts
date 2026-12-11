@@ -518,6 +518,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     statusVersion: issues.statusVersion, executionState: issues.executionState, identifier: issues.identifier,
     createdAt: issues.createdAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
   };
+  const selfWakeOnlyAssignee = sql`exists (select 1 from agents self_wake_agent
+    where self_wake_agent.id = ${issues.assigneeAgentId} and self_wake_agent.company_id = ${issues.companyId}
+      and self_wake_agent.runtime_config->'heartbeat'->>'selfWakeOnly' = 'true')`;
 
   async function loadIssues(companyId: string, issueId?: string, limit = ASSIGNED_WORK_REPORT_LIMIT,
     readCondition?: SQL<boolean>): Promise<IssueRow[]> {
@@ -527,6 +530,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       issueId ? eq(issues.id, issueId) : undefined,
       inArray(issues.status, [...OPEN_STATUSES]),
       sql`${issues.assigneeAgentId} is not null`,
+      sql`not ${selfWakeOnlyAssignee}`,
       isNull(issues.assigneeUserId),
       isNull(issues.hiddenAt),
     )).orderBy(desc(issues.updatedAt)).limit(limit);
@@ -583,6 +587,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       scope.changed,
       inArray(issues.status, [...OPEN_STATUSES]),
       sql`${issues.assigneeAgentId} is not null`,
+      sql`not ${selfWakeOnlyAssignee}`,
       isNull(issues.assigneeUserId),
       isNull(issues.hiddenAt),
       isNull(issues.conversationAgentId),

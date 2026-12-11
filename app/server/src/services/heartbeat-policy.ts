@@ -30,3 +30,10 @@ export function isHeartbeatWakeOnDemandEnabled(
     true,
   );
 }
+
+/** An outside agent owns its cards but starts runs only through its own wake route. */
+export function isHeartbeatSelfWakeOnly(
+  agent: Pick<typeof agents.$inferSelect, "runtimeConfig">,
+): boolean {
+  return parseObject(parseObject(agent.runtimeConfig).heartbeat).selfWakeOnly === true;
+}

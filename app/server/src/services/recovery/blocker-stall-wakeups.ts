@@ -35,6 +35,7 @@ import { ISSUE_BLOCKER_STALLED_WAKE_REASON, readRemoteWorkspaceAuthority, type I
   type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
+import { isHeartbeatSelfWakeOnly } from "../heartbeat-policy.js";
 import { authorizationService } from "../authorization.js";
 import { preparedStatements } from "../prepared-statements.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
@@ -306,7 +307,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     if (!agentAcceptsWakes.has(agentId)) {
       const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
       agentAcceptsWakes.set(agentId, Boolean(agent) && !NON_INVOKABLE_AGENT_STATUSES.includes(agent!.status)
-        && parseHeartbeatPolicy(agent!).wakeOnDemand);
+        && parseHeartbeatPolicy(agent!).wakeOnDemand && !isHeartbeatSelfWakeOnly(agent!));
     }
     return agentAcceptsWakes.get(agentId)!;
   };
