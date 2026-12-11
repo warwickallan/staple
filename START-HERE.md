@@ -1,4 +1,6 @@
 # STAPLE — START HERE
+
+GPT PR review: before any STAPLE PR review or Buzz nudge concerning a PR, read C:\STAPLE\GPT-REVIEW.md. Warwick's standing review-comment authority and three-question verdict table are recorded there. No merge or code-change authority.
 **Shared project continuity record · 9 December 2026 · INTERNAL**
 Maintained for Warwick, Carbon (Antigravity), GPT and authorised collaborators. This is the current product/decision brief, not an execution grant or a replacement for Git, evidence or Paperclip. No employer/client data here.
 
