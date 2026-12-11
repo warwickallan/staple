@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { compareTags, decideResult, makeComment, newestRelease, tagPattern, trialMerge } from './trial-merge.mjs';
+import { compareTags, decideResult, makeComment, newestRelease, tagPattern, trialMerge, validateTrial } from './trial-merge.mjs';
 
 const stapleApi = 'https://api.github.com/repos/warwickallan/staple';
 const paperclipApi = 'https://api.github.com/repos/paperclipai/paperclip';
@@ -92,9 +92,11 @@ export function runTrial(tag, upstream, outputPath, { readTests = () => readFile
   try {
     // Capture Staple's required tests before untrusted upstream code reaches app/.
     const listed = readTests().split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#'));
+    if (!listed.length) throw new Error('No Staple tests listed');
     const merged = mergeTrial({ tag, upstream, output: 'merge-result.json' });
     merge = merged.merge;
-    conflicts.push(...merged.conflicts);
+    // Odd characters become '?' and the list is capped, so a real clash still posts.
+    conflicts.push(...merged.conflicts.slice(0, 100).map(p => p.replace(/[^A-Za-z0-9_./+ -]|\.\./g, '?').slice(0, 240)));
     if (merge === 'clean') {
       install = runCommand('pnpm', ['install', '--frozen-lockfile'], 'app', 600000).kind;
       if (install === 'pass') {
@@ -127,15 +129,18 @@ export async function post({ env = process.env, trialPath = 'trial-artifact/tria
   if (!release) return;
   const stapleCommit = env.GITHUB_SHA;
   const runUrl = `https://github.com/warwickallan/staple/actions/runs/${env.GITHUB_RUN_ID}`;
-  if (alreadyReported(await getPages('/issues/32/comments', stapleApi), release, stapleCommit, 'post')) return;
+  const comments = await getPages('/issues/32/comments', stapleApi);
+  if (alreadyReported(comments, release, stapleCommit)) return;
   let trial = { result: 'error', conflicts: [], failedTests: [] };
   if (env.TRIAL_JOB_RESULT === 'success' && existsSync(trialPath)) {
     try { trial = JSON.parse(readFileSync(trialPath, 'utf8')); }
     catch { /* Missing or malformed evidence is error. */ }
   }
-  let body;
-  try { body = makeComment({ release, stapleCommit, runUrl, trial }); }
-  catch { body = makeComment({ release, stapleCommit, runUrl, trial: { result: 'error', conflicts: [], failedTests: [] } }); }
+  // Anything invalid becomes an error; a repeat error is not posted twice, but a real result after one is.
+  try { trial = validateTrial(trial); }
+  catch { trial = { result: 'error', conflicts: [], failedTests: [] }; }
+  if (trial.result === 'error' && alreadyReported(comments, release, stapleCommit, 'post')) return;
+  const body = makeComment({ release, stapleCommit, runUrl, trial });
   await send('/issues/32/comments', { method: 'POST', body: JSON.stringify({ body }), headers: { 'Content-Type': 'application/json' } });
 }
 

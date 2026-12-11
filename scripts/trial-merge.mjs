@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 export const tagPattern = /^v(\d{4})\.(\d{1,4})\.(\d+)$/;
-const pathPattern = /^[A-Za-z0-9_./@+ -]{1,240}$/;
+const pathPattern = /^[A-Za-z0-9_./?@+ -]{1,240}$/;
 
 export function compareTags(a, b) {
   const x = tagPattern.exec(a), y = tagPattern.exec(b);

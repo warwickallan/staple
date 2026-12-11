@@ -186,3 +186,32 @@ test('post treats missing and tampered evidence as error and deduplicates error'
   await post({ env, trialPath, getPages: async () => [{ user: { login: 'github-actions[bot]' }, body: posted[1] }], send });
   assert.equal(posted.length, 2);
 });
+
+test('a real result is posted after an earlier error, but only once', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'trial-retry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const trialPath = join(root, 'trial.json');
+  const env = { TRIAL_TAG: 'v2026.1208.0', GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '123', TRIAL_JOB_RESULT: 'success' };
+  const posted = [];
+  const send = async (_path, options) => posted.push({ user: { login: 'github-actions[bot]' }, body: JSON.parse(options.body).body });
+  const run = () => post({ env, trialPath, getPages: async () => [...posted], send });
+  await run();
+  await run();
+  assert.equal(posted.length, 1);
+  writeFileSync(trialPath, JSON.stringify({ result: 'safe', conflicts: [], failedTests: [] }));
+  await run();
+  await run();
+  assert.equal(posted.length, 2);
+  assert.match(posted[1].body, /"result": "safe"/);
+});
+
+test('no listed tests is an error, and odd or many clashing paths still report', () => {
+  const run = (tests, merged) => runTrial('v2026.1208.0', 'upstream', 'x', {
+    readTests: () => tests, mergeTrial: () => merged, runCommand: () => ({ kind: 'pass' }), writeResult: () => {},
+  });
+  assert.throws(() => run('# none\n', { merge: 'clean', conflicts: [] }), /No Staple tests/);
+  const odd = run('a.test.ts\n', { merge: 'conflicts', conflicts: ['app/logo@2x.png', 'app/../x`y', ...Array(200).fill('app/a.ts')] });
+  assert.equal(odd.result, 'needs-work');
+  assert.equal(odd.conflicts.length, 100);
+  assert.doesNotThrow(() => validateTrial(odd));
+});
