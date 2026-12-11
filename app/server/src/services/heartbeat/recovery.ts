@@ -1,4 +1,5 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
+import { isHeartbeatSelfWakeOnly } from "../heartbeat-policy.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
@@ -444,6 +445,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     agent: typeof agents.$inferSelect,
     now: Date,
   ) {
+    if (isHeartbeatSelfWakeOnly(agent)) return null;
     // Completion deliveries own their durable bounded retry and reply identity.
     // A second process-loss retry would compete for the same outbox input.
     if (run.contextSnapshot?.wakeReason === CHAT_COMPLETION_WAKE_REASON &&

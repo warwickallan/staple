@@ -59,7 +59,6 @@ export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
     enabled: asBoolean(heartbeat.enabled, false),
     intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
     wakeOnDemand: isHeartbeatWakeOnDemandEnabled(agent),
-    selfWakeOnly: isHeartbeatSelfWakeOnly(agent),
     maxConcurrentRuns: agent.adapterType === "paperclip_runner" &&
       SINGLE_RUN_RUNNER_PROVIDERS.includes(String(parseObject(agent.adapterConfig).provider))
       ? 1 : normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
@@ -147,7 +146,7 @@ export function heartbeatDailyCapFromTotals(policy: TimerPolicy, totals: { runs?
 export function projectTimerHeartbeatSchedule(agent: TimerAgent, now: Date,
   input: { actionable: boolean | null; cap: DailyCap }) {
   const policy = parseHeartbeatPolicy(agent);
-  if (policy.selfWakeOnly || !policy.enabled || policy.intervalSec <= 0 || policy.maxDailyRuns === 0 || policy.maxDailyCostCents === 0)
+  if (isHeartbeatSelfWakeOnly(agent) || !policy.enabled || policy.intervalSec <= 0 || policy.maxDailyRuns === 0 || policy.maxDailyCostCents === 0)
     return { deadline: null, policy, actionable: null, cap: null };
   if (input.actionable === false) return { deadline: null, policy, actionable: false, cap: null };
   const dueAt = new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime() + policy.intervalSec * 1000;
@@ -181,7 +180,7 @@ export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
   }
   async function readTimerHeartbeatSchedule(agent: TimerAgent, now = new Date()) {
     const policy = parseHeartbeatPolicy(agent);
-    if (policy.selfWakeOnly || !policy.enabled || policy.intervalSec <= 0 || policy.maxDailyRuns === 0 || policy.maxDailyCostCents === 0)
+    if (isHeartbeatSelfWakeOnly(agent) || !policy.enabled || policy.intervalSec <= 0 || policy.maxDailyRuns === 0 || policy.maxDailyCostCents === 0)
       return projectTimerHeartbeatSchedule(agent, now, { actionable: null, cap: null });
     const actionable = policy.skipTimerWhenNoActionableWork ? await hasActionableTimerWork(agent) : null;
     const cap = actionable === false ? null : await getHeartbeatDailyCapBlock(agent, policy, { now });
@@ -193,7 +192,7 @@ export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
     if (allowed.size !== candidates.length) return;
     const eligible = candidates.filter(agent => {
       const p = parseHeartbeatPolicy(agent);
-      return !p.selfWakeOnly && p.enabled && p.intervalSec > 0 && p.maxDailyRuns !== 0 && p.maxDailyCostCents !== 0;
+      return !isHeartbeatSelfWakeOnly(agent) && p.enabled && p.intervalSec > 0 && p.maxDailyRuns !== 0 && p.maxDailyCostCents !== 0;
     });
     const runIds = eligible.filter(a => parseHeartbeatPolicy(a).maxDailyRuns !== null).map(a => a.id);
     const costIds = eligible.filter(a => parseHeartbeatPolicy(a).maxDailyCostCents !== null).map(a => a.id);

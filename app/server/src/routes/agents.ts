@@ -6390,6 +6390,9 @@ export function agentRoutes(
     let wakePayload = req.body.payload ?? null;
     let retryConversationContext: Record<string, unknown> = {};
     let retryNativeReviewContext: NativeReviewAssignmentContext | null = null;
+    if (req.body.failedRunId && isHeartbeatSelfWakeOnly(agent)) {
+      throw badRequest("A self-wake agent cannot retry a failed run; a retry can restore its task scope.");
+    }
     if (req.body.failedRunId) {
       assertBoard(req);
       if (

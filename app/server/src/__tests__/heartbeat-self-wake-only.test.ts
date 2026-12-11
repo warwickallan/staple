@@ -1,11 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
-import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { createHeartbeatQueue, DEFERRED_WAKE_CONTEXT_KEY } from "../services/heartbeat/queue.js";
 import { heartbeatTimerPolicyIsWellFormed, parseHeartbeatPolicy, projectTimerHeartbeatSchedule } from "../services/heartbeat/timer-policy.js";
+import { isHeartbeatSelfWakeOnly } from "../services/heartbeat-policy.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { observeCrossIssueInfluence } from "../services/cross-issue-influence-limit.js";
 import { createHeartbeatRetries } from "../services/heartbeat/retries.js";
@@ -97,6 +99,71 @@ describe.skipIf(!support.supported)("self-wake-only agents", () => {
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.reason, "heartbeat.selfWakeOnly")))).toHaveLength(1);
   });
 
+  it.each(["commentId", "wakeCommentId", "wakeCommentIds", "nested context", "payload.issue",
+    "failedRunId in data"] as const)("keeps a self wake free of %s card references", async (route) => {
+    const f = await fixture();
+    const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorAgentId: f.agent.id, origin: "comment", body: "Existing card comment" }).returning();
+    const failedRunId = randomUUID();
+    const smuggled: { contextSnapshot?: Record<string, unknown>; payload?: Record<string, unknown> } = {
+      commentId: { payload: { commentId: comment.id } },
+      wakeCommentId: { contextSnapshot: { wakeCommentId: comment.id } },
+      wakeCommentIds: { payload: { wakeCommentIds: [comment.id] } },
+      "nested context": { payload: { context: { issueId: f.issue.id },
+        [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: f.issue.id } } },
+      "payload.issue": { payload: { issue: { id: f.issue.id } } },
+      "failedRunId in data": { contextSnapshot: { failedRunId }, payload: { failedRunId } },
+    }[route];
+    const run = await f.queue.enqueueWakeup(f.agent.id, { source: "on_demand", triggerDetail: "manual",
+      requestedByActorType: "agent", requestedByActorId: f.agent.id, selfWake: true,
+      contextSnapshot: { actorId: f.agent.id, responsibleUserId: "board-user",
+        originIdentityContextId: "identity", ...smuggled.contextSnapshot },
+      payload: smuggled.payload ?? null });
+    expect(run?.scopeKind).toBe("company");
+    expect(run?.issueId).toBeNull();
+    expect(run?.contextSnapshot).toMatchObject({ actorId: f.agent.id,
+      responsibleUserId: "board-user", originIdentityContextId: "identity", selfWakeOnly: true });
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, run!.id));
+    for (const value of [run!.contextSnapshot, receipt.payload]) {
+      const serialized = JSON.stringify(value);
+      expect(serialized).not.toContain(comment.id);
+      expect(serialized).not.toContain(f.issue.id);
+      expect(serialized).not.toContain(failedRunId);
+    }
+  });
+
+  it("refuses an exact failed-run retry for a self-wake agent", async () => {
+    const f = await fixture();
+    await expect(f.queue.enqueueWakeup(f.agent.id, { source: "on_demand", triggerDetail: "manual",
+      requestedByActorType: "agent", requestedByActorId: f.agent.id, selfWake: true,
+      failedRunId: "failed-card" })).rejects.toThrow(/self.wake|failed.run/i);
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+  });
+
+  it("ignores a forged selfWakeOnly in every caller input", async () => {
+    const f = await fixture({ wakeOnDemand: true });
+    const run = await f.queue.enqueueWakeup(f.agent.id, { source: "on_demand", triggerDetail: "manual",
+      requestedByActorType: "agent", requestedByActorId: f.agent.id,
+      contextSnapshot: { selfWakeOnly: true },
+      payload: { selfWakeOnly: true, [DEFERRED_WAKE_CONTEXT_KEY]: { selfWakeOnly: true } } });
+    expect(run?.contextSnapshot).not.toHaveProperty("selfWakeOnly");
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, run!.id));
+    expect(receipt.payload).not.toHaveProperty("selfWakeOnly");
+    expect(receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY]).not.toHaveProperty("selfWakeOnly");
+  });
+
+  it("removes a forged selfWakeOnly after merging an older queued context", async () => {
+    const f = await fixture({ wakeOnDemand: true });
+    const [older] = await db.insert(heartbeatRuns).values({ companyId: f.company.id,
+      agentId: f.agent.id, status: "queued", invocationSource: "on_demand", triggerDetail: "manual",
+      contextSnapshot: { selfWakeOnly: true } }).returning();
+    const run = await f.queue.enqueueWakeup(f.agent.id, { source: "on_demand", triggerDetail: "manual",
+      requestedByActorType: "agent", requestedByActorId: f.agent.id,
+      contextSnapshot: { selfWakeOnly: true }, payload: { selfWakeOnly: true } });
+    expect(run?.id).toBe(older.id);
+    expect(run?.contextSnapshot).not.toHaveProperty("selfWakeOnly");
+  });
+
   it("attributes comment and status writes to its unscoped run and refuses write 21", async () => {
     const f = await fixture();
     const run = await f.queue.enqueueWakeup(f.agent.id, { source: "on_demand", triggerDetail: "manual",
@@ -163,7 +230,7 @@ describe.skipIf(!support.supported)("self-wake-only agents", () => {
     for (const heartbeat of [{ wakeOnDemand: true }, { selfWakeOnly: false, wakeOnDemand: true }]) {
       await db.execute(sql`truncate table companies restart identity cascade`);
       const f = await fixture(heartbeat);
-      expect(parseHeartbeatPolicy(f.agent).selfWakeOnly).toBe(false);
+      expect(isHeartbeatSelfWakeOnly(f.agent)).toBe(false);
       expect(heartbeatTimerPolicyIsWellFormed(f.agent)).toBe(true);
       expect(await f.queue.enqueueWakeup(f.agent.id, { source: "on_demand", triggerDetail: "manual",
         requestedByActorType: "agent", requestedByActorId: f.agent.id })).not.toBeNull();
