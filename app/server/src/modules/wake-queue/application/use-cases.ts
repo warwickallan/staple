@@ -1,4 +1,5 @@
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { isAutomaticFollowUp } from "../../../services/automatic-follow-up.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
@@ -670,6 +671,12 @@ async function runReleaseRecoveryTail(
           runId: run.id,
         })
       : false;
+
+  // Deferred event wakes have already had their chance to promote. A run that
+  // was itself queued as a successor must not create another recovery run.
+  if (isAutomaticFollowUp(run.contextSnapshot)) {
+    return { outcome: { kind: "released" }, postCommitEffects };
+  }
 
   const decision = decideReleaseRecovery({
     suppressImmediateRecovery,

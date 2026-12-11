@@ -8,3 +8,4 @@ server/src/__tests__/issues-checkout-wakeup.test.ts
 server/src/__tests__/assigned-work-invariant.test.ts
 server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts
 server/src/__tests__/heartbeat-self-wake-only.test.ts
+server/src/__tests__/heartbeat-follow-up-limit.test.ts

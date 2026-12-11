@@ -1,5 +1,6 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { isHeartbeatSelfWakeOnly } from "../heartbeat-policy.js";
+import { isAutomaticFollowUp } from "../automatic-follow-up.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -1624,6 +1625,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
   ) {
     const context = parseObject(run.contextSnapshot);
+    if (isAutomaticFollowUp(context)) return;
     if (
       readNonEmptyString(context.goalControlRequestId) ||
       context.resumeSessionGoalHeartbeat === true ||
@@ -1837,6 +1839,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   ) {
     if (run.status !== "succeeded") return;
     const context = parseObject(run.contextSnapshot);
+    if (isAutomaticFollowUp(context)) return;
     // A compaction run did no task work, so it hands nothing off.
     if (isContextCompactionRun(context)) return;
     const issueId =
@@ -2156,6 +2159,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
+    if (isAutomaticFollowUp(contextSnapshot)) return;
     if (readNonEmptyString(contextSnapshot.goalControlRequestId) || isContextCompactionRun(contextSnapshot)) return;
     const issueId =
       readNonEmptyString(contextSnapshot.issueId) ??
@@ -2732,6 +2736,13 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     presentationDecision?: RunPresentationDecision | null,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
+    if (isAutomaticFollowUp(contextSnapshot)) {
+      if (run.issueCommentStatus !== "not_applicable") await patchRunIssueCommentStatus(run.id, {
+        issueCommentStatus: "not_applicable", issueCommentSatisfiedByCommentId: null,
+        issueCommentRetryQueuedAt: null,
+      });
+      return { outcome: "not_applicable" as const, queuedRun: null };
+    }
     if (isHeartbeatSelfWakeOnly(agent)) {
       if (run.issueCommentStatus !== "not_applicable") await patchRunIssueCommentStatus(run.id, {
         issueCommentStatus: "not_applicable", issueCommentSatisfiedByCommentId: null,

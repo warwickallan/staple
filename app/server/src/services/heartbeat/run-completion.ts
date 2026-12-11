@@ -1,5 +1,6 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { isAutomaticFollowUp } from "../automatic-follow-up.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
@@ -1114,7 +1115,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       if (
         outcome === "succeeded" &&
         issueId &&
-        parseObject(adapterResult.resultJson).goalRolloverRequired === true
+        parseObject(adapterResult.resultJson).goalRolloverRequired === true &&
+        !isAutomaticFollowUp(parseObject(livenessRun.contextSnapshot))
       ) {
         const rolloverProjection = await runnerGoalService(db).projection(
           livenessRun.companyId,

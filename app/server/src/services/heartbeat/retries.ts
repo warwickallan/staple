@@ -1,5 +1,6 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { isHeartbeatSelfWakeOnly } from "../heartbeat-policy.js";
+import { isAutomaticFollowUp } from "../automatic-follow-up.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -518,6 +519,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   ) {
     if (isHeartbeatSelfWakeOnly(agent)) return { outcome: "not_scheduled" as const,
       reason: "heartbeat.selfWakeOnly", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    if (isAutomaticFollowUp(parseObject(run.contextSnapshot))) return { outcome: "not_scheduled" as const,
+      reason: "automatic_follow_up_limit", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
