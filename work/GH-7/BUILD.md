@@ -34,3 +34,6 @@ Work only in this worktree. Don't commit, push, or touch the live Paperclip. Sea
 
 ## Finish
 Write work/GH-7/REPORT.md, under 300 words: what changed and why, every automatic wake path you found and how each is handled, anything left uncovered.
+
+## Already reproduced (test copy, v2026.1207.0)
+work/GH-7/accept.mjs creates a throwaway company and drives the real API. Before the change, `normal` mode (wakeOnDemand on) starts six runs from one assignment and one comment, and `self` mode's wake is skipped. After the change, `self` must pass every check. You can't run it; Marley will.
