@@ -16,7 +16,7 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 
 - Do the one job on your card, then stop. Don't start other cards or other workers.
 - One branch (`gh-7-short-name`), one worktree in `.worktrees\` and one PR per piece of work. A PR can cover several issues, or an issue several PRs; say which it closes. Commit as you go. Never commit straight to `main`.
-- Coordinate in Buzz #staple. Say "ready to check" there, with the PR link. A different model checks it, then Marley merges and removes the worktree.
+- Coordinate in Buzz #staple. Say "ready to check" there, with the PR link. A model from a different family checks it (Codex builds, Claude checks, or the other way round); once CI passes, Marley merges and removes the worktree. GPT reviews the exact combined release candidate before it goes live; going live is Warwick's call, after test-copy checks (#23). No automatic deploys and no new CI/CD without Warwick's yes.
 - Finish with: what works, how you proved it, what you didn't test.
 - Don't mark your own work verified.
 
