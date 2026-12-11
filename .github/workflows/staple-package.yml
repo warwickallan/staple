@@ -1,0 +1,45 @@
+name: Staple package
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ['app/**', '.github/workflows/staple-package.yml', 'scripts/staple-package*.mjs']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: app/.nvmrc
+      - name: Test package helper
+        run: node --test scripts/staple-package.test.mjs
+      - name: Install build dependencies
+        working-directory: app
+        run: pnpm install --frozen-lockfile
+      - name: Build, pack, and check the clean install
+        env:
+          STAPLE_EVENT: ${{ github.event_name }}
+          STAPLE_REF: ${{ github.ref }}
+          STAPLE_HEAD_SHA: ${{ github.sha }}
+        run: node scripts/staple-package.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: staple-package-${{ github.sha }}
+          path: staple-package/
+          if-no-files-found: error
+          retention-days: 30
