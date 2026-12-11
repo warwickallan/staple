@@ -1,0 +1,9 @@
+{
+  "command": "node",
+  "args": ["C:\\Staple\\carbon-buzz\\bridge.mjs", "C:\\Staple\\carbon-buzz\\config.gravity.json"],
+  "restart_policy": "always",
+  "display_name": "Gravity Buzz Bridge",
+  "description": "Wakes the 'Gravity · Gravity' conversation when someone mentions @Gravity in Warwick's Buzz, and posts Gravity's replies. Delete this folder to remove.",
+  "has_web_ui": false,
+  "agent_permissions": { "allows_user_interactions": false, "access_grants": ["write_file(C:\\Staple\\.buzz-outbox-gravity)"] }
+}

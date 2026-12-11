@@ -1,6 +1,6 @@
 # runtime and noise
-.buzz-outbox/
-carbon-buzz/data/
+.buzz-outbox*/
+carbon-buzz/data*/
 *.log
 *.jsonl
 node_modules/

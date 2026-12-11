@@ -1,0 +1,8 @@
+{
+  "name": "Gravity",
+  "buzzDir": "C:\\ClaudeStuff\\ClaudeHP\\buzz-bell",
+  "identity": "C:\\Paperclip\\Agents\\Gravity\\buzz-identity.txt",
+  "conversationId": "90c623f9-60d7-48de-8b90-e0a5c2d2bdd0",
+  "dataDir": "C:\\Staple\\carbon-buzz\\data-gravity",
+  "outbox": "C:\\Staple\\.buzz-outbox-gravity"
+}
