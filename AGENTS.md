@@ -15,8 +15,8 @@ Two things: **Staple**, Warwick's own version of Paperclip, for running people a
 Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't grade your own work, ask before one-way doors, turn corrections into tests.
 
 - Do the one job on your card, then stop. Don't start other cards or other workers.
-- One GitHub issue, one branch (`gh-7-short-name`), one worktree in `.worktrees\`, one PR that says `Closes #7`. Commit as you go. Never commit straight to `main`.
-- Say "ready to check" on the PR. A different model checks it, then Marley merges and removes the worktree.
+- One branch (`gh-7-short-name`), one worktree in `.worktrees\` and one PR per piece of work. A PR can cover several issues, or an issue several PRs; say which it closes. Commit as you go. Never commit straight to `main`.
+- Coordinate in Buzz #staple. Say "ready to check" there, with the PR link. A different model checks it, then Marley merges and removes the worktree.
 - Finish with: what works, how you proved it, what you didn't test.
 - Don't mark your own work verified.
 
