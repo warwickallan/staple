@@ -11,3 +11,6 @@ paperclip-key*.json
 .env
 .env.*
 !.env.example
+
+# one worktree per job
+.worktrees/
