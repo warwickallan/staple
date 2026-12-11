@@ -1,0 +1,7 @@
+# Paperclip tests Staple always runs, because our changes sit near them.
+server/src/__tests__/cross-issue-influence-limit.test.ts
+server/src/__tests__/cross-issue-influence-limit-postgres.test.ts
+server/src/__tests__/heartbeat-comment-wake-batching.test.ts
+server/src/__tests__/heartbeat-refused-assignment-wake.test.ts
+server/src/__tests__/issue-update-comment-wakeup-routes.test.ts
+server/src/__tests__/issues-checkout-wakeup.test.ts
