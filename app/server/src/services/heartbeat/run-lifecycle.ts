@@ -1,6 +1,6 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { isHeartbeatSelfWakeOnly } from "../heartbeat-policy.js";
-import { isAutomaticFollowUp } from "../automatic-follow-up.js";
+import { isAutomaticFollowUp } from "../../automatic-follow-up.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -2737,9 +2737,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     if (isAutomaticFollowUp(contextSnapshot)) {
-      if (run.issueCommentStatus !== "not_applicable") await patchRunIssueCommentStatus(run.id, {
-        issueCommentStatus: "not_applicable", issueCommentSatisfiedByCommentId: null,
-        issueCommentRetryQueuedAt: null,
+      await appendRunEvent(run, {
+        eventType: "lifecycle", stream: "system", level: "info",
+        message: "Missing-comment retry skipped: automatic follow-up limit",
+        payload: { reason: "automatic_follow_up_limit" },
       });
       return { outcome: "not_applicable" as const, queuedRun: null };
     }

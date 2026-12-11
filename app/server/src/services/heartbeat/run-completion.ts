@@ -1,6 +1,6 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isAutomaticFollowUp } from "../automatic-follow-up.js";
+import { isAutomaticFollowUp } from "../../automatic-follow-up.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
@@ -1089,7 +1089,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun);
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: conversationSettled ||
+        suppressImmediateRecovery: conversationSettled || issueCommentPolicyResult.outcome === "retry_queued" ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||
@@ -1098,11 +1098,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             .resumeSessionGoalHeartbeat === true,
       });
       if (!conversationSettled) {
-        await handleIssueReviewPathDisposition(livenessRun);
+        if (issueCommentPolicyResult.outcome !== "retry_queued") {
+          await handleIssueReviewPathDisposition(livenessRun);
+        }
         if (livenessRun.runtimeMode !== "native") {
           await recovery.reconcileLegacyContinuation(livenessRun.id);
         } else {
-          await handleRunLivenessContinuation(livenessRun);
+          if (issueCommentPolicyResult.outcome !== "retry_queued") {
+            await handleRunLivenessContinuation(livenessRun);
+          }
           await handleSuccessfulRunHandoff(
             issueCommentPolicyResult.outcome === "retry_queued" ||
               issueCommentPolicyResult.outcome === "retry_exhausted"
@@ -1115,6 +1119,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       if (
         outcome === "succeeded" &&
         issueId &&
+        issueCommentPolicyResult.outcome !== "retry_queued" &&
         parseObject(adapterResult.resultJson).goalRolloverRequired === true &&
         !isAutomaticFollowUp(parseObject(livenessRun.contextSnapshot))
       ) {

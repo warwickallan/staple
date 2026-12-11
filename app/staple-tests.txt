@@ -9,3 +9,5 @@ server/src/__tests__/assigned-work-invariant.test.ts
 server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts
 server/src/__tests__/heartbeat-self-wake-only.test.ts
 server/src/__tests__/heartbeat-follow-up-limit.test.ts
+server/src/__tests__/legacy-continuation-authority.test.ts
+server/src/services/heartbeat/run-completion.test.ts

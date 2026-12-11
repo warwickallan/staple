@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
@@ -71,47 +71,83 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     const repairs = (await db.select().from(agentWakeupRequests)).filter(wake => wake.reason === "issue_disposition_repair");
     expect(repairs).toHaveLength(1);
     const [repair] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, repairs[0]!.runId!));
+    await f.recovery.reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.ownerType === "board")).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]?.status).toBe("in_progress");
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, repair.id));
     await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, repairs[0]!.id));
     expect(await f.recovery.reconcileLegacyContinuation(repair.id)).toBe("escalated");
+    await f.recovery.reconcileLegacyContinuation(repair.id);
     await f.recovery.reconcileActiveRecoveryActions({ companyId: f.companyId });
     expect((await db.select().from(agentWakeupRequests)).filter(wake => wake.reason === "issue_disposition_repair"))
       .toHaveLength(1);
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active" && action.ownerType === "board")).toHaveLength(1);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]?.status).toBe("in_progress");
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
   });
 
   it("does not give a follow-up its own comment or failure retry", async () => {
     const f = await fixture();
+    const retryQueuedAt = new Date();
     const [followUp] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
       invocationSource: "automation", status: "succeeded", runtimeMode: "legacy",
+      issueCommentStatus: "retry_queued", issueCommentRetryQueuedAt: retryQueuedAt,
       contextSnapshot: { issueId: f.issueId, wakeReason: "issue_disposition_repair", retryOfRunId: randomUUID() } }).returning();
-    const lifecycle = createHeartbeatLifecycle(db, {} as Parameters<typeof createHeartbeatLifecycle>[1]);
+    const lifecycle = createHeartbeatLifecycle(db, {
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    } as Parameters<typeof createHeartbeatLifecycle>[1]);
     expect(await lifecycle.finalizeIssueCommentPolicy(followUp, f.agent)).toMatchObject({
       outcome: "not_applicable", queuedRun: null,
     });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, followUp.id)))[0])
+      .toMatchObject({ issueCommentStatus: "retry_queued", issueCommentRetryQueuedAt: retryQueuedAt });
+    expect((await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, followUp.id)))
+      .some(event => (event.payload as Record<string, unknown> | null)?.reason === "automatic_follow_up_limit")).toBe(true);
     const retries = createHeartbeatRetries(db, {} as Parameters<typeof createHeartbeatRetries>[1]);
     expect(await retries.scheduleBoundedRetryForRun({ ...followUp, status: "failed" }, f.agent))
       .toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
     expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
   });
 
-  it("keeps the existing selfWakeOnly skip", async () => {
-    const f = await fixture(true);
-    expect(await f.queue.enqueueWakeup(f.agentId, { source: "on_demand", triggerDetail: "system",
-      reason: "issue_commented", requestedByActorType: "system", payload: { issueId: f.issueId } })).toBeNull();
-    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
-    expect((await db.select().from(agentWakeupRequests))[0]?.reason).toBe("heartbeat.selfWakeOnly");
+  it.each(["queued", "running", "failed"] as const)("does not escalate a %s disposition repair", async status => {
+    const f = await fixture();
+    const [event] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "on_demand", status: "succeeded", runtimeMode: "legacy", finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented" } }).returning();
+    expect(await f.recovery.reconcileLegacyContinuation(event.id)).toBe("queued");
+    const [repair] = (await db.select().from(heartbeatRuns)).filter(run => run.id !== event.id);
+    await db.update(heartbeatRuns).set({ status, finishedAt: status === "failed" ? new Date() : null })
+      .where(eq(heartbeatRuns.id, repair.id));
+    await f.recovery.reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.ownerType === "board")).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]?.status).toBe("in_progress");
   });
 
-  it("still exposes a genuinely stuck run through its watchdog action", async () => {
+  it("does not escalate a successful missing-comment retry", async () => {
     const f = await fixture();
-    const [stuck] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
-      invocationSource: "on_demand", status: "running", runtimeMode: "legacy",
-      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented" } }).returning();
-    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
-      kind: "active_run_watchdog", status: "active", ownerType: "board",
-      cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${stuck.id}`,
-      nextAction: "Reconcile the stuck run", evidence: { runId: stuck.id } });
-    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+    const [retry] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "automation", status: "succeeded", runtimeMode: "legacy", finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId, wakeReason: "missing_issue_comment", retryReason: "missing_issue_comment" } }).returning();
+    expect(await f.recovery.reconcileLegacyContinuation(retry.id)).toBe("skipped");
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.ownerType === "board")).toHaveLength(0);
+  });
+
+  it.each(["parentRunId", "predecessorRunId", "retryOfRunId"])("an event wake with %s still owns one repair", async marker => {
+    const f = await fixture();
+    const [event] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "on_demand", status: "succeeded", runtimeMode: "legacy", finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented", [marker]: randomUUID() } }).returning();
+    expect(await f.recovery.reconcileLegacyContinuation(event.id)).toBe("queued");
+    expect((await db.select().from(agentWakeupRequests)).filter(wake => wake.reason === "issue_disposition_repair")).toHaveLength(1);
+  });
+
+  it("a person pressing Retry retains one follow-up despite its retry source", async () => {
+    const f = await fixture();
+    const [manual] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "on_demand", status: "succeeded", runtimeMode: "legacy", finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId, wakeReason: "task_retry", retryOfRunId: randomUUID() } }).returning();
+    expect(await f.recovery.reconcileLegacyContinuation(manual.id)).toBe("queued");
+    expect((await db.select().from(agentWakeupRequests)).filter(wake => wake.reason === "issue_disposition_repair")).toHaveLength(1);
   });
 });
