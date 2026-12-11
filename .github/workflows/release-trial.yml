@@ -1,0 +1,90 @@
+name: Paperclip release trial
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional stable release tag
+        required: false
+        type: string
+permissions: {}
+concurrency:
+  group: paperclip-release-trial
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: node scripts/release-trial.mjs prepare
+  trial:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: app/.nvmrc
+      - name: Merge and check release
+        env:
+          TRIAL_TAG: ${{ needs.prepare.outputs.tag }}
+        run: node scripts/release-trial.mjs run "$TRIAL_TAG" https://github.com/paperclipai/paperclip.git
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trial-result
+          path: trial-result.json
+          if-no-files-found: ignore
+          retention-days: 1
+  post:
+    needs: [prepare, trial]
+    if: always() && needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: trial-result
+          path: trial-artifact
+      - name: Post validated result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIAL_TAG: ${{ needs.prepare.outputs.tag }}
+          TRIAL_JOB_RESULT: ${{ needs.trial.result }}
+        run: node scripts/release-trial.mjs post
