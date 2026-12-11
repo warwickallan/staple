@@ -3,7 +3,9 @@
 Any worker (Codex, Antigravity, Claude, a local model) starts here. Keep it under one page: to add a line, remove one.
 
 ## What it is
-STAPLE is Warwick's own version of Paperclip, for running people and AI together. Today it is a company on Warwick's standard Paperclip; nothing has been forked yet. Success is working software and less for Warwick to carry between agents.
+Two things: **Staple**, Warwick's own version of Paperclip, for running people and AI together; and **Staple App**, for Warwick's phone, which only authorises tasks and shows build progress. Success is working software and less for Warwick to carry between agents.
+
+**The plan is the Staple map: https://github.com/warwickallan/staple/issues/6.** Don't build anything it hasn't agreed. When Warwick decides something, write it there before acting on it.
 
 - **Work register:** the Staple board, https://warwick-engine.tailbc1fe3.ts.net:3100/STA/issues. The card is the truth about what is open; never copy its status into a file.
 - **Workplace:** Buzz. Talk there; put decisions on the card.
@@ -25,6 +27,7 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 - Mack owns the machines, networks and running services. Ask before changing them.
 
 ## What's here
+- `app\`: Paperclip's source, our starting point.
 - `carbon-buzz\`: lets Carbon answer in Buzz. Working since 10 Dec 2026; tests in `test.mjs`.
 - `AntiGravity\`: Carbon's early plans. Ideas, not orders.
 - `START-HERE.md`: background kept by GPT.
