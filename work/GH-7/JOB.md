@@ -1,10 +1,10 @@
 # GH-7 research: how should outside agents update Paperclip cards as themselves?
 
-Read-only research: you may search and read with commands, but build or install nothing. Write one file: C:\Staple\work\GH-7\FINDINGS.md (at most 500 words, plain English, cite file:line).
+Read-only research: you may search and read with commands, but build or install nothing. Write one file: work/GH-7/FINDINGS.md in this worktree (at most 500 words, plain English, cite file:line).
 
 Situation: Marley (Claude Code), Carbon (Antigravity) and Rook (Codex desktop) are standing chats on a Windows PC, outside Paperclip. Each has its own Paperclip agent seat and key. With that key they can create cards, but commenting on or updating a card gets 403 "cross_issue_influence_run_context_required" without a live run id. Our workaround starts a throwaway run of a "process" seat that exits at once, then writes using that run's id. It triggers retry loops on assigned cards. The goal: these agents claim, comment on and finish cards as themselves, with no second model started, no retries set off, and audit showing who did it. We are running on one PC, private network, no cloud. Nothing may post as the human.
 
-Source is in C:\Staple\app. Start with:
+Source is in app in this worktree. Start with:
 - server/src/services/cross-issue-influence-limit.ts and where routes/issues.ts calls it
 - packages/shared/src/issue-write-denial.ts
 - routes/issues.ts around 17837 (checkout)
