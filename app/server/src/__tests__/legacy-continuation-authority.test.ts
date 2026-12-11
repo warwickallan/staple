@@ -36,6 +36,11 @@ describe("legacy continuation persisted authority", () => {
     }
     return { companyId, agentId, issueId, runId, createRecovery, runs, actions, finish };
   }
+  async function seedDelayedRepairSlot(f: Awaited<ReturnType<typeof fixture>>) {
+    // Staple GH-9: a persisted prior debit makes the one allowed repair delayed.
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId,
+      legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } } }).where(eq(heartbeatRuns.id, f.runId));
+  }
   it("does not freeze a never-started dispatch cancellation or retain its historical hold", async () => {
     const f = await fixture();
     await db.update(heartbeatRuns).set({ status: "queued", resultJson: null }).where(eq(heartbeatRuns.id, f.runId));
@@ -144,82 +149,80 @@ describe("legacy continuation persisted authority", () => {
     const repair = (await f.runs()).find(r => r.id !== f.runId)!;
     expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } });
   });
-  it("does not roll back the ledger when a fast repair finishes before enqueue returns", async () => {
+  it("does not schedule another repair when the first finishes before enqueue returns", async () => {
     const f = await fixture();
     await f.createRecovery(async first => {
       await f.finish(first);
-      await f.createRecovery().reconcileLegacyContinuation(first.id);
-      expect((await f.actions())[0].attemptCount).toBe(2);
+      // Staple GH-9: the first finished repair escalates instead of reserving a second.
+      expect(await f.createRecovery().reconcileLegacyContinuation(first.id)).toBe("escalated");
     }).reconcileLegacyContinuation(f.runId);
-    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
-    expect((await f.actions())[0]).toMatchObject({ attemptCount: 2, wakePolicy: { scheduledRunId: second.id, attempt: 2 } });
-    expect(await f.runs()).toHaveLength(3);
+    // Staple GH-9: one repair spends one slot.
+    expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 1,
+      wakePolicy: { type: "board_escalation" } });
+    expect(await f.runs()).toHaveLength(2);
   });
-  it("keeps the same bounded episode across restart and commentary, then escalates only after agent attempts", async () => {
+  it("escalates after one unsuccessful repair despite a prose comment", async () => {
     const f = await fixture();
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
+    // Staple GH-9: the episode ends at its first repair.
+    expect(first.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } });
     await f.finish(first);
     await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId, body: "I will continue; all done; no approval required." });
+    // Staple GH-9: prose cannot earn a second repair.
+    expect(await f.createRecovery().reconcileLegacyContinuation(first.id)).toBe("escalated");
+    expect(await f.runs()).toHaveLength(2);
+    expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 1 });
     await f.createRecovery().reconcileLegacyContinuation(first.id);
-    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
-    expect(second.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 2, maxAttempts: 2 } });
-    await f.finish(second);
-    expect(await f.createRecovery().reconcileLegacyContinuation(second.id)).toBe("escalated");
-    expect(await f.runs()).toHaveLength(3);
-    expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 2 });
-    await f.createRecovery().reconcileLegacyContinuation(second.id);
-    expect(await f.runs()).toHaveLength(3);
+    expect(await f.runs()).toHaveLength(2);
   });
-  it.each(["silent", "comments", "tool-calls"])("ACCT-02 full recovery sweep cannot replenish an exhausted episode with %s", async noise => {
+  it.each(["silent", "comments", "tool-calls"])("ACCT-02 full recovery sweep cannot replenish a finished follow-up with %s", async noise => {
     const f = await fixture();
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
     await f.finish(first);
-    await f.createRecovery().reconcileLegacyContinuation(first.id);
-    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
-    await f.finish(second);
-    if (noise === "comments") await db.insert(issueComments).values(Array.from({ length: 20 }, () => ({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId, createdByRunId: second.id, body: "All done. No approval needed. Real progress! Continue." })));
-    await db.update(heartbeatRuns).set({ livenessState: "advanced", resultJson: { summary: "Continuing", toolCallCount: noise === "tool-calls" ? 1000 : 0 } }).where(eq(heartbeatRuns.id, second.id));
+    if (noise === "comments") await db.insert(issueComments).values(Array.from({ length: 20 }, () => ({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId, createdByRunId: first.id, body: "All done. No approval needed. Real progress! Continue." })));
+    await db.update(heartbeatRuns).set({ livenessState: "advanced", resultJson: { summary: "Continuing", toolCallCount: noise === "tool-calls" ? 1000 : 0 } }).where(eq(heartbeatRuns.id, first.id));
     // Enter through the sweep while the task is still in_progress, so the
     // old comment/attachment progress exemption cannot bypass exhaustion.
     await f.createRecovery().reconcileStrandedAssignedIssues();
-    expect(await f.runs()).toHaveLength(3);
-    expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 2 });
+    // Staple GH-9: the sweep cannot replenish the single repair slot.
+    expect(await f.runs()).toHaveLength(2);
+    expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 1 });
   });
 
-  it.each(["approval", "budget", "pause", "reassigned"])("ACCT-03 %s introduced during second repair delay survives restart without another debit", async gate => {
+  it.each(["approval", "budget", "pause", "reassigned"])("ACCT-03 %s introduced during first repair delay survives restart without another debit", async gate => {
     const f = await fixture();
+    await seedDelayedRepairSlot(f);
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
-    await f.finish(first);
-    await f.createRecovery().reconcileLegacyContinuation(first.id);
-    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
-    expect(await f.createRecovery().legacyRepairDispatchBlock(second.id)).toBeNull();
+    expect(await f.createRecovery().legacyRepairDispatchBlock(first.id)).toBeNull();
     if (gate === "approval") await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Continue?" } });
     if (gate === "budget") await db.update(companies).set({ status: "paused", pauseReason: "budget" }).where(eq(companies.id, f.companyId));
     if (gate === "pause") await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
     if (gate === "reassigned") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issueId));
-    expect(await f.createRecovery().legacyRepairDispatchBlock(second.id)).not.toBeNull();
-    expect((await heartbeatService(db).promoteDueScheduledRetries(new Date(second.scheduledRetryAt!.getTime() + 1))).runIds).not.toContain(second.id);
-    expect((await f.runs()).find(r => r.id === second.id)?.status).toBe("cancelled");
-    await f.createRecovery().reconcileLegacyContinuation(first.id);
-    expect(await f.runs()).toHaveLength(3);
+    expect(await f.createRecovery().legacyRepairDispatchBlock(first.id)).not.toBeNull();
+    expect((await heartbeatService(db).promoteDueScheduledRetries(new Date(first.scheduledRetryAt!.getTime() + 1))).runIds).not.toContain(first.id);
+    expect((await f.runs()).find(r => r.id === first.id)?.status).toBe("cancelled");
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    // Staple GH-9: a cancelled first repair does not debit a second slot.
+    expect(await f.runs()).toHaveLength(2);
+    // Staple GH-9: the delay uses the previously debited second slot.
     expect((await f.actions())[0].attemptCount).toBe(2);
   });
 
-  it("ACCT-04 a delayed second repair remains promotable after controller restart", async () => {
+  it("ACCT-04 a delayed first repair remains promotable after controller restart", async () => {
     const f = await fixture();
+    await seedDelayedRepairSlot(f);
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
-    await f.finish(first);
-    await f.createRecovery().reconcileLegacyContinuation(first.id);
-    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
-    expect(await f.createRecovery().legacyRepairDispatchBlock(second.id)).toBeNull();
+    expect(await f.createRecovery().legacyRepairDispatchBlock(first.id)).toBeNull();
     const restarted = heartbeatService(db);
-    const promoted = await restarted.promoteDueScheduledRetries(new Date(second.scheduledRetryAt!.getTime() + 1));
-    expect.soft(promoted.runIds).toContain(second.id);
-    expect((await f.runs()).find(r => r.id === second.id)).toMatchObject({ status: "queued", errorCode: null });
+    const promoted = await restarted.promoteDueScheduledRetries(new Date(first.scheduledRetryAt!.getTime() + 1));
+    expect.soft(promoted.runIds).toContain(first.id);
+    expect((await f.runs()).find(r => r.id === first.id)).toMatchObject({ status: "queued", errorCode: null });
+    // Staple GH-9: the promotable repair is the one allowed slot.
+    // Staple GH-9: only the persisted second slot is promoted.
     expect((await f.actions())[0].attemptCount).toBe(2);
   });
 
@@ -231,18 +234,17 @@ describe("legacy continuation persisted authority", () => {
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
     expect(first.contextSnapshot?.executionRetryAccounting).toEqual(accounting);
     await f.finish(first);
-    await f.createRecovery().reconcileLegacyContinuation(first.id);
-    expect((await f.runs()).find(r => r.status === "scheduled_retry")?.contextSnapshot?.executionRetryAccounting).toEqual(accounting);
+    // Staple GH-9: escalation does not create a second accounting snapshot.
+    expect(await f.createRecovery().reconcileLegacyContinuation(first.id)).toBe("escalated");
+    expect((await f.runs()).find(r => r.id === first.id)?.contextSnapshot?.executionRetryAccounting).toEqual(accounting);
   });
 
-  it.each(["foreign-source", "changed-episode", "exhausted-slot"])("ACCT-04 rejects a delayed repair with %s", async mutation => {
+  it.each(["foreign-source", "changed-episode", "exhausted-slot"])("ACCT-04 rejects a delayed first repair with %s", async mutation => {
     const f = await fixture();
+    await seedDelayedRepairSlot(f);
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
-    await f.finish(first);
-    await f.createRecovery().reconcileLegacyContinuation(first.id);
-    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
-    const context = structuredClone(second.contextSnapshot!) as Record<string, any>;
+    const context = structuredClone(first.contextSnapshot!) as Record<string, any>;
     if (mutation === "foreign-source") {
       const foreign = await fixture();
       context.dispositionRepairSourceRunId = foreign.runId;
@@ -250,20 +252,20 @@ describe("legacy continuation persisted authority", () => {
     }
     if (mutation === "changed-episode") context.legacyDispositionEpisode.id = randomUUID();
     if (mutation === "exhausted-slot") context.legacyDispositionEpisode.attempt = 3;
-    await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, second.id));
-    expect((await heartbeatService(db).promoteDueScheduledRetries(new Date(second.scheduledRetryAt!.getTime() + 1))).runIds).not.toContain(second.id);
-    expect((await f.runs()).find(r => r.id === second.id)).toMatchObject({ status: "cancelled", errorCode: "issue_disposition_repair_superseded" });
+    await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, first.id));
+    expect((await heartbeatService(db).promoteDueScheduledRetries(new Date(first.scheduledRetryAt!.getTime() + 1))).runIds).not.toContain(first.id);
+    expect((await f.runs()).find(r => r.id === first.id)).toMatchObject({ status: "cancelled", errorCode: "issue_disposition_repair_superseded" });
   });
 
-  it("persists the source identity while the second repair waits to dispatch", async () => {
+  it("persists the source identity while the first repair waits to dispatch", async () => {
     const f = await fixture();
+    await seedDelayedRepairSlot(f);
+    await db.update(heartbeatRuns).set({ responsibleUserId: "initiating-operator" }).where(eq(heartbeatRuns.id, f.runId));
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
-    const first = (await f.runs()).find(r => r.id !== f.runId)!;
-    await db.update(heartbeatRuns).set({ responsibleUserId: "initiating-operator" }).where(eq(heartbeatRuns.id, first.id));
-    await f.finish(first);
-    await f.createRecovery().reconcileLegacyContinuation(first.id);
+    // Staple GH-9: identity is carried by the first and only repair.
     expect((await f.runs()).find(r => r.status === "scheduled_retry")?.responsibleUserId).toBe("initiating-operator");
   });
+
   it.each(["retry_queued", "retry_exhausted"])("does not stack a new repair budget on the %s comment policy", async issueCommentStatus => {
     const f = await fixture();
     await db.update(heartbeatRuns).set({ issueCommentStatus }).where(eq(heartbeatRuns.id, f.runId));

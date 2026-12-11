@@ -119,6 +119,11 @@ export async function hasPendingRunCleanup(db: Db, companyId: string, runId: str
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */
 export function executionBlockerPredicate() {
   return and(
+    // A finished GH-9 disposition repair asks the board for a decision; it
+    // does not hold execution or stop a later person-initiated Retry.
+    sql`not (${issueRecoveryActions.kind} = 'deliberate_wait_without_target'
+      and ${issueRecoveryActions.ownerType} = 'board'
+      and coalesce(${issueRecoveryActions.wakePolicy}->>'reason', '') = 'automatic_follow_up_limit')`,
     not(conversationRecoveryActionPredicate()!),
     not(preDispatchExecutionWaitRecoveryActionPredicate()),
     // Holds saved before shutdown certified pre-dispatch interruptions carry

@@ -478,6 +478,33 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "succeeded", null, expect.any(Object));
   });
 
+  it("a completed comment wake admits only its missing-comment follow-up", async () => {
+    const f = await fixture({ contextSnapshot: { wakeReason: "issue_commented" } });
+    const [issue] = await db.insert(issues).values({ companyId: f.run.companyId,
+      title: "Commented card", status: "in_progress", assigneeAgentId: f.agent.id }).returning();
+    f.input.issueId = issue.id;
+    await db.update(heartbeatRuns).set({ issueId: issue.id,
+      contextSnapshot: { issueId: issue.id, wakeReason: "issue_commented" } }).where(eq(heartbeatRuns.id, f.run.id));
+    f.deps.finalizeIssueCommentPolicy.mockImplementation(async () => {
+      const [retry] = await db.insert(heartbeatRuns).values({ companyId: f.run.companyId,
+        agentId: f.agent.id, issueId: issue.id, status: "queued", runtimeMode: "legacy",
+        contextSnapshot: { issueId: issue.id, wakeReason: "missing_issue_comment", retryReason: "missing_issue_comment" } }).returning();
+      return { outcome: "retry_queued", queuedRun: retry };
+    });
+    f.deps.releaseIssueExecutionAndPromote.mockImplementation(async (_run, options) => {
+      if (!options?.suppressImmediateRecovery) await db.insert(heartbeatRuns).values({
+        companyId: f.run.companyId, agentId: f.agent.id, issueId: issue.id,
+        status: "queued", runtimeMode: "legacy",
+        contextSnapshot: { issueId: issue.id, wakeReason: "issue_continuation_needed" },
+      });
+    });
+    await f.completion.completeRun(f.input);
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }), { suppressImmediateRecovery: true });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issue.id)))
+      .filter(run => run.id !== f.run.id)).toHaveLength(1);
+  });
+
   // A chat turn can finish while its task keeps waiting: a resubmitted hire
   // approval, an execution stage or a dependency blocker holds the status.
   // The accepted final answer must still reach the conversation. Only a card

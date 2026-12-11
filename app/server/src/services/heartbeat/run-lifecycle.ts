@@ -1,5 +1,6 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { isHeartbeatSelfWakeOnly } from "../heartbeat-policy.js";
+import { isAutomaticFollowUp } from "../../automatic-follow-up.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -177,6 +178,7 @@ import {
   buildIssueReviewPathLostIdempotencyKey,
   decideIssueReviewPathRecovery,
   ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+  isIssueReviewPathRecoveryRun,
   isReviewPathRecoveryIdempotencyConflict,
   reviewPathConsumedRefFromRun,
 } from "../recovery/review-path-recovery.js";
@@ -1624,6 +1626,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
   ) {
     const context = parseObject(run.contextSnapshot);
+    if (isAutomaticFollowUp(context)) return;
     if (
       readNonEmptyString(context.goalControlRequestId) ||
       context.resumeSessionGoalHeartbeat === true ||
@@ -1837,6 +1840,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   ) {
     if (run.status !== "succeeded") return;
     const context = parseObject(run.contextSnapshot);
+    if (isAutomaticFollowUp(context)) return;
     // A compaction run did no task work, so it hands nothing off.
     if (isContextCompactionRun(context)) return;
     const issueId =
@@ -2156,6 +2160,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
+    // This follow-up owns the upstream bounded review-path outcome: once its
+    // single attempt is spent, the normal exhaustion path blocks the issue.
+    if (isAutomaticFollowUp(contextSnapshot) && !isIssueReviewPathRecoveryRun(contextSnapshot)) return;
     if (readNonEmptyString(contextSnapshot.goalControlRequestId) || isContextCompactionRun(contextSnapshot)) return;
     const issueId =
       readNonEmptyString(contextSnapshot.issueId) ??
@@ -2732,6 +2739,18 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     presentationDecision?: RunPresentationDecision | null,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
+    if (isAutomaticFollowUp(contextSnapshot)) {
+      // A missing-comment retry is already the one allowed follow-up. Let its
+      // existing policy record retry_exhausted when it still posts no comment.
+      if (contextSnapshot.retryReason !== "missing_issue_comment") {
+        await appendRunEvent(run, {
+          eventType: "lifecycle", stream: "system", level: "info",
+          message: "Missing-comment retry skipped: automatic follow-up limit",
+          payload: { reason: "automatic_follow_up_limit" },
+        });
+        return { outcome: "not_applicable" as const, queuedRun: null };
+      }
+    }
     if (isHeartbeatSelfWakeOnly(agent)) {
       if (run.issueCommentStatus !== "not_applicable") await patchRunIssueCommentStatus(run.id, {
         issueCommentStatus: "not_applicable", issueCommentSatisfiedByCommentId: null,

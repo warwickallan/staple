@@ -8,6 +8,7 @@ import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { isAutomaticFollowUp } from "../../automatic-follow-up.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
@@ -2252,6 +2253,10 @@ export function recoveryService(
           });
           return null;
         }
+        if (isAutomaticFollowUp(parseObject(predecessor.contextSnapshot))) {
+          if (input.outcome) input.outcome.retryExhausted = true;
+          return null;
+        }
         if (deps.scheduleRecoveryRetry) {
           const scheduling: StrandedRecoveryOutcome = {};
           const retry = await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
@@ -2267,6 +2272,10 @@ export function recoveryService(
           }
           return null;
         }
+        return null;
+      }
+      if (predecessor && isAutomaticFollowUp(parseObject(predecessor.contextSnapshot))) {
+        if (input.outcome) input.outcome.retryExhausted = true;
         return null;
       }
     }
@@ -3945,6 +3954,13 @@ export function recoveryService(
     terminalReason: string;
     legacyEpisode?: LegacyDispositionEpisode;
   }) {
+    if (input.terminalReason === "automatic_follow_up_limit") {
+      const active = await recoveryActionsSvc.getActiveForIssue(input.issue.companyId, input.issue.id);
+      if (active?.kind === "deliberate_wait_without_target" && active.ownerType === "board" &&
+        active.previousOwnerAgentId === input.issue.assigneeAgentId) {
+        return input.issue;
+      }
+    }
     const action = await ensureDispositionRepairAction({
       issue: input.issue,
       latestRun: input.latestRun,
@@ -3989,9 +4005,9 @@ export function recoveryService(
         ),
       );
 
-    const updated = await issuesSvc.update(input.issue.id, {
-      status: "blocked",
-    });
+    const updated = input.terminalReason === "automatic_follow_up_limit"
+      ? input.issue
+      : await issuesSvc.update(input.issue.id, { status: "blocked" });
     if (!updated) return null;
     const sourceAssigneePreserved =
       updated.assigneeAgentId === input.issue.assigneeAgentId &&
@@ -4000,7 +4016,9 @@ export function recoveryService(
     await issuesSvc.addComment(
       input.issue.id,
       [
-        "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
+        input.terminalReason === "automatic_follow_up_limit"
+          ? "The automatic follow-up ended without a durable task disposition. No further automatic run will be queued."
+          : "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
@@ -4046,7 +4064,7 @@ export function recoveryService(
       entityId: input.issue.id,
       details: {
         identifier: input.issue.identifier,
-        status: "blocked",
+        status: updated.status,
         previousStatus: input.issue.status,
         sourceStateFingerprint: input.fingerprint,
         attemptCount: input.attemptCount,
@@ -4196,10 +4214,14 @@ export function recoveryService(
     const state = await collectDispositionRepairSourceState(db, {
       issue: current,
     });
+    const runContext = parseObject(latestRun?.contextSnapshot);
+    const followUp = isAutomaticFollowUp(runContext);
+    const finishedRepair = readNonEmptyString(runContext.retryReason) === ISSUE_DISPOSITION_REPAIR_RETRY_REASON &&
+      latestRun?.status === "succeeded" && Boolean(latestRun.finishedAt);
     if (episode) {
       if (!latestRun) return "skipped";
       const decision = await decidePersistedLegacyContinuation(current, latestRun.id, state, episode);
-      if (decision.kind === "skip") return "skipped";
+      if (decision.kind === "skip" && !finishedRepair) return "skipped";
       state.fingerprint = legacyDispositionFingerprint(current.companyId, current.id, latestRun.agentId, episode.id);
     }
     if (state.hasActiveExecutionPath) return "skipped";
@@ -4209,6 +4231,20 @@ export function recoveryService(
         `durable_path_restored:${state.durablePathReason ?? "unknown"}`,
       );
       return "covered";
+    }
+
+    if (followUp && latestRun) {
+      if (isOperatorCancelledRun(latestRun, latestRun.agentId)) return "skipped";
+      if (!finishedRepair) return "skipped";
+      const escalated = await escalateDispositionRepair({
+        issue: current,
+        latestRun,
+        fingerprint: state.fingerprint,
+        attemptCount: Math.max(1, readDispositionRepairAttempt(latestRun)?.attempt ?? episode?.attempt ?? 1),
+        terminalReason: "automatic_follow_up_limit",
+        legacyEpisode: episode,
+      });
+      return escalated ? "escalated" : "skipped";
     }
 
     const ownerAgentId = current.assigneeAgentId;
