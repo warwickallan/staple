@@ -178,6 +178,7 @@ import {
   buildIssueReviewPathLostIdempotencyKey,
   decideIssueReviewPathRecovery,
   ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+  isIssueReviewPathRecoveryRun,
   isReviewPathRecoveryIdempotencyConflict,
   reviewPathConsumedRefFromRun,
 } from "../recovery/review-path-recovery.js";
@@ -2159,7 +2160,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
-    if (isAutomaticFollowUp(contextSnapshot)) return;
+    // This follow-up owns the upstream bounded review-path outcome: once its
+    // single attempt is spent, the normal exhaustion path blocks the issue.
+    if (isAutomaticFollowUp(contextSnapshot) && !isIssueReviewPathRecoveryRun(contextSnapshot)) return;
     if (readNonEmptyString(contextSnapshot.goalControlRequestId) || isContextCompactionRun(contextSnapshot)) return;
     const issueId =
       readNonEmptyString(contextSnapshot.issueId) ??
@@ -2737,12 +2740,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     if (isAutomaticFollowUp(contextSnapshot)) {
-      await appendRunEvent(run, {
-        eventType: "lifecycle", stream: "system", level: "info",
-        message: "Missing-comment retry skipped: automatic follow-up limit",
-        payload: { reason: "automatic_follow_up_limit" },
-      });
-      return { outcome: "not_applicable" as const, queuedRun: null };
+      // A missing-comment retry is already the one allowed follow-up. Let its
+      // existing policy record retry_exhausted when it still posts no comment.
+      if (contextSnapshot.retryReason !== "missing_issue_comment") {
+        await appendRunEvent(run, {
+          eventType: "lifecycle", stream: "system", level: "info",
+          message: "Missing-comment retry skipped: automatic follow-up limit",
+          payload: { reason: "automatic_follow_up_limit" },
+        });
+        return { outcome: "not_applicable" as const, queuedRun: null };
+      }
     }
     if (isHeartbeatSelfWakeOnly(agent)) {
       if (run.issueCommentStatus !== "not_applicable") await patchRunIssueCommentStatus(run.id, {
