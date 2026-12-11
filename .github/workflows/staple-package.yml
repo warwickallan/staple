@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths: ['app/**', '.github/workflows/staple-package.yml']
+    paths: ['app/**', '.github/workflows/staple-package.yml', 'scripts/staple-package*.mjs']
   workflow_dispatch:
 
 permissions:
@@ -32,6 +32,10 @@ jobs:
         working-directory: app
         run: pnpm install --frozen-lockfile
       - name: Build, pack, and check the clean install
+        env:
+          STAPLE_EVENT: ${{ github.event_name }}
+          STAPLE_REF: ${{ github.ref }}
+          STAPLE_HEAD_SHA: ${{ github.sha }}
         run: node scripts/staple-package.mjs
       - uses: actions/upload-artifact@v4
         with:

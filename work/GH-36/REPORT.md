@@ -7,3 +7,7 @@ The helper reuses upstream's `public-install-closure.mjs`, `release-package-map.
 The final check installs all tarballs into a fresh folder. Its npm configuration points the `@paperclipai` scope at a closed local port, and it checks that every installed Staple package has the expected version and a lockfile `file:` reference to its exact tarball. It then runs the installed CLI's `--version` and requires the Staple version.
 
 Locally, the three Node tests, syntax check, and whitespace check passed. The sparse checkout has no dependencies, so I could not run the build, npm install, or GitHub workflow. No independent review was performed.
+
+## FIX-1
+
+The manifest now records the GitHub event, ref, and checked-out head SHA from workflow environment values. Versions use `-staple.g<sha12>`, including when the SHA begins with a zero. Pull requests changing the package helper or its tests trigger the workflow. The install check examines top-level and nested Paperclip lockfile entries, rejecting registry resolutions and packages without a matching tarball. Archive metadata follows the package name returned by the packer. The four local Node tests, syntax check, and whitespace check passed. The sparse checkout cannot run the build, install check, or workflow.

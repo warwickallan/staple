@@ -13,7 +13,7 @@ export function stapleVersion(history, sha) {
   assert.match(sha, /^[a-f0-9]{40}$/);
   const versions = [...history.matchAll(/^.*\bPaperclip v(\d{4}\.\d{1,4}\.\d+)\b.*$/gm)];
   assert.ok(versions.length, 'Cannot find the imported upstream Paperclip version in app history');
-  return { upstreamVersion: versions[0][1], version: `${versions[0][1]}-staple.${sha.slice(0, 12)}` };
+  return { upstreamVersion: versions[0][1], version: `${versions[0][1]}-staple.g${sha.slice(0, 12)}` };
 }
 
 export function packageFiles(directory) {
@@ -24,12 +24,28 @@ export function packageFiles(directory) {
 }
 
 export function assertLocalInstall(lock, entries, version) {
-  for (const { name, file } of entries) {
-    const installed = lock.packages[`node_modules/${name}`];
-    assert.equal(installed?.version, version, `${name} installed version`);
-    assert.match(installed.resolved ?? '', /^file:/, `${name} must resolve from a tarball`);
-    assert.ok(installed.resolved.endsWith(`/${file}`), `${name} must resolve from ${file}`);
+  const filesByName = new Map(entries.map(({ name, file }) => [name, file]));
+  for (const { name } of entries) {
+    assert.ok(lock.packages?.[`node_modules/${name}`], `${name} must be installed`);
   }
+  for (const [key, installed] of Object.entries(lock.packages ?? {})) {
+    const match = key.match(/(?:^|\/)node_modules\/(paperclipai|@paperclipai\/[^/]+)$/);
+    if (!match) continue;
+    const name = match[1];
+    const file = filesByName.get(name);
+    assert.ok(file, `${key} has no packed tarball`);
+    assert.equal(installed?.version, version, `${key} installed version`);
+    assert.match(installed.resolved ?? '', /^file:/, `${key} must resolve from a tarball`);
+    assert.ok(installed.resolved.endsWith(`/${file}`), `${key} must resolve from ${file}`);
+  }
+}
+
+export function mapPackedFiles(files, packed) {
+  const nameByFile = new Map(packed.map(({ name, tarball }) => [basename(tarball), name]));
+  assert.equal(nameByFile.size, packed.length, 'Archive names must be unique');
+  const archives = files.map(file => ({ ...file, name: nameByFile.get(file.file) }));
+  assert.ok(archives.every(file => file.name), 'Unknown archive in output');
+  return archives;
 }
 
 function run(command, args, cwd = app, env = process.env) {
@@ -80,7 +96,8 @@ async function main() {
   const { packStagedPackages } = await import('../app/scripts/pack-staged-packages.mjs');
   const { publicInstallClosure } = await import('../app/scripts/public-install-closure.mjs');
   const sha = run('git', ['rev-parse', 'HEAD'], root);
-  assert.equal(sha, process.env.GITHUB_SHA, 'Checkout must match the workflow SHA');
+  assert.equal(sha, process.env.STAPLE_HEAD_SHA, 'Checkout must match the workflow SHA');
+  assert.ok(process.env.STAPLE_EVENT && process.env.STAPLE_REF, 'GitHub event and ref must be set');
   const history = run('git', ['log', '--format=%s', '--', 'app'], root);
   const { upstreamVersion, version } = stapleVersion(history, sha);
   const { packages, needed } = publicInstallClosure(app);
@@ -117,14 +134,12 @@ async function main() {
     for (const { tarball } of packed) cpSync(tarball, join(output, basename(tarball)));
     const files = packageFiles(output);
     assert.equal(files.length, entries.length, 'Every closure package must have one archive');
-    const nameByFile = new Map(packed.map((pack, index) => [basename(pack.tarball), entries[index].name]));
-    assert.equal(nameByFile.size, entries.length, 'Archive names must be unique');
-    const archives = files.map(file => ({ ...file, name: nameByFile.get(file.file) }));
-    assert.ok(archives.every(file => file.name), 'Unknown archive in output');
+    const archives = mapPackedFiles(files, packed);
     writeFileSync(join(output, 'SHA256SUMS'), files.map(({ file, sha256 }) => `${sha256}  ${file}`).join('\n') + '\n');
     const sums = readFileSync(join(output, 'SHA256SUMS'));
     writeFileSync(join(output, 'manifest.json'), JSON.stringify({
       stapleSha: sha, upstreamVersion, version, buildTime: new Date().toISOString(),
+      event: process.env.STAPLE_EVENT, ref: process.env.STAPLE_REF, headSha: process.env.STAPLE_HEAD_SHA,
       runUrl: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
       files: [...archives, { file: 'SHA256SUMS', size: sums.length, sha256: createHash('sha256').update(sums).digest('hex') }],
     }, null, 2) + '\n');
