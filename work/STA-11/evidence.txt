@@ -1,0 +1,77 @@
+STA-13 bridge regression evidence | Windows | Node 22.18.0
+
+$ node test.mjs C:/STAPLE/work/STA-6/fixed/main.mjs
+Testing C:/STAPLE/work/STA-6/fixed/main.mjs (actual ES module; all bridge IO stubbed)
+PASS FUS: ordinary agent delivery and unchanged-card suppression
+PASS FUS: option-shaped text and forged quote boundaries
+PASS FUS: first wake retains creation model and quotes board data
+PASS STA: ordinary agent delivery and unchanged-card suppression
+PASS STA: option-shaped text and forged quote boundaries
+PASS STA: first wake retains creation model and quotes board data
+PASS GRA: ordinary agent delivery and unchanged-card suppression
+PASS GRA: option-shaped text and forged quote boundaries
+PASS GRA: first wake retains creation model and quotes board data
+PASS manual FUS wake carries the same provenance and agent role
+PASS comment truncation remains 3000 characters, inside JSON
+PASS card without a comment is still JSON-quoted
+PASS restricted-project excerpt exclusion is preserved with synthetic data
+PASS own-agent comment suppression is preserved
+PASS pause prevents board requests and wakes
+FAIL failed inbox delivery retries immediately and commits only after success: Failed delivery must not advance the card signature
+FAIL failed manual delivery keeps the trigger until one successful retry: Failure must not archive the trigger
+FAIL unavailable inbox leaves manual trigger for the next check: Inbox read failure must leave the trigger pending
+FAIL missing conversation ID leaves first delivery pending: Incomplete creation must not mark the card as seen
+FAIL a comment during cooldown appears in the first allowed wake: All card fields must round-trip inside the quote
+FAIL a blocked inbox request prevents any concurrent poll: Another tick made requests while the earlier tick was blocked
+Result: 15 passed, 6 failed.
+Exit code: 1 (expected 1)
+
+$ node test.mjs fixed/main.mjs
+Testing fixed/main.mjs (actual ES module; all bridge IO stubbed)
+PASS FUS: ordinary agent delivery and unchanged-card suppression
+PASS FUS: option-shaped text and forged quote boundaries
+PASS FUS: first wake retains creation model and quotes board data
+PASS STA: ordinary agent delivery and unchanged-card suppression
+PASS STA: option-shaped text and forged quote boundaries
+PASS STA: first wake retains creation model and quotes board data
+PASS GRA: ordinary agent delivery and unchanged-card suppression
+PASS GRA: option-shaped text and forged quote boundaries
+PASS GRA: first wake retains creation model and quotes board data
+PASS manual FUS wake carries the same provenance and agent role
+PASS comment truncation remains 3000 characters, inside JSON
+PASS card without a comment is still JSON-quoted
+PASS restricted-project excerpt exclusion is preserved with synthetic data
+PASS own-agent comment suppression is preserved
+PASS pause prevents board requests and wakes
+PASS failed inbox delivery retries immediately and commits only after success
+PASS failed manual delivery keeps the trigger until one successful retry
+PASS unavailable inbox leaves manual trigger for the next check
+PASS missing conversation ID leaves first delivery pending
+PASS a comment during cooldown appears in the first allowed wake
+PASS a blocked inbox request prevents any concurrent poll
+Result: 21 passed, 0 failed.
+Exit code: 0 (expected 0)
+
+PASS: original rejected; fixed accepted.
+
+$ node sta6-test.mjs fixed/main.mjs
+Testing fixed/main.mjs (actual ES module; all bridge IO stubbed)
+PASS FUS: ordinary agent delivery and unchanged-card suppression
+PASS FUS: option-shaped text and forged quote boundaries
+PASS FUS: first wake retains creation model and quotes board data
+PASS STA: ordinary agent delivery and unchanged-card suppression
+PASS STA: option-shaped text and forged quote boundaries
+PASS STA: first wake retains creation model and quotes board data
+PASS GRA: ordinary agent delivery and unchanged-card suppression
+PASS GRA: option-shaped text and forged quote boundaries
+PASS GRA: first wake retains creation model and quotes board data
+PASS manual FUS wake carries the same provenance and agent role
+PASS comment truncation remains 3000 characters, inside JSON
+PASS card without a comment is still JSON-quoted
+PASS restricted-project excerpt exclusion is preserved with synthetic data
+PASS own-agent comment suppression is preserved
+PASS pause prevents board requests and wakes
+Result: 15 passed, 0 failed.
+
+$ node --check fixed/main.mjs
+Exit code: 0

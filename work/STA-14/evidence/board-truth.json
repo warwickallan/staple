@@ -1,0 +1,201 @@
+﻿{
+    "agents":  [
+                   {
+                       "id":  "8f4da291-645c-4845-928b-21f956cb323c",
+                       "name":  "Rook",
+                       "role":  "engineer",
+                       "title":  "Engineer (standing Codex agent)",
+                       "status":  "idle",
+                       "lifecycleError":  null,
+                       "lastHeartbeatAt":  "2026-12-11T02:06:36.643Z",
+                       "updatedAt":  "2026-12-11T02:06:36.643Z"
+                   },
+                   {
+                       "id":  "d0923c16-0ab2-4ec9-97fb-ea53d467cff9",
+                       "name":  "Marley",
+                       "role":  "ceo",
+                       "title":  "CEO",
+                       "status":  "idle",
+                       "lifecycleError":  null,
+                       "lastHeartbeatAt":  "2026-12-10T03:50:15.276Z",
+                       "updatedAt":  "2026-12-10T03:50:15.276Z"
+                   },
+                   {
+                       "id":  "2a302308-c258-46ac-b5d0-b46b7ac22c70",
+                       "name":  "Codex",
+                       "role":  "engineer",
+                       "title":  "Engineer (short-lived worker)",
+                       "status":  "paused",
+                       "lifecycleError":  "Execution configuration check failed. The execution test did not pass. Open Configuration and run the agent test to inspect the failed checks. Automatic verification is paused. Update Configuration or choose Retry now.",
+                       "lastHeartbeatAt":  null,
+                       "updatedAt":  "2026-12-11T01:07:36.441Z"
+                   },
+                   {
+                       "id":  "99f3533a-a427-48f3-907b-e12e1c2da447",
+                       "name":  "Gravity",
+                       "role":  "cto",
+                       "title":  "Head of Engineering",
+                       "status":  "idle",
+                       "lifecycleError":  null,
+                       "lastHeartbeatAt":  "2026-12-11T02:05:57.583Z",
+                       "updatedAt":  "2026-12-11T02:05:57.583Z"
+                   }
+               ],
+    "issues":  [
+                   {
+                       "identifier":  "STA-14",
+                       "status":  "todo",
+                       "displayStatus":  "todo",
+                       "priority":  "high",
+                       "assigneeAgentId":  null,
+                       "title":  "STAPLE screen: see what\u0027s going on (Carbon)",
+                       "updatedAt":  "2026-12-11T02:06:17.968Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-11T02:06:17.985Z"
+                   },
+                   {
+                       "identifier":  "STA-7",
+                       "status":  "backlog",
+                       "displayStatus":  "backlog",
+                       "priority":  "high",
+                       "assigneeAgentId":  "d0923c16-0ab2-4ec9-97fb-ea53d467cff9",
+                       "title":  "Agents act as themselves on the board",
+                       "updatedAt":  "2026-12-10T03:50:09.382Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-10T03:50:09.471Z"
+                   },
+                   {
+                       "identifier":  "STA-2",
+                       "status":  "blocked",
+                       "displayStatus":  "blocked",
+                       "priority":  "high",
+                       "assigneeAgentId":  "d0923c16-0ab2-4ec9-97fb-ea53d467cff9",
+                       "title":  "Carbon answers in Buzz",
+                       "updatedAt":  "2026-12-10T03:49:13.353Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-10T03:49:13.36Z"
+                   },
+                   {
+                       "identifier":  "STA-4",
+                       "status":  "blocked",
+                       "displayStatus":  "blocked",
+                       "priority":  "high",
+                       "assigneeAgentId":  "d0923c16-0ab2-4ec9-97fb-ea53d467cff9",
+                       "title":  "Buzz and Staple cards ding Crumpet",
+                       "updatedAt":  "2026-12-10T03:23:21.739Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-10T03:23:21.879Z"
+                   },
+                   {
+                       "identifier":  "STA-13",
+                       "status":  "done",
+                       "displayStatus":  "done",
+                       "priority":  "medium",
+                       "assigneeAgentId":  "8f4da291-645c-4845-928b-21f956cb323c",
+                       "title":  "Board bridge: don\u0027t lose messages (Rook)",
+                       "updatedAt":  "2026-12-11T02:09:35.215Z",
+                       "completedAt":  "2026-12-11T02:09:35.216Z",
+                       "lastActivityAt":  "2026-12-11T02:09:35.309Z"
+                   },
+                   {
+                       "identifier":  "STA-11",
+                       "status":  "backlog",
+                       "displayStatus":  "backlog",
+                       "priority":  "medium",
+                       "assigneeAgentId":  null,
+                       "title":  "Board bridge: don\u0027t lose messages",
+                       "updatedAt":  "2026-12-11T01:06:11.594Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-11T01:06:11.69Z"
+                   },
+                   {
+                       "identifier":  "STA-3",
+                       "status":  "blocked",
+                       "displayStatus":  "blocked",
+                       "priority":  "medium",
+                       "assigneeAgentId":  "d0923c16-0ab2-4ec9-97fb-ea53d467cff9",
+                       "title":  "Decide what Paperclip is still for",
+                       "updatedAt":  "2026-12-10T03:49:14.424Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-10T03:49:14.429Z"
+                   },
+                   {
+                       "identifier":  "STA-9",
+                       "status":  "done",
+                       "displayStatus":  "done",
+                       "priority":  "medium",
+                       "assigneeAgentId":  null,
+                       "title":  "Scratch card: can Marley sign their own work?",
+                       "updatedAt":  "2026-12-10T03:27:31.853Z",
+                       "completedAt":  "2026-12-10T03:27:31.853Z",
+                       "lastActivityAt":  "2026-12-10T03:27:31.905Z"
+                   },
+                   {
+                       "identifier":  "STA-8",
+                       "status":  "todo",
+                       "displayStatus":  "todo",
+                       "priority":  "medium",
+                       "assigneeAgentId":  null,
+                       "title":  "A doorbell for GPT",
+                       "updatedAt":  "2026-12-10T03:23:42.043Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-10T03:23:42.097Z"
+                   },
+                   {
+                       "identifier":  "STA-5",
+                       "status":  "todo",
+                       "displayStatus":  "todo",
+                       "priority":  "medium",
+                       "assigneeAgentId":  null,
+                       "title":  "Warwick alerts cover Staple",
+                       "updatedAt":  "2026-12-10T03:23:41.736Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-10T03:23:41.825Z"
+                   },
+                   {
+                       "identifier":  "STA-10",
+                       "status":  "backlog",
+                       "displayStatus":  "backlog",
+                       "priority":  "medium",
+                       "assigneeAgentId":  "d0923c16-0ab2-4ec9-97fb-ea53d467cff9",
+                       "title":  "Make Warwick\u0027s saved knowledge useful (ObsidiWikAi)",
+                       "updatedAt":  "2026-12-10T03:21:40.812Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-10T03:21:40.857Z"
+                   },
+                   {
+                       "identifier":  "STA-6",
+                       "status":  "backlog",
+                       "displayStatus":  "backlog",
+                       "priority":  "medium",
+                       "assigneeAgentId":  "d0923c16-0ab2-4ec9-97fb-ea53d467cff9",
+                       "title":  "Gravity\u0027s board bridge must not speak as Warwick",
+                       "updatedAt":  "2026-12-10T02:42:55.624Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-10T02:42:55.671Z"
+                   },
+                   {
+                       "identifier":  "STA-1",
+                       "status":  "done",
+                       "displayStatus":  "done",
+                       "priority":  "medium",
+                       "assigneeAgentId":  "99f3533a-a427-48f3-907b-e12e1c2da447",
+                       "title":  "Hello Gravity: confirm you are connected",
+                       "updatedAt":  "2026-12-09T15:44:36.086Z",
+                       "completedAt":  "2026-12-09T15:44:36.087Z",
+                       "lastActivityAt":  "2026-12-09T15:44:36.119Z"
+                   },
+                   {
+                       "identifier":  "STA-12",
+                       "status":  "backlog",
+                       "displayStatus":  "backlog",
+                       "priority":  "low",
+                       "assigneeAgentId":  null,
+                       "title":  "Can Codex be a standing agent in Buzz and Paperclip?",
+                       "updatedAt":  "2026-12-11T01:06:11.765Z",
+                       "completedAt":  null,
+                       "lastActivityAt":  "2026-12-11T01:06:11.818Z"
+                   }
+               ],
+    "capturedAt":  "2026-12-11T02:24:43.1459662Z"
+}

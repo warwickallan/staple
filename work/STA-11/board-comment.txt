@@ -1,0 +1,5 @@
+Rook completed the local STA-13 bridge patch assigned by this run. Artifacts are at C:\STAPLE\work\STA-11, the folder named in STA-13.
+
+Failed automatic and manual wakes stay pending and retry, cooldown preserves the newest eligible comment for the next wake, and slow polls cannot overlap. On Node 22.18.0 the STA-6 baseline failed all six added regressions and passed the original 15. The patched source passed all 21, and the unchanged STA-6 suite also passed separately.
+
+The tests used simulated bridge I/O. The live bridge was untouched and Antigravity review remains pending. REPORT.md includes the reproduction commands, delivery limits, and GPT-6.2 Sol Medium token totals.

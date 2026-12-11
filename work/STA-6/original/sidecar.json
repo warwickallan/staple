@@ -1,0 +1,16 @@
+{
+  "command": "node",
+  "args": ["C:\\Users\\Buggly\\.gemini\\config\\sidecars\\gravity-board\\main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Gravity Board Bridge",
+  "description": "Wakes Gravity's orchestrator conversation when a card in its Paperclip inbox is new or changes (ids and statuses only; Gravity reads cards with its own key). Mack, 6 Dec 2026.",
+  "has_web_ui": false,
+  "agent_permissions": {
+    "allows_user_interactions": false,
+    "access_grants": [
+      "command(pwsh -NoProfile -File C:\\ClaudeStuff\\ClaudeHP\\scripts\\paperclip.ps1)",
+      "command(pwsh -NoProfile -File C:\\ClaudeStuff\\ClaudeHP\\scripts\\receptionist.ps1)",
+      "write_file(C:\\ClaudeStuff\\ClaudeHP\\logs\\gravity)"
+    ]
+  }
+}

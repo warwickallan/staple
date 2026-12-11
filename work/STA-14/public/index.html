@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>STAPLE — Live Board</title>
+  <style>
+    :root {
+      --bg: #f5f4ef;
+      --surface: #ffffff;
+      --surface-soft: #faf9f6;
+      --border: #e2dfd6;
+      --ink: #1b1d21;
+      --muted: #5d616b;
+      --good-bg: #e7f6ee;
+      --good-ink: #14633c;
+      --warn-bg: #fff3db;
+      --warn-ink: #8a4b00;
+      --bad-bg: #fdeaea;
+      --bad-ink: #9c1f1f;
+      --idle-bg: #efede7;
+      --idle-ink: #4f545e;
+      --accent: #1d4ed8;
+      --accent-bg: #eff4ff;
+      --radius: 14px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 16px;
+      line-height: 1.45;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 14px 14px 40px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 12px;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      letter-spacing: 0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .sub {
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button, .btn-link {
+      appearance: none;
+      font: inherit;
+      font-size: 0.9rem;
+      font-weight: 600;
+      min-height: 44px;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      color: var(--ink);
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    button:hover, .btn-link:hover {
+      background: #eceae2;
+    }
+
+    button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--idle-bg);
+      color: var(--idle-ink);
+      white-space: nowrap;
+    }
+
+    .pill.good { background: var(--good-bg); color: var(--good-ink); }
+    .pill.warn { background: var(--warn-bg); color: var(--warn-ink); }
+    .pill.bad  { background: var(--bad-bg); color: var(--bad-ink); }
+    .pill.info { background: var(--accent-bg); color: var(--accent); }
+
+    .banner {
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      border: 1px solid var(--border);
+    }
+
+    .banner.bad {
+      background: var(--bad-bg);
+      color: var(--bad-ink);
+      border-color: #f3bebe;
+    }
+
+    .banner.warn {
+      background: var(--warn-bg);
+      color: var(--warn-ink);
+      border-color: #f2d399;
+    }
+
+    .banner strong { display: block; margin-bottom: 4px; }
+    .banner ul { margin: 6px 0 0 18px; padding: 0; }
+    .hidden { display: none !important; }
+
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    @media (max-width: 600px) {
+      .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .sec-head { flex-direction: column; align-items: flex-start; gap: 2px; }
+    }
+
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+    }
+
+    .stat.alert {
+      border-color: #f2b5b5;
+      background: #fff9f9;
+    }
+
+    .stat .num {
+      font-size: 1.5rem;
+      font-weight: 800;
+      line-height: 1.1;
+    }
+
+    .stat .lbl {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    section {
+      margin-bottom: 20px;
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 0 0 8px;
+    }
+
+    .sec-head h2 {
+      margin: 0;
+      font-size: 1.08rem;
+      font-weight: 700;
+    }
+
+    .sec-head .hint {
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .grid-agents {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    @media (max-width: 680px) {
+      .grid-agents { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      overflow-wrap: anywhere;
+    }
+
+    .card.needs-urgent { border-left: 4px solid #c53030; }
+    .card.needs-warn   { border-left: 4px solid #c06c00; }
+
+    .card-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.84rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--idle-bg);
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .card-title {
+      font-weight: 700;
+      font-size: 1rem;
+      margin: 0 0 4px;
+    }
+
+    .reason {
+      margin: 4px 0 8px;
+      color: #262930;
+      font-size: 0.94rem;
+    }
+
+    .quote {
+      margin: 6px 0 8px;
+      padding: 8px 10px;
+      background: var(--surface-soft);
+      border-left: 3px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.92rem;
+      color: #262930;
+    }
+
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    .meta-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    a.card-link {
+      color: var(--accent);
+      font-weight: 600;
+      text-decoration: none;
+      padding: 8px 10px;
+      margin: -6px -8px;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 8px;
+    }
+
+    a.card-link:hover {
+      background: var(--accent-bg);
+      text-decoration: underline;
+    }
+
+    .empty {
+      background: var(--good-bg);
+      color: var(--good-ink);
+      border: 1px solid #bde5ce;
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      font-weight: 600;
+    }
+
+    .empty-neutral {
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+    }
+
+    .agent-jobs {
+      margin: 8px 0 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .job-row {
+      padding: 8px 10px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 0.92rem;
+    }
+
+    .job-row a {
+      color: var(--ink);
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .job-row a:hover { text-decoration: underline; }
+
+    .small-list {
+      margin-top: 6px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    .small-list a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    .small-list a:hover { text-decoration: underline; }
+
+    details.queue {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 14px;
+    }
+
+    details.queue summary {
+      cursor: pointer;
+      font-weight: 700;
+      min-height: 36px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      list-style: none;
+    }
+
+    details.queue summary::-webkit-details-marker { display: none; }
+
+    .queue-rows {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .queue-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 8px 0;
+      border-top: 1px solid var(--border);
+      font-size: 0.92rem;
+    }
+
+    .footer-note {
+      margin-top: 18px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <h1>
+          <span>STAPLE</span>
+          <span id="connPill" class="pill">Loading…</span>
+        </h1>
+        <div id="updatedSub" class="sub">Read-only board screen · waiting for first read</div>
+      </div>
+      <div class="controls">
+        <button id="refreshBtn" type="button">Refresh</button>
+        <a id="boardLink" class="btn-link" href="http://127.0.0.1:3100/STA/issues" target="_blank" rel="noopener noreferrer">Open Paperclip ↗</a>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="banner bad hidden" role="alert"></div>
+    <div id="warnBanner" class="banner warn hidden" role="status"></div>
+
+    <div id="summaryGrid" class="summary" aria-label="Board summary"></div>
+
+    <section aria-labelledby="h-needs">
+      <div class="sec-head">
+        <h2 id="h-needs">1. Needs you</h2>
+        <span class="hint">Questions, blocks, paused agents, quiet work</span>
+      </div>
+      <div id="needsList" class="list"></div>
+    </section>
+
+    <section aria-labelledby="h-agents">
+      <div class="sec-head">
+        <h2 id="h-agents">2. Who's on what</h2>
+        <span class="hint">Live agent state and last activity</span>
+      </div>
+      <div id="agentsList" class="grid-agents"></div>
+    </section>
+
+    <section aria-labelledby="h-done">
+      <div class="sec-head">
+        <h2 id="h-done">3. Recently finished</h2>
+        <span class="hint">Done cards with last comment</span>
+      </div>
+      <div id="doneList" class="list"></div>
+    </section>
+
+    <details id="queueDetails" class="queue">
+      <summary>
+        <span id="queueTitle">All open cards</span>
+        <span class="pill">Tap to open</span>
+      </summary>
+      <div id="queueList" class="queue-rows"></div>
+    </details>
+
+    <div id="footerNote" class="footer-note">
+      Refreshes every 15s · Local read-only view · Changes happen in Paperclip
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const POLL_MS = 15000;
+      const connPill = document.getElementById('connPill');
+      const updatedSub = document.getElementById('updatedSub');
+      const refreshBtn = document.getElementById('refreshBtn');
+      const boardLink = document.getElementById('boardLink');
+      const errorBanner = document.getElementById('errorBanner');
+      const warnBanner = document.getElementById('warnBanner');
+      const summaryGrid = document.getElementById('summaryGrid');
+      const needsList = document.getElementById('needsList');
+      const agentsList = document.getElementById('agentsList');
+      const doneList = document.getElementById('doneList');
+      const queueTitle = document.getElementById('queueTitle');
+      const queueList = document.getElementById('queueList');
+
+      let lastFetchedIso = null;
+      let isOffline = false;
+      let inFlight = false;
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+
+      function safeHref(url) {
+        if (typeof url !== 'string') return null;
+        if (url.startsWith('http://') || url.startsWith('https://')) return url;
+        return null;
+      }
+
+      function makeLink(url, label, className) {
+        const href = safeHref(url);
+        const a = el('a', className || 'card-link', label);
+        if (href) {
+          a.href = href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+        } else {
+          a.href = '#';
+        }
+        return a;
+      }
+
+      function formatAgeSince(iso) {
+        if (!iso) return 'never';
+        const ms = Date.now() - Date.parse(iso);
+        if (!Number.isFinite(ms) || ms < 0) return 'just now';
+        const s = Math.floor(ms / 1000);
+        if (s < 5) return 'just now';
+        if (s < 60) return s + 's ago';
+        const m = Math.floor(s / 60);
+        if (m < 60) return m + 'm ago';
+        const h = Math.floor(m / 60);
+        return h + 'h ago';
+      }
+
+      function updateTickText() {
+        if (!lastFetchedIso) return;
+        const prefix = isOffline ? 'Saved snapshot from ' : 'Live · checked ';
+        updatedSub.textContent = prefix + formatAgeSince(lastFetchedIso) + ' · read-only';
+      }
+
+      function renderBanner(container, title, items) {
+        container.textContent = '';
+        if (!title && (!items || !items.length)) {
+          container.classList.add('hidden');
+          return;
+        }
+        container.classList.remove('hidden');
+        if (title) container.appendChild(el('strong', null, title));
+        if (items && items.length) {
+          const ul = el('ul');
+          for (const msg of items) ul.appendChild(el('li', null, msg));
+          container.appendChild(ul);
+        }
+      }
+
+      function renderSummary(counts, availability) {
+        summaryGrid.textContent = '';
+        const issuesOk = !availability || availability.issues !== false;
+        const needsOk = !availability || availability.needsComplete !== false;
+        const needsNum = !issuesOk ? '?' : (needsOk ? (counts.needsYou ?? 0) : ((counts.needsYou ?? 0) + '+'));
+        const defs = [
+          { num: needsNum, lbl: needsOk ? 'Needs you' : 'Needs you (partial)', alert: issuesOk && counts.needsYou > 0 },
+          { num: issuesOk ? (counts.activeNow ?? 0) : '?', lbl: 'Working now', alert: false },
+          { num: issuesOk ? (counts.openTotal ?? 0) : '?', lbl: 'Open cards', alert: false },
+          { num: issuesOk ? (counts.doneTotal ?? 0) : '?', lbl: 'Finished', alert: false },
+        ];
+        for (const d of defs) {
+          const box = el('div', 'stat' + (d.alert ? ' alert' : ''));
+          box.appendChild(el('div', 'num', d.num));
+          box.appendChild(el('div', 'lbl', d.lbl));
+          summaryGrid.appendChild(box);
+        }
+      }
+
+      function renderNeeds(items, availability) {
+        needsList.textContent = '';
+        const issuesOk = !availability || availability.issues !== false;
+        const needsOk = !availability || availability.needsComplete !== false;
+        if (!issuesOk) {
+          needsList.appendChild(el('div', 'banner warn', 'Cards could not be loaded from Paperclip right now.'));
+        } else if (!needsOk) {
+          needsList.appendChild(el('div', 'banner warn', 'Some sources (agents, approvals, or card comments) could not be loaded; items waiting on you may be incomplete.'));
+        }
+        if (!items || !items.length) {
+          if (issuesOk && needsOk) {
+            needsList.appendChild(el('div', 'empty', 'Nothing waiting on you right now.'));
+          }
+          return;
+        }
+        for (const item of items) {
+          const urgent = item.kind === 'approval' || item.kind === 'question' || item.kind === 'agent_issue';
+          const card = el('article', 'card ' + (urgent ? 'needs-urgent' : 'needs-warn'));
+
+          const top = el('div', 'card-top');
+          const pillTone = urgent ? 'bad' : 'warn';
+          top.appendChild(el('span', 'pill ' + pillTone, item.kindLabel));
+          top.appendChild(el('span', 'code', item.id));
+          if (item.stale && item.staleLabel) {
+            top.appendChild(el('span', 'pill warn', item.staleLabel));
+          }
+          card.appendChild(top);
+
+          card.appendChild(el('h3', 'card-title', item.title));
+          card.appendChild(el('p', 'reason', item.reason));
+
+          const meta = el('div', 'meta');
+          const tags = el('div', 'meta-tags');
+          tags.appendChild(el('span', null, 'Owner: ' + item.assigneeName));
+          tags.appendChild(el('span', null, 'Updated ' + item.ageLabel));
+          meta.appendChild(tags);
+          meta.appendChild(makeLink(item.url, 'Open in Paperclip ↗'));
+          card.appendChild(meta);
+
+          needsList.appendChild(card);
+        }
+      }
+
+      function renderAgents(agents, availability) {
+        agentsList.textContent = '';
+        if (availability && availability.agents === false) {
+          agentsList.appendChild(el('div', 'banner warn', 'Agents could not be loaded from Paperclip right now.'));
+          return;
+        }
+        if (!agents || !agents.length) {
+          agentsList.appendChild(el('div', 'empty-neutral', 'No agents reported by Paperclip.'));
+          return;
+        }
+        for (const ag of agents) {
+          const card = el('article', 'card');
+          const top = el('div', 'card-top');
+          top.appendChild(el('span', 'pill ' + (ag.tone || 'idle'), ag.statusLabel));
+          top.appendChild(el('strong', null, ag.name));
+          if (ag.title) top.appendChild(el('span', 'sub', '· ' + ag.title));
+          card.appendChild(top);
+
+          if (ag.problem) {
+            card.appendChild(el('p', 'reason', ag.problem));
+          }
+
+          const jobsBox = el('div', 'agent-jobs');
+          if (ag.activeJobs && ag.activeJobs.length) {
+            for (const job of ag.activeJobs) {
+              const row = el('div', 'job-row');
+              const line = el('div');
+              line.appendChild(el('span', 'code', job.identifier));
+              line.appendChild(document.createTextNode(' '));
+              const link = makeLink(job.url, job.title, 'inline-link');
+              line.appendChild(link);
+              row.appendChild(line);
+              const sub = el('div', 'sub', 'Active · updated ' + job.ageLabel + (job.quiet ? ' (gone quiet)' : ''));
+              row.appendChild(sub);
+              jobsBox.appendChild(row);
+            }
+          } else if (availability && availability.issues === false) {
+            jobsBox.appendChild(el('div', 'sub', 'Card status unavailable right now.'));
+          } else {
+            jobsBox.appendChild(el('div', 'sub', 'No card currently in progress.'));
+          }
+          card.appendChild(jobsBox);
+
+          if (ag.otherAssigned && ag.otherAssigned.length) {
+            const listLine = el('div', 'small-list');
+            listLine.appendChild(document.createTextNode('Also assigned: '));
+            ag.otherAssigned.forEach((o, idx) => {
+              if (idx > 0) listLine.appendChild(document.createTextNode(', '));
+              listLine.appendChild(makeLink(o.url, o.identifier, 'inline-link'));
+              listLine.appendChild(document.createTextNode(' (' + o.status + ', ' + o.ageLabel + ')'));
+            });
+            card.appendChild(listLine);
+          }
+
+          const meta = el('div', 'meta');
+          meta.style.marginTop = '8px';
+          meta.appendChild(el('span', null, 'Last active: ' + ag.lastActiveLabel));
+          meta.appendChild(makeLink(ag.url, 'Agent page ↗'));
+          card.appendChild(meta);
+
+          agentsList.appendChild(card);
+        }
+      }
+
+      function renderDone(items, availability) {
+        doneList.textContent = '';
+        if (availability && availability.issues === false) {
+          doneList.appendChild(el('div', 'banner warn', 'Finished cards could not be loaded from Paperclip right now.'));
+          return;
+        }
+        if (!items || !items.length) {
+          doneList.appendChild(el('div', 'empty-neutral', 'No finished cards yet.'));
+          return;
+        }
+        for (const item of items) {
+          const card = el('article', 'card');
+          const top = el('div', 'card-top');
+          top.appendChild(el('span', 'pill good', 'Done ' + item.finishedLabel));
+          top.appendChild(el('span', 'code', item.identifier));
+          card.appendChild(top);
+
+          card.appendChild(el('h3', 'card-title', item.title));
+
+          const quote = el('div', 'quote');
+          quote.appendChild(el('div', null, item.lastComment));
+          if (item.lastCommentNote) {
+            quote.appendChild(el('div', 'sub', item.lastCommentNote));
+          }
+          card.appendChild(quote);
+
+          const meta = el('div', 'meta');
+          const who = item.lastCommentAuthor
+            ? ('Last note by ' + item.lastCommentAuthor + (item.lastCommentAge ? ' · ' + item.lastCommentAge : ''))
+            : ('Owner: ' + item.assigneeName);
+          meta.appendChild(el('span', null, who));
+          meta.appendChild(makeLink(item.url, 'Open card ↗'));
+          card.appendChild(meta);
+
+          doneList.appendChild(card);
+        }
+      }
+
+      function renderQueue(items, availability) {
+        if (availability && availability.issues === false) {
+          queueTitle.textContent = 'All open cards (unavailable)';
+          queueList.textContent = '';
+          queueList.appendChild(el('div', 'sub', 'Cards could not be loaded from Paperclip right now.'));
+          return;
+        }
+        queueTitle.textContent = 'All open cards (' + (items ? items.length : 0) + ')';
+        queueList.textContent = '';
+        if (!items || !items.length) {
+          queueList.appendChild(el('div', 'sub', 'No open cards.'));
+          return;
+        }
+        for (const item of items) {
+          const row = el('div', 'queue-row');
+          const left = el('div');
+          left.appendChild(el('span', 'code', item.identifier));
+          left.appendChild(document.createTextNode(' ' + item.title));
+          row.appendChild(left);
+
+          const right = el('div', 'meta-tags');
+          const statusTone = item.status === 'blocked' ? 'bad' : (item.status === 'in_progress' ? 'good' : 'idle');
+          right.appendChild(el('span', 'pill ' + statusTone, item.status));
+          if (item.rawStatus && item.rawStatus !== item.status) {
+            right.appendChild(el('span', 'sub', '(board: ' + item.rawStatus + ')'));
+          }
+          right.appendChild(el('span', 'sub', item.assigneeName + ' · ' + item.ageLabel));
+          if (item.stale) right.appendChild(el('span', 'pill warn', 'old'));
+          right.appendChild(makeLink(item.url, 'Open ↗'));
+          row.appendChild(right);
+
+          queueList.appendChild(row);
+        }
+      }
+
+      function applyView(view) {
+        if (view.boardUiBaseUrl) {
+          const href = safeHref(view.boardUiBaseUrl + '/STA/issues');
+          if (href) boardLink.href = href;
+        }
+        lastFetchedIso = view.fetchedAt || new Date().toISOString();
+        const avail = view.availability || null;
+        renderSummary(view.counts || {}, avail);
+        renderNeeds(view.needsYou || [], avail);
+        renderAgents(view.agents || [], avail);
+        renderDone(view.recentlyFinished || [], avail);
+        renderQueue(view.openQueue || [], avail);
+        updateTickText();
+      }
+
+      async function loadScreen() {
+        if (inFlight) return;
+        inFlight = true;
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = 'Refreshing…';
+
+        try {
+          const res = await fetch('/api/screen', { cache: 'no-store' });
+          const data = await res.json();
+
+          if (res.ok && data.ok) {
+            isOffline = false;
+            if (data.status === 'degraded') {
+              connPill.className = 'pill warn';
+              connPill.textContent = 'Partial data';
+              renderBanner(warnBanner, 'Some Paperclip data could not be loaded:', data.warnings);
+            } else {
+              connPill.className = 'pill good';
+              connPill.textContent = 'Live';
+              renderBanner(warnBanner, null, null);
+            }
+            renderBanner(errorBanner, null, null);
+            applyView(data);
+          } else {
+            isOffline = true;
+            connPill.className = 'pill bad';
+            connPill.textContent = 'Paperclip offline';
+            renderBanner(warnBanner, null, null);
+            const msgs = [data.error || 'Paperclip did not answer.'];
+            if (data.lastGood) {
+              msgs.push('Showing the last saved snapshot from ' + formatAgeSince(data.lastGood.fetchedAt) + ' — the live board may have changed.');
+              applyView(data.lastGood);
+            } else {
+              updatedSub.textContent = 'Paperclip did not answer · no cached data yet';
+            }
+            renderBanner(errorBanner, 'Cannot load live board from Paperclip', msgs);
+          }
+        } catch {
+          isOffline = true;
+          connPill.className = 'pill bad';
+          connPill.textContent = 'Server offline';
+          renderBanner(warnBanner, null, null);
+          renderBanner(
+            errorBanner,
+            'Local STAPLE screen server is not answering',
+            ['Check that the local server is still running on this PC. Retrying automatically every 15s.']
+          );
+          updateTickText();
+        } finally {
+          inFlight = false;
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = 'Refresh';
+        }
+      }
+
+      refreshBtn.addEventListener('click', loadScreen);
+      setInterval(loadScreen, POLL_MS);
+      setInterval(updateTickText, 1000);
+      loadScreen();
+    })();
+  </script>
+</body>
+</html>

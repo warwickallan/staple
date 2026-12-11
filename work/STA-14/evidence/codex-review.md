@@ -1,0 +1,16 @@
+**Verdict: FAIL.** The current screen looks functional, but reproduced security and truthfulness defects prevent a pass.
+
+- **[P1] Sensitive error text reaches `/api/screen`.** Agent `errorReason`, `pauseReason`, and most `lifecycleError` values pass through without redaction. An isolated test returned a synthetic bearer token and key-file path verbatim. No real credential leak was observed. [board-view.mjs:151](C:/Staple/work/STA-14/lib/board-view.mjs:151)
+- **[P2] Waiting questions are misclassified.** A comment saying “Waiting for Warwick to approve the design” is missed; an older `Warwick:` question remains “Waiting on you” after a newer approval response. Both reproduced. [board-view.mjs:134](C:/Staple/work/STA-14/lib/board-view.mjs:134)
+- **[P2] Missing data becomes false empty-state claims.** Failed issue loading produces zero counts and “Nothing waiting on you”; unavailable comments become “No comments yet.” A degraded result also overwrites the cached snapshot. [paperclip-client.mjs:127](C:/Staple/work/STA-14/lib/paperclip-client.mjs:127), [index.html:575](C:/Staple/work/STA-14/public/index.html:575), [board-view.mjs:89](C:/Staple/work/STA-14/lib/board-view.mjs:89), [server.mjs:121](C:/Staple/work/STA-14/server.mjs:121)
+- **[P2] Effective blocked status is inconsistently displayed.** With `status=in_progress` and `displayStatus=blocked`, Needs you says blocked, but the queue says in_progress and an idle assignee is labelled Working. [index.html:714](C:/Staple/work/STA-14/public/index.html:714), [board-view.mjs:370](C:/Staple/work/STA-14/lib/board-view.mjs:370)
+- **[P2] Malformed request URLs cause an unhandled rejection.** An isolated GET with request target `//[` produced `ERR_INVALID_URL`; parsing occurs outside error handling and can terminate Node under its default rejection handling. [server.mjs:81](C:/Staple/work/STA-14/server.mjs:81)
+- **[P2] Company restriction is overridable programmatically.** The normal startup defaults to STAPLE, but `options.companyId` replaces the required constant. A synthetic client test successfully loaded another company. [server.mjs:64](C:/Staple/work/STA-14/server.mjs:64), [paperclip-client.mjs:98](C:/Staple/work/STA-14/lib/paperclip-client.mjs:98)
+
+Verified live: `netstat` showed **127.0.0.1:3210 only**. HTML, `/health`, and `/api/screen` returned 200; HEAD returned no body; POST/PUT/PATCH/DELETE/OPTIONS returned 405 with `Allow: GET, HEAD`. Security headers were present. Code inspection found GET-only upstream calls, text-based DOM rendering, and no direct XSS or board-write path. Current responses contained no checked credential/key-path markers.
+
+The API matched the attached screenshots’ counts: **4 needs-you, 0 working, 11 open, 3 finished**. All three screenshots were reviewed; the mobile images are 375px wide, show no obvious clipping, and the offline screenshot clearly reports unavailable data. The three sections, Paperclip links, stale badges, and 15-second polling are implemented.
+
+Ran the exact requested test command: **7 passed; 1 blocked by sandbox `EPERM` creating a temporary directory**. Live browser inspection was unavailable. Independent Paperclip comparison could not run: `pwsh` was missing; Windows PowerShell rejected the helper under execution policy.
+
+No files were modified, and no Paperclip key files were read or printed.

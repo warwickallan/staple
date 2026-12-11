@@ -1,0 +1,13 @@
+# runtime and noise
+.buzz-outbox/
+carbon-buzz/data/
+*.log
+*.jsonl
+node_modules/
+# never commit keys
+*identity.txt
+*claim-response*.json
+paperclip-key*.json
+.env
+.env.*
+!.env.example
