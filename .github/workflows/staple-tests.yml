@@ -11,7 +11,7 @@ concurrency:
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: app
@@ -24,6 +24,7 @@ jobs:
         with: { node-version-file: app/.nvmrc, cache: pnpm, cache-dependency-path: app/pnpm-lock.yaml }
       - run: pnpm install --frozen-lockfile
       - run: node scripts/ensure-workspace-package-links.mjs && node scripts/ensure-plugin-build-deps.mjs
+      - run: pnpm --filter @paperclipai/server typecheck
       - name: Run the tests
         run: |
           changed=$(git diff --name-only --diff-filter=d --relative origin/${{ github.base_ref }}...HEAD -- '*.test.ts' '*.test.tsx')

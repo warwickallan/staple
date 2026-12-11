@@ -1,4 +1,5 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
+import { isHeartbeatSelfWakeOnly } from "../../../services/heartbeat-policy.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
@@ -277,6 +278,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       if (!agent) return null;
       const invokability = await evaluateAgentInvokabilityFromDb(tx, agent);
       return { id: agent.id, companyId: agent.companyId, name: agent.name, invokable: invokability.invokable,
+        selfWakeOnly: isHeartbeatSelfWakeOnly(agent),
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
@@ -392,7 +394,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatInboundWakeNotices(tx, { companyId });
       const rows = await tx
         .update(agentWakeupRequests)
-        .set({ status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
+        .set({ status: reason === "heartbeat.selfWakeOnly" ? "skipped" : "cancelled",
+          finishedAt: now, error: reason, updatedAt: now })
         .where(
           and(
             eq(agentWakeupRequests.id, wakeId),

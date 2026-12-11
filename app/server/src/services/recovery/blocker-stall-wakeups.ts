@@ -306,7 +306,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     if (!agentAcceptsWakes.has(agentId)) {
       const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
       agentAcceptsWakes.set(agentId, Boolean(agent) && !NON_INVOKABLE_AGENT_STATUSES.includes(agent!.status)
-        && parseHeartbeatPolicy(agent!).wakeOnDemand);
+        && parseHeartbeatPolicy(agent!).wakeOnDemand && !parseHeartbeatPolicy(agent!).selfWakeOnly);
     }
     return agentAcceptsWakes.get(agentId)!;
   };

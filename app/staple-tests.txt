@@ -5,3 +5,5 @@ server/src/__tests__/heartbeat-comment-wake-batching.test.ts
 server/src/__tests__/heartbeat-refused-assignment-wake.test.ts
 server/src/__tests__/issue-update-comment-wakeup-routes.test.ts
 server/src/__tests__/issues-checkout-wakeup.test.ts
+server/src/__tests__/assigned-work-invariant.test.ts
+server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts

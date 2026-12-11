@@ -19,6 +19,8 @@ const co = must(await board('POST', '/api/companies', { name: `GH-7 ${mode} ${ne
 const hb = { enabled: false, wakeOnDemand: mode === 'normal', maxConcurrentRuns: 1, ...(mode === 'self' ? { selfWakeOnly: true } : {}) };
 const ag = must(await board('POST', `/api/companies/${co.id}/agents`, { name: 'Outside', role: 'engineer', adapterType: 'process', adapterConfig: { command: '/bin/true', args: [] }, runtimeConfig: { heartbeat: hb } }), 'agent');
 const key = must(await board('POST', `/api/agents/${ag.id}/keys`, { name: 'test' }), 'key').token;
+const other = must(await board('POST', `/api/companies/${co.id}/agents`, { name: 'Other', role: 'engineer', adapterType: 'process', adapterConfig: { command: '/bin/true', args: [] } }), 'other agent');
+const otherKey = must(await board('POST', `/api/agents/${other.id}/keys`, { name: 'other test' }), 'other key').token;
 const me = (m, p, b, run) => call(m, p, b, { authorization: `Bearer ${key}`, ...(run ? { 'x-paperclip-run-id': run } : {}) });
 const card = async (o) => must(await board('POST', `/api/companies/${co.id}/issues`, { status: 'todo', ...o }), 'card');
 const runs = async () => { const x = must(await board('GET', `/api/companies/${co.id}/heartbeat-runs?agentId=${ag.id}&limit=100`), 'runs'); return (Array.isArray(x) ? x : x.data).map((r) => r.contextSnapshot?.wakeReason || r.wakeReason || r.invocationSource); };
@@ -31,6 +33,8 @@ await board('PATCH', `/api/issues/${w.id}`, { status: 'in_progress' });
 await board('POST', `/api/issues/${a.id}/comments`, { body: 'A person comments' });
 await sleep(20);
 const before = await runs(); check('assigning and commenting start nothing', before.length === 0, JSON.stringify(before));
+const foreignWake = await call('POST', `/api/agents/${ag.id}/wakeup`, { source: 'on_demand', triggerDetail: 'manual' }, { authorization: `Bearer ${otherKey}` });
+check('another agent cannot wake it', foreignWake.s === 403, String(foreignWake.s));
 const noRun = await me('POST', `/api/issues/${a.id}/comments`, { body: 'no run' }); check('a write with no run is still refused', noRun.s === 403, String(noRun.s));
 const wake = await me('POST', `/api/agents/${ag.id}/wakeup`, { source: 'on_demand', triggerDetail: 'manual', reason: 'update card', payload: { issueId: a.id } });
 check('the agent can start its own run', wake.s < 300 && !!wake.j?.id, `${wake.s} ${wake.j?.status || wake.j?.error || ''}`);

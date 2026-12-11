@@ -1042,6 +1042,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // do once another run finished or cancelled the task before this one
     // started. A person's message on a done task is not one of these reasons.
     const runContext = parseObject(run.contextSnapshot);
+    const runAgent = await getAgent(run.agentId);
+    if (runAgent && parseHeartbeatPolicy(runAgent).selfWakeOnly && runContext.selfWakeOnly !== true) {
+      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(),
+        errorCode: "heartbeat.selfWakeOnly", error: "Only this agent's manual wake may start a run." });
+      if (cancelled) {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", {
+          finishedAt: cancelled.finishedAt!, error: "heartbeat.selfWakeOnly",
+        });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
+      return null;
+    }
     const systemContinuationReason = readNonEmptyString(runContext.wakeReason);
     const continuedIssueId = readNonEmptyString(runContext.issueId);
     if (systemContinuationReason === ONBOARDING_CHAT_GREETING_REASON && !run.startedAt) {
@@ -2798,6 +2810,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const contextSnapshot: Record<string, unknown> = {
       ...(opts.contextSnapshot ?? {}),
     };
+    delete contextSnapshot.selfWakeOnly;
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
     // Only the board queue route can record interruption authority on an
@@ -2819,7 +2832,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const {
       contextSnapshot: enrichedContextSnapshot,
       issueIdFromPayload,
-      taskKey,
+      taskKey: derivedTaskKey,
       wakeCommentId,
     } = enrichWakeContextSnapshot({
       contextSnapshot,
@@ -2863,6 +2876,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     );
     let issueId =
       readNonEmptyString(enrichedContextSnapshot.issueId) ?? issueIdFromPayload;
+    let taskKey = derivedTaskKey;
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
@@ -2891,6 +2905,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     let agent = await getAgent(agentId);
     if (!agent) throw notFound("Agent not found");
+    const selfWakeOnly = parseHeartbeatPolicy(agent).selfWakeOnly;
+    const authorizedSelfWake = opts.selfWake && opts.requestedByActorType === "agent" &&
+      opts.requestedByActorId === agentId && source === "on_demand" && triggerDetail === "manual";
+    if (selfWakeOnly && !authorizedSelfWake) {
+      opts.onSkip?.("heartbeat.selfWakeOnly");
+      await db.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail,
+        reason: "heartbeat.selfWakeOnly", payload, status: "skipped",
+        requestedByActorType: opts.requestedByActorType ?? null,
+        requestedByActorId: opts.requestedByActorId ?? null,
+        idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() }).onConflictDoNothing();
+      return null;
+    }
+    if (selfWakeOnly && authorizedSelfWake) {
+      enrichedContextSnapshot.selfWakeOnly = true;
+      issueId = null;
+      taskKey = null;
+      for (const key of ["issueId", "taskId", "taskKey"]) {
+        delete enrichedContextSnapshot[key];
+        if (payload) delete payload[key];
+      }
+      if (payload) payload[DEFERRED_WAKE_CONTEXT_KEY] = { ...enrichedContextSnapshot };
+    }
     if (issueId && await hasAutomaticInteractionDeliveryHold(db, {
       companyId: agent.companyId, issueId, agentId, payload, context: enrichedContextSnapshot,
       actorType: opts.requestedByActorType, actorId: opts.requestedByActorId,
@@ -3480,7 +3516,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await writeSkippedRequest("heartbeat.disabled", {}, { enabled: false });
       return null;
     }
-    if (source !== "timer" && !policy.wakeOnDemand) {
+    if (source !== "timer" && !policy.wakeOnDemand && !policy.selfWakeOnly) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
       return null;
     }

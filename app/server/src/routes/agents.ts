@@ -1,5 +1,5 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
+import { isHeartbeatSelfWakeOnly, supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
@@ -6556,6 +6556,7 @@ export function agentRoutes(
     let wakeSkipReason: string | null = null;
     const run = await heartbeat.wakeup(id, {
       failedRunId: req.body.failedRunId ?? null,
+      ...(req.actor.type === "agent" && isHeartbeatSelfWakeOnly(agent) ? { selfWake: true, allowRunCoalescing: false } : {}),
       ...(req.actor.type === "board" && !req.body.failedRunId ? { manualUserWake: true } : {}),
       onSkip: (skipReason) => {
         wakeSkipReason = skipReason;
