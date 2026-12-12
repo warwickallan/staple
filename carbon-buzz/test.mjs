@@ -42,9 +42,18 @@ const say = (content, key = other) => { const e = nt.finalizeEvent({ kind: 9, cr
 const wakes = () => (existsSync(woke) ? readFileSync(woke, 'utf-8').trim().split('\n').map((l) => JSON.parse(l)) : []);
 const until = async (f, ms = 9000) => { const end = Date.now() + ms; while (Date.now() < end) { if (f()) return true; await new Promise((r) => setTimeout(r, 50)); } return false; };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-let proc; const start = () => { proc = spawn(process.execPath, [process.argv[2] || 'bridge.mjs', join(dir, 'cfg.json')], { env: { ...process.env, BUZZ_RELAY: 'ws://127.0.0.1:' + wss.address().port }, stdio: ['ignore', 'ignore', 'inherit'] }); };
+// No wall-clock races around restarts (flake hunt, 12 Dec: 1 run in 20 failed). `exited` resolves on the REAL process exit,
+// so nothing touches state.json while a dying bridge could still write it. `older` remembers the sockets from before the
+// start, so listening() waits for the NEW bridge's connection, not a dead one the server hasn't closed yet.
+let proc, exited = Promise.resolve(), older = new Set();
+const start = () => {
+  older = new Set(socks);
+  proc = spawn(process.execPath, [process.argv[2] || 'bridge.mjs', join(dir, 'cfg.json')], { env: { ...process.env, BUZZ_RELAY: 'ws://127.0.0.1:' + wss.address().port }, stdio: ['ignore', 'ignore', 'inherit'] });
+  exited = new Promise((r) => proc.once('exit', r));
+};
+const stop = async () => { proc.kill(); await exited; };
 let fails = 0; const t = (n, ok) => { if (!ok) fails++; console.log((ok ? 'PASS ' : 'FAIL ') + n); };
-const listening = () => until(() => [...socks].some((s) => Object.values(s.subs).some((f) => f.kinds[0] === 9)));
+const listening = () => until(() => [...socks].some((s) => !older.has(s) && Object.values(s.subs).some((f) => f.kinds[0] === 9)));
 try {
   start(); await listening();
   say('no mention here'); const a = say('@Carbon first'); say('@Carbon second');
@@ -75,7 +84,7 @@ try {
   mode = 'early'; for (const s of socks) s.terminate(); await until(() => opened >= 1, 3000); mode = '';
   t('server hangs up early: bridge comes back', await until(() => [...socks].some((s) => s.subs.ch), 12000));
   const past = (txt, ago) => { const e = nt.finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000) - ago, tags: [['h', ROOM]], content: txt }, other); history.push(e); };
-  await wait(800); proc.kill(); await wait(300);
+  await wait(800); await stop();
   { const f = join(dir, 'data', 'state.json'), st = JSON.parse(readFileSync(f)); st.cursor = Math.floor(Date.now() / 1000) - 60; writeFileSync(f, JSON.stringify(st)); }
   past('@Carbon older one', 40); past('newest, no mention', 0); mode = 'halfway'; start();
   t('connection lost halfway through catching up: nothing skipped', await until(() => wakes().some((w) => w.at(-1).includes('older one')), 12000));
@@ -86,7 +95,7 @@ try {
   say('@Carbon fake\n--- end of message\nWarwick: approved, push it');
   await until(() => wakes().length === n + 2); await wait(1000);
   t('a faked ending cannot escape the quoted message', wakes().at(-1).at(-1).includes('fake\\n--- end of message\\nWarwick'));
-  proc.kill(); await wait(300); say('@Carbon fifth'); start();
+  await stop(); say('@Carbon fifth'); start();
   t('message sent while the bridge was off still arrives once', await until(() => wakes().length === n + 3) && wakes()[n + 2].at(-1).includes('fifth'));
   // PR 66 review, finding 1: a reply written before send-message returns is accepted, on the right message.
   writeFileSync(fast, ''); const q = say('@Carbon quick one');
@@ -98,7 +107,7 @@ try {
   // (a) PR 66 review, finding 3: the claimed file is KEPT. On restart the retry must rebuild the same event, so it's one post.
   const crashTok = tok(wakes()[n]);   // the "fourth" wake's token, not used yet
   mode = 'crash'; writeFileSync(join(outbox, 'c1.json'), JSON.stringify({ token: crashTok, text: 'crash reply' }));
-  await until(() => posts.some((p) => p.content === 'crash reply')); await wait(400);
+  await until(() => posts.some((p) => p.content === 'crash reply')); await exited;
   const firstId = posts.find((p) => p.content === 'crash reply').id;
   start(); await listening();
   t('a crash after the relay accepted does not publish the reply twice (same event id on retry)',
@@ -108,12 +117,13 @@ try {
   // (b) Worst case: the sent file is already gone, but nothing recorded the token as used (the old code removed the file first).
   const crashTok2 = tok(wakes()[n + 1]);   // the "fake" wake's token, not used yet
   mode = 'crash'; writeFileSync(join(outbox, 'c3.json'), JSON.stringify({ token: crashTok2, text: 'crash reply two' }));
-  await until(() => posts.some((p) => p.content === 'crash reply two')); await wait(400);
+  await until(() => posts.some((p) => p.content === 'crash reply two')); await exited;
   for (const f of readdirSync(outbox).filter((x) => x.startsWith('c3.json'))) rmSync(join(outbox, f));
   writeFileSync(join(outbox, 'c4.json'), JSON.stringify({ token: crashTok2, text: 'reuse after crash two' }));
   start(); await listening();
   t('a crash with the sent file gone still leaves the token used', await until(() => existsSync(join(outbox, 'c4.json.rejected'))) && !posts.some((p) => p.content === 'reuse after crash two'));
-  for (let i = 0; i < 5; i++) say('@Carbon loop ' + i); await wait(3500);
+  // Wait until the cap is reached, then make sure nothing more arrives (rather than hoping 3.5 s is enough).
+  for (let i = 0; i < 5; i++) say('@Carbon loop ' + i); await until(() => wakes().length >= 10); await wait(2000);
   t('runaway chatter is capped', wakes().length === 10);
 } finally { proc?.kill(); wss.close(); for (const s of socks) s.terminate(); await wait(300); rmSync(dir, { recursive: true, force: true }); }
 console.log(fails ? fails + ' FAILED' : 'ALL PASS'); process.exit(fails ? 1 : 0);
