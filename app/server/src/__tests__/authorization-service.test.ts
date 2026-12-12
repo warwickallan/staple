@@ -1641,6 +1641,49 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
+  it("denies a paused or terminated caller the agents:wake grant for another seat", async () => {
+    const company = await createCompany(db, "WakeCallerStatus");
+    const caller = await createAgent(db, company.id);
+    const target = await createAgent(db, company.id);
+    await grantAgentPermission(db, company.id, caller.id, "agents:wake");
+    const authz = authorizationService(db);
+    const peerWake = () => authz.decide({
+      actor: { type: "agent", agentId: caller.id, companyId: company.id, source: "agent_key" },
+      action: "agent:wake",
+      resource: { type: "agent", companyId: company.id, agentId: target.id },
+      scope: { targetAgentId: target.id },
+    });
+
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, caller.id));
+    await expect(peerWake()).resolves.toMatchObject({
+      allowed: true,
+      reason: "allow_explicit_grant",
+      grant: { permissionKey: "agents:wake" },
+    });
+
+    for (const status of ["paused", "terminated", "pending_approval"] as const) {
+      await db.update(agents).set({ status }).where(eq(agents.id, caller.id));
+      await expect(peerWake(), status).resolves.toMatchObject({
+        allowed: false,
+        reason: "deny_missing_membership",
+        explanation: "Actor agent is not active for waking another seat.",
+      });
+    }
+
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, caller.id));
+    await expect(peerWake()).resolves.toMatchObject({
+      allowed: true,
+      grant: { permissionKey: "agents:wake" },
+    });
+
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, caller.id));
+    await expect(authz.decide({
+      actor: { type: "agent", agentId: caller.id, companyId: company.id, source: "agent_key" },
+      action: "agent:wake",
+      resource: { type: "agent", companyId: company.id, agentId: caller.id },
+    })).resolves.toMatchObject({ allowed: true, reason: "allow_self" });
+  });
+
   it("allows mentioned agents to read and comment on assigned issues without granting issue mutation", async () => {
     const company = await createCompany(db, "MentionCommentAuth");
     const allowedProject = await createProject(db, company.id, "MentionAllowed");
