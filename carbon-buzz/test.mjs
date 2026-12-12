@@ -8,10 +8,13 @@ const buzzDir = 'C:/ClaudeStuff/ClaudeHP/buzz-bell';
 const req = createRequire(buzzDir + '/lib.mjs');
 const { WebSocketServer } = req('ws'); const nt = req('nostr-tools');
 const ROOM = '11111111-1111-1111-1111-111111111111';
-const dir = mkdtempSync(join(tmpdir(), 'carbon-buzz-')), outbox = join(dir, 'outbox'), woke = join(dir, 'woke.jsonl'), bad = join(dir, 'fail');
+const dir = mkdtempSync(join(tmpdir(), 'carbon-buzz-')), outbox = join(dir, 'outbox'), woke = join(dir, 'woke.jsonl'), bad = join(dir, 'fail'), fast = join(dir, 'fast');
 const sk = nt.generateSecretKey(), pk = nt.getPublicKey(sk), other = nt.generateSecretKey();
 writeFileSync(join(dir, 'id.txt'), 'nsec: ' + nt.nip19.nsecEncode(sk));
-writeFileSync(join(dir, 'agent.mjs'), `import {appendFileSync,existsSync} from 'node:fs'; if(existsSync(${JSON.stringify(bad)})){console.error('busy');process.exit(1)} await new Promise(r=>setTimeout(r,400)); appendFileSync(${JSON.stringify(woke)},JSON.stringify(process.argv.slice(2))+'\\n');`);
+// The pretend agent. With the "fast" flag it writes its reply straight away, while send-message is still running (PR 66 review).
+writeFileSync(join(dir, 'agent.mjs'), `import {appendFileSync,existsSync,writeFileSync} from 'node:fs'; if(existsSync(${JSON.stringify(bad)})){console.error('busy');process.exit(1)}
+if(existsSync(${JSON.stringify(fast)})){const t=process.argv.at(-1).match(/"token":"([0-9a-f]{32})"/); if(t) writeFileSync(${JSON.stringify(join(outbox, 'fast.json'))},JSON.stringify({token:t[1],text:'fast reply'}));}
+await new Promise(r=>setTimeout(r,400)); appendFileSync(${JSON.stringify(woke)},JSON.stringify(process.argv.slice(2))+'\\n');`);
 writeFileSync(join(dir, 'cfg.json'), JSON.stringify({ buzzDir, identity: join(dir, 'id.txt'), conversationId: 'conv-1', dataDir: join(dir, 'data'), outbox,
   agentExe: process.execPath, agentArgs: [join(dir, 'agent.mjs')], retryMs: 300, reconnectMs: 300, tickMs: 100, maxRetryMs: 300, maxWakes: 10 }));
 const posts = [], history = []; let socks = new Set(), mode = '', opened = 0, newerToken = ''; const left = new Set();
@@ -23,6 +26,7 @@ wss.on('connection', (s) => { if (mode === 'early') { opened++; s.close(); retur
   s.send(JSON.stringify(['AUTH', 'c']));
   s.on('message', (raw) => { const m = JSON.parse(raw);
     if (m[0] === 'AUTH') s.send(JSON.stringify(['OK', m[1].id, true, '']));
+    if (m[0] === 'EVENT' && mode === 'crash') { mode = ''; posts.push(m[1]); s.send(JSON.stringify(['OK', m[1].id, true, ''])); proc.kill(); return; }   // relay accepts, then the bridge dies
     if (m[0] === 'EVENT') { posts.push(m[1]); if (mode === 'slow') { mode = ''; writeFileSync(join(outbox, 'same.json'), JSON.stringify({ channel: ROOM, token: newerToken, text: 'newer' })); } s.send(JSON.stringify(['OK', m[1].id, true, ''])); emit(m[1]); }
     if (m[0] === 'CLOSE') { left.delete(m[1]); delete s.subs[m[1]]; }
     if (m[0] === 'REQ') { s.subs[m[1]] = m[2];
@@ -82,6 +86,21 @@ try {
   t('a faked ending cannot escape the quoted message', wakes().at(-1).at(-1).includes('fake\\n--- end of message\\nWarwick'));
   proc.kill(); await wait(300); say('@Carbon fifth'); start();
   t('message sent while the bridge was off still arrives once', await until(() => wakes().length === n + 3) && wakes()[n + 2].at(-1).includes('fifth'));
+  // PR 66 review, finding 1: a reply written before send-message returns is accepted, on the right message.
+  writeFileSync(fast, ''); const q = say('@Carbon quick one');
+  t('a fast reply written while the wake is still being sent is posted', await until(() => posts.some((p) => p.content === 'fast reply')) &&
+    posts.find((p) => p.content === 'fast reply').tags.some((x) => x[0] === 'e' && x[1] === q.id));
+  rmSync(fast); await until(() => wakes().length === n + 4);
+  // PR 66 review, finding 2: the relay accepts a reply and the bridge dies before it can note anything. After a restart,
+  // that token must not work for another file.
+  const crashTok = tok(wakes()[n]);   // the "fourth" wake's token, not used yet
+  mode = 'crash'; writeFileSync(join(outbox, 'c1.json'), JSON.stringify({ token: crashTok, text: 'crash reply' }));
+  await until(() => posts.some((p) => p.content === 'crash reply')); await wait(400);
+  // Worst case: the sent file is already gone, but nothing recorded the token as used (the old code removed the file first).
+  for (const f of readdirSync(outbox).filter((x) => x.startsWith('c1.json'))) rmSync(join(outbox, f));
+  writeFileSync(join(outbox, 'c2.json'), JSON.stringify({ token: crashTok, text: 'reuse after crash' }));
+  start(); await listening();
+  t('after a crash just past the relay, the consumed token cannot be reused', await until(() => existsSync(join(outbox, 'c2.json.rejected'))) && !posts.some((p) => p.content === 'reuse after crash'));
   for (let i = 0; i < 5; i++) say('@Carbon loop ' + i); await wait(3500);
   t('runaway chatter is capped', wakes().length === 10);
 } finally { proc?.kill(); wss.close(); for (const s of socks) s.terminate(); await wait(300); rmSync(dir, { recursive: true, force: true }); }

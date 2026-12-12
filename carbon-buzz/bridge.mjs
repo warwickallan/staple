@@ -21,9 +21,11 @@ const now = () => Date.now();
 // is shown. A reply file is posted only if it carries a live token: anything else on this PC that can write to the outbox
 // can't make Carbon say something. The room and reply-to come from the token's own wake, never from the file.
 const TOKEN_TTL_MS = 24 * 3600000;
-const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], wakes: [], tokens: {},
+// used: consumed tokens (24 h), never live again. inflight: a claimed reply file whose token was consumed before posting,
+// so the SAME file can retry after a failure or crash, but no other file can use that token (PR 66 review, finding 2).
+const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], wakes: [], tokens: {}, used: {}, inflight: {},
   ...(existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {}) };
-st.tokens ??= {};
+st.tokens ??= {}; st.used ??= {}; st.inflight ??= {};
 const save = () => { st.seen = st.seen.slice(-1000); writeFileSync(stateFile + '.tmp', JSON.stringify(st)); renameSync(stateFile + '.tmp', stateFile); };
 const log = (o) => appendFileSync(join(cfg.dataDir, 'log.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n');
 const mention = new RegExp('@' + cfg.name + '\\b', 'i');
@@ -61,10 +63,14 @@ const agentapi = (args) => new Promise((ok, no) => execFile(cfg.agentExe, [...cf
 async function pump() {   // one wake at a time, oldest first, kept on disk until delivered
   if (sending || !st.pending.length || now() < nextTry) return;
   sending = true; const m = st.pending[0];
-  m.token ??= randomBytes(16).toString('hex');   // a wake queued before tokens existed
+  // A wake queued before tokens existed gets one. A retry never brings back a consumed token: it gets a fresh one.
+  if (!m.token || Object.hasOwn(st.used, m.token)) m.token = randomBytes(16).toString('hex');
+  // Live BEFORE the agent can see it, so a fast reply written while send-message is still running is accepted
+  // (PR 66 review, finding 1).
+  if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, channel: m.channel, at: now() }; save(); }
   try {
     await agentapi(['send-message', '--title=Buzz message', cfg.conversationId, wakeText(m)]); st.pending.shift();
-    st.tokens[m.token] = { id: m.id, channel: m.channel, at: now() }; log({ ev: 'woke', id: m.id });
+    log({ ev: 'woke', id: m.id });
   }
   catch (e) {
     m.tries += 1; nextTry = now() + Math.min(cfg.maxRetryMs, cfg.retryMs * 2 ** Math.min(m.tries - 1, 10)); log({ ev: 'wake-failed', id: m.id, tries: m.tries, err: e.message });
@@ -85,13 +91,20 @@ async function post() {
       if (statSync(p).size > 20000) { reject('too big'); continue; }
       try { o = JSON.parse(readFileSync(p, 'utf-8').replace(/^\uFEFF/, '')); } catch { if (now() - statSync(p).mtimeMs > 5000) reject('not JSON'); continue; }
       if (typeof o.text !== 'string' || !o.text.trim() || o.text.length > 4000) { reject('bad text'); continue; }
-      for (const [k, v] of Object.entries(st.tokens)) if (now() - v.at > TOKEN_TTL_MS) delete st.tokens[k];
-      const wake = typeof o.token === 'string' && Object.hasOwn(st.tokens, o.token) ? st.tokens[o.token] : null;
-      if (!wake) { reject('no live wake token'); continue; }
-      if (!channels[wake.channel]) { reject('unknown channel'); continue; }
+      for (const m of [st.tokens, st.used]) for (const [k, v] of Object.entries(m)) if (now() - (v.at ?? v) > TOKEN_TTL_MS) delete m[k];
+      for (const k of Object.keys(st.inflight)) if (!existsSync(join(cfg.outbox, k))) delete st.inflight[k];
+      // This exact claimed file already consumed its token on an earlier attempt: retry it with the same wake.
+      let wake = Object.hasOwn(st.inflight, f) ? st.inflight[f] : null;
+      if (!wake) {
+        const ok = typeof o.token === 'string' && Object.hasOwn(st.tokens, o.token) && !Object.hasOwn(st.used, o.token);
+        if (!ok) { reject('no live wake token'); continue; }
+        if (!channels[st.tokens[o.token].channel]) { reject('unknown channel'); continue; }
+        // Consume BEFORE posting and save it, so a crash after the relay accepts can never leave the token usable.
+        wake = st.tokens[o.token]; delete st.tokens[o.token]; st.used[o.token] = now(); st.inflight[f] = wake; save();
+      }
       const tags = [['h', wake.channel]]; if (/^[0-9a-f]{64}$/.test(wake.id || '')) tags.push(['e', wake.id, '', 'reply']);
       const r = await publish(ws, id, { kind: 9, content: o.text, tags });
-      if (r.ok) { unlinkSync(p); delete st.tokens[o.token]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id }); } else log({ ev: 'post-failed', msg: r.msg });
+      if (r.ok) { unlinkSync(p); delete st.inflight[f]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id }); } else log({ ev: 'post-failed', msg: r.msg });
     } catch (e) { log({ ev: 'post-error', file: f, err: String(e.message).slice(0, 200) }); }
   }
   posting = false;
