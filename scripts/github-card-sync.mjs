@@ -93,7 +93,10 @@ export async function sync(config, { fetcher = fetch, env = process.env, log = c
     } else if (action.type === 'update') {
       // An agent key needs a heartbeat run to change a card it doesn't own; report it and carry on.
       try { await json(fetcher, new URL(`/api/issues/${encodeURIComponent(action.card)}`, base), { method: 'PATCH', headers: pcHeaders, body: JSON.stringify({ status: action.status }) }); }
-      catch (error) { log(JSON.stringify({ type: 'update-refused', number: action.number, card: action.card, error: error.message })); }
+      catch (error) {
+        if (!/: HTTP 403$/.test(error.message)) throw error;
+        log(JSON.stringify({ type: 'update-refused', number: action.number, card: action.card, error: error.message }));
+      }
     }
   }
   return actions;
