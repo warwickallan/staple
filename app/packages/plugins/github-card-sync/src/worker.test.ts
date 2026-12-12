@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import manifest from "./manifest.js";
 import plugin from "./worker.js";
+import { parseConfig, plan } from "./sync.js";
 
 const companyId = "company-1";
 const repo = "warwickallan/staple";
@@ -14,7 +15,7 @@ async function harness(issues: ReturnType<typeof gh>[], overrides: Record<string
   const h = createTestHarness({ manifest });
   await plugin.definition.setup(h.ctx);
   await plugin.definition.onConfigChanged?.({ ...config, ...overrides }, { companyId });
-  const fetcher = vi.fn(async (url: string) => {
+  const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
     expect(url).toContain("https://api.github.com/repos/warwickallan/staple/issues?");
     return Response.json(issues);
   });
@@ -25,6 +26,37 @@ async function harness(issues: ReturnType<typeof gh>[], overrides: Record<string
 afterEach(() => vi.unstubAllGlobals());
 
 describe("GitHub card sync job", () => {
+  it("sends the headers required by GitHub", async () => {
+    const { h, fetcher } = await harness([]);
+    await h.runJob("sync");
+    expect(fetcher).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      headers: expect.objectContaining({
+        "User-Agent": "staple-github-card-sync",
+        Accept: "application/vnd.github+json",
+      }),
+    }));
+  });
+
+  it("creates an issue only once when it appears on two GitHub pages", async () => {
+    const { h, fetcher } = await harness([]);
+    const firstPage = Array.from({ length: 100 }, (_, index) => gh(index + 1));
+    fetcher.mockImplementation(async (_url: string, _init?: RequestInit) => Response.json(fetcher.mock.calls.length === 1 ? firstPage : [gh(1)]));
+    await h.runJob("sync");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const cards = await h.ctx.issues.list({ companyId, limit: 200 });
+    expect(cards).toHaveLength(100);
+    expect(cards.filter(card => card.description === link(1))).toHaveLength(1);
+    expect(plan([gh(1), gh(1)], [], parseConfig(config)).filter(action => action.type === "create")).toHaveLength(1);
+  });
+
+  it("accepts a cleared optional GitHub token reference", async () => {
+    const { h, fetcher } = await harness([], { githubTokenRef: "   " });
+    await h.runJob("sync");
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(fetcher.mock.calls[0]?.[1]?.headers).not.toHaveProperty("Authorization");
+    expect(parseConfig({ ...config, githubTokenRef: "" }).githubTokenRef).toBeUndefined();
+  });
+
   it("creates missing cards, closes an open unassigned card, and is idempotent", async () => {
     const { h } = await harness([gh(1), gh(2, "closed", "completed"), gh(3, "closed", "not_planned"), gh(4, "closed")]);
     const existing = await h.ctx.issues.create({ companyId, title: "Existing", description: link(4), status: "todo" });

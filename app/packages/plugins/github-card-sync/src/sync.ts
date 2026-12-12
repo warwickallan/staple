@@ -35,7 +35,9 @@ export function parseConfig(raw: Record<string, unknown>): Config {
   if (typeof company !== "string" || !company.trim()) throw new Error("company is required");
   if (typeof interval !== "number" || !Number.isInteger(interval) || interval < 1 || interval > 1440) throw new Error("interval must be 1–1440 minutes");
   if (typeof dryRun !== "boolean") throw new Error("dryRun must be boolean");
-  const githubTokenRef = raw.githubTokenRef;
+  const githubTokenRef = typeof raw.githubTokenRef === "string" && !raw.githubTokenRef.trim()
+    ? undefined
+    : raw.githubTokenRef;
   if (githubTokenRef != null && (typeof githubTokenRef !== "object" || (githubTokenRef as { type?: unknown }).type !== "secret_ref")) {
     throw new Error("githubTokenRef must be a secret reference");
   }
@@ -55,7 +57,10 @@ export function plan(issues: GitHubIssue[], cards: Card[], config: Config): Acti
     if (number !== null) byNumber.set(number, [...(byNumber.get(number) ?? []), card]);
   }
   const actions: Action[] = [];
+  const seenNumbers = new Set<number>();
   for (const issue of issues) {
+    if (seenNumbers.has(issue.number)) continue;
+    seenNumbers.add(issue.number);
     if (issue.pull_request) continue;
     const group = byNumber.get(issue.number) ?? [];
     if (group.length > 1) { actions.push({ type: "duplicate", number: issue.number, cards: group.map(card => card.id) }); continue; }
@@ -76,15 +81,17 @@ export function plan(issues: GitHubIssue[], cards: Card[], config: Config): Acti
 }
 
 export async function sync(ctx: PluginContext, config: Config): Promise<Action[]> {
-  const headers: Record<string, string> = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+  const headers: Record<string, string> = { "User-Agent": "staple-github-card-sync", Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
   if (config.githubTokenRef) headers.Authorization = `Bearer ${await ctx.secrets.resolve(config.githubTokenRef, { companyId: config.company, configPath: "githubTokenRef" })}`;
-  const issues: GitHubIssue[] = [];
+  const issuesByNumber = new Map<number, GitHubIssue>();
   for (let page = 1; ; page++) {
     const response = await ctx.http.fetch(`https://api.github.com/repos/${config.repo}/issues?state=all&per_page=100&page=${page}`, { headers });
     if (!response.ok) throw new Error(`GitHub issues request failed: HTTP ${response.status}`);
     const body: unknown = await response.json();
     if (!Array.isArray(body)) throw new Error("Unexpected GitHub issues response");
-    issues.push(...body as GitHubIssue[]);
+    for (const issue of body as GitHubIssue[]) {
+      if (!issuesByNumber.has(issue.number)) issuesByNumber.set(issue.number, issue);
+    }
     if (body.length < 100) break;
   }
   const cards: Card[] = [];
@@ -93,7 +100,7 @@ export async function sync(ctx: PluginContext, config: Config): Promise<Action[]
     cards.push(...page);
     if (page.length < 100) break;
   }
-  const actions = plan(issues, cards, config);
+  const actions = plan([...issuesByNumber.values()], cards, config);
   for (const action of actions) ctx.logger.info("github-card-sync", { action });
   if (config.dryRun) return actions;
   for (const action of actions) {
