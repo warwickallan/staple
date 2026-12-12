@@ -201,3 +201,14 @@ test('dry-run plan includes every stage and optional repro without touching file
   assert.ok(!before.join('\n').includes('GH-7'));
   assert.match(dryRunPlan(undefined, true).join('\n'), /newest successful.*GH-7.*GH-9/s);
 });
+
+test('the installer links embedded Postgres libraries before it switches, and still skips other install scripts', () => {
+  const script = readFileSync(new URL('./staple-test-install.sh', import.meta.url), 'utf8');
+  const install = script.indexOf('npm install --prefix "$new_dir" --ignore-scripts');
+  const hydrate = script.indexOf('node scripts/hydrate-symlinks.js');
+  const linkCheck = script.indexOf('-xtype l');
+  const switchStart = script.indexOf('switch_started=true');
+  assert.ok(install >= 0 && hydrate > install && linkCheck > hydrate && switchStart > linkCheck);
+  assert.equal((script.match(/npm install /g) || []).length, 1);
+  assert.ok(!/npm (rebuild|run)/.test(script));
+});
