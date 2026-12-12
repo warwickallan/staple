@@ -184,6 +184,7 @@ export const drainRetainedRunnerdMaintenanceOperations =
 export const nativeRuntimePromptDigest = runner.nativeRuntimePromptDigest;
 export const normalizePrpResultSignals = runner.normalizePrpResultSignals;
 export const parseCodexTurnDiff = runner.parseCodexTurnDiff;
+export const validatePreparedLaunchWorkingDirectory = runner.validatePreparedLaunchWorkingDirectory;
 export const parseHarnessRuntimeRequestResolution =
   runner.parseHarnessRuntimeRequestResolution;
 export const parseNativeExecutionInput = runner.parseNativeExecutionInput;

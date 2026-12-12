@@ -15,6 +15,7 @@ import type {
   SshEnvironmentConfig,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { validatePreparedLaunchWorkingDirectory } from "../vendor/paperclip-runner/index.js";
 import { parseObject } from "../adapters/utils.js";
 import { secretService } from "./secrets.js";
 import {
@@ -52,7 +53,17 @@ const sshEnvironmentConfigSchema = z.object({
     .string({ error: "SSH environments require a remote workspace path." })
     .trim()
     .min(1, "SSH environments require a remote workspace path.")
-    .refine((value) => value.startsWith("/"), "SSH remote workspace path must be absolute."),
+    .refine((value) => value.startsWith("/"), "SSH remote workspace path must be absolute.")
+    .superRefine((value, ctx) => {
+      try {
+        validatePreparedLaunchWorkingDirectory(value);
+      } catch (error) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: error instanceof Error ? error.message : "SSH remote workspace path is invalid.",
+        });
+      }
+    }),
   privateKey: z.null().optional().default(null),
   privateKeySecretRef: secretRefSchema.optional().nullable().default(null),
   knownHosts: z

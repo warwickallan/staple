@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { HttpError } from "../errors.js";
-import { normalizeEnvironmentConfig, parseEnvironmentDriverConfig } from "../services/environment-config.ts";
+import { normalizeEnvironmentConfig, normalizeEnvironmentConfigForProbe, parseEnvironmentDriverConfig } from "../services/environment-config.ts";
 
 describe("environment config helpers", () => {
   it("uses a connected tailnet within the SSH driver and requires a complete machine selection", () => {
@@ -81,6 +81,30 @@ describe("environment config helpers", () => {
         },
       }),
     ).toThrow(HttpError);
+  });
+
+  it("rejects a remote workspace root or a path that leaves that workspace before execution", () => {
+    const cases = [
+      ["/", "filesystem root"],
+      ["/srv/../etc", "normalized absolute path"],
+      ["/home/agent/../root", "normalized absolute path"],
+      ["/srv//paperclip", "normalized absolute path"],
+    ] as const;
+    for (const [remoteWorkspacePath, message] of cases) {
+      const config = {
+        host: "ssh.example.test",
+        username: "ssh-user",
+        remoteWorkspacePath,
+      };
+      expect(() => normalizeEnvironmentConfig({ driver: "ssh", config })).toThrow(message);
+      expect(() => parseEnvironmentDriverConfig({ driver: "ssh", config })).toThrow(message);
+      expect(() => normalizeEnvironmentConfigForProbe({
+        db: {} as never,
+        companyId: "company",
+        driver: "ssh",
+        config,
+      })).toThrow(message);
+    }
   });
 
   it("rejects SSH config without an absolute remote workspace path", () => {
