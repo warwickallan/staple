@@ -109,7 +109,9 @@ export function dryRunPlan(sha, repro, artifactDir) {
     'Install local tarballs in a new /home/staple-test/installs/<version> folder; third-party dependencies may use npm registry',
     'Check installed Staple packages against verified tarball hashes and lockfile integrity where present; record current pc target',
     'Run stop-test.sh; repoint the existing pc link; run start-test.sh',
-    'Wait up to the configured timeout for :3200 status ok and authenticated health version; read /api/companies',
+    'Wait up to the configured timeout for :3200 status ok and authenticated health version',
+    'Refuse an unauthenticated GET /api/companies (401 or 403); roll back if that admin request is accepted',
+    'Read /api/companies with the test board login',
     ...(repro ? ['Run GH-7 acceptance (self mode), then GH-9 reproduction against :3200'] : []),
     'On any post-stop failure, restore old pc target, start-test.sh, confirm old version and health, exit non-zero',
     'Retain the old install and write a log beside the new install',
@@ -156,6 +158,16 @@ export async function checkHealthVersion(expected, loginPath, fetchImpl = fetch,
   assert.equal(body.version, expected, `running server version mismatch (expected ${expected}, got ${body.version})`);
 }
 
+export async function checkNoLoginRefused(fetchImpl = fetch) {
+  const board = await fetchImpl(`${BASE}/api/companies`, { signal: AbortSignal.timeout(10000) });
+  if (board.status === 401 || board.status === 403) {
+    console.log(`PASS unauthenticated GET /api/companies refused with HTTP ${board.status}`);
+    return;
+  }
+  if (board.ok) throw new Error(`unauthenticated GET /api/companies was accepted with HTTP ${board.status}`);
+  throw new Error(`unauthenticated GET /api/companies was not refused with HTTP ${board.status}`);
+}
+
 export async function smoke(loginPath) {
   await checkHealthUp();
   const cookie = await boardCookie(loginPath, fetch);
@@ -174,6 +186,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (command === 'copy-artifact') console.log(JSON.stringify(copyArtifactFolder(args[0], args[1], args[2])));
     else if (command === 'login-check') readLoginPassword(args[0]);
     else if (command === 'health-version') await checkHealthVersion(args[0], args[1]);
+    else if (command === 'no-login') await checkNoLoginRefused();
     else if (command === 'smoke') await smoke(args[0]);
     else throw new Error(`unknown command: ${command}`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }

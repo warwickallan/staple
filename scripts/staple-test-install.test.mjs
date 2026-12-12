@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkHealthVersion, copyArtifactFolder, dryRunPlan, parseLoginPassword, requireArtifactSha, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
+import { checkHealthVersion, checkNoLoginRefused, copyArtifactFolder, dryRunPlan, parseLoginPassword, requireArtifactSha, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
 
 const sha = '0123456789abcdef0123456789abcdef01234567';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -169,9 +169,35 @@ test('redacted health proves liveness; board session proves the running version'
   await assert.rejects(checkHealthVersion('new', loginPath, async () => ({ ok: true, json: async () => ({ status: 'down' }) }), readPassword), /health status is not ok/);
 });
 
+test('an unauthenticated admin read is refused, and an accepted one fails', async () => {
+  const calls = [];
+  const response = status => async (url, options = {}) => {
+    calls.push({ url, options });
+    return { ok: status >= 200 && status < 300, status };
+  };
+  await assert.doesNotReject(checkNoLoginRefused(response(401)));
+  await assert.doesNotReject(checkNoLoginRefused(response(403)));
+  const probe = calls.at(-1);
+  assert.equal(probe.url, 'http://127.0.0.1:3200/api/companies');
+  assert.equal(probe.options.method, undefined);
+  assert.equal(probe.options.headers, undefined);
+  await assert.rejects(checkNoLoginRefused(response(200)), /accepted with HTTP 200/);
+  await assert.rejects(checkNoLoginRefused(response(204)), /accepted with HTTP 204/);
+  await assert.rejects(checkNoLoginRefused(response(500)), /not refused with HTTP 500/);
+});
+
+test('the installer probes no-login after health, while rollback is still armed', () => {
+  const script = readFileSync(new URL('./staple-test-install.sh', import.meta.url), 'utf8');
+  const health = script.indexOf('wait_health "$version"');
+  const probe = script.indexOf('node "$helper" no-login');
+  const smoke = script.indexOf('node "$helper" smoke "$STAPLE_TEST_LOGIN"');
+  const disarmed = script.lastIndexOf('switch_started=false');
+  assert.ok(health >= 0 && probe > health && smoke > probe && disarmed > smoke);
+});
+
 test('dry-run plan includes every stage and optional repro without touching files', () => {
   const before = dryRunPlan(sha, false);
-  assert.match(before.join('\n'), /Download.*Verify.*Install.*stop-test.*health.*restore/s);
+  assert.match(before.join('\n'), /Download.*Verify.*Install.*stop-test.*health.*unauthenticated GET \/api\/companies.*restore/s);
   assert.ok(!before.join('\n').includes('GH-7'));
   assert.match(dryRunPlan(undefined, true).join('\n'), /newest successful.*GH-7.*GH-9/s);
 });
