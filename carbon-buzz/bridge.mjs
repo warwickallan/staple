@@ -100,11 +100,19 @@ async function post() {
         if (!ok) { reject('no live wake token'); continue; }
         if (!channels[st.tokens[o.token].channel]) { reject('unknown channel'); continue; }
         // Consume BEFORE posting and save it, so a crash after the relay accepts can never leave the token usable.
-        wake = st.tokens[o.token]; delete st.tokens[o.token]; st.used[o.token] = now(); st.inflight[f] = wake; save();
+        wake = { ...st.tokens[o.token], createdAt: Math.floor(now() / 1000) };
+        delete st.tokens[o.token]; st.used[o.token] = now(); st.inflight[f] = wake; save();
       }
+      // Exactly once (PR 66 review, finding 3): the event's created_at is fixed and saved before the first publish. A retry of
+      // the same claimed file (after a failure, or a crash after the relay accepted) rebuilds the SAME event id, so the relay
+      // sees a duplicate and doesn't publish it twice.
+      if (!wake.createdAt) { wake.createdAt = Math.floor(now() / 1000); st.inflight[f] = wake; save(); }
       const tags = [['h', wake.channel]]; if (/^[0-9a-f]{64}$/.test(wake.id || '')) tags.push(['e', wake.id, '', 'reply']);
-      const r = await publish(ws, id, { kind: 9, content: o.text, tags });
-      if (r.ok) { unlinkSync(p); delete st.inflight[f]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id }); } else log({ ev: 'post-failed', msg: r.msg });
+      const r = await publish(ws, id, { kind: 9, content: o.text, tags, created_at: wake.createdAt });
+      // NIP-01 relays answer a repeat of a stored event with "duplicate:" (some with OK false): either way it's already posted.
+      const dup = /^duplicate:/i.test(String(r.msg || ''));
+      if (r.ok || dup) { unlinkSync(p); delete st.inflight[f]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id, ...(dup ? { duplicate: true } : {}) }); }
+      else log({ ev: 'post-failed', msg: r.msg });
     } catch (e) { log({ ev: 'post-error', file: f, err: String(e.message).slice(0, 200) }); }
   }
   posting = false;

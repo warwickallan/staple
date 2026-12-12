@@ -26,6 +26,8 @@ wss.on('connection', (s) => { if (mode === 'early') { opened++; s.close(); retur
   s.send(JSON.stringify(['AUTH', 'c']));
   s.on('message', (raw) => { const m = JSON.parse(raw);
     if (m[0] === 'AUTH') s.send(JSON.stringify(['OK', m[1].id, true, '']));
+    // Like a real relay. It answers a repeat with OK false + "duplicate:", the stricter of the two NIP-01 forms: the bridge must treat it as posted.
+    if (m[0] === 'EVENT' && posts.some((p) => p.id === m[1].id)) { s.send(JSON.stringify(['OK', m[1].id, false, 'duplicate: already have this event'])); return; }
     if (m[0] === 'EVENT' && mode === 'crash') { mode = ''; posts.push(m[1]); s.send(JSON.stringify(['OK', m[1].id, true, ''])); proc.kill(); return; }   // relay accepts, then the bridge dies
     if (m[0] === 'EVENT') { posts.push(m[1]); if (mode === 'slow') { mode = ''; writeFileSync(join(outbox, 'same.json'), JSON.stringify({ channel: ROOM, token: newerToken, text: 'newer' })); } s.send(JSON.stringify(['OK', m[1].id, true, ''])); emit(m[1]); }
     if (m[0] === 'CLOSE') { left.delete(m[1]); delete s.subs[m[1]]; }
@@ -93,14 +95,24 @@ try {
   rmSync(fast); await until(() => wakes().length === n + 4);
   // PR 66 review, finding 2: the relay accepts a reply and the bridge dies before it can note anything. After a restart,
   // that token must not work for another file.
+  // (a) PR 66 review, finding 3: the claimed file is KEPT. On restart the retry must rebuild the same event, so it's one post.
   const crashTok = tok(wakes()[n]);   // the "fourth" wake's token, not used yet
   mode = 'crash'; writeFileSync(join(outbox, 'c1.json'), JSON.stringify({ token: crashTok, text: 'crash reply' }));
   await until(() => posts.some((p) => p.content === 'crash reply')); await wait(400);
-  // Worst case: the sent file is already gone, but nothing recorded the token as used (the old code removed the file first).
-  for (const f of readdirSync(outbox).filter((x) => x.startsWith('c1.json'))) rmSync(join(outbox, f));
-  writeFileSync(join(outbox, 'c2.json'), JSON.stringify({ token: crashTok, text: 'reuse after crash' }));
+  const firstId = posts.find((p) => p.content === 'crash reply').id;
   start(); await listening();
-  t('after a crash just past the relay, the consumed token cannot be reused', await until(() => existsSync(join(outbox, 'c2.json.rejected'))) && !posts.some((p) => p.content === 'reuse after crash'));
+  t('a crash after the relay accepted does not publish the reply twice (same event id on retry)',
+    await until(() => !readdirSync(outbox).some((x) => x.startsWith('c1.json'))) && posts.filter((p) => p.content === 'crash reply').every((p) => p.id === firstId));
+  writeFileSync(join(outbox, 'c2.json'), JSON.stringify({ token: crashTok, text: 'reuse after crash' }));
+  t('after that crash, the consumed token cannot be reused', await until(() => existsSync(join(outbox, 'c2.json.rejected'))) && !posts.some((p) => p.content === 'reuse after crash'));
+  // (b) Worst case: the sent file is already gone, but nothing recorded the token as used (the old code removed the file first).
+  const crashTok2 = tok(wakes()[n + 1]);   // the "fake" wake's token, not used yet
+  mode = 'crash'; writeFileSync(join(outbox, 'c3.json'), JSON.stringify({ token: crashTok2, text: 'crash reply two' }));
+  await until(() => posts.some((p) => p.content === 'crash reply two')); await wait(400);
+  for (const f of readdirSync(outbox).filter((x) => x.startsWith('c3.json'))) rmSync(join(outbox, f));
+  writeFileSync(join(outbox, 'c4.json'), JSON.stringify({ token: crashTok2, text: 'reuse after crash two' }));
+  start(); await listening();
+  t('a crash with the sent file gone still leaves the token used', await until(() => existsSync(join(outbox, 'c4.json.rejected'))) && !posts.some((p) => p.content === 'reuse after crash two'));
   for (let i = 0; i < 5; i++) say('@Carbon loop ' + i); await wait(3500);
   t('runaway chatter is capped', wakes().length === 10);
 } finally { proc?.kill(); wss.close(); for (const s of socks) s.terminate(); await wait(300); rmSync(dir, { recursive: true, force: true }); }
