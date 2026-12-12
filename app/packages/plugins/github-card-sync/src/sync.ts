@@ -73,7 +73,7 @@ export function plan(issues: GitHubIssue[], cards: Card[], config: Config): Acti
     }
     const card = group[0]!;
     if (issue.state === "open" && card.status === "done") { actions.push({ type: "reopened", number: issue.number, card: card.id }); continue; }
-    if (!desired || card.status === "done" || card.status === "cancelled" || card.status === desired) continue;
+    if (!desired || card.status === "done" || card.status === "cancelled") continue;
     if (card.assigneeAgentId || card.assigneeUserId) actions.push({ type: "assigned-skip", number: issue.number, card: card.id, desired });
     else actions.push({ type: "update", number: issue.number, card: card.id, status: desired });
   }
