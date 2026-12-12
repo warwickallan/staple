@@ -2664,6 +2664,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
     if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId) {
+      // Same caller-status gate as task assignment. A paused seat can still
+      // be assigned work, but it must not start another seat's run.
+      if (!isSimpleAssignableAgentStatus(actorAgent.status) || actorAgent.status === "paused") {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "Actor agent is not active for waking another seat.",
+        });
+      }
       // tasks:assign is the default task-assignment grant. It does not start
       // another seat's run. agents:wake is the explicit grant for that.
       const grantDecision = await decidePrincipalGrant({
