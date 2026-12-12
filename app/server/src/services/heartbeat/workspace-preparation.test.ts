@@ -164,10 +164,11 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const { input, source } = await fixture();
     const cwd = join(source, "README.md");
 
-    await expect(input.services.resolveWorkspaceForRun(input.agent, input.task.context, null, {
-      useProjectWorkspace: false,
-      configuredCwd: cwd,
-    })).rejects.toMatchObject({
+    await expect(withWorkspaceSourceLocks(db, { companyId: input.agent.companyId }, () =>
+      input.services.resolveWorkspaceForRun(input.agent, input.task.context, null, {
+        useProjectWorkspace: false,
+        configuredCwd: cwd,
+      }))).rejects.toMatchObject({
       code: "workspace_validation_failed",
       message: expect.stringContaining("Working directory is not a directory"),
       resultJson: { workspaceValidation: { reason: "configured_workspace_unavailable" } },
