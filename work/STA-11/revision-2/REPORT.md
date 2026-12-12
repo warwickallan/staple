@@ -1,7 +1,0 @@
-# STA-13 revision after Antigravity review
-
-Each board HTTP request now has a 10-second deadline that also covers reading its response body. Agent API calls run asynchronously with a 20-second deadline. A failing delivery stays pending and backs off per board, starting at 30 seconds and doubling to a five-minute ceiling. A successful wake clears the backoff. A board exception is logged and the remaining boards are still polled. The heartbeat stops refreshing if a poll remains in flight for 60 seconds. A failed comment lookup leaves that card pending.
-
-Run `node test.mjs` with Node 22.18.0. The reviewed patch passed the existing 21 cases and failed the four new cases. This revision passed all 25. Tests use the actual modules with simulated HTTP responses, clocks, filesystem and agent API. The new cases cover response-body timeout, repeated delivery failure, per-board exception isolation and a stalled heartbeat.
-
-The live bridge and the Paperclip card were outside this revision. Real runtime latency, watchdog supervision and delivery following process restart still need an integration check. Retry delays are held in memory and restart resets them. If the endpoint accepts a wake and the acknowledgment or state write is lost, the wake can be delivered twice. This was a continuation in the existing Codex conversation using GPT-6.2 Sol High. It does not provide a clean headless model-cost comparison.

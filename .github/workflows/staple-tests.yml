@@ -26,9 +26,14 @@ jobs:
       - run: node scripts/ensure-workspace-package-links.mjs && node scripts/ensure-plugin-build-deps.mjs
       - run: pnpm --filter @paperclipai/server typecheck
       - name: Run the tests
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          changed=$(git diff --name-only --diff-filter=d --relative origin/${{ github.base_ref }}...HEAD -- '*.test.ts' '*.test.tsx')
-          listed=$(grep -vE '^\s*(#|$)' staple-tests.txt || true)
-          files=$(printf '%s\n' $changed $listed | sort -u)
-          echo "$files"
-          npx vitest run $files
+          # Lists are read line by line and passed as separate arguments, so names are never split or globbed.
+          mapfile -t changed < <(git diff --name-only --diff-filter=d --relative "origin/$BASE_REF...HEAD" -- '*.test.ts' '*.test.tsx')
+          mapfile -t listed < <(grep -vE '^\s*(#|$)' staple-tests.txt || true)
+          mapfile -t files < <(printf '%s\n' "${changed[@]}" "${listed[@]}" | grep -v '^$' | sort -u)
+          # An empty list would make vitest run every test in the app; fail instead.
+          if [ "${#files[@]}" -eq 0 ]; then echo "No tests to run: staple-tests.txt is empty"; exit 1; fi
+          printf '%s\n' "${files[@]}"
+          npx vitest run "${files[@]}"

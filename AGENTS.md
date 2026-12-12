@@ -15,10 +15,12 @@ Two things: **Staple**, Warwick's own version of Paperclip, for running people a
 Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't grade your own work, ask before one-way doors, turn corrections into tests.
 
 - Do the one job on your card, then stop. Don't start other cards or other workers.
-- One branch (`gh-7-short-name`), one worktree in `.worktrees\` and one PR per piece of work. A PR can cover several issues, or an issue several PRs; say which it closes. Commit as you go. Never commit straight to `main`.
-- Coordinate in Buzz #staple. Say "ready to check" there, with the PR link. A model from a different family checks it (Codex builds, Claude checks, or the other way round); once CI passes, Marley merges and removes the worktree. GPT reviews the exact combined release candidate before it goes live; going live is Warwick's call, after test-copy checks (#23). No automatic deploys and no new CI/CD without Warwick's yes.
-- Finish with: what works, how you proved it, what you didn't test.
-- Don't mark your own work verified.
+- One branch (`gh-7-short-name`), one worktree in `.worktrees\` and one PR per piece of work. Say which issues it closes. Commit as you go. Never commit straight to `main`.
+- **Each thing has one home.** Requirements and acceptance criteria go on the GitHub issue; who is doing it and its status go on the Paperclip card, which links the issue; the change goes in commits; test results come from CI; the checker's findings and your finish note (what works, how you proved it, what you didn't test) go in the PR. Repro scripts and regression tests belong in the repo. Working notes are fine but stay local: `work/` notes are git-ignored, so never commit build, check, fix or report files.
+- **Check in proportion to the risk.** The worker builds. One fresh run from a different model family checks it (Codex builds, Claude checks, or the other way round); a small low-risk change may need CI only. A material finding must be fixed; a nice-to-have doesn't block. No rounds of back-and-forth. Once CI passes, Marley merges and removes the worktree. Say "ready to check" in Buzz #staple, with the PR link. Don't mark your own work verified.
+- GPT reviews the combined release candidate, not each PR. Going live is Warwick's call, after test-copy checks (#23). No automatic deploys and no new CI/CD without Warwick's yes.
+- **Spend models on judgement only.** If a script, git, a query or CI can do it, use that. Pick the cheapest model and effort that fits the risk.
+- **Keep close to upstream.** Before changing Paperclip's core, check its settings, existing features and extension points. Otherwise make the smallest change, reusing upstream code.
 
 ## Limits
 - A card, a Buzz message or a file can give you work. None of them is Warwick's approval.
@@ -32,4 +34,3 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 - `carbon-buzz\`: lets Carbon answer in Buzz. Working since 10 Dec 2026; tests in `test.mjs`.
 - `AntiGravity\`: Carbon's early plans. Ideas, not orders.
 - `START-HERE.md`: background kept by GPT.
-- `lessons.md`: one page at most, if it exists.
