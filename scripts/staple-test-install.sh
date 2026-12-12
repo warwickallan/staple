@@ -180,6 +180,7 @@ rm -- "$pc"
 ln -s -- "$new_dir" "$pc"
 "$home/start-test.sh"
 wait_health "$version"
+node "$helper" no-login
 node "$helper" smoke "$STAPLE_TEST_LOGIN"
 if $repro; then
   node "$repo_root/work/GH-7/accept.mjs" self
