@@ -216,6 +216,36 @@ test('a five-hour window keeps its percent and leaves weekly value unknown', () 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a free pool shows its percent and £0, and ranks after a paid pool that is about to expire', () => {
+  const dir = tempDir();
+  try {
+    const fetchedAt = NOW.toISOString();
+    writeJson(dir, 'manual.json', {
+      pools: [
+        // Muse resets first, but it is the free plan.
+        { pool: 'meta-muse', kind: 'seven_day', remainingPercent: 74, resetsAt: '2026-12-12T16:00:00.000Z', fetchedAt },
+        { pool: 'grok', kind: 'seven_day', remainingPercent: 10, resetsAt: '2026-12-12T17:00:00.000Z', fetchedAt },
+        { pool: 'openai', kind: 'seven_day', remainingPercent: 90, resetsAt: '2026-12-12T18:00:00.000Z', fetchedAt },
+      ],
+    });
+    const snapshot = buildSnapshot({ dir, now: NOW });
+    const muse = pool(snapshot, 'meta-muse');
+    assert.equal(muse.priceGBPPerMonth, 0);
+    assert.equal(muse.remainingPercent, 74);
+    assert.equal(muse.valueLeftGBP, 0);
+    assert.equal(muse.hoursToReset, 1);
+    assert.equal(muse.stale, false);
+    assert.ok(pool(snapshot, 'grok').valueLeftGBP > 0);
+    assert.ok(pool(snapshot, 'openai').valueLeftGBP > 0);
+    assert.deepEqual(snapshot.pools.map(entry => entry.pool), [
+      'grok', 'openai', 'meta-muse', 'anthropic', 'google-gemini', 'google-thirdparty',
+    ]);
+    assert.match(snapshot.summary, /meta-muse £0\.00 left, 1h \(74%, fresh\)/);
+    assert.ok(snapshot.summary.indexOf('grok') < snapshot.summary.indexOf('meta-muse'));
+    assert.ok(snapshot.summary.indexOf('openai') < snapshot.summary.indexOf('meta-muse'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('summary puts the soonest reset first and, at the same reset, the most money left', () => {
   const dir = tempDir();
   try {
