@@ -56,6 +56,7 @@ import {
 import {
   parseObject,
   asNumber,
+  ensureAbsoluteDirectory,
 } from "../../adapters/utils.js";
 import {
   resolveDefaultAgentWorkspaceDir,
@@ -3699,7 +3700,19 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       : issueId ? await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId })
       : resolveDefaultAgentWorkspaceDir(agent.id);
     await retainCurrentWorkspaceSource(cwd);
-    await fs.mkdir(cwd, { recursive: true });
+    if (configuredCwd) {
+      try {
+        await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
+      } catch (error) {
+        const detail = scrubGitCredentialText(error instanceof Error ? error.message : String(error));
+        throw new WorkspaceValidationFailure(
+          `Configured agent workspace is unavailable: ${detail}. Repair the configured working directory, then retry.`,
+          { workspaceValidation: { reason: "configured_workspace_unavailable", issueId, resolvedWorkspaceSource: "task_session" } },
+        );
+      }
+    } else {
+      await fs.mkdir(cwd, { recursive: true });
+    }
     const warnings: string[] = [];
     if (sessionCwd && sessionCwdLooksUnsafe) {
       warnings.push(

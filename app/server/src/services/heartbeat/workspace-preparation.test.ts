@@ -160,6 +160,20 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     await expect(preparation).resolves.toMatchObject({ executionWorkspace: expect.objectContaining({ cwd }) });
     expect(prepared).toBe(true);
   });
+  it("reports a configured working directory that points to a regular file", async () => {
+    const { input, source } = await fixture();
+    const cwd = join(source, "README.md");
+
+    await expect(input.services.resolveWorkspaceForRun(input.agent, input.task.context, null, {
+      useProjectWorkspace: false,
+      configuredCwd: cwd,
+    })).rejects.toMatchObject({
+      code: "workspace_validation_failed",
+      message: expect.stringContaining("Working directory is not a directory"),
+      resultJson: { workspaceValidation: { reason: "configured_workspace_unavailable" } },
+    });
+  });
+
   it.each([false, true])("places Cursor Cloud in its provider API without a Computer under managed-only policy (ephemeral: %s)", async ephemeral => {
     vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", String(ephemeral));
     const { input, source, issue, run } = await fixture();
