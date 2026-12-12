@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseSync } from "oxc-parser";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -20,17 +21,19 @@ import { isAutomaticFollowUp, isResumptionReason } from "../automatic-follow-up.
 // automatic successor slot of an earlier run. Review additions to this list.
 const NOT_FOLLOW_UP_REASONS = new Set([
   "approval_approved", "approval_cancelled", "chat_task_completed", "cloud_trial_migrated_resume",
-  "context_compaction", "execution_changes_requested", "heartbeat_timer", "interaction_pending", "issue_assigned",
-  "issue_blockers_resolved", "issue_blocker_stalled", "issue_children_completed", "issue_commented", "issue_monitor_due",
+  "approval_rejected", "context_compaction", "execution_changes_requested", "heartbeat_timer", "interaction_pending", "issue_assigned",
+  "issue_blockers_resolved", "issue_blocker_stalled", "issue_children_completed", "issue_commented", "issue_monitor_due", "plugin_issue_wakeup_requested",
   "issue_monitor_recovery", "issue_monitor_recovery_issue", "issue_recovery_action_restored",
   "issue_reopened_via_comment", "issue_status_changed", "issue_tree_restored", "issue_tree_resumed",
   "issue_unblock_requested", "scheduled_monitor", "task_retry", "task_watchdog_stopped_subtree",
 ]);
 
 it("classifies every literal wake or retry reason in production source", () => {
+  // Parsed with oxc-parser (as the repo's CI scripts do): TypeScript 7 has no compiler API,
+  // and text scanning can't tell code from comments, strings and regexes.
   const sourceRoot = fileURLToPath(new URL("../", import.meta.url));
   const reasons = new Set<string>();
-  const sources: string[] = [];
+  const programs: AstNode[] = [];
   function visit(folder: string) {
     for (const entry of readdirSync(folder, { withFileTypes: true })) {
       if (entry.name === "__tests__") continue;
@@ -38,40 +41,36 @@ it("classifies every literal wake or retry reason in production source", () => {
       if (entry.isDirectory()) { visit(path); continue; }
       if (!entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts") ||
           entry.name.endsWith(".fixture.ts") || entry.name.endsWith(".test-fixture.ts")) continue;
-      const source = withoutComments(readFileSync(path, "utf8"));
-      sources.push(source);
-      for (const match of source.matchAll(/\b(?:wakeReason|retryReason)\s*:\s*(["'`])([^"'`$\\\n]+)\1|\b[A-Z0-9_]*(?:WAKE_REASON|RETRY_REASON)\s*=\s*(["'`])([^"'`$\\\n]+)\3/g)) {
-        const reason = match[2] ?? match[4];
-        if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
-      }
+      const parsed = parseSync(path, readFileSync(path, "utf8"));
+      expect(parsed.errors, path).toEqual([]);
+      programs.push(parsed.program as unknown as AstNode);
     }
   }
   visit(sourceRoot);
   const constants = new Map<string, string>();
-  for (const source of sources) {
-    for (const match of source.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*=\s*(["'`])([^"'`$\\\n]+)\2/g)) {
-      constants.set(match[1]!, match[3]!);
+  for (const program of programs) walk(program, node => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && /^[A-Z][A-Z0-9_]*$/.test(node.id.name ?? "")) {
+      const value = stringValue(node.init);
+      if (value !== undefined) constants.set(node.id.name!, value);
     }
-  }
-  for (const source of sources) {
-    for (const match of source.matchAll(/\b(?:wakeReason|retryReason)\s*:\s*([A-Z][A-Z0-9_]*)\b/g)) {
-      const reason = constants.get(match[1]!);
-      if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
+  });
+  const add = (value: AstNode | undefined) => {
+    for (const reason of possibleValues(value, constants)) {
+      if (/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
     }
-    // TypeScript 7 has no compiler API in the typescript package, so scan the
-    // text of each enqueueWakeup(...) call and its `reason:` option.
-    for (const call of wakeupCalls(source)) {
-      for (const option of call.matchAll(/\breason\s*:\s*/g)) {
-        if (depthAt(call, option.index!) !== 1) continue; // only the options object's own `reason`
-        const value = optionValue(call, option.index! + option[0].length);
-        for (const literal of value.matchAll(/["'`]([a-z][a-z0-9]*(?:_[a-z0-9]+)*)["'`]/g)) reasons.add(literal[1]!);
-        for (const name of value.matchAll(/\b([A-Z][A-Z0-9_]*)\b/g)) {
-          const reason = constants.get(name[1]!);
-          if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
+  };
+  for (const program of programs) walk(program, node => {
+    if (node.type === "Property" && ["wakeReason", "retryReason"].includes(propertyName(node) ?? "")) add(node.value);
+    if (node.type === "VariableDeclarator" && /(?:WAKE|RETRY)_REASON$/.test(node.id?.name ?? "")) add(node.init);
+    if (node.type === "CallExpression" && calleeName(node.callee) === "enqueueWakeup") {
+      const options = node.arguments?.[1];
+      if (options?.type === "ObjectExpression") {
+        for (const property of options.properties ?? []) {
+          if (property.type === "Property" && propertyName(property) === "reason") add(property.value);
         }
       }
     }
-  }
+  });
   for (const reason of Object.values(RECOVERY_REASON_KINDS)) reasons.add(reason);
   expect(reasons.has("task_retry")).toBe(true);
   expect([...reasons].filter(reason => isResumptionReason(reason) &&
@@ -259,78 +258,50 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
   });
 });
 
-// Comments replaced by spaces, so later scans can't be misled by brackets or commas in them.
-function withoutComments(source: string): string {
-  let out = "";
-  for (let i = 0; i < source.length; i++) {
-    const c = source[i]!;
-    if (c === '"' || c === "'" || c === "`") { const end = skipString(source, i); out += source.slice(i, end + 1); i = end; continue; }
-    if (c === "/" && source[i + 1] === "/") { const end = source.indexOf("\n", i); const stop = end < 0 ? source.length : end; out += " ".repeat(stop - i); i = stop - 1; continue; }
-    if (c === "/" && source[i + 1] === "*") { const end = source.indexOf("*/", i + 2); const stop = end < 0 ? source.length : end + 2; out += source.slice(i, stop).replace(/[^\n]/g, " "); i = stop - 1; continue; }
-    out += c;
+type AstNode = {
+  type: string; name?: string; value?: unknown; id?: AstNode; init?: AstNode; key?: AstNode; computed?: boolean;
+  callee?: AstNode; property?: AstNode; arguments?: AstNode[]; properties?: AstNode[];
+  quasis?: { value: { cooked?: string | null } }[]; expressions?: AstNode[];
+  consequent?: AstNode; alternate?: AstNode; left?: AstNode; right?: AstNode; expression?: AstNode;
+};
+
+function walk(node: AstNode | undefined, visit: (node: AstNode) => void): void {
+  if (!node || typeof node !== "object") return;
+  visit(node);
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value)) for (const item of value) { if (item && typeof item === "object" && "type" in item) walk(item as AstNode, visit); }
+    else if (value && typeof value === "object" && "type" in value) walk(value as AstNode, visit);
   }
-  return out;
 }
 
-// The text of every enqueueWakeup(...) call, brackets matched; strings and comments skipped.
-function wakeupCalls(source: string): string[] {
-  const calls: string[] = [];
-  for (const match of source.matchAll(/\benqueueWakeup\s*\(/g)) {
-    const open = match.index! + match[0].length - 1;
-    const close = matchingBracket(source, open);
-    if (close > open) calls.push(source.slice(open + 1, close));
+// The strings an expression can evaluate to: literals and constants, through ternary
+// branches, ?? / || / && sides and type wrappers (not the operands of a comparison).
+function possibleValues(node: AstNode | undefined, constants: Map<string, string>): string[] {
+  if (!node) return [];
+  const direct = stringValue(node) ?? (node.type === "Identifier" ? constants.get(node.name ?? "") : undefined);
+  if (direct !== undefined) return [direct];
+  if (node.type === "ConditionalExpression") return [...possibleValues(node.consequent, constants), ...possibleValues(node.alternate, constants)];
+  if (node.type === "LogicalExpression") return [...possibleValues(node.left, constants), ...possibleValues(node.right, constants)];
+  if (["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "ParenthesizedExpression"].includes(node.type)) {
+    return possibleValues(node.expression, constants);
   }
-  return calls;
+  return [];
 }
 
-function matchingBracket(source: string, open: number): number {
-  let depth = 0;
-  for (let i = open; i < source.length; i++) {
-    const c = source[i]!;
-    if (c === '"' || c === "'" || c === "`") { i = skipString(source, i); continue; }
-    if (c === "/" && source[i + 1] === "/") { i = source.indexOf("\n", i); if (i < 0) return -1; continue; }
-    if (c === "/" && source[i + 1] === "*") { i = source.indexOf("*/", i) + 1; if (i <= 0) return -1; continue; }
-    if (c === "(" || c === "{" || c === "[") depth++;
-    else if (c === ")" || c === "}" || c === "]") { depth--; if (depth === 0) return i; }
-  }
-  return -1;
+// A string literal, or a template literal with no ${} expressions.
+function stringValue(node: AstNode | undefined): string | undefined {
+  if (node?.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node?.type === "TemplateLiteral" && !node.expressions?.length) return node.quasis?.[0]?.value.cooked ?? undefined;
+  return undefined;
 }
 
-function skipString(source: string, start: number): number {
-  const quote = source[start]!;
-  for (let i = start + 1; i < source.length; i++) {
-    if (source[i] === "\\") { i++; continue; }
-    if (quote === "`" && source[i] === "$" && source[i + 1] === "{") {
-      const close = matchingBracket(source, i + 1);
-      if (close < 0) return source.length;
-      i = close; continue;
-    }
-    if (source[i] === quote) return i;
-  }
-  return source.length;
+function propertyName(property: AstNode): string | undefined {
+  if (property.computed) return stringValue(property.key);
+  return property.key?.type === "Identifier" ? property.key.name : stringValue(property.key);
 }
 
-// Bracket depth at a position in a call's text (1 = directly inside an argument object).
-function depthAt(text: string, at: number): number {
-  let depth = 0;
-  for (let i = 0; i < at; i++) {
-    const c = text[i]!;
-    if (c === '"' || c === "'" || c === "`") { i = skipString(text, i); continue; }
-    if (c === "(" || c === "{" || c === "[") depth++;
-    else if (c === ")" || c === "}" || c === "]") depth--;
-  }
-  return depth;
-}
-
-// One option's value: up to the next comma or closing bracket at the same depth.
-function optionValue(text: string, from: number): string {
-  let depth = 0;
-  for (let i = from; i < text.length; i++) {
-    const c = text[i]!;
-    if (c === '"' || c === "'" || c === "`") { i = skipString(text, i); continue; }
-    if (c === "(" || c === "{" || c === "[") depth++;
-    else if (c === ")" || c === "}" || c === "]") { if (depth === 0) return text.slice(from, i); depth--; }
-    else if (c === "," && depth === 0) return text.slice(from, i);
-  }
-  return text.slice(from);
+function calleeName(callee: AstNode | undefined): string | undefined {
+  if (callee?.type === "Identifier") return callee.name;
+  if (callee?.type === "MemberExpression" && !callee.computed) return callee.property?.name;
+  return undefined;
 }
