@@ -42,3 +42,7 @@ Check 4 showed text scanning can't be made right for valid TypeScript (a quote i
 ## Fix 5 (Marley, after Codex check 5)
 
 Check 5: `add(node.value)` passed `unknown` where `AstNode | undefined` was required (TS2345). `add` now takes `unknown` and narrows it with `asNode`. Proof: the inventory code compiled standalone with typescript 7.0.2 (strict, noUncheckedIndexedAccess) and oxc-parser 0.127.0 types: exit 0; the previous version gives exactly the two TS2345 errors check 5 named.
+
+## Fix 6 (Marley, from CI after check 6 PASS)
+
+CI ran the parser-based inventory for real: 11 of 12 test files passed; the inventory found `goal_control` unclassified. It counts as a follow-up only with `goalRolloverFromRunId` (automatic-follow-up.ts), so a plain goal_control wake is an event: added to NOT_FOLLOW_UP_REASONS. Test-list change only; no app code changed.

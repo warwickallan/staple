@@ -21,7 +21,7 @@ import { isAutomaticFollowUp, isResumptionReason } from "../automatic-follow-up.
 // automatic successor slot of an earlier run. Review additions to this list.
 const NOT_FOLLOW_UP_REASONS = new Set([
   "approval_approved", "approval_cancelled", "chat_task_completed", "cloud_trial_migrated_resume",
-  "approval_rejected", "context_compaction", "execution_changes_requested", "heartbeat_timer", "interaction_pending", "issue_assigned",
+  "approval_rejected", "context_compaction", "goal_control", "execution_changes_requested", "heartbeat_timer", "interaction_pending", "issue_assigned",
   "issue_blockers_resolved", "issue_blocker_stalled", "issue_children_completed", "issue_commented", "issue_monitor_due", "plugin_issue_wakeup_requested",
   "issue_monitor_recovery", "issue_monitor_recovery_issue", "issue_recovery_action_restored",
   "issue_reopened_via_comment", "issue_status_changed", "issue_tree_restored", "issue_tree_resumed",
