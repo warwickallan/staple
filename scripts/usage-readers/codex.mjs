@@ -21,10 +21,15 @@ function windowOf(w, minutesKey, usedKey, resetKey) {
   return windowFrom({ kind: kindFromMinutes(w[minutesKey]), usedPercent: w[usedKey], resetsAt: w[resetKey] });
 }
 
+// Only the general "codex" bucket stands for the whole OpenAI pool. A model-specific bucket (any other limit id) must never
+// be reported as the pool. Ported from Rook's aa8880ae (PR 65 review, finding 2).
+const isGeneral = (id) => id === null || id === undefined || id === 'codex';
+
 // result of account/rateLimits/read (camelCase)
 export function fromAppServer(result, fetchedAt) {
-  const rl = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits;
-  if (!rl) throw new Error('openai: app-server returned no rate limits');
+  const legacy = result?.rateLimits;
+  const rl = result?.rateLimitsByLimitId?.codex ?? (legacy && isGeneral(legacy.limitId) ? legacy : null);
+  if (!rl) throw new Error('openai: app-server returned no general codex bucket');
   return reading({
     pool: 'openai', source: 'codex-app-server', confidence: CONFIDENCE.provider, fetchedAt,
     windows: [windowOf(rl.primary, 'windowDurationMins', 'usedPercent', 'resetsAt'),
@@ -37,6 +42,7 @@ export function fromAppServer(result, fetchedAt) {
 export function fromSessionEvent(event) {
   const rl = event?.payload?.rate_limits;
   if (!rl) throw new Error('openai: session event has no rate_limits');
+  if (!isGeneral(rl.limit_id)) throw new Error('openai: session event is not the general codex bucket');
   return reading({
     pool: 'openai', source: 'codex-session-log', confidence: CONFIDENCE.provider, fetchedAt: event.timestamp,
     windows: [windowOf(rl.primary, 'window_minutes', 'used_percent', 'resets_at'),
@@ -86,19 +92,26 @@ function tail(file, bytes = 512 * 1024) {
   } finally { closeSync(fd); }
 }
 
-export function newestSessionEvent(sessionsDir) {
+// The newest VALID event by its own timestamp, across the most recently written session files (PR 65 review, finding 3:
+// a 07:00 event used to beat a 13:58 one because files were taken in mtime order and the first hit won). "Valid" means
+// fromSessionEvent accepts it: general codex bucket and at least one usable window.
+export function newestSessionEvent(sessionsDir, { files: maxFiles = 20 } = {}) {
   const files = [];
   const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.jsonl')) files.push({ p, t: statSync(p).mtimeMs }); } };
   walk(sessionsDir);
   files.sort((a, b) => b.t - a.t);
-  for (const { p } of files.slice(0, 5)) {
-    const lines = tail(p).split('\n').reverse();
-    for (const line of lines) {
+  let best = null, bestMs = -Infinity;
+  for (const { p } of files.slice(0, maxFiles)) {
+    for (const line of tail(p).split('\n')) {
       if (!line.includes('"rate_limits"')) continue;
-      try { const ev = JSON.parse(line); if (ev?.payload?.rate_limits) return ev; } catch { /* partial first line */ }
+      let ev; try { ev = JSON.parse(line); } catch { continue; }   // partial first line of the tail
+      const ms = Date.parse(ev?.timestamp);
+      if (!Number.isFinite(ms) || ms <= bestMs) continue;
+      try { fromSessionEvent(ev); } catch { continue; }
+      best = ev; bestMs = ms;
     }
   }
-  return null;
+  return best;
 }
 
 export function defaultCodexExe() {

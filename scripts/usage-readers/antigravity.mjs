@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Antigravity usage reader (GH-52, part of #10). Writes google-gemini.json and google-thirdparty.json.
-// Source: `agy usage --json`. The reader only accepts output that itself proves no model ran: num_turns 0 and
-//   usage.total_tokens 0. Anything else is refused and nothing is written.
+// Source: `agy usage --json`. The reader only accepts output that reports num_turns 0 and usage.total_tokens 0; anything
+//   else is refused and nothing is written. That check runs AFTER agy has run, so it can't prevent a billable call. For
+//   that reason read-all.mjs leaves this reader out by default (PR 65 review, finding 1) until someone proves that the
+//   installed `agy usage` makes no model call.
 // Confidence: cli-reported-untrusted. GPT and Warwick found `agy usage` disagreeing with the Antigravity app once (12 Dec),
 //   and it hasn't been checked against the app since. The snapshot shows these pools but leaves them out of the use-first
 //   order until someone proves agy against the app and changes CONFIDENCE_AGY below.

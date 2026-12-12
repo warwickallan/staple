@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { buildSnapshot } from '../usage-snapshot.mjs';
 import { CONFIDENCE_AGY, fromAgyUsage, readAntigravity } from './antigravity.mjs';
-import { ALLOWED_METHODS, fromAppServer, fromSessionEvent, readAppServer, readOpenAI } from './codex.mjs';
+import { ALLOWED_METHODS, fromAppServer, fromSessionEvent, newestSessionEvent, readAppServer, readOpenAI } from './codex.mjs';
 import { fromGrokUsage, readGrok } from './grok.mjs';
 import { reading, windowFrom, writeReading } from './lib.mjs';
-import { readAll } from './read-all.mjs';
+import { OPTIONAL_READERS, READERS, readAll } from './read-all.mjs';
 
 // ---- sample outputs, captured on the HP on 12 Dec 2026 (shapes unchanged; no account data) ----------------------------
 const APP_SERVER_RESULT = {
@@ -93,6 +93,38 @@ test('codex falls back to the newest session log when the app-server does not an
     assert.equal(doc.source, 'codex-session-log');
     assert.equal(weekly(doc).remainingPercent, 95);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 65 review, finding 2 (guard and test ported from Rook's aa8880ae)
+test('codex uses only the general codex bucket, never a model-specific one', () => {
+  const general = APP_SERVER_RESULT.rateLimitsByLimitId.codex;
+  const preferred = fromAppServer({ rateLimits: { limitId: 'codex_other', primary: { usedPercent: 0, windowDurationMins: 10080 } },
+    rateLimitsByLimitId: { codex: general } }, '2026-12-12T21:40:00.000Z');
+  assert.equal(weekly(preferred).remainingPercent, 95);
+  assert.throws(() => fromAppServer({ rateLimits: { ...general, limitId: 'agent_other' } }, '2026-12-12T21:40:00.000Z'), /no general codex bucket/);
+  assert.equal(weekly(fromAppServer({ rateLimits: { ...general, limitId: undefined } }, '2026-12-12T21:40:00.000Z')).remainingPercent, 95);
+  const other = structuredClone(SESSION_EVENT); other.payload.rate_limits.limit_id = 'gpt_model_x';
+  assert.throws(() => fromSessionEvent(other), /not the general codex bucket/);
+});
+
+// PR 65 review, finding 3: newest valid event by its own timestamp, guard applied to the fallback too
+test('codex fallback picks the newest valid event by timestamp, not the newest file', async () => {
+  const dir = tmp();
+  try {
+    const ev = (ts, used, limitId = 'codex') => { const e = structuredClone(SESSION_EVENT); e.timestamp = ts; e.payload.rate_limits.limit_id = limitId; e.payload.rate_limits.secondary.used_percent = used; return JSON.stringify(e); };
+    writeFileSync(join(dir, 'later-file.jsonl'), `${ev('2026-12-12T07:00:00.000Z', 40)}\n`);           // newest file, oldest event
+    writeFileSync(join(dir, 'earlier-file.jsonl'), `${ev('2026-12-12T13:58:00.000Z', 10)}\n${ev('2026-12-12T15:00:00.000Z', 99, 'gpt_model_x')}\n`);
+    const old = new Date('2026-12-01T00:00:00Z'); utimesSync(join(dir, 'earlier-file.jsonl'), old, old);
+    const doc = fromSessionEvent(newestSessionEvent(dir));
+    assert.equal(doc.fetchedAt, '2026-12-12T13:58:00.000Z');
+    assert.equal(weekly(doc).remainingPercent, 90);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 65 review, finding 1
+test('read-all leaves Antigravity out by default', () => {
+  assert.deepEqual(READERS.map(([n]) => n), ['openai', 'grok']);
+  assert.ok(OPTIONAL_READERS.antigravity);
 });
 
 // ---- Antigravity ---------------------------------------------------------------------------------------------------------
