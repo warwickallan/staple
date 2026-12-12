@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -62,7 +62,7 @@ export function verifyInstall(dir, packages, version) {
     const file = byName.get(match[1]);
     assert.ok(file, `unpacked Staple dependency: ${path}`);
     assert.equal(entry.version, version, `wrong installed version: ${path}`);
-    assert.ok(entry.resolved?.startsWith('file:') && entry.resolved.endsWith(`/${file}`), `nonlocal Staple dependency: ${path}`);
+    assert.ok(entry.resolved?.startsWith('file:') && entry.resolved.slice(5).split('/').at(-1) === file, `nonlocal Staple dependency: ${path}`);
     const installed = JSON.parse(readFileSync(join(dir, path, 'package.json'), 'utf8'));
     assert.equal(installed.version, version, `wrong package manifest: ${path}`);
   }
@@ -72,26 +72,45 @@ export function dryRunPlan(sha, repro) {
   const target = sha || '<newest successful Staple package run on main>';
   return [
     `Select successful main run for ${target} with gh (WSL, staple-test)` ,
-    'Download its exact staple-package-<sha> artifact inside /home/staple-test/installs',
+    'Refuse a real pc directory; show its top-level contents for Mack to inspect and convert manually',
+    'Require --backup-done after Mack snapshots the embedded-Postgres data directory',
+    'Download its exact staple-package-<sha> artifact into a separate tarball folder inside /home/staple-test/installs',
     'Verify manifest headSha/stapleSha/main ref, every tarball, SHA256SUMS and file inventory',
     'Install local tarballs in a new /home/staple-test/installs/<version> folder; third-party dependencies may use npm registry',
     'Check installed Staple packages came from local tarballs; record current pc target',
-    'Run stop-test.sh; move a legacy pc directory into installs if needed; repoint pc link; run start-test.sh',
-    'Wait for 127.0.0.1:3200/api/health; sign in to test board and read /api/companies',
+    'Run stop-test.sh; repoint the existing pc link; run start-test.sh',
+    'Wait up to the configured timeout for :3200 health with the new version; sign in and read /api/companies',
     ...(repro ? ['Run GH-7 acceptance (self mode), then GH-9 reproduction against :3200'] : []),
-    'On any post-stop failure, restore old pc target, start-test.sh, confirm health, exit non-zero',
+    'On any post-stop failure, restore old pc target, start-test.sh, confirm old version and health, exit non-zero',
     'Retain the old install and write a log beside the new install',
   ];
+}
+
+export function parseLoginPassword(contents) {
+  const match = contents.match(/^password:[ \t]*([^\r\n]+)[ \t]*$/m);
+  assert.ok(match && match[1].trim(), 'test board login file lacks password');
+  return match[1].trim();
+}
+
+export function readLoginPassword(loginPath) {
+  assert.equal(statSync(loginPath).mode & 0o777, 0o600, 'test board login file must have mode 600');
+  return parseLoginPassword(readFileSync(loginPath, 'utf8'));
+}
+
+export async function checkHealthVersion(expected, fetchImpl = fetch) {
+  const health = await fetchImpl(`${BASE}/api/health`, { signal: AbortSignal.timeout(5000) });
+  assert.ok(health.ok, `health returned HTTP ${health.status}`);
+  const body = await health.json();
+  assert.equal(body.version, expected, `running server version mismatch (expected ${expected}, got ${body.version})`);
 }
 
 export async function smoke(loginPath) {
   const health = await fetch(`${BASE}/api/health`, { signal: AbortSignal.timeout(5000) });
   assert.ok(health.ok, `health returned HTTP ${health.status}`);
-  const match = readFileSync(loginPath, 'utf8').match(/^password:\s*(.+)$/m);
-  assert.ok(match, 'test board login file lacks password');
+  const password = readLoginPassword(loginPath);
   const login = await fetch(`${BASE}/api/auth/sign-in/email`, {
     method: 'POST', headers: { 'content-type': 'application/json', origin: BASE },
-    body: JSON.stringify({ email: 'warwick@staple.test', password: match[1].trim() }),
+    body: JSON.stringify({ email: 'warwick@staple.test', password }),
     signal: AbortSignal.timeout(10000),
   });
   assert.ok(login.ok, `test board login returned HTTP ${login.status}`);
@@ -109,6 +128,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (command === 'verify') console.log(JSON.stringify(verifyArtifact(args[0], args[1])));
     else if (command === 'install-check') verifyInstall(args[0], JSON.parse(readFileSync(args[1], 'utf8')).packages, args[2]);
     else if (command === 'plan') console.log(dryRunPlan(args[0] === '-' ? undefined : args[0], args[1] === 'repro').join('\n'));
+    else if (command === 'login-check') readLoginPassword(args[0]);
+    else if (command === 'health-version') await checkHealthVersion(args[0]);
     else if (command === 'smoke') await smoke(args[0]);
     else throw new Error(`unknown command: ${command}`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }

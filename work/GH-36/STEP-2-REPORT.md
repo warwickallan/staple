@@ -37,3 +37,27 @@ Replace that example SHA with the actual full main commit SHA. The login path en
 The commit could not be made in this sandbox: `git add` failed to create `C:/Staple/.git/worktrees/gh-36-install/index.lock` with `Permission denied`. The four new step 2 files remain untracked in the worktree. `STEP-2-BUILD.md` was already untracked and was not changed.
 
 Mack should compare `gh7-rollback.sh` with this script's assumptions about `pc` (directory versus link), whether moving the legacy directory affects embedded Postgres or other mutable paths, the stop/start commands and user-systemd environment, the :3200 health timeout, and the exact test-board login file. If the old script handles any extra service state, carry that handling into the manual test before switching. The script deliberately refuses a pre-existing `<version>` folder and a `pc` target outside `/home/staple-test`.
+
+## Fix 1
+
+This section supersedes the earlier description of moving a real `pc` directory and the earlier run commands. The installer now refuses a real `/home/staple-test/pc` before stopping anything and prints its top-level contents. It proceeds only when `pc` is already a link into `/home/staple-test/installs/`. The one-time conversion is a separate manual job for Mack: inspect the contents of `pc`, the service working directory, and `start-test.sh`/`stop-test.sh`; identify any embedded-Postgres data, other data, config, `.env`, pid, and lock files under `pc` or paths that resolve through it. Establish independent, stable locations for mutable state before conversion. Take a consistent database backup, stop the test service, move the old install to a retained folder under `installs`, create `pc` as a link to that folder, start the service, and check the board and database before using this installer. Do not convert by blindly moving `pc`: Mack must verify the data and service paths first. Compare these steps with `gh7-rollback.sh`.
+
+Before **each** real installer run, Mack must take and verify a consistent snapshot or database-aware backup of the **embedded-Postgres data directory**, including the whole cluster. The default is `/home/staple-test/.paperclip/instances/default/db`; if `PAPERCLIP_HOME`, `PAPERCLIP_INSTANCE_ID`, or `database.embeddedPostgresDataDir` in the test instance's config changes it, snapshot the resolved directory actually used by `start-test.sh` instead. A live file copy is not necessarily consistent. The script requires `--backup-done` before any stop. Repointing code to the old install cannot undo database migrations made by the new version; restoring data would be a separate, manual recovery step.
+
+After Mack completes the conversion and backup, the commands are:
+
+```bash
+cd /home/staple-test/staple
+read -r -p 'Path to existing test-board login file (mode 600): ' STAPLE_TEST_LOGIN
+export STAPLE_TEST_LOGIN
+bash scripts/staple-test-install.sh --dry-run
+bash scripts/staple-test-install.sh --backup-done
+```
+
+For a pinned push build plus both repros, use `bash scripts/staple-test-install.sh --backup-done --repro 0123456789abcdef0123456789abcdef01234567`, replacing the example SHA with the full main SHA. `--health-timeout-seconds N` changes the default 300-second wait for both the new version and rollback. The installer selects successful **push** runs on main. It leaves the downloaded tarballs in a separate `.download-<sha>-<pid>` directory beside the version install, and checks the lockfile's local `file:` tarball entries. Health must report the expected package version after the switch and the old package version after rollback. A failed rollback stop leaves the service and `pc` untouched for Mack to inspect; it does not start another process. The login file must have mode 600, and an empty `password:` line is rejected.
+
+Finding 7 remains open for Mack's first manual run: `npm install --ignore-scripts` could prevent a native or binary package from preparing itself. Finding 9 remains: rollback records the resolved old target, so an intermediate link in a `pc` link chain is flattened. The password regex in `work/GH-7/accept.mjs` and `work/GH-9/repro.mjs` still has the empty-value issue; this fix changes only the new installer helper. Failed artifact verification can leave its `.download-...` directory; `gh` and `npm` still have no explicit runtime limit.
+
+Local evidence for Fix 1: `node --test scripts/staple-test-install.test.mjs` passed 6 of 6, including bare `file:name.tgz`, a separate tarball folder, empty password rejection, and health version mismatch. `bash -n scripts/staple-test-install.sh` and `git diff --check` passed. The WSL test copy, artifact download, npm install, backup, switch, smoke, repros, and rollback were not run here. This is a local fix awaiting independent checking; it is not marked verified.
+
+The Fix 1 commit could not be made: `git add` failed to create `C:/Staple/.git/worktrees/gh-36-install/index.lock` with `Permission denied`. The four modified files remain in the worktree, unstaged. Nothing was pushed.

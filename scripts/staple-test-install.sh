@@ -9,16 +9,36 @@ repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 repro=false
 dry_run=false
+backup_done=false
+health_timeout=300
 requested_sha=
+switch_started=false
 
-usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [MAIN_COMMIT_SHA]' >&2; }
-for arg in "$@"; do
-  case "$arg" in
+on_exit() {
+  local status=$?
+  trap - EXIT
+  trap '' INT TERM
+  if ((status != 0)) && $switch_started; then restore_old || true; fi
+  exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--backup-done] [--health-timeout-seconds N] [MAIN_COMMIT_SHA]' >&2; }
+while (($#)); do
+  case "$1" in
     --dry-run) dry_run=true ;;
     --repro) repro=true ;;
+    --backup-done) backup_done=true ;;
+    --health-timeout-seconds)
+      shift
+      if (($# == 0)) || [[ ! $1 =~ ^[1-9][0-9]*$ ]] || ((${#1} > 6)); then usage; exit 2; fi
+      health_timeout=$1 ;;
     -*) usage; exit 2 ;;
-    *) if [[ -n "$requested_sha" ]]; then usage; exit 2; fi; requested_sha=$arg ;;
+    *) if [[ -n "$requested_sha" ]]; then usage; exit 2; fi; requested_sha=$1 ;;
   esac
+  shift
 done
 if [[ -n "$requested_sha" && ! "$requested_sha" =~ ^[a-f0-9]{40}$ ]]; then
   echo 'Use a full lowercase 40-character main commit SHA.' >&2; exit 2
@@ -33,19 +53,31 @@ if $dry_run; then
   exit 0
 fi
 
-for command in gh npm node curl readlink; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
+for command in gh npm node readlink; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
 for file in "$home/start-test.sh" "$home/stop-test.sh"; do
   [[ -x "$file" ]] || { echo "Missing executable $file" >&2; exit 2; }
 done
-[[ -n ${STAPLE_TEST_LOGIN:-} && -f ${STAPLE_TEST_LOGIN:-} ]] || { echo 'Set STAPLE_TEST_LOGIN to the existing test board login file.' >&2; exit 2; }
-case "$(readlink -f -- "$STAPLE_TEST_LOGIN")" in "$home"/*) ;; *) echo 'Test board login must be inside /home/staple-test.' >&2; exit 2 ;; esac
 [[ -e "$pc" || -L "$pc" ]] || { echo 'Current pc install is missing.' >&2; exit 2; }
 [[ -d "$pc" ]] || { echo 'Current pc is not a directory.' >&2; exit 2; }
-case "$(readlink -f -- "$pc")" in "$home"/*) ;; *) echo 'Current pc target leaves /home/staple-test.' >&2; exit 2 ;; esac
+if [[ ! -L "$pc" ]]; then
+  echo 'pc is a real directory. Top-level contents:' >&2
+  find "$pc" -mindepth 1 -maxdepth 1 -printf '  %f\n' >&2
+  echo 'Stop: Mack must inspect data, config, .env and lock files, then convert pc to a link into /home/staple-test/installs/ as a separate manual step.' >&2
+  exit 2
+fi
+[[ -n ${STAPLE_TEST_LOGIN:-} && -f ${STAPLE_TEST_LOGIN:-} ]] || { echo 'Set STAPLE_TEST_LOGIN to the existing test board login file.' >&2; exit 2; }
+case "$(readlink -f -- "$STAPLE_TEST_LOGIN")" in "$home"/*) ;; *) echo 'Test board login must be inside /home/staple-test.' >&2; exit 2 ;; esac
+node "$helper" login-check "$STAPLE_TEST_LOGIN"
 [[ ! -L "$installs" ]] || { echo 'installs must not be a symlink.' >&2; exit 2; }
+old_target=$(readlink -f -- "$pc")
+case "$old_target" in "$installs"/*) ;; *) echo 'Current pc link must point into /home/staple-test/installs/.' >&2; exit 2 ;; esac
+if ! $backup_done; then
+  echo 'Before switching, Mack must snapshot the embedded-Postgres data directory and rerun with --backup-done. Code rollback cannot undo database migrations.' >&2
+  exit 2
+fi
 mkdir -p -- "$installs"
 
-run_rows=$(gh run list --repo warwickallan/staple --workflow staple-package.yml --branch main --status success --limit 100 --json databaseId,headSha --jq '.[] | [.databaseId, .headSha] | @tsv')
+run_rows=$(gh run list --repo warwickallan/staple --workflow staple-package.yml --branch main --event push --status success --limit 100 --json databaseId,headSha --jq '.[] | [.databaseId, .headSha] | @tsv')
 run_id=
 sha=
 while IFS=$'\t' read -r candidate_id candidate_sha; do
@@ -69,64 +101,63 @@ verified=$(node "$helper" verify "$download" "$sha")
 version=$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$verified")
 new_dir="$installs/$version"
 [[ ! -e "$new_dir" && ! -L "$new_dir" ]] || { echo "Install already exists: $new_dir" >&2; exit 1; }
-mv -- "$download" "$new_dir"
+mkdir -- "$new_dir"
 printf '%s\n' "$verified" > "$new_dir/verified.json"
 printf '@paperclipai:registry=http://127.0.0.1:9/\n' > "$new_dir/.npmrc"
-mapfile -t tarballs < <(node -e 'const v=JSON.parse(process.argv[1]); for(const p of v.packages) console.log(process.argv[2]+"/"+p.file)' "$verified" "$new_dir")
+mapfile -t tarballs < <(node -e 'const v=JSON.parse(process.argv[1]); for(const p of v.packages) console.log(process.argv[2]+"/"+p.file)' "$verified" "$download")
 echo "Installing ${#tarballs[@]} local Staple tarballs into $new_dir"
 npm install --prefix "$new_dir" --ignore-scripts --omit=dev --no-audit --no-fund --package-lock=true "${tarballs[@]}"
 node "$helper" install-check "$new_dir" "$new_dir/verified.json" "$version"
 node "$new_dir/node_modules/paperclipai/dist/index.js" --version | grep -Fx -- "$version"
 
-old_target=$(readlink -f -- "$pc")
-legacy_dir=
-if [[ ! -L "$pc" ]]; then
-  legacy_dir="$installs/legacy-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  [[ ! -e "$legacy_dir" ]] || { echo "Legacy destination exists: $legacy_dir" >&2; exit 1; }
-  old_target=$legacy_dir
-fi
-echo "Current pc target: $(readlink -f -- "$pc"); rollback target: $old_target"
+old_version=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$old_target/node_modules/paperclipai/package.json")
+[[ -n "$old_version" && "$old_version" != "$version" ]] || { echo 'Old and new versions must differ to prove the switch.' >&2; exit 1; }
+echo "Current pc target: $old_target; version: $old_version"
 
 wait_health() {
-  local i
-  for ((i=0; i<30; i++)); do
-    if curl --fail --silent --max-time 5 http://127.0.0.1:3200/api/health >/dev/null; then return 0; fi
+  local expected=$1 deadline=$((SECONDS + health_timeout))
+  while ((SECONDS < deadline)); do
+    if node "$helper" health-version "$expected" >/dev/null 2>&1; then return 0; fi
     sleep 2
   done
-  echo 'Health did not recover on :3200.' >&2
+  node "$helper" health-version "$expected" || true
+  echo "Health with version $expected did not recover on :3200 within $health_timeout seconds." >&2
   return 1
 }
 
 restore_old() {
   local result=0
   echo 'Switch failed; restoring previous install.' >&2
-  "$home/stop-test.sh" || result=1
-  if [[ -L "$pc" ]]; then rm -- "$pc"; fi
-  if [[ ! -e "$pc" ]]; then
-    if [[ -d "$old_target" ]]; then ln -s -- "$old_target" "$pc"; else echo 'Rollback target missing.' >&2; result=1; fi
+  if ! "$home/stop-test.sh"; then
+    echo 'Rollback stop failed; leaving pc and service untouched. Mack must intervene.' >&2
+    return 1
   fi
-  "$home/start-test.sh" || result=1
-  wait_health || result=1
+  if [[ -L "$pc" ]]; then
+    if ! rm -- "$pc"; then echo 'Cannot remove pc link for rollback.' >&2; return 1; fi
+  fi
+  if [[ ! -e "$pc" ]]; then
+    if [[ -d "$old_target" ]]; then
+      if ! ln -s -- "$old_target" "$pc"; then echo 'Cannot restore pc link.' >&2; return 1; fi
+    else echo 'Rollback target missing.' >&2; return 1; fi
+  fi
+  if [[ $(readlink -f -- "$pc") != "$old_target" ]]; then
+    echo 'pc does not resolve to the rollback target; refusing to start.' >&2
+    return 1
+  fi
+  if ((result == 0)); then
+    "$home/start-test.sh" || result=1
+  fi
+  if ((result == 0)); then wait_health "$old_version" || result=1; fi
   if ((result == 0)); then echo "Rollback healthy: $old_target"; else echo 'Rollback needs Mack to intervene.' >&2; fi
+  return "$result"
 }
-
-switch_started=false
-on_exit() {
-  local status=$?
-  trap - EXIT
-  if ((status != 0)) && $switch_started; then restore_old || true; fi
-  exit "$status"
-}
-trap on_exit EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 switch_started=true
 "$home/stop-test.sh"
-if [[ -n "$legacy_dir" ]]; then mv -- "$pc" "$legacy_dir"; else rm -- "$pc"; fi
+rm -- "$pc"
 ln -s -- "$new_dir" "$pc"
 "$home/start-test.sh"
-wait_health
+wait_health "$version"
 node "$helper" smoke "$STAPLE_TEST_LOGIN"
 if $repro; then
   node "$repo_root/work/GH-7/accept.mjs" self

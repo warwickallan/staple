@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { dryRunPlan, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
+import { checkHealthVersion, dryRunPlan, parseLoginPassword, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
 
 const sha = '0123456789abcdef0123456789abcdef01234567';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -65,10 +65,35 @@ test('installed Staple packages must resolve to local tarballs', () => {
     const lock = { packages: { 'node_modules/paperclipai': { version: manifest.version, resolved: `file:./${tarball}` } } };
     writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
     assert.doesNotThrow(() => verifyInstall(dir, [manifest.files[0]], manifest.version));
+    lock.packages['node_modules/paperclipai'].resolved = `file:${tarball}`;
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+    assert.doesNotThrow(() => verifyInstall(dir, [manifest.files[0]], manifest.version));
+    const separateTarballs = join(dir, '.download-tarballs');
+    const project = join(dir, manifest.version);
+    mkdirSync(separateTarballs);
+    mkdirSync(join(project, 'node_modules', 'paperclipai'), { recursive: true });
+    writeFileSync(join(separateTarballs, tarball), 'fake tarball');
+    writeFileSync(join(project, 'node_modules', 'paperclipai', 'package.json'), JSON.stringify({ version: manifest.version }));
+    writeFileSync(join(project, 'package-lock.json'), JSON.stringify({ packages: {
+      'node_modules/paperclipai': { version: manifest.version, resolved: `file:../.download-tarballs/${tarball}` },
+    } }));
+    assert.doesNotThrow(() => verifyInstall(project, [manifest.files[0]], manifest.version));
     lock.packages['node_modules/paperclipai'].resolved = 'https://registry.npmjs.org/paperclipai';
     writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
     assert.throws(() => verifyInstall(dir, [manifest.files[0]], manifest.version), /nonlocal/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('empty login password cannot consume the next line', () => {
+  assert.equal(parseLoginPassword('user: test\npassword: secret\n'), 'secret');
+  assert.throws(() => parseLoginPassword('password:\nother: secret\n'), /lacks password/);
+  assert.throws(() => parseLoginPassword('password:   \nother: secret\n'), /lacks password/);
+});
+
+test('health check requires the expected running version', async () => {
+  const response = version => async () => ({ ok: true, json: async () => ({ version }) });
+  await assert.doesNotReject(checkHealthVersion('new', response('new')));
+  await assert.rejects(checkHealthVersion('new', response('old')), /version mismatch/);
 });
 
 test('dry-run plan includes every stage and optional repro without touching files', () => {
