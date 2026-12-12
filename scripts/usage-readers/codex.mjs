@@ -1,0 +1,140 @@
+#!/usr/bin/env node
+// Codex / OpenAI usage reader (GH-52, part of #10). Writes openai.json.
+// Source 1, preferred: `codex app-server`, JSON-RPC over stdio. The reader sends exactly three messages: initialize,
+//   the initialized notification, and account/rateLimits/read. It never sends thread/* or turn/*, so no model turn can
+//   start. ALLOWED_METHODS enforces this and the tests check it. account/rateLimits/read returns the provider's own
+//   rate-limit snapshot (primary = 5-hour window, secondary = weekly), so the confidence is provider-reported.
+// Source 2, fallback: the newest token_count event in ~/.codex/sessions. Codex records the provider's rate limits after
+//   every turn, and reading the file makes no call at all. fetchedAt is that event's time, so an old one shows as stale.
+//   node scripts/usage-readers/codex.mjs [--dir <usage dir>] [--codex <codex.exe>] [--sessions <dir>]
+import { spawn } from 'node:child_process';
+import { closeSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { CONFIDENCE, DEFAULT_USAGE_DIR, kindFromMinutes, parseArgs, reading, windowFrom, writeReading } from './lib.mjs';
+
+export const ALLOWED_METHODS = Object.freeze(['initialize', 'initialized', 'account/rateLimits/read']);
+
+function windowOf(w, minutesKey, usedKey, resetKey) {
+  if (!w || typeof w !== 'object') return null;
+  return windowFrom({ kind: kindFromMinutes(w[minutesKey]), usedPercent: w[usedKey], resetsAt: w[resetKey] });
+}
+
+// Only the general "codex" bucket stands for the whole OpenAI pool. A model-specific bucket (any other limit id) must never
+// be reported as the pool. Ported from Rook's aa8880ae (PR 65 review, finding 2).
+const isGeneral = (id) => id === null || id === undefined || id === 'codex';
+
+// result of account/rateLimits/read (camelCase)
+export function fromAppServer(result, fetchedAt) {
+  const legacy = result?.rateLimits;
+  const rl = result?.rateLimitsByLimitId?.codex ?? (legacy && isGeneral(legacy.limitId) ? legacy : null);
+  if (!rl) throw new Error('openai: app-server returned no general codex bucket');
+  return reading({
+    pool: 'openai', source: 'codex-app-server', confidence: CONFIDENCE.provider, fetchedAt,
+    windows: [windowOf(rl.primary, 'windowDurationMins', 'usedPercent', 'resetsAt'),
+      windowOf(rl.secondary, 'windowDurationMins', 'usedPercent', 'resetsAt')],
+    extra: { plan: typeof rl.planType === 'string' ? rl.planType : 'unknown' },
+  });
+}
+
+// one token_count event line from a session log (snake_case)
+export function fromSessionEvent(event) {
+  const rl = event?.payload?.rate_limits;
+  if (!rl) throw new Error('openai: session event has no rate_limits');
+  if (!isGeneral(rl.limit_id)) throw new Error('openai: session event is not the general codex bucket');
+  return reading({
+    pool: 'openai', source: 'codex-session-log', confidence: CONFIDENCE.provider, fetchedAt: event.timestamp,
+    windows: [windowOf(rl.primary, 'window_minutes', 'used_percent', 'resets_at'),
+      windowOf(rl.secondary, 'window_minutes', 'used_percent', 'resets_at')],
+    extra: { plan: typeof rl.plan_type === 'string' ? rl.plan_type : 'unknown' },
+  });
+}
+
+export function readAppServer(codexExe, { spawnFn = spawn, timeoutMs = 20000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawnFn(codexExe, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const sent = [];
+    let buf = '', done = false;
+    const finish = (fn, value) => { if (done) return; done = true; clearTimeout(timer); try { child.kill(); } catch { /* gone */ } fn(value); };
+    const write = (msg) => {
+      if (!ALLOWED_METHODS.includes(msg.method)) return finish(reject, new Error(`refusing to send ${msg.method}`));
+      sent.push(msg.method); child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
+    };
+    const timer = setTimeout(() => finish(reject, new Error('openai: app-server did not answer in time')), timeoutMs);
+    child.on('error', (e) => finish(reject, new Error(`openai: cannot start app-server: ${e.message}`)));
+    child.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        if (m.id === 1) {
+          if (m.error) return finish(reject, new Error('openai: initialize failed'));
+          write({ method: 'initialized', params: {} });
+          write({ id: 2, method: 'account/rateLimits/read', params: {} });
+        } else if (m.id === 2) {
+          if (m.error) return finish(reject, new Error('openai: rateLimits read failed'));
+          return finish(resolve, { result: m.result, sent: [...sent], fetchedAt: new Date().toISOString() });
+        }
+      }
+    });
+    write({ id: 1, method: 'initialize', params: { clientInfo: { name: 'staple-usage-reader', title: 'Staple usage reader', version: '1' } } });
+  });
+}
+
+function tail(file, bytes = 512 * 1024) {
+  const size = statSync(file).size;
+  const fd = openSync(file, 'r');
+  try {
+    const len = Math.min(size, bytes); const b = Buffer.alloc(len);
+    readSync(fd, b, 0, len, size - len); return b.toString('utf8');
+  } finally { closeSync(fd); }
+}
+
+// The newest VALID event by its own timestamp, across the most recently written session files (PR 65 review, finding 3:
+// a 07:00 event used to beat a 13:58 one because files were taken in mtime order and the first hit won). "Valid" means
+// fromSessionEvent accepts it: general codex bucket and at least one usable window.
+export function newestSessionEvent(sessionsDir, { files: maxFiles = 20 } = {}) {
+  const files = [];
+  const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.jsonl')) files.push({ p, t: statSync(p).mtimeMs }); } };
+  walk(sessionsDir);
+  files.sort((a, b) => b.t - a.t);
+  let best = null, bestMs = -Infinity;
+  for (const { p } of files.slice(0, maxFiles)) {
+    for (const line of tail(p).split('\n')) {
+      if (!line.includes('"rate_limits"')) continue;
+      let ev; try { ev = JSON.parse(line); } catch { continue; }   // partial first line of the tail
+      const ms = Date.parse(ev?.timestamp);
+      if (!Number.isFinite(ms) || ms <= bestMs) continue;
+      try { fromSessionEvent(ev); } catch { continue; }
+      best = ev; bestMs = ms;
+    }
+  }
+  return best;
+}
+
+export function defaultCodexExe() {
+  return join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'npm', 'node_modules', '@openai', 'codex',
+    'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
+}
+
+export async function readOpenAI({ codexExe = defaultCodexExe(), sessionsDir = join(homedir(), '.codex', 'sessions'), spawnFn, timeoutMs } = {}) {
+  try {
+    const { result, fetchedAt } = await readAppServer(codexExe, { spawnFn, timeoutMs });
+    return fromAppServer(result, fetchedAt);
+  } catch (first) {
+    const ev = newestSessionEvent(sessionsDir);
+    if (!ev) throw first;
+    return fromSessionEvent(ev);
+  }
+}
+
+async function main() {
+  try {
+    const a = parseArgs(process.argv.slice(2), ['dir', 'codex', 'sessions']);
+    const doc = await readOpenAI({ codexExe: a.codex, sessionsDir: a.sessions });
+    console.log(`openai: ${doc.windows.map(w => `${w.kind} ${w.remainingPercent}% left`).join(', ')} (${doc.source}) -> ${writeReading(a.dir ?? DEFAULT_USAGE_DIR, doc)}`);
+  } catch (e) { console.error(e.message); process.exitCode = 1; }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

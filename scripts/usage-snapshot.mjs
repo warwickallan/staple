@@ -9,6 +9,9 @@
 // A seven_day (or weekly/week) window wins when one is present. A figure older than
 // two hours, or whose reset time has passed, is stale and stays out of the use-first order.
 // Nothing read is "unknown". Numbers are never estimated.
+// <pool>.json, for any of the six pools, is a reader file in the same shape as anthropic.json, written by
+// scripts/usage-readers/ (GH-52, part of #10). Like anthropic.json, it always beats manual.json, even when stale.
+// A confidence containing "untrusted" is shown but kept out of the use-first order, as a stale reading is.
 // valueLeftGBP = monthly price / 4.33 * remainingPercent / 100, and only for a weekly window.
 // A shorter window keeps its percent and leaves the weekly value unknown.
 // Summary order: soonest reset first, then the most money left.
@@ -143,22 +146,38 @@ function readingFrom(input, now) {
   };
 }
 
-function anthropicReading(doc, now) {
+const FILE_DEFAULTS = Object.freeze({
+  anthropic: { source: 'claude-code-rate-limits', confidence: 'provider-reported' },
+});
+
+function poolFileReading(doc, pool, now) {
   if (doc === null) return null;
-  if (!isObject(doc)) throw new Error('anthropic.json is not an object');
-  if (doc.pool !== undefined && doc.pool !== 'anthropic') return null;
-  if (!Array.isArray(doc.windows)) throw new Error('anthropic.json has no windows');
+  const name = `${pool}.json`;
+  if (!isObject(doc)) throw new Error(`${name} is not an object`);
+  if (doc.pool !== undefined && doc.pool !== pool) return null;
+  if (!Array.isArray(doc.windows)) throw new Error(`${name} has no windows`);
   const window = pickWindow(doc.windows);
   if (!window) return null;
+  const defaults = FILE_DEFAULTS[pool] ?? { source: 'reader', confidence: 'unknown' };
   return readingFrom({
-    pool: 'anthropic',
+    pool,
     remainingPercent: window.remainingPercent,
     resetsAt: window.resetsAt,
-    source: token(doc.source, /^[a-z0-9][a-z0-9._-]{0,80}$/i, 'claude-code-rate-limits'),
+    source: token(doc.source, /^[a-z0-9][a-z0-9._-]{0,80}$/i, defaults.source),
     fetchedAt: doc.fetchedAt,
-    confidence: token(doc.confidence, /^[a-z0-9-]{1,80}$/i, 'provider-reported'),
+    confidence: token(doc.confidence, /^[a-z0-9-]{1,80}$/i, defaults.confidence),
     window: window.kind,
   }, now);
+}
+
+// A reader file always wins over manual.json, even when stale: a hand-typed figure never replaces a read one
+// (the same rule anthropic.json has always had).
+function chooseReading(fromFile, fromManual) {
+  return fromFile ?? fromManual ?? null;
+}
+
+function untrusted(pool) {
+  return /untrusted/i.test(String(pool.confidence));
 }
 
 function manualReadings(doc, now) {
@@ -202,7 +221,8 @@ function unknownPool(pool) {
 }
 
 function group(pool) {
-  if (pool.stale) return 2;
+  // An empty pool has nothing to use first, however soon it resets.
+  if (pool.stale || untrusted(pool) || pool.remainingPercent === 0) return 2;
   const hours = typeof pool.hoursToReset === 'number' && pool.hoursToReset > 0;
   const value = typeof pool.valueLeftGBP === 'number';
   if (hours && value) return 0;
@@ -230,7 +250,7 @@ export function formatSummary(snapshot) {
   return snapshot.pools.map(pool => {
     if (typeof pool.remainingPercent !== 'number') return `${pool.pool} unknown`;
     const reset = typeof pool.hoursToReset === 'number' ? `${hours(pool.hoursToReset)}h` : 'reset unknown';
-    const age = pool.stale ? 'stale' : 'fresh';
+    const age = (pool.stale ? 'stale' : 'fresh') + (untrusted(pool) ? ', untrusted' : '');
     const money = typeof pool.valueLeftGBP === 'number' ? `£${pool.valueLeftGBP.toFixed(2)} left` : 'value unknown';
     return `${pool.pool} ${money}, ${reset} (${pool.remainingPercent}%, ${age})`;
   }).join('; ');
@@ -239,10 +259,9 @@ export function formatSummary(snapshot) {
 export function buildSnapshot({ dir, now }) {
   if (typeof dir !== 'string' || dir === '') throw new Error('dir is required');
   if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new Error('now must be a valid Date');
-  const anthropic = anthropicReading(readJson(dir, 'anthropic.json'), now);
   const manual = manualReadings(readJson(dir, 'manual.json'), now);
   const rows = POOLS.map((pool, index) => ({
-    ...(pool === 'anthropic' && anthropic ? anthropic : manual.get(pool) ?? unknownPool(pool)),
+    ...(chooseReading(poolFileReading(readJson(dir, `${pool}.json`), pool, now), manual.get(pool)) ?? unknownPool(pool)),
     index,
   }));
   rows.sort(compareRows);
