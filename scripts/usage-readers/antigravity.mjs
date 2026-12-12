@@ -1,0 +1,51 @@
+#!/usr/bin/env node
+// Antigravity usage reader (GH-52, part of #10). Writes google-gemini.json and google-thirdparty.json.
+// Source: `agy usage --json`. The reader only accepts output that itself proves no model ran: num_turns 0 and
+//   usage.total_tokens 0. Anything else is refused and nothing is written.
+// Confidence: cli-reported-untrusted. GPT and Warwick found `agy usage` disagreeing with the Antigravity app once (12 Dec),
+//   and it hasn't been checked against the app since. The snapshot shows these pools but leaves them out of the use-first
+//   order until someone proves agy against the app and changes CONFIDENCE_AGY below.
+// Groups: "Gemini Models" -> google-gemini; "Claude and GPT models" -> google-thirdparty. A disabled bucket is skipped.
+//   node scripts/usage-readers/antigravity.mjs [--dir <usage dir>] [--agy <agy.exe>]
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { CONFIDENCE, DEFAULT_USAGE_DIR, kindFromWindowName, parseArgs, reading, runJson, windowFrom, writeReading } from './lib.mjs';
+
+export const CONFIDENCE_AGY = CONFIDENCE.cliUntrusted;
+export const POOL_BY_GROUP = Object.freeze({ 'gemini models': 'google-gemini', 'claude and gpt models': 'google-thirdparty' });
+
+export function fromAgyUsage(doc, fetchedAt = new Date().toISOString()) {
+  if (!doc || doc.status !== 'SUCCESS') throw new Error('antigravity: agy usage did not succeed');
+  if (doc.num_turns !== 0 || doc.usage?.total_tokens !== 0) throw new Error('antigravity: agy usage reported a model turn or tokens; refusing');
+  const groups = doc.command?.data?.groups;
+  if (!Array.isArray(groups)) throw new Error('antigravity: no quota groups');
+  const out = [];
+  for (const g of groups) {
+    const pool = POOL_BY_GROUP[String(g?.name ?? '').toLowerCase()];
+    if (!pool || !Array.isArray(g.buckets)) continue;
+    const windows = g.buckets.filter(b => b && !b.disabled && typeof b.remaining_fraction === 'number')
+      .map(b => windowFrom({ kind: kindFromWindowName(b.window), remainingPercent: b.remaining_fraction * 100, resetsAt: b.reset_time ?? null }));
+    if (!windows.filter(Boolean).length) continue;
+    out.push(reading({ pool, source: 'agy-usage', confidence: CONFIDENCE_AGY, fetchedAt, windows }));
+  }
+  if (!out.length) throw new Error('antigravity: no known group had a usable bucket');
+  return out;
+}
+
+export function defaultAgyExe() { return join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'agy', 'bin', 'agy.exe'); }
+
+export async function readAntigravity({ agyExe = defaultAgyExe(), execFileFn } = {}) {
+  const doc = await runJson(agyExe, ['usage', '--json'], { execFileFn });
+  return fromAgyUsage(doc);
+}
+
+async function main() {
+  try {
+    const a = parseArgs(process.argv.slice(2), ['dir', 'agy']);
+    for (const doc of await readAntigravity({ agyExe: a.agy })) {
+      console.log(`${doc.pool}: ${doc.windows.map(w => `${w.kind} ${w.remainingPercent}% left`).join(', ')} (${doc.confidence}) -> ${writeReading(a.dir ?? DEFAULT_USAGE_DIR, doc)}`);
+    }
+  } catch (e) { console.error(e.message); process.exitCode = 1; }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
