@@ -14,3 +14,7 @@ paperclip-key*.json
 
 # one worktree per job
 .worktrees/
+
+# working notes stay local (AGENTS.md: each thing has one home)
+work/**/*.md
+work/**/*.txt
