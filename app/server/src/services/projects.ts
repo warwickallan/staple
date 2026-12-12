@@ -1002,7 +1002,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       const { goalIds: inputGoalIds, ...projectData } = data;
       const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
       const existingProject = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, visibility: projects.visibility, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
         .from(projects)
         .where(eq(projects.id, id)).for("update")
         .then((rows) => rows[0] ?? null);
@@ -1052,22 +1052,32 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existingProject.companyId}`}, 0))`);
         }
         const [updated] = await tx.update(projects).set(updates).where(eq(projects.id, id)).returning();
+        // Shared tasks stay protected while the project is private, but they do not
+        // become privacy roots. Opening the project restores only those tasks.
+        // A task that was already private keeps its root and its grants.
+        const protectedTasks = (companyId: string) => sql`with recursive protected_tasks as (
+          select i.id from issues i where i.project_id = ${id} and i.company_id = ${companyId}
+          union
+          select i.id from issues i join protected_tasks p on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
+            where i.company_id = ${companyId}
+        )`;
         if (updated?.visibility === "private" && updates.visibility === "private") {
-          const protectedRows = await tx.execute(sql`with recursive protected_tasks as (
-            select i.id from issues i where i.project_id = ${id} and i.company_id = ${updated.companyId}
-            union
-            select i.id from issues i join protected_tasks p on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
-              where i.company_id = ${updated.companyId}
-          ) update issues i set visibility = 'private', privacy_root_issue_id = coalesce(i.privacy_root_issue_id, i.id),
+          await tx.execute(sql`${protectedTasks(updated.companyId)} update issues i set visibility = 'private',
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from protected_tasks p where i.id = p.id returning i.id`);
+            from protected_tasks p where i.id = p.id and i.company_id = ${updated.companyId}
+              and i.visibility = 'open' and i.privacy_root_issue_id is null`);
           // Assignment access stays with the task after unassignment.
-          if (protectedRows.length) await tx.execute(sql`insert into issue_access_grants (issue_id, subject_type, subject_id, source)
+          await tx.execute(sql`${protectedTasks(updated.companyId)} insert into issue_access_grants (issue_id, subject_type, subject_id, source)
             select i.id, principal.kind, principal.id, 'assignment' from issues i
+            join protected_tasks p on i.id = p.id
             cross join lateral (values ('agent', i.assignee_agent_id::text), ('user', i.assignee_user_id)) principal(kind, id)
-            where i.id in (${sql.join(protectedRows.map(row => sql`${row.id}`), sql`, `)}) and principal.id is not null
+            where i.company_id = ${updated.companyId} and principal.id is not null
               and not exists (select 1 from issue_access_grants g where g.issue_id = i.id
                 and g.subject_type = principal.kind and g.subject_id = principal.id and g.revoked_at is null)`);
+        } else if (updated && updates.visibility === "open" && existingProject.visibility === "private") {
+          await tx.execute(sql`${protectedTasks(updated.companyId)} update issues i set visibility = 'open', updated_at = now()
+            from protected_tasks p where i.id = p.id and i.company_id = ${updated.companyId}
+              and i.visibility = 'private' and i.privacy_root_issue_id is null`);
         }
         return updated ?? null;
       });

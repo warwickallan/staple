@@ -19,7 +19,7 @@ Moving a task under a private parent inherits privacy. A child cannot be made
 public while it inherits a private boundary; making a parent public leaves its
 existing private children private.
 
-Private projects have a separate access-member list. A task-level grant can
+Private projects have a separate access-member list. Making a project private protects its tasks and their descendants while the project stays private. Opening the project again restores tasks that were shared. Tasks that were already private, and their named grants, stay private. A task-level grant can
 expose one task without exposing its containing private project. Direct reads
 by non-members return `404`, and list, count, search, attention, status-card,
 activity, run-history, and tree-control surfaces apply the same predicate.

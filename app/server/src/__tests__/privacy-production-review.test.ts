@@ -123,7 +123,7 @@ describe("private task production review", () => {
     expect(updated?.visibility).toBe("private");
   });
 
-  it("restricting a project protects descendants outside it and preserves privacy when reopened", async () => {
+  it("restricting a project protects descendants outside it and restores shared tasks when reopened", async () => {
     const f = await fixture();
     const { issueService } = await import("../services/issues.js");
     const { projectService } = await import("../services/projects.js");
@@ -134,9 +134,49 @@ describe("private task production review", () => {
     const grandchild = await svc.create(f.company.id, { title: "Grandchild", parentId: child.id, createdByUserId: f.owner });
     await projectService(db).update(project.id, { visibility: "private" });
     expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), grandchild)).toBe(false);
+    expect((await svc.getById(child.id))?.privacyRootIssueId).toBeNull();
     await projectService(db).update(project.id, { visibility: "open" });
-    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), grandchild)).toBe(false);
-    expect((await svc.getById(child.id))?.visibility).toBe("private");
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), grandchild)).toBe(true);
+    expect((await svc.getById(child.id))?.visibility).toBe("open");
+  });
+
+  it("restores shared tasks after open-private-open without exposing intentional private tasks", async () => {
+    const f = await fixture();
+    const { issueService } = await import("../services/issues.js");
+    const { projectService } = await import("../services/projects.js");
+    const svc = issueService(db);
+    const [project] = await db.insert(projects).values({ companyId: f.company.id, name: "Shared work", visibility: "open" }).returning();
+    const [otherCompany] = await db.insert(companies).values({ name: randomUUID(), issuePrefix: `Z${randomUUID().slice(0, 6)}` }).returning();
+    const shared = await svc.create(f.company.id, { title: "Shared", projectId: project.id, createdByUserId: f.owner });
+    const outside = await svc.create(f.company.id, { title: "Outside child", parentId: shared.id, createdByUserId: f.owner });
+    const intentional = await svc.create(f.company.id, { title: "Intentional", projectId: project.id, visibility: "private", createdByUserId: f.owner });
+    expect(intentional.privacyRootIssueId).toBe(intentional.id);
+    const [grant] = await db.insert(issueAccessGrants).values({ issueId: intentional.id, subjectType: "user", subjectId: f.outsider, source: "explicit" }).returning();
+    const [foreign] = await db.insert(issues).values({ companyId: otherCompany.id, title: "Other org", visibility: "open", parentId: shared.id }).returning();
+
+    await projectService(db).update(project.id, { visibility: "private" });
+    const sharedWhilePrivate = await svc.getById(shared.id);
+    const outsideWhilePrivate = await svc.getById(outside.id);
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), sharedWhilePrivate!)).toBe(false);
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), outsideWhilePrivate!)).toBe(false);
+    expect(sharedWhilePrivate).toMatchObject({ visibility: "private", privacyRootIssueId: null });
+    expect(outsideWhilePrivate).toMatchObject({ visibility: "private", privacyRootIssueId: null });
+    expect(await svc.getById(intentional.id)).toMatchObject({ visibility: "private", privacyRootIssueId: intentional.id });
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), intentional)).toBe(true);
+
+    await projectService(db).update(project.id, { visibility: "open" });
+    const sharedAfter = await svc.getById(shared.id);
+    const outsideAfter = await svc.getById(outside.id);
+    expect(sharedAfter).toMatchObject({ visibility: "open", privacyRootIssueId: null });
+    expect(outsideAfter).toMatchObject({ visibility: "open", privacyRootIssueId: null });
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), sharedAfter!)).toBe(true);
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), outsideAfter!)).toBe(true);
+    expect(await svc.getById(intentional.id)).toMatchObject({ visibility: "private", privacyRootIssueId: intentional.id });
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), intentional)).toBe(true);
+    expect((await db.select().from(issueAccessGrants).where(eq(issueAccessGrants.id, grant!.id)))[0]?.revokedAt).toBeNull();
+    expect((await db.select().from(issues).where(eq(issues.id, foreign.id)))[0]).toMatchObject({
+      companyId: otherCompany.id, visibility: "open", privacyRootIssueId: null, privacyParentIssueId: null,
+    });
   });
 
   it("publishing a personal task leaves its private project while keeping its children private", async () => {
