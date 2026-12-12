@@ -1,15 +1,67 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatLifecycle } from "../services/heartbeat/run-lifecycle.js";
 import { createHeartbeatRetries } from "../services/heartbeat/retries.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { RECOVERY_REASON_KINDS } from "../services/recovery/origins.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { isAutomaticFollowUp } from "../automatic-follow-up.js";
+
+// Event wakes and operator actions begin a new episode; they do not spend the
+// automatic successor slot of an earlier run. Review additions to this list.
+const NOT_FOLLOW_UP_REASONS = new Set([
+  "approval_approved", "approval_cancelled", "chat_task_completed", "cloud_trial_migrated_resume",
+  "context_compaction", "execution_changes_requested", "interaction_pending", "issue_assigned",
+  "issue_blockers_resolved", "issue_blocker_stalled", "issue_children_completed", "issue_commented", "issue_monitor_due",
+  "issue_monitor_recovery", "issue_monitor_recovery_issue", "issue_recovery_action_restored",
+  "issue_reopened_via_comment", "issue_status_changed", "issue_tree_restored", "issue_tree_resumed",
+  "issue_unblock_requested", "scheduled_monitor", "task_watchdog_stopped_subtree",
+]);
+
+it("classifies every literal wake or retry reason in production source", () => {
+  const sourceRoot = fileURLToPath(new URL("../", import.meta.url));
+  const reasons = new Set<string>();
+  const sources: string[] = [];
+  function visit(folder: string) {
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      if (entry.name === "__tests__") continue;
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) { visit(path); continue; }
+      if (!entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) continue;
+      const source = readFileSync(path, "utf8");
+      sources.push(source);
+      for (const match of source.matchAll(/\b(?:wakeReason|retryReason)\s*:\s*"([^"]+)"|\b[A-Z0-9_]*(?:WAKE_REASON|RETRY_REASON)\s*=\s*"([^"]+)"/g)) {
+        const reason = match[1] ?? match[2];
+        if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
+      }
+    }
+  }
+  visit(sourceRoot);
+  const constants = new Map<string, string>();
+  for (const source of sources) {
+    for (const match of source.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*=\s*"([^"]+)"/g)) {
+      constants.set(match[1]!, match[2]!);
+    }
+  }
+  for (const source of sources) {
+    for (const match of source.matchAll(/\b(?:wakeReason|retryReason)\s*:\s*([A-Z][A-Z0-9_]*)\b/g)) {
+      const reason = constants.get(match[1]!);
+      if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
+    }
+  }
+  for (const reason of Object.values(RECOVERY_REASON_KINDS)) reasons.add(reason);
+  expect([...reasons].filter(reason => !NOT_FOLLOW_UP_REASONS.has(reason) &&
+    !isAutomaticFollowUp({ wakeReason: reason })).sort()).toEqual([]);
+});
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("one automatic follow-up per event wake", () => {
@@ -85,6 +137,42 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active" && action.ownerType === "board")).toHaveLength(1);
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]?.status).toBe("in_progress");
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+  });
+
+  it("wakes once for a person's comment while the follow-up limit board action is open", async () => {
+    const f = await fixture();
+    const [original] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "on_demand", status: "succeeded", runtimeMode: "legacy", finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented" } }).returning();
+    expect(await f.recovery.reconcileLegacyContinuation(original!.id)).toBe("queued");
+    const [repair] = (await db.select().from(heartbeatRuns)).filter(run => run.id !== original!.id);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, repair!.id));
+    expect(await f.recovery.reconcileLegacyContinuation(repair!.id)).toBe("escalated");
+    const boardActions = (await db.select().from(issueRecoveryActions)).filter(action =>
+      action.status === "active" && action.ownerType === "board" &&
+      (action.wakePolicy as Record<string, unknown> | null)?.reason === "automatic_follow_up_limit");
+    expect(boardActions).toHaveLength(1);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: "fixture-owner", body: "Please continue from this update." }).returning();
+    const existingRunIds = new Set((await db.select().from(heartbeatRuns)).map(run => run.id));
+    const wakeOptions = { source: "on_demand" as const, triggerDetail: "manual" as const,
+      reason: "issue_commented", requestedByActorType: "user" as const, requestedByActorId: "fixture-owner",
+      idempotencyKey: `issue-comment:${comment!.id}`, payload: { issueId: f.issueId, commentId: comment!.id },
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented", wakeCommentId: comment!.id } };
+    const event = await f.queue.enqueueWakeup(f.agentId, wakeOptions);
+    expect(event).not.toBeNull();
+    await f.queue.enqueueWakeup(f.agentId, wakeOptions);
+    const commentWakes = (await db.select().from(agentWakeupRequests)).filter(wake =>
+      wake.reason === "issue_commented" && wake.idempotencyKey === wakeOptions.idempotencyKey);
+    expect(commentWakes).toHaveLength(1);
+    expect(commentWakes[0]?.runId).toBe(event!.id);
+    expect((await db.select().from(heartbeatRuns)).filter(run => !existingRunIds.has(run.id)))
+      .toMatchObject([{ id: event!.id }]);
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.ownerType === "board")
+      .map(action => action.id)).toEqual([boardActions[0]!.id]);
   });
 
   it("does not give a follow-up its own comment or failure retry", async () => {
