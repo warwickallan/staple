@@ -38,10 +38,10 @@ it("classifies every literal wake or retry reason in production source", () => {
       if (entry.isDirectory()) { visit(path); continue; }
       if (!entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts") ||
           entry.name.endsWith(".fixture.ts") || entry.name.endsWith(".test-fixture.ts")) continue;
-      const source = readFileSync(path, "utf8");
+      const source = withoutComments(readFileSync(path, "utf8"));
       sources.push(source);
-      for (const match of source.matchAll(/\b(?:wakeReason|retryReason)\s*:\s*"([^"]+)"|\b[A-Z0-9_]*(?:WAKE_REASON|RETRY_REASON)\s*=\s*"([^"]+)"/g)) {
-        const reason = match[1] ?? match[2];
+      for (const match of source.matchAll(/\b(?:wakeReason|retryReason)\s*:\s*(["'`])([^"'`$\\\n]+)\1|\b[A-Z0-9_]*(?:WAKE_REASON|RETRY_REASON)\s*=\s*(["'`])([^"'`$\\\n]+)\3/g)) {
+        const reason = match[2] ?? match[4];
         if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
       }
     }
@@ -49,8 +49,8 @@ it("classifies every literal wake or retry reason in production source", () => {
   visit(sourceRoot);
   const constants = new Map<string, string>();
   for (const source of sources) {
-    for (const match of source.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*=\s*"([^"]+)"/g)) {
-      constants.set(match[1]!, match[2]!);
+    for (const match of source.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*=\s*(["'`])([^"'`$\\\n]+)\2/g)) {
+      constants.set(match[1]!, match[3]!);
     }
   }
   for (const source of sources) {
@@ -259,6 +259,19 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
   });
 });
 
+// Comments replaced by spaces, so later scans can't be misled by brackets or commas in them.
+function withoutComments(source: string): string {
+  let out = "";
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i]!;
+    if (c === '"' || c === "'" || c === "`") { const end = skipString(source, i); out += source.slice(i, end + 1); i = end; continue; }
+    if (c === "/" && source[i + 1] === "/") { const end = source.indexOf("\n", i); const stop = end < 0 ? source.length : end; out += " ".repeat(stop - i); i = stop - 1; continue; }
+    if (c === "/" && source[i + 1] === "*") { const end = source.indexOf("*/", i + 2); const stop = end < 0 ? source.length : end + 2; out += source.slice(i, stop).replace(/[^\n]/g, " "); i = stop - 1; continue; }
+    out += c;
+  }
+  return out;
+}
+
 // The text of every enqueueWakeup(...) call, brackets matched; strings and comments skipped.
 function wakeupCalls(source: string): string[] {
   const calls: string[] = [];
@@ -287,6 +300,11 @@ function skipString(source: string, start: number): number {
   const quote = source[start]!;
   for (let i = start + 1; i < source.length; i++) {
     if (source[i] === "\\") { i++; continue; }
+    if (quote === "`" && source[i] === "$" && source[i + 1] === "{") {
+      const close = matchingBracket(source, i + 1);
+      if (close < 0) return source.length;
+      i = close; continue;
+    }
     if (source[i] === quote) return i;
   }
   return source.length;
