@@ -2663,6 +2663,26 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
+    if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId) {
+      // tasks:assign is the default task-assignment grant. It does not start
+      // another seat's run. agents:wake is the explicit grant for that.
+      const grantDecision = await decidePrincipalGrant({
+        companyId,
+        principalType: "agent",
+        principalId: actorAgentId,
+        action: input.action,
+        permissionKey: "agents:wake",
+        scope: { ...input.scope, targetAgentId: input.resource.agentId },
+      });
+      if (grantDecision.allowed) return grantDecision;
+      return deny({
+        action: input.action,
+        reason: grantDecision.reason === "deny_missing_membership" ? "deny_missing_membership" : "deny_missing_grant",
+        explanation: "Agent can only invoke itself.",
+        grant: grantDecision.grant,
+      });
+    }
+
     if (taskAssignmentAction) {
       if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
         return deny({

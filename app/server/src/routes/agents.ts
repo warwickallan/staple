@@ -6369,10 +6369,20 @@ export function agentRoutes(
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
 
+    let preauthorisedPeerWake = false;
     if (req.actor.type === "agent") {
       if (req.actor.agentId !== id) {
-        res.status(403).json({ error: "Agent can only invoke itself" });
-        return;
+        const decision = await access.decide({
+          actor: req.actor,
+          action: "agent:wake",
+          resource: { type: "agent", companyId: agent.companyId, agentId: agent.id },
+          scope: { targetAgentId: agent.id },
+        });
+        if (!(decision.allowed && decision.grant?.permissionKey === "agents:wake")) {
+          res.status(403).json({ error: "Agent can only invoke itself" });
+          return;
+        }
+        preauthorisedPeerWake = true;
       }
     } else {
       await assertBoardCanWakeAgent(req, agent);
@@ -6559,6 +6569,7 @@ export function agentRoutes(
     let wakeSkipReason: string | null = null;
     const run = await heartbeat.wakeup(id, {
       failedRunId: req.body.failedRunId ?? null,
+      ...(preauthorisedPeerWake ? { preauthorisedPeerWake: true } : {}),
       ...(req.actor.type === "agent" && isHeartbeatSelfWakeOnly(agent) ? { selfWake: true, allowRunCoalescing: false } : {}),
       ...(req.actor.type === "board" && !req.body.failedRunId ? { manualUserWake: true } : {}),
       onSkip: (skipReason) => {
