@@ -129,6 +129,18 @@ printf '@paperclipai:registry=http://127.0.0.1:9/\n' > "$new_dir/.npmrc"
 mapfile -t tarballs < <(node -e 'const v=JSON.parse(process.argv[1]); for(const p of v.packages) console.log(process.argv[2]+"/"+p.file)' "$verified" "$download")
 echo "Installing ${#tarballs[@]} local Staple tarballs into $new_dir"
 npm install --prefix "$new_dir" --ignore-scripts --omit=dev --no-audit --no-fund --package-lock=true "${tarballs[@]}"
+# --ignore-scripts also skips embedded Postgres's own postinstall, which creates the ICU
+# library symlinks it needs (12 Dec: "libicui18n.so.60: cannot open shared object file").
+# Run just that one known script, then prove the links exist and resolve before switching.
+pg_pkg="$new_dir/node_modules/@embedded-postgres/linux-x64"
+if [[ -d "$pg_pkg" ]]; then
+  [[ -f "$pg_pkg/scripts/hydrate-symlinks.js" ]] || { echo "Embedded Postgres has no hydrate-symlinks.js; refusing to switch." >&2; exit 1; }
+  (cd -- "$pg_pkg" && node scripts/hydrate-symlinks.js)
+  pg_links=$(find "$pg_pkg/native/lib" -maxdepth 1 -type l | wc -l)
+  pg_broken=$(find "$pg_pkg/native/lib" -maxdepth 1 -xtype l | wc -l)
+  ((pg_links > 0 && pg_broken == 0)) || { echo "Embedded Postgres libraries not linked ($pg_links links, $pg_broken broken); refusing to switch." >&2; exit 1; }
+  echo "Embedded Postgres libraries linked: $pg_links symlinks, none broken."
+fi
 node "$helper" install-check "$new_dir" "$new_dir/verified.json" "$version"
 node "$new_dir/node_modules/paperclipai/dist/index.js" --version | grep -Fx -- "$version"
 
