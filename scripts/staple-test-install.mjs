@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { constants, copyFileSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -8,6 +8,24 @@ const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
 const BASE = 'http://127.0.0.1:3200';
+
+export function requireArtifactSha(sha) {
+  assert.match(sha ?? '', SHA, 'local artifact requires a full lowercase 40-character main SHA');
+  return sha;
+}
+
+export function copyArtifactFolder(source, destination, sha) {
+  requireArtifactSha(sha);
+  assert.ok(lstatSync(resolve(source)).isDirectory(), 'artifact folder must be a real directory, not a symlink');
+  const files = readdirSync(source);
+  for (const file of files) {
+    assert.ok(lstatSync(join(source, file)).isFile(), `artifact folder contains a symlink or non-regular file: ${file}`);
+  }
+  for (const file of files) {
+    copyFileSync(join(source, file), join(destination, file), constants.COPYFILE_EXCL);
+  }
+  return verifyArtifact(destination, sha);
+}
 
 export function verifyArtifact(dir, requestedSha) {
   assert.match(requestedSha, SHA, 'main commit must be a full lowercase SHA');
@@ -79,13 +97,14 @@ export function verifyInstall(dir, packages, version) {
   }
 }
 
-export function dryRunPlan(sha, repro) {
+export function dryRunPlan(sha, repro, artifactDir) {
+  if (artifactDir) requireArtifactSha(sha);
   const target = sha || '<newest successful Staple package run on main>';
   return [
-    `Select successful main run for ${target} with gh (WSL, staple-test)` ,
+    artifactDir ? `Use local artifact folder ${artifactDir} for main ${target} (WSL, staple-test; no gh)` : `Select successful main run for ${target} with gh (WSL, staple-test)`,
     'Refuse a real pc directory; show its top-level contents for Mack to inspect and convert manually',
     'Require --backup-done after Mack snapshots the embedded-Postgres data directory',
-    'Download its exact staple-package-<sha> artifact into a separate tarball folder inside /home/staple-test/installs',
+    artifactDir ? 'Refuse symlinks, subfolders and non-regular files; copy the artifact into a separate tarball folder inside /home/staple-test/installs before verification' : 'Download its exact staple-package-<sha> artifact into a separate tarball folder inside /home/staple-test/installs',
     'Verify manifest headSha/stapleSha/main ref, every tarball, SHA256SUMS and file inventory',
     'Install local tarballs in a new /home/staple-test/installs/<version> folder; third-party dependencies may use npm registry',
     'Check installed Staple packages against verified tarball hashes and lockfile integrity where present; record current pc target',
@@ -151,7 +170,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   try {
     if (command === 'verify') console.log(JSON.stringify(verifyArtifact(args[0], args[1])));
     else if (command === 'install-check') verifyInstall(args[0], JSON.parse(readFileSync(args[1], 'utf8')).packages, args[2]);
-    else if (command === 'plan') console.log(dryRunPlan(args[0] === '-' ? undefined : args[0], args[1] === 'repro').join('\n'));
+    else if (command === 'plan') console.log(dryRunPlan(args[0] || undefined, args[1] === 'repro', args[2] || undefined).join('\n'));
+    else if (command === 'copy-artifact') console.log(JSON.stringify(copyArtifactFolder(args[0], args[1], args[2])));
     else if (command === 'login-check') readLoginPassword(args[0]);
     else if (command === 'health-version') await checkHealthVersion(args[0], args[1]);
     else if (command === 'smoke') await smoke(args[0]);
