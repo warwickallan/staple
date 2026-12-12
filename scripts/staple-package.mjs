@@ -49,7 +49,14 @@ export function mapPackedFiles(files, packed) {
 }
 
 function run(command, args, cwd = app, env = process.env) {
-  return execFileSync(command, args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 16 * 1024 * 1024 }).trim();
+  try {
+    return execFileSync(command, args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 16 * 1024 * 1024 }).trim();
+  } catch (error) {
+    // The build prints its errors on stdout; show the end of it, or CI hides the real cause.
+    const tail = String(error.stdout ?? '').split('\n').slice(-80).join('\n');
+    if (tail) process.stderr.write(`--- last lines of ${command} ${args.join(' ')} ---\n${tail}\n`);
+    throw new Error(`${command} ${args.join(' ')} failed with status ${error.status}`);
+  }
 }
 
 function stageSource(entry, stage, version) {
