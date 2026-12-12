@@ -7,7 +7,7 @@ const url = number => `https://github.com/owner/name/issues/${number}`;
 const issue = (number, extra = {}) => ({ number, title: `Issue ${number}`, state: 'open', labels: [{ name: 'staple' }], ...extra });
 const card = (id, number, extra = {}) => ({ id, description: `${url(number)}\nDetails`, status: 'backlog', assigneeAgentId: null, assigneeUserId: null, ...extra });
 
-function fixture(issues, cards) {
+function fixture(issues, cards, patchStatus = 200) {
   const calls = [];
   const fetcher = async (input, init = {}) => {
     const path = new URL(input).pathname;
@@ -21,6 +21,7 @@ function fixture(issues, cards) {
       cards.push(created);
       body = created;
     } else if (path.startsWith('/api/issues/') && method === 'PATCH') {
+      if (patchStatus !== 200) return { ok: false, status: patchStatus, headers: new Headers(), json: async () => ({}) };
       const existing = cards.find(value => value.id === path.split('/').at(-1));
       if (!existing) throw new Error('Unknown card');
       Object.assign(existing, JSON.parse(init.body));
@@ -29,7 +30,7 @@ function fixture(issues, cards) {
     return { ok: true, status: 200, headers: new Headers(), json: async () => body };
   };
   const run = (apply = false) => sync({ ...config, apply }, { fetcher, env: { PAPERCLIP_API_KEY: 'secret' }, log: () => {} });
-  return { calls, cards, run };
+  return { calls, cards, run, fetcher };
 }
 
 test('matches canonical link anywhere in description and reports unlabelled links', async () => {
@@ -79,7 +80,7 @@ test('new closed card reaches terminal state in the same apply', async () => {
   const f = fixture([issue(10, { state: 'closed', state_reason: 'completed' })], []);
   await f.run(true);
   assert.equal(f.cards[0].status, 'done');
-  assert.deepEqual(f.calls.filter(c => c.method !== 'GET').map(c => c.method), ['POST', 'PATCH']);
+  assert.deepEqual(f.calls.filter(c => c.method !== 'GET').map(c => c.method), ['POST']);
 });
 
 test('a card belongs only to the first issue it links', async () => {
@@ -88,4 +89,14 @@ test('a card belongs only to the first issue it links', async () => {
   await f.run(true);
   assert.equal(f.cards.find(c => c.id === 'a').status, 'backlog');
   assert.equal(f.cards.filter(c => c.description.startsWith(url(12))).length, 1);
+});
+
+test('a refused status change (403) is reported and the run carries on; other failures stop it', async () => {
+  const issues = [issue(12, { state: 'closed', state_reason: 'completed' })];
+  const f = fixture(issues, [card('a', 12)], 403);
+  const logged = [];
+  await sync({ ...config, apply: true }, { fetcher: f.fetcher, env: { PAPERCLIP_API_KEY: 'secret' }, log: line => logged.push(JSON.parse(line)) });
+  assert.ok(logged.some(entry => entry.type === 'update-refused'));
+  const g = fixture(issues, [card('a', 12)], 500);
+  await assert.rejects(g.run(true), /HTTP 500/);
 });
