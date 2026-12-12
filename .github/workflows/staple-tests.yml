@@ -30,7 +30,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           # Lists are read line by line and passed as separate arguments, so names are never split or globbed.
-          mapfile -t changed < <(git diff --name-only --diff-filter=d --relative "origin/$BASE_REF...HEAD" -- '*.test.ts' '*.test.tsx')
+          mapfile -t changed < <(git -c core.quotePath=false diff --name-only --diff-filter=d --relative "origin/$BASE_REF...HEAD" -- '*.test.ts' '*.test.tsx')
           mapfile -t listed < <(grep -vE '^\s*(#|$)' staple-tests.txt || true)
           mapfile -t files < <(printf '%s\n' "${changed[@]}" "${listed[@]}" | grep -v '^$' | sort -u)
           # An empty list would make vitest run every test in the app; fail instead.
