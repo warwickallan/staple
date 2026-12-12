@@ -61,3 +61,17 @@ Finding 7 remains open for Mack's first manual run: `npm install --ignore-script
 Local evidence for Fix 1: `node --test scripts/staple-test-install.test.mjs` passed 6 of 6, including bare `file:name.tgz`, a separate tarball folder, empty password rejection, and health version mismatch. `bash -n scripts/staple-test-install.sh` and `git diff --check` passed. The WSL test copy, artifact download, npm install, backup, switch, smoke, repros, and rollback were not run here. This is a local fix awaiting independent checking; it is not marked verified.
 
 The Fix 1 commit could not be made: `git add` failed to create `C:/Staple/.git/worktrees/gh-36-install/index.lock` with `Permission denied`. The four modified files remain in the worktree, unstaged. Nothing was pushed.
+
+## Fix 2
+
+The health wait now makes a separate anonymous `/api/health` request and requires `status: ok`. It then signs in as `warwick@staple.test` using the existing mode-600 login file and reads `/api/health` with that board session to compare `version`. The same check runs after the forward switch and after rollback. Neither password nor session cookie is printed or logged. The smoke check also uses the separate liveness check and the shared sign-in helper.
+
+The installer now traps INT, TERM and HUP. On a failed switch, the exit handler ignores those signals and PIPE while restoring the old install. It disables `errexit` for rollback so a failed log write cannot abort restoration. Output goes directly to the regular log file, without a `tee` process or pipe that can disappear on Ctrl-C or terminal loss. The log path is printed before redirecting output. SIGKILL, machine failure and failures in the service stop/start commands remain outside this signal protection.
+
+`install-check` reads the local tarball named by each installed Staple lockfile entry and compares its SHA-256 with the previously verified artifact manifest. When npm records `integrity`, it checks the recorded SHA-256, SHA-384 or SHA-512 digest against those same bytes; a mismatch fails the install before the service stop. If npm omits `integrity`, the command prints a note and still requires the manifest SHA-256 match. A test covers both forms and tampering. This does not prove that files already unpacked under `node_modules` match the tarball; the install command and package version checks remain the evidence for that step.
+
+Finding 5 remains: `--backup-done` is Mack's assertion, not a machine-verifiable backup check. Finding 6 remains: the verified but unreviewed new package's `--version` command runs before the switch, and failure stops the install before the old service is touched.
+
+Local evidence: `node --test scripts/staple-test-install.test.mjs` passed 6 of 6, including an anonymous health response with no `version` followed by an authenticated version read, a version mismatch, a non-ok liveness response, integrity mismatch, and tarball SHA-256 mismatch. `bash -n scripts/staple-test-install.sh` and `git diff --check` passed. I did not use WSL or the network, install packages, access the test board, exercise terminal signals against the real service, switch installs, run the repros, or exercise rollback on Mack's machine. This is a local fix awaiting independent checking, not a verification claim.
+
+The Fix 2 commit could not be made: `git add` failed to create `C:/Staple/.git/worktrees/gh-36-install/index.lock` with `Permission denied`. The four changed files remain unstaged in this worktree. Nothing was pushed.

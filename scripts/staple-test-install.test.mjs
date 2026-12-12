@@ -78,6 +78,18 @@ test('installed Staple packages must resolve to local tarballs', () => {
       'node_modules/paperclipai': { version: manifest.version, resolved: `file:../.download-tarballs/${tarball}` },
     } }));
     assert.doesNotThrow(() => verifyInstall(project, [manifest.files[0]], manifest.version));
+    const installed = lock.packages['node_modules/paperclipai'];
+    installed.integrity = `sha512-${createHash('sha512').update(readFileSync(join(dir, tarball))).digest('base64')}`;
+    installed.resolved = `file:./${tarball}`;
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+    assert.doesNotThrow(() => verifyInstall(dir, [manifest.files[0]], manifest.version));
+    installed.integrity = 'sha512-AAAAAAAA';
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+    assert.throws(() => verifyInstall(dir, [manifest.files[0]], manifest.version), /integrity mismatch/);
+    delete installed.integrity;
+    writeFileSync(join(dir, tarball), 'tampered');
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+    assert.throws(() => verifyInstall(dir, [manifest.files[0]], manifest.version), /SHA256 mismatch/);
     lock.packages['node_modules/paperclipai'].resolved = 'https://registry.npmjs.org/paperclipai';
     writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
     assert.throws(() => verifyInstall(dir, [manifest.files[0]], manifest.version), /nonlocal/);
@@ -90,10 +102,24 @@ test('empty login password cannot consume the next line', () => {
   assert.throws(() => parseLoginPassword('password:   \nother: secret\n'), /lacks password/);
 });
 
-test('health check requires the expected running version', async () => {
-  const response = version => async () => ({ ok: true, json: async () => ({ version }) });
-  await assert.doesNotReject(checkHealthVersion('new', response('new')));
-  await assert.rejects(checkHealthVersion('new', response('old')), /version mismatch/);
+test('redacted health proves liveness; board session proves the running version', async () => {
+  const loginPath = '/home/staple-test/login';
+  const readPassword = path => { assert.equal(path, loginPath); return 'test-secret'; };
+  const calls = [];
+  const response = version => async (url, options = {}) => {
+    calls.push({ url, options });
+    if (url.endsWith('/api/auth/sign-in/email')) {
+      return { ok: true, headers: { getSetCookie: () => ['session=private-value; Path=/'] } };
+    }
+    if (!options.headers?.cookie) return { ok: true, json: async () => ({ status: 'ok' }) };
+    return { ok: true, json: async () => ({ status: 'ok', version }) };
+  };
+  await assert.doesNotReject(checkHealthVersion('new', loginPath, response('new'), readPassword));
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].options.headers, undefined);
+  assert.equal(calls[2].options.headers.cookie, 'session=private-value');
+  await assert.rejects(checkHealthVersion('new', loginPath, response('old'), readPassword), /version mismatch/);
+  await assert.rejects(checkHealthVersion('new', loginPath, async () => ({ ok: true, json: async () => ({ status: 'down' }) }), readPassword), /health status is not ok/);
 });
 
 test('dry-run plan includes every stage and optional repro without touching files', () => {

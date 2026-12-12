@@ -17,13 +17,15 @@ switch_started=false
 on_exit() {
   local status=$?
   trap - EXIT
-  trap '' INT TERM
+  trap '' INT TERM HUP PIPE
+  set +e
   if ((status != 0)) && $switch_started; then restore_old || true; fi
   exit "$status"
 }
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--backup-done] [--health-timeout-seconds N] [MAIN_COMMIT_SHA]' >&2; }
 while (($#)); do
@@ -94,7 +96,8 @@ download="$installs/.download-$sha-$$"
 [[ ! -e "$download" ]] || { echo "Download folder already exists: $download" >&2; exit 1; }
 mkdir -- "$download"
 log="$installs/install-$sha-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
-exec > >(tee -a -- "$log") 2>&1
+echo "Installer log: $log"
+exec >> "$log" 2>&1
 echo "Installing main $sha from workflow run $run_id; log: $log"
 gh run download "$run_id" --repo warwickallan/staple --name "staple-package-$sha" --dir "$download"
 verified=$(node "$helper" verify "$download" "$sha")
@@ -117,10 +120,10 @@ echo "Current pc target: $old_target; version: $old_version"
 wait_health() {
   local expected=$1 deadline=$((SECONDS + health_timeout))
   while ((SECONDS < deadline)); do
-    if node "$helper" health-version "$expected" >/dev/null 2>&1; then return 0; fi
+    if node "$helper" health-version "$expected" "$STAPLE_TEST_LOGIN" >/dev/null 2>&1; then return 0; fi
     sleep 2
   done
-  node "$helper" health-version "$expected" || true
+  node "$helper" health-version "$expected" "$STAPLE_TEST_LOGIN" || true
   echo "Health with version $expected did not recover on :3200 within $health_timeout seconds." >&2
   return 1
 }
