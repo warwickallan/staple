@@ -79,6 +79,29 @@ it("classifies every literal wake or retry reason in production source", () => {
     !isResumptionReason(reason) && !isAutomaticFollowUp({ wakeReason: reason })).sort()).toEqual([]);
 });
 
+it("does not spend the follow-up slot on a second storage outage retry", () => {
+  const firstWait = { wakeReason: "storage_unavailable_retry", retryReason: "storage_unavailable_wait" };
+  const secondWait = { ...firstWait, retryOfRunId: randomUUID() };
+  expect(isAutomaticFollowUp(firstWait)).toBe(false);
+  expect(isAutomaticFollowUp(secondWait)).toBe(false);
+});
+
+it("does not spend the follow-up slot on a provider-limit wait", () => {
+  expect(isAutomaticFollowUp({ wakeReason: "provider_limit_retry", retryReason: "ai_connection_pool_wait",
+    retryOfRunId: randomUUID() })).toBe(false);
+});
+
+it("still counts consecutive execution successors", () => {
+  expect(isAutomaticFollowUp({ wakeReason: "max_turns_continuation" })).toBe(true);
+  expect(isAutomaticFollowUp({ wakeReason: "missing_issue_comment", retryOfRunId: randomUUID() })).toBe(true);
+});
+
+it.each(["workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_quota_recovery"])(
+  "keeps unbounded %s chains counted", reason => {
+    expect(isAutomaticFollowUp({ retryReason: reason, retryOfRunId: randomUUID() })).toBe(true);
+  },
+);
+
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("one automatic follow-up per event wake", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;

@@ -11,27 +11,32 @@ const FOLLOW_UP_REASONS = new Set([
   "issue_review_path_lost",
   "assignment_recovery",
   "issue_continuation_needed",
+  // These waits have no chain-wide attempt or time limit in upstream.
   "workspace_busy",
   "workspace_busy_retry",
-  "interrupted_preparation",
   "ai_connection_busy",
   "ai_connection_busy_retry",
-  "agent_directory_busy",
-  "agent_directory_busy_retry",
-  "interaction_continuation_infra_retry",
-  "provider_limit_retry",
   "ai_connection_pool_wait",
-  "runner_revision_wait",
-  "storage_unavailable_wait",
   "successful_run_missing_state",
   "provider_quota_recovery",
   "execution_review_participant_recovery",
 ]);
 
-/** Classified wake reasons that are not on the follow-up list (unchanged from main). Whether
- * wait/busy lanes already on that list should leave it is a separate decision (#9). */
+/** Wait lanes with their own upstream limit do not spend the execution successor slot. */
 const RESUMPTION_REASONS = new Set([
   "server_restart",
+  // INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS in services/execution-recovery-attempt.ts.
+  "interrupted_preparation",
+  // AGENT_DIRECTORY_BUSY_MAX_DEFERRALS in services/heartbeat/agent-directory-busy.ts.
+  "agent_directory_busy", "agent_directory_busy_retry",
+  // INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS in services/heartbeat/retries.ts.
+  "interaction_continuation_infra_retry",
+  // NATIVE_PROVIDER_LIMIT_WINDOW_MS in services/native-runtime/native-startup-retry.ts.
+  "provider_limit_retry",
+  // RUNNER_REVISION_MISMATCH_RETRY.maxAttempts in services/runner-revision-mismatch.ts.
+  "runner_revision_wait",
+  // STORAGE_UNAVAILABLE_RETRY.maxAttempts in storage/storage-unavailable.ts.
+  "storage_unavailable_wait",
   "max_turns_continuation_retry",
   "ai_connection_pool_retry",
   "environment_provider_wait",
@@ -46,6 +51,9 @@ export function isResumptionReason(reason: string): boolean {
 
 export function isAutomaticFollowUp(context: Record<string, unknown> | null | undefined): boolean {
   if (!context) return false;
+  // provider-limit preflight uses the shared pool retry reason, but its evidence
+  // expires at NATIVE_PROVIDER_LIMIT_WINDOW_MS (services/native-runtime/native-startup-retry.ts).
+  if (context.wakeReason === "provider_limit_retry" && context.retryReason === "ai_connection_pool_wait") return false;
   return FOLLOW_UP_REASONS.has(String(context.retryReason ?? "")) ||
     FOLLOW_UP_REASONS.has(String(context.wakeReason ?? "")) ||
     (context.wakeReason === "goal_control" && typeof context.goalRolloverFromRunId === "string");
