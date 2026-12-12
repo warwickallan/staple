@@ -6027,6 +6027,9 @@ export function issueRoutes(
       actor: { type: "agent", agentId: actorAgentId, companyId },
       action: "tasks:manage_active_checkouts",
       resource: { type: "issue", companyId, assigneeAgentId },
+      // The default grant is the actor's reporting subtree. Pass the assignee
+      // so that scope is checked. A saved grant with no scope stays company-wide.
+      scope: { assigneeAgentId },
     });
     return decision.allowed;
   }

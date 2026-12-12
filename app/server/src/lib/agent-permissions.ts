@@ -23,7 +23,11 @@ export function newStandardAgentGrantScope(
   permissionKey: PermissionKey,
   agentId: string,
 ): Record<string, unknown> | null {
-  if (permissionKey === "tasks:assign_scope") return { subtreeRootAgentId: agentId };
+  // Same reporting subtree as task assignment. A null scope is company-wide,
+  // and that stays reserved for a grant an operator saved.
+  if (permissionKey === "tasks:assign_scope" || permissionKey === "tasks:manage_active_checkouts") {
+    return { subtreeRootAgentId: agentId };
+  }
   if (permissionKey === "inbox:manage") return { responsibleUserOnly: true };
   return null;
 }
