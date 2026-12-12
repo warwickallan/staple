@@ -5,14 +5,20 @@ const FOLLOW_UP_REASONS = new Set([
   "issue_disposition_repair",
   "transient_failure",
   "transient_failure_retry",
-  "server_restart",
-  "max_turns_continuation",
-  "max_turns_continuation_retry",
   "run_liveness_continuation",
   "finish_successful_run_handoff",
   "issue_review_path_lost",
   "assignment_recovery",
   "issue_continuation_needed",
+  "provider_quota_recovery",
+  "execution_review_participant_recovery",
+]);
+
+/** Interrupted or waiting attempts retain their lane's own retry budget. */
+const RESUMPTION_REASONS = new Set([
+  "server_restart",
+  "max_turns_continuation",
+  "max_turns_continuation_retry",
   "workspace_busy",
   "workspace_busy_retry",
   "interrupted_preparation",
@@ -30,10 +36,12 @@ const FOLLOW_UP_REASONS = new Set([
   "storage_unavailable_wait",
   "storage_unavailable_retry",
   "successful_run_missing_state",
-  "provider_quota_recovery",
-  "execution_review_participant_recovery",
   "native_safe_replacement",
 ]);
+
+export function isResumptionReason(reason: string): boolean {
+  return RESUMPTION_REASONS.has(reason);
+}
 
 export function isAutomaticFollowUp(context: Record<string, unknown> | null | undefined): boolean {
   if (!context) return false;

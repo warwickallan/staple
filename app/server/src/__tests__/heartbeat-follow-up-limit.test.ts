@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as ts from "typescript";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -14,7 +15,7 @@ import { createHeartbeatRetries } from "../services/heartbeat/retries.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { RECOVERY_REASON_KINDS } from "../services/recovery/origins.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
-import { isAutomaticFollowUp } from "../automatic-follow-up.js";
+import { isAutomaticFollowUp, isResumptionReason } from "../automatic-follow-up.js";
 
 // Event wakes and operator actions begin a new episode; they do not spend the
 // automatic successor slot of an earlier run. Review additions to this list.
@@ -24,7 +25,7 @@ const NOT_FOLLOW_UP_REASONS = new Set([
   "issue_blockers_resolved", "issue_blocker_stalled", "issue_children_completed", "issue_commented", "issue_monitor_due",
   "issue_monitor_recovery", "issue_monitor_recovery_issue", "issue_recovery_action_restored",
   "issue_reopened_via_comment", "issue_status_changed", "issue_tree_restored", "issue_tree_resumed",
-  "issue_unblock_requested", "scheduled_monitor", "task_watchdog_stopped_subtree",
+  "issue_unblock_requested", "scheduled_monitor", "task_retry", "task_watchdog_stopped_subtree",
 ]);
 
 it("classifies every literal wake or retry reason in production source", () => {
@@ -36,7 +37,8 @@ it("classifies every literal wake or retry reason in production source", () => {
       if (entry.name === "__tests__") continue;
       const path = join(folder, entry.name);
       if (entry.isDirectory()) { visit(path); continue; }
-      if (!entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) continue;
+      if (!entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts") ||
+          entry.name.endsWith(".fixture.ts") || entry.name.endsWith(".test-fixture.ts")) continue;
       const source = readFileSync(path, "utf8");
       sources.push(source);
       for (const match of source.matchAll(/\b(?:wakeReason|retryReason)\s*:\s*"([^"]+)"|\b[A-Z0-9_]*(?:WAKE_REASON|RETRY_REASON)\s*=\s*"([^"]+)"/g)) {
@@ -57,10 +59,35 @@ it("classifies every literal wake or retry reason in production source", () => {
       const reason = constants.get(match[1]!);
       if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
     }
+    const syntax = ts.createSourceFile("wake-inventory.ts", source, ts.ScriptTarget.Latest, true);
+    function collectWakeOptions(node: ts.Node): void {
+      const callee = ts.isCallExpression(node) ? node.expression : null;
+      const name = callee && (ts.isIdentifier(callee) ? callee.text :
+        ts.isPropertyAccessExpression(callee) ? callee.name.text : null);
+      if (ts.isCallExpression(node) && name === "enqueueWakeup" &&
+          node.arguments.length >= 2 && ts.isObjectLiteralExpression(node.arguments[1]!)) {
+        const option = node.arguments[1]!.properties.find(property => ts.isPropertyAssignment(property) &&
+          property.name.getText(syntax).replace(/^["']|["']$/g, "") === "reason");
+        if (option && ts.isPropertyAssignment(option)) {
+          function collectReasonValue(value: ts.Node): void {
+            const reason = ts.isStringLiteral(value) ? value.text :
+              ts.isIdentifier(value) ? constants.get(value.text) : undefined;
+            if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
+            ts.forEachChild(value, collectReasonValue);
+          }
+          collectReasonValue(option.initializer);
+        }
+      }
+      ts.forEachChild(node, collectWakeOptions);
+    }
+    collectWakeOptions(syntax);
   }
   for (const reason of Object.values(RECOVERY_REASON_KINDS)) reasons.add(reason);
+  expect(reasons.has("task_retry")).toBe(true);
+  expect([...reasons].filter(reason => isResumptionReason(reason) &&
+    isAutomaticFollowUp({ wakeReason: reason })).sort()).toEqual([]);
   expect([...reasons].filter(reason => !NOT_FOLLOW_UP_REASONS.has(reason) &&
-    !isAutomaticFollowUp({ wakeReason: reason })).sort()).toEqual([]);
+    !isResumptionReason(reason) && !isAutomaticFollowUp({ wakeReason: reason })).sort()).toEqual([]);
 });
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -148,6 +175,8 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     const [repair] = (await db.select().from(heartbeatRuns)).filter(run => run.id !== original!.id);
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, repair!.id));
+    await db.update(agentWakeupRequests).set({ status: "completed" })
+      .where(eq(agentWakeupRequests.id, repair!.wakeupRequestId!));
     expect(await f.recovery.reconcileLegacyContinuation(repair!.id)).toBe("escalated");
     const boardActions = (await db.select().from(issueRecoveryActions)).filter(action =>
       action.status === "active" && action.ownerType === "board" &&
