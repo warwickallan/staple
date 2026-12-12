@@ -12,6 +12,7 @@
 // valueLeftGBP = monthly price / 4.33 * remainingPercent / 100, and only for a weekly window.
 // A shorter window keeps its percent and leaves the weekly value unknown.
 // Summary order: soonest reset first, then the most money left.
+// A free pool keeps its percent and a £0 value, and never ranks above a paid pool that is about to expire.
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,13 +23,14 @@ export const POOLS = Object.freeze([
   'anthropic', 'openai', 'grok', 'google-gemini', 'google-thirdparty', 'meta-muse',
 ]);
 // Monthly prices from the GH-52 brief. £20 is the stated approximate price, not a live quote.
+// Meta Muse is a free plan.
 export const PRICES_GBP_PER_MONTH = Object.freeze({
   anthropic: 200,
   openai: 20,
   grok: 20,
   'google-gemini': 20,
   'google-thirdparty': 20,
-  'meta-muse': 20,
+  'meta-muse': 0,
 });
 export const STALE_AFTER_MS = 2 * 60 * 60 * 1000;
 export const WEEKS_PER_MONTH = 4.33;
@@ -211,7 +213,14 @@ function group(pool) {
 function compareRows(a, b) {
   const byGroup = group(a) - group(b);
   if (byGroup) return byGroup;
-  if (group(a) === 0 && a.hoursToReset !== b.hoursToReset) return a.hoursToReset - b.hoursToReset;
+  if (group(a) === 0) {
+    // £0 is still a value, so a free plan stays in this group, but it must not
+    // jump a paid pool whose reset is still ahead.
+    const aFree = a.priceGBPPerMonth === 0;
+    const bFree = b.priceGBPPerMonth === 0;
+    if (aFree !== bFree) return aFree ? 1 : -1;
+    if (a.hoursToReset !== b.hoursToReset) return a.hoursToReset - b.hoursToReset;
+  }
   if (group(a) < 2 && a.valueLeftGBP !== b.valueLeftGBP) return b.valueLeftGBP - a.valueLeftGBP;
   return a.index - b.index;
 }
