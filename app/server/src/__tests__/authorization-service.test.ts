@@ -2293,6 +2293,38 @@ describeEmbeddedPostgres("authorization service", () => {
     expect(decision.explanation).toContain("another company");
   });
 
+  it("denies a CEO checkout override after the manage-active-checkouts grant is removed", async () => {
+    const company = await createCompany(db, "CeoCheckoutRevoked");
+    const actorAgent = await createAgent(db, company.id, { role: "ceo" });
+    const peerAgent = await createAgent(db, company.id, { role: "engineer" });
+    await grantAgentPermission(db, company.id, actorAgent.id, "tasks:manage_active_checkouts");
+
+    const authorization = authorizationService(db);
+    const request = {
+      actor: { type: "agent" as const, agentId: actorAgent.id, companyId: company.id, source: "agent_jwt" as const },
+      action: "tasks:manage_active_checkouts" as const,
+      resource: { type: "issue" as const, companyId: company.id, assigneeAgentId: peerAgent.id },
+    };
+
+    await expect(authorization.decide(request)).resolves.toMatchObject({
+      allowed: true,
+      reason: "allow_explicit_grant",
+    });
+
+    await db.delete(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, company.id),
+      eq(principalPermissionGrants.principalType, "agent"),
+      eq(principalPermissionGrants.principalId, actorAgent.id),
+      eq(principalPermissionGrants.permissionKey, "tasks:manage_active_checkouts"),
+    ));
+
+    await expect(authorization.decide(request)).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_missing_grant",
+      explanation: "Missing permission: tasks:manage_active_checkouts.",
+    });
+  });
+
   it("allows scoped assignment inside a granted project and denies other projects", async () => {
     const company = await createCompany(db, "ProjectScope");
     const project = await createProject(db, company.id, "Allowed");
