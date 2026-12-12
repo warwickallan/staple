@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import * as ts from "typescript";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -21,7 +20,7 @@ import { isAutomaticFollowUp, isResumptionReason } from "../automatic-follow-up.
 // automatic successor slot of an earlier run. Review additions to this list.
 const NOT_FOLLOW_UP_REASONS = new Set([
   "approval_approved", "approval_cancelled", "chat_task_completed", "cloud_trial_migrated_resume",
-  "context_compaction", "execution_changes_requested", "interaction_pending", "issue_assigned",
+  "context_compaction", "execution_changes_requested", "heartbeat_timer", "interaction_pending", "issue_assigned",
   "issue_blockers_resolved", "issue_blocker_stalled", "issue_children_completed", "issue_commented", "issue_monitor_due",
   "issue_monitor_recovery", "issue_monitor_recovery_issue", "issue_recovery_action_restored",
   "issue_reopened_via_comment", "issue_status_changed", "issue_tree_restored", "issue_tree_resumed",
@@ -59,28 +58,19 @@ it("classifies every literal wake or retry reason in production source", () => {
       const reason = constants.get(match[1]!);
       if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
     }
-    const syntax = ts.createSourceFile("wake-inventory.ts", source, ts.ScriptTarget.Latest, true);
-    function collectWakeOptions(node: ts.Node): void {
-      const callee = ts.isCallExpression(node) ? node.expression : null;
-      const name = callee && (ts.isIdentifier(callee) ? callee.text :
-        ts.isPropertyAccessExpression(callee) ? callee.name.text : null);
-      if (ts.isCallExpression(node) && name === "enqueueWakeup" &&
-          node.arguments.length >= 2 && ts.isObjectLiteralExpression(node.arguments[1]!)) {
-        const option = node.arguments[1]!.properties.find(property => ts.isPropertyAssignment(property) &&
-          property.name.getText(syntax).replace(/^["']|["']$/g, "") === "reason");
-        if (option && ts.isPropertyAssignment(option)) {
-          function collectReasonValue(value: ts.Node): void {
-            const reason = ts.isStringLiteral(value) ? value.text :
-              ts.isIdentifier(value) ? constants.get(value.text) : undefined;
-            if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
-            ts.forEachChild(value, collectReasonValue);
-          }
-          collectReasonValue(option.initializer);
+    // TypeScript 7 has no compiler API in the typescript package, so scan the
+    // text of each enqueueWakeup(...) call and its `reason:` option.
+    for (const call of wakeupCalls(source)) {
+      for (const option of call.matchAll(/\breason\s*:\s*/g)) {
+        if (depthAt(call, option.index!) !== 1) continue; // only the options object's own `reason`
+        const value = optionValue(call, option.index! + option[0].length);
+        for (const literal of value.matchAll(/["'`]([a-z][a-z0-9]*(?:_[a-z0-9]+)*)["'`]/g)) reasons.add(literal[1]!);
+        for (const name of value.matchAll(/\b([A-Z][A-Z0-9_]*)\b/g)) {
+          const reason = constants.get(name[1]!);
+          if (reason && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
         }
       }
-      ts.forEachChild(node, collectWakeOptions);
     }
-    collectWakeOptions(syntax);
   }
   for (const reason of Object.values(RECOVERY_REASON_KINDS)) reasons.add(reason);
   expect(reasons.has("task_retry")).toBe(true);
@@ -268,3 +258,61 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     expect((await db.select().from(agentWakeupRequests)).filter(wake => wake.reason === "issue_disposition_repair")).toHaveLength(1);
   });
 });
+
+// The text of every enqueueWakeup(...) call, brackets matched; strings and comments skipped.
+function wakeupCalls(source: string): string[] {
+  const calls: string[] = [];
+  for (const match of source.matchAll(/\benqueueWakeup\s*\(/g)) {
+    const open = match.index! + match[0].length - 1;
+    const close = matchingBracket(source, open);
+    if (close > open) calls.push(source.slice(open + 1, close));
+  }
+  return calls;
+}
+
+function matchingBracket(source: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < source.length; i++) {
+    const c = source[i]!;
+    if (c === '"' || c === "'" || c === "`") { i = skipString(source, i); continue; }
+    if (c === "/" && source[i + 1] === "/") { i = source.indexOf("\n", i); if (i < 0) return -1; continue; }
+    if (c === "/" && source[i + 1] === "*") { i = source.indexOf("*/", i) + 1; if (i <= 0) return -1; continue; }
+    if (c === "(" || c === "{" || c === "[") depth++;
+    else if (c === ")" || c === "}" || c === "]") { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+function skipString(source: string, start: number): number {
+  const quote = source[start]!;
+  for (let i = start + 1; i < source.length; i++) {
+    if (source[i] === "\\") { i++; continue; }
+    if (source[i] === quote) return i;
+  }
+  return source.length;
+}
+
+// Bracket depth at a position in a call's text (1 = directly inside an argument object).
+function depthAt(text: string, at: number): number {
+  let depth = 0;
+  for (let i = 0; i < at; i++) {
+    const c = text[i]!;
+    if (c === '"' || c === "'" || c === "`") { i = skipString(text, i); continue; }
+    if (c === "(" || c === "{" || c === "[") depth++;
+    else if (c === ")" || c === "}" || c === "]") depth--;
+  }
+  return depth;
+}
+
+// One option's value: up to the next comma or closing bracket at the same depth.
+function optionValue(text: string, from: number): string {
+  let depth = 0;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '"' || c === "'" || c === "`") { i = skipString(text, i); continue; }
+    if (c === "(" || c === "{" || c === "[") depth++;
+    else if (c === ")" || c === "}" || c === "]") { if (depth === 0) return text.slice(from, i); depth--; }
+    else if (c === "," && depth === 0) return text.slice(from, i);
+  }
+  return text.slice(from);
+}
