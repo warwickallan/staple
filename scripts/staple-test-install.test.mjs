@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkHealthVersion, dryRunPlan, parseLoginPassword, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
+import { checkHealthVersion, copyArtifactFolder, dryRunPlan, parseLoginPassword, requireArtifactSha, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
 
 const sha = '0123456789abcdef0123456789abcdef01234567';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -55,6 +55,53 @@ test('a checksum omission or unexpected artifact file fails closed', () => {
     writeFileSync(join(dir, 'extra.tgz'), 'unexpected');
     assert.throws(() => verifyArtifact(dir, sha), /unexpected or missing/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a local artifact folder is copied and the copies are verified', () => {
+  const { dir, manifest, tarball } = fixture();
+  const destination = mkdtempSync(join(tmpdir(), 'staple-install-copy-'));
+  try {
+    assert.equal(copyArtifactFolder(dir, destination, sha).version, manifest.version);
+    writeFileSync(join(dir, tarball), 'changed after copying');
+    assert.equal(verifyArtifact(destination, sha).version, manifest.version);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(destination, { recursive: true, force: true });
+  }
+});
+
+test('a local artifact folder refuses symlinks', t => {
+  const { dir } = fixture();
+  const destination = mkdtempSync(join(tmpdir(), 'staple-install-copy-'));
+  try {
+    try { symlinkSync(join(dir, 'manifest.json'), join(dir, 'linked-manifest')); }
+    catch (error) { if (error.code === 'EPERM') { t.skip('symlinks unavailable'); return; } throw error; }
+    assert.throws(() => copyArtifactFolder(dir, destination, sha), /symlink or non-regular file/);
+    const linkedDir = join(destination, 'linked-dir');
+    symlinkSync(dir, linkedDir, 'dir');
+    assert.throws(() => copyArtifactFolder(linkedDir, destination, sha), /real directory, not a symlink/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(destination, { recursive: true, force: true });
+  }
+});
+
+test('a local artifact folder refuses subfolders', () => {
+  const { dir } = fixture();
+  const destination = mkdtempSync(join(tmpdir(), 'staple-install-copy-'));
+  try {
+    mkdirSync(join(dir, 'extra'));
+    assert.throws(() => copyArtifactFolder(dir, destination, sha), /symlink or non-regular file/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(destination, { recursive: true, force: true });
+  }
+});
+
+test('a local artifact folder requires an explicit full SHA, including for dry-run', () => {
+  assert.throws(() => requireArtifactSha(undefined), /full lowercase 40-character/);
+  assert.throws(() => dryRunPlan(undefined, false, '/mnt/c/artifacts'), /full lowercase 40-character/);
+  assert.match(dryRunPlan(sha, false, '/mnt/c/artifacts').join('\n'), /local artifact folder.*copy.*Verify/s);
 });
 
 test('installed Staple packages must resolve to local tarballs', () => {

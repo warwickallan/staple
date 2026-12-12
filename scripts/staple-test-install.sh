@@ -12,6 +12,7 @@ dry_run=false
 backup_done=false
 health_timeout=300
 requested_sha=
+artifact_dir=
 switch_started=false
 
 on_exit() {
@@ -27,12 +28,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--backup-done] [--health-timeout-seconds N] [MAIN_COMMIT_SHA]' >&2; }
+usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--backup-done] [--health-timeout-seconds N] [--artifact-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
 while (($#)); do
   case "$1" in
     --dry-run) dry_run=true ;;
     --repro) repro=true ;;
     --backup-done) backup_done=true ;;
+    --artifact-dir)
+      shift
+      if (($# == 0)) || [[ -z $1 ]]; then usage; exit 2; fi
+      artifact_dir=$1 ;;
     --health-timeout-seconds)
       shift
       if (($# == 0)) || [[ ! $1 =~ ^[1-9][0-9]*$ ]] || ((${#1} > 6)); then usage; exit 2; fi
@@ -45,17 +50,22 @@ done
 if [[ -n "$requested_sha" && ! "$requested_sha" =~ ^[a-f0-9]{40}$ ]]; then
   echo 'Use a full lowercase 40-character main commit SHA.' >&2; exit 2
 fi
+if [[ -n "$artifact_dir" && -z "$requested_sha" ]]; then
+  echo '--artifact-dir requires a full lowercase 40-character main commit SHA.' >&2; exit 2
+fi
 if [[ $(id -un) != staple-test || $HOME != "$home" ]]; then
   echo 'Run as staple-test with HOME=/home/staple-test.' >&2; exit 2
 fi
 case "$repo_root" in "$home"/*) ;; *) echo 'Run the installer from a checkout inside /home/staple-test.' >&2; exit 2 ;; esac
 
 if $dry_run; then
-  node "$helper" plan "${requested_sha:--}" "$($repro && echo repro || echo no-repro)"
+  node "$helper" plan "$requested_sha" "$($repro && echo repro || echo no-repro)" "$artifact_dir"
   exit 0
 fi
 
-for command in gh npm node readlink; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
+required_commands=(npm node readlink)
+if [[ -z "$artifact_dir" ]]; then required_commands+=(gh); fi
+for command in "${required_commands[@]}"; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
 for file in "$home/start-test.sh" "$home/stop-test.sh"; do
   [[ -x "$file" ]] || { echo "Missing executable $file" >&2; exit 2; }
 done
@@ -79,18 +89,22 @@ if ! $backup_done; then
 fi
 mkdir -p -- "$installs"
 
-run_rows=$(gh run list --repo warwickallan/staple --workflow staple-package.yml --branch main --event push --status success --limit 100 --json databaseId,headSha --jq '.[] | [.databaseId, .headSha] | @tsv')
 run_id=
 sha=
-while IFS=$'\t' read -r candidate_id candidate_sha; do
-  [[ -n "$candidate_id" && "$candidate_sha" =~ ^[a-f0-9]{40}$ ]] || continue
-  if [[ -z "$requested_sha" || $candidate_sha == "$requested_sha" ]]; then
-    run_id=$candidate_id
-    sha=$candidate_sha
-    break
-  fi
-done <<< "$run_rows"
-[[ -n "$run_id" ]] || { echo 'No successful Staple package main run found among the latest 100; supply a newer SHA or check gh auth.' >&2; exit 1; }
+if [[ -n "$artifact_dir" ]]; then
+  sha=$requested_sha
+else
+  run_rows=$(gh run list --repo warwickallan/staple --workflow staple-package.yml --branch main --event push --status success --limit 100 --json databaseId,headSha --jq '.[] | [.databaseId, .headSha] | @tsv')
+  while IFS=$'\t' read -r candidate_id candidate_sha; do
+    [[ -n "$candidate_id" && "$candidate_sha" =~ ^[a-f0-9]{40}$ ]] || continue
+    if [[ -z "$requested_sha" || $candidate_sha == "$requested_sha" ]]; then
+      run_id=$candidate_id
+      sha=$candidate_sha
+      break
+    fi
+  done <<< "$run_rows"
+  [[ -n "$run_id" ]] || { echo 'No successful Staple package main run found among the latest 100; supply a newer SHA or check gh auth.' >&2; exit 1; }
+fi
 
 download="$installs/.download-$sha-$$"
 [[ ! -e "$download" ]] || { echo "Download folder already exists: $download" >&2; exit 1; }
@@ -98,9 +112,14 @@ mkdir -- "$download"
 log="$installs/install-$sha-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
 echo "Installer log: $log"
 exec >> "$log" 2>&1
-echo "Installing main $sha from workflow run $run_id; log: $log"
-gh run download "$run_id" --repo warwickallan/staple --name "staple-package-$sha" --dir "$download"
-verified=$(node "$helper" verify "$download" "$sha")
+if [[ -n "$artifact_dir" ]]; then
+  echo "Installing main $sha from local artifact folder $artifact_dir; log: $log"
+  verified=$(node "$helper" copy-artifact "$artifact_dir" "$download" "$sha")
+else
+  echo "Installing main $sha from workflow run $run_id; log: $log"
+  gh run download "$run_id" --repo warwickallan/staple --name "staple-package-$sha" --dir "$download"
+  verified=$(node "$helper" verify "$download" "$sha")
+fi
 version=$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$verified")
 new_dir="$installs/$version"
 [[ ! -e "$new_dir" && ! -L "$new_dir" ]] || { echo "Install already exists: $new_dir" >&2; exit 1; }
