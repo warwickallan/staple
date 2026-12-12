@@ -72,7 +72,7 @@ export async function sync(config, { fetcher = fetch, env = process.env, log = c
     if (!labelled.has(issue.number)) { if (group.length) actions.push({ type: 'unlabelled', number: issue.number, card: group[0].id }); continue; }
     const desired = issue.state === 'closed' ? (issue.state_reason === 'not_planned' ? 'cancelled' : issue.state_reason === 'completed' ? 'done' : null) : null;
     if (!group.length) {
-      actions.push({ type: 'create', number: issue.number, title: `GH-${issue.number}: ${issue.title}`, description: `https://github.com/${opts.repo}/issues/${issue.number}\n`, status: 'backlog', afterCreateStatus: desired });
+      actions.push({ type: 'create', number: issue.number, title: `GH-${issue.number}: ${issue.title}`, description: `https://github.com/${opts.repo}/issues/${issue.number}\n`, status: desired ?? 'backlog' });
       continue;
     }
     const card = group[0];
@@ -85,12 +85,15 @@ export async function sync(config, { fetcher = fetch, env = process.env, log = c
   if (!opts.apply) return actions;
   for (const action of actions) {
     if (action.type === 'create') {
-      const body = { title: action.title, description: action.description, status: 'backlog', assigneeAgentId: null, assigneeUserId: null };
+      // A closed issue's card is created already done or cancelled: Paperclip refuses an agent's later
+      // status change without a heartbeat run, and a run would mean a wake.
+      const body = { title: action.title, description: action.description, status: action.status, assigneeAgentId: null, assigneeUserId: null };
       if (opts.project) body.projectId = opts.project;
-      const created = await json(fetcher, new URL(`/api/companies/${encodeURIComponent(opts.company)}/issues`, base), { method: 'POST', headers: pcHeaders, body: JSON.stringify(body) });
-      if (action.afterCreateStatus) await json(fetcher, new URL(`/api/issues/${encodeURIComponent(created.body.id)}`, base), { method: 'PATCH', headers: pcHeaders, body: JSON.stringify({ status: action.afterCreateStatus }) });
+      await json(fetcher, new URL(`/api/companies/${encodeURIComponent(opts.company)}/issues`, base), { method: 'POST', headers: pcHeaders, body: JSON.stringify(body) });
     } else if (action.type === 'update') {
-      await json(fetcher, new URL(`/api/issues/${encodeURIComponent(action.card)}`, base), { method: 'PATCH', headers: pcHeaders, body: JSON.stringify({ status: action.status }) });
+      // An agent key needs a heartbeat run to change a card it doesn't own; report it and carry on.
+      try { await json(fetcher, new URL(`/api/issues/${encodeURIComponent(action.card)}`, base), { method: 'PATCH', headers: pcHeaders, body: JSON.stringify({ status: action.status }) }); }
+      catch (error) { log(JSON.stringify({ type: 'update-refused', number: action.number, card: action.card, error: error.message })); }
     }
   }
   return actions;

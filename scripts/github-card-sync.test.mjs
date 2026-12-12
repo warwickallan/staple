@@ -79,7 +79,7 @@ test('new closed card reaches terminal state in the same apply', async () => {
   const f = fixture([issue(10, { state: 'closed', state_reason: 'completed' })], []);
   await f.run(true);
   assert.equal(f.cards[0].status, 'done');
-  assert.deepEqual(f.calls.filter(c => c.method !== 'GET').map(c => c.method), ['POST', 'PATCH']);
+  assert.deepEqual(f.calls.filter(c => c.method !== 'GET').map(c => c.method), ['POST']);
 });
 
 test('a card belongs only to the first issue it links', async () => {
