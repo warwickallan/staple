@@ -8,3 +8,11 @@ Closes #
 
 ## Checked by
 <!-- A different model from the builder. Small, safe changes: tests only. -->
+
+## Decision
+<!-- Link the decision this PR depends on (Staple map #6 item, issue comment or card) and who made it, or write "routine" for reversible work that needed no decision. -->
+Decision: routine
+
+## Lesson
+<!-- One line a future builder should know, also added to docs/lessons.md in this PR, or "none". -->
+Lesson: none
