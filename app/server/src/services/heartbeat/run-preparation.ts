@@ -799,6 +799,8 @@ export interface WakeupOptions {
   durableCaseHandoffRequest?: { handoffId: string; wakeupRequestId: string; issueId: string; expectedIssueStatusVersion: number };
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
+  /** Set only after an agents:wake grant check on POST /agents/:id/wakeup. */
+  preauthorisedPeerWake?: boolean;
   /** Authenticated /agents/:id/wakeup call by that same agent. */
   selfWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */

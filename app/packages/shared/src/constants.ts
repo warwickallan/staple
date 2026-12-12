@@ -1208,6 +1208,7 @@ export const PERMISSION_KEYS = [
   "agents:read",
   "agents:configure",
   "agents:suggest-changes",
+  "agents:wake",
   "skills:create",
   "skills:suggest-changes",
   "environments:manage",

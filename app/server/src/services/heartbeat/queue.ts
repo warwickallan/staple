@@ -2834,10 +2834,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.manualUserWake;
       delete payload.taskRetry;
       delete payload.selfWakeOnly;
+      delete payload.preauthorisedPeerWake;
       const deferred = payload[DEFERRED_WAKE_CONTEXT_KEY];
       if (deferred && typeof deferred === "object" && !Array.isArray(deferred)) {
         payload[DEFERRED_WAKE_CONTEXT_KEY] = { ...deferred };
         delete (payload[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown>).selfWakeOnly;
+        delete (payload[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown>).preauthorisedPeerWake;
       }
     }
     if (opts.manualUserWake) {
@@ -3530,7 +3532,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await writeSkippedRequest("heartbeat.disabled", {}, { enabled: false });
       return null;
     }
-    if (source !== "timer" && !policy.wakeOnDemand && !selfWakeOnly) {
+    const preauthorisedPeerWake = opts.preauthorisedPeerWake === true
+      && opts.requestedByActorType === "agent"
+      && typeof opts.requestedByActorId === "string"
+      && opts.requestedByActorId.length > 0
+      && opts.requestedByActorId !== agentId;
+    if (opts.preauthorisedPeerWake === true && !preauthorisedPeerWake) {
+      throw new HttpError(403, "Pre-authorised wake requires another agent");
+    }
+    if (source !== "timer" && !policy.wakeOnDemand && !selfWakeOnly && !preauthorisedPeerWake) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
       return null;
     }
