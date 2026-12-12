@@ -76,6 +76,8 @@ describeDatabase("new agent configuration defaults", () => {
         .map((grant) => grant.permissionKey).sort()).toEqual(expectedNewAgentGrantKeys);
       expect(grants.find((grant) => grant.principalId === agent.id && grant.permissionKey === "tasks:assign_scope")?.scope)
         .toEqual({ subtreeRootAgentId: agent.id });
+      expect(grants.find((grant) => grant.principalId === agent.id && grant.permissionKey === "tasks:manage_active_checkouts")?.scope)
+        .toEqual({ subtreeRootAgentId: agent.id });
       expect(grants.find((grant) => grant.principalId === agent.id && grant.permissionKey === "inbox:manage")?.scope)
         .toEqual({ responsibleUserOnly: true });
     }
@@ -92,7 +94,11 @@ describeDatabase("new agent configuration defaults", () => {
     });
 
     for (const permissionKey of expectedNewAgentGrantKeys) {
-      if (permissionKey === "tasks:assign_scope" || permissionKey === "inbox:manage") continue; // These grants require a target scope or the responsible-user inbox path.
+      if (
+        permissionKey === "tasks:assign_scope" ||
+        permissionKey === "tasks:manage_active_checkouts" ||
+        permissionKey === "inbox:manage"
+      ) continue; // These grants require a target scope or the responsible-user inbox path.
       expect(await accessService(db).hasPermission(companyId, "agent", standard.id, permissionKey)).toBe(true);
     }
     expect(await authorizationService(db).decidePrincipalGrant({
@@ -136,6 +142,91 @@ describeDatabase("new agent configuration defaults", () => {
     await agentService(db).remove(peer.id);
     expect(await db.select().from(principalPermissionGrants)
       .where(eq(principalPermissionGrants.principalId, peer.id))).toEqual([]);
+
+    await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+    await db.delete(agents).where(eq(agents.companyId, companyId));
+    await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
+    await db.delete(companies).where(eq(companies.id, companyId));
+  });
+
+  it("scopes a new agent's checkout grant to its reporting subtree and leaves a stored company-wide grant in place", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Checkout grant scope",
+      issuePrefix: `CS${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    const hire = (name: string, reportsTo?: string) =>
+      createAgentLifecycle(db).requestHire(companyId, {
+        name,
+        role: "engineer",
+        reportsTo,
+        adapterType: "process",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+    const lead = await hire("Lead");
+    const peer = await hire("Peer");
+    const report = await hire("Report", lead.id);
+    const [legacy] = await db.insert(agents).values({
+      companyId,
+      name: "Legacy",
+      role: "engineer",
+      permissions: {},
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+    }).returning();
+    await db.insert(companyMemberships).values([lead, peer, report, legacy].map((agent) => ({
+      companyId,
+      principalType: "agent" as const,
+      principalId: agent.id,
+      status: "active" as const,
+      membershipRole: "member",
+    })));
+    await db.insert(principalPermissionGrants).values({
+      companyId,
+      principalType: "agent",
+      principalId: legacy.id,
+      permissionKey: "tasks:manage_active_checkouts",
+      scope: null,
+    });
+
+    const grants = await db.select().from(principalPermissionGrants)
+      .where(eq(principalPermissionGrants.companyId, companyId));
+    expect(grants.find((grant) => grant.principalId === lead.id && grant.permissionKey === "tasks:manage_active_checkouts")?.scope)
+      .toEqual({ subtreeRootAgentId: lead.id });
+
+    const checkoutGrant = (principalId: string, assigneeAgentId: string) => authorizationService(db).decidePrincipalGrant({
+      companyId,
+      principalType: "agent",
+      principalId,
+      action: "tasks:manage_active_checkouts",
+      permissionKey: "tasks:manage_active_checkouts",
+      scope: { assigneeAgentId },
+    });
+    // The route asks with the assignee. A new grant covers reports and not peers.
+    expect(await checkoutGrant(lead.id, peer.id)).toMatchObject({ allowed: false, reason: "deny_scope" });
+    expect(await checkoutGrant(lead.id, report.id)).toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+    // An agent hired before this default keeps the company-wide grant already stored.
+    expect(await checkoutGrant(legacy.id, peer.id)).toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+
+    const routeDecision = (agentId: string, assigneeAgentId: string) => authorizationService(db).decide({
+      actor: { type: "agent", agentId, companyId },
+      action: "tasks:manage_active_checkouts",
+      resource: { type: "issue", companyId, assigneeAgentId },
+      scope: { assigneeAgentId },
+    });
+    expect(await routeDecision(lead.id, peer.id)).toMatchObject({ allowed: false });
+    expect(await routeDecision(lead.id, report.id)).toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+    expect(await routeDecision(legacy.id, peer.id)).toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+
+    await agentService(db).update(legacy.id, { title: "Updated legacy title" });
+    expect((await db.select().from(principalPermissionGrants)
+      .where(eq(principalPermissionGrants.principalId, legacy.id)))
+      .map((grant) => ({ permissionKey: grant.permissionKey, scope: grant.scope })))
+      .toEqual([{ permissionKey: "tasks:manage_active_checkouts", scope: null }]);
 
     await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
     await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
