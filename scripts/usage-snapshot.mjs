@@ -4,11 +4,13 @@
 //
 // anthropic.json is the cache-gauge file: windows[].usedPercent, remainingPercent, resetsAt.
 // manual.json is what Warwick types from his apps:
-//   { "pools": [ { "pool": "openai", "remainingPercent": 98,
+//   { "pools": [ { "pool": "openai", "kind": "seven_day", "remainingPercent": 98,
 //       "resetsAt": "2026-12-19T00:00:00.000Z", "fetchedAt": "2026-12-12T14:00:00.000Z" } ] }
 // A seven_day (or weekly/week) window wins when one is present. A figure older than
-// two hours is stale. Nothing read is "unknown". Numbers are never estimated.
-// valueLeftGBP = monthly price / 4.33 * remainingPercent / 100.
+// two hours, or whose reset time has passed, is stale and stays out of the use-first order.
+// Nothing read is "unknown". Numbers are never estimated.
+// valueLeftGBP = monthly price / 4.33 * remainingPercent / 100, and only for a weekly window.
+// A shorter window keeps its percent and leaves the weekly value unknown.
 // Summary order: soonest reset first, then the most money left.
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -115,9 +117,15 @@ function pickWindow(windows) {
   return candidates[0];
 }
 
+function weeklyValue(kind, pricePerMonth, remainingPercent) {
+  if (!WEEKLY_KINDS.has(String(kind).toLowerCase())) return 'unknown';
+  return valueLeftGBP(pricePerMonth, remainingPercent);
+}
+
 function readingFrom(input, now) {
   const fetchedMs = instant(input.fetchedAt);
   const resetMs = typeof input.resetsAt === 'number' ? input.resetsAt : instant(input.resetsAt);
+  const expired = resetMs !== null && resetMs <= now.getTime();
   return {
     pool: input.pool,
     remainingPercent: input.remainingPercent,
@@ -125,10 +133,10 @@ function readingFrom(input, now) {
     source: input.source,
     fetchedAt: fetchedMs === null ? 'unknown' : new Date(fetchedMs).toISOString(),
     confidence: input.confidence,
-    stale: fetchedMs === null || now.getTime() - fetchedMs > STALE_AFTER_MS,
+    stale: fetchedMs === null || now.getTime() - fetchedMs > STALE_AFTER_MS || expired,
     window: input.window,
     priceGBPPerMonth: PRICES_GBP_PER_MONTH[input.pool],
-    valueLeftGBP: valueLeftGBP(PRICES_GBP_PER_MONTH[input.pool], input.remainingPercent),
+    valueLeftGBP: weeklyValue(input.window, PRICES_GBP_PER_MONTH[input.pool], input.remainingPercent),
     hoursToReset: resetMs === null ? 'unknown' : Math.round(((resetMs - now.getTime()) / 3600000) * 100) / 100,
   };
 }
@@ -192,7 +200,8 @@ function unknownPool(pool) {
 }
 
 function group(pool) {
-  const hours = typeof pool.hoursToReset === 'number';
+  if (pool.stale) return 2;
+  const hours = typeof pool.hoursToReset === 'number' && pool.hoursToReset > 0;
   const value = typeof pool.valueLeftGBP === 'number';
   if (hours && value) return 0;
   if (value) return 1;
@@ -213,7 +222,8 @@ export function formatSummary(snapshot) {
     if (typeof pool.remainingPercent !== 'number') return `${pool.pool} unknown`;
     const reset = typeof pool.hoursToReset === 'number' ? `${hours(pool.hoursToReset)}h` : 'reset unknown';
     const age = pool.stale ? 'stale' : 'fresh';
-    return `${pool.pool} £${pool.valueLeftGBP.toFixed(2)} left, ${reset} (${pool.remainingPercent}%, ${age})`;
+    const money = typeof pool.valueLeftGBP === 'number' ? `£${pool.valueLeftGBP.toFixed(2)} left` : 'value unknown';
+    return `${pool.pool} ${money}, ${reset} (${pool.remainingPercent}%, ${age})`;
   }).join('; ');
 }
 

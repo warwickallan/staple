@@ -103,7 +103,7 @@ test('a manual reading fills a pool with no provider file', () => {
     const fetchedAt = new Date(NOW.getTime() - 10 * 60 * 1000).toISOString();
     writeJson(dir, 'manual.json', {
       pools: [{
-        pool: 'openai', remainingPercent: 98, resetsAt: '2026-12-12T16:30:00.000Z', fetchedAt, source: 'chatgpt-app',
+        pool: 'openai', kind: 'seven_day', remainingPercent: 98, resetsAt: '2026-12-12T16:30:00.000Z', fetchedAt, source: 'chatgpt-app',
       }],
     });
     const row = pool(buildSnapshot({ dir, now: NOW }), 'openai');
@@ -122,7 +122,7 @@ test('a stale manual figure is kept and marked stale', () => {
   try {
     writeJson(dir, 'manual.json', {
       fetchedAt: new Date(NOW.getTime() - 3 * 60 * 60 * 1000).toISOString(),
-      pools: [{ pool: 'grok', usedPercent: 53, resetsAt: '2026-12-13T13:22:00.000Z' }],
+      pools: [{ pool: 'grok', kind: 'seven_day', usedPercent: 53, resetsAt: '2026-12-13T13:22:00.000Z' }],
     });
     const row = pool(buildSnapshot({ dir, now: NOW }), 'grok');
     assert.equal(row.remainingPercent, 47);
@@ -175,16 +175,57 @@ test('used percent alone is remaining, and disagreeing percents are dropped', ()
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a window whose reset has passed is stale and is not ranked as capacity', () => {
+  const dir = tempDir();
+  try {
+    writeJson(dir, 'anthropic.json', anthropic({
+      fetchedAt: '2026-12-12T14:45:00.000Z',
+    }, { resetsAt: '2026-12-12T14:55:00.000Z' }));
+    writeJson(dir, 'manual.json', {
+      pools: [{
+        pool: 'openai', kind: 'seven_day', remainingPercent: 50,
+        resetsAt: '2026-12-13T01:00:00.000Z', fetchedAt: NOW.toISOString(),
+      }],
+    });
+    const snapshot = buildSnapshot({ dir, now: NOW });
+    const row = pool(snapshot, 'anthropic');
+    assert.equal(row.stale, true);
+    assert.equal(row.remainingPercent, 9);
+    assert.equal(row.hoursToReset, -0.08);
+    assert.equal(snapshot.pools[0].pool, 'openai');
+    assert.match(snapshot.summary, /anthropic £4\.16 left, -0\.08h \(9%, stale\)/);
+    assert.doesNotMatch(snapshot.summary, /^anthropic/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a five-hour window keeps its percent and leaves weekly value unknown', () => {
+  const dir = tempDir();
+  try {
+    writeJson(dir, 'anthropic.json', anthropic({}, {
+      kind: 'five_hour', usedPercent: 10, remainingPercent: 90, resetsAt: '2026-12-12T18:00:00.000Z',
+    }));
+    const snapshot = buildSnapshot({ dir, now: NOW });
+    const row = pool(snapshot, 'anthropic');
+    assert.equal(row.remainingPercent, 90);
+    assert.equal(row.window, 'five_hour');
+    assert.equal(row.stale, false);
+    assert.equal(row.valueLeftGBP, 'unknown');
+    assert.equal(row.hoursToReset, 3);
+    assert.match(snapshot.summary, /anthropic value unknown, 3h \(90%, fresh\)/);
+    assert.doesNotMatch(snapshot.summary, /£41\.57/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('summary puts the soonest reset first and, at the same reset, the most money left', () => {
   const dir = tempDir();
   try {
     const fetchedAt = NOW.toISOString();
     writeJson(dir, 'manual.json', {
       pools: [
-        { pool: 'grok', remainingPercent: 10, resetsAt: '2026-12-12T17:00:00.000Z', fetchedAt },
-        { pool: 'openai', remainingPercent: 90, resetsAt: '2026-12-12T17:00:00.000Z', fetchedAt },
-        { pool: 'google-gemini', remainingPercent: 80, resetsAt: '2026-12-14T15:00:00.000Z', fetchedAt },
-        { pool: 'meta-muse', remainingPercent: 74, fetchedAt },
+        { pool: 'grok', kind: 'seven_day', remainingPercent: 10, resetsAt: '2026-12-12T17:00:00.000Z', fetchedAt },
+        { pool: 'openai', kind: 'seven_day', remainingPercent: 90, resetsAt: '2026-12-12T17:00:00.000Z', fetchedAt },
+        { pool: 'google-gemini', kind: 'seven_day', remainingPercent: 80, resetsAt: '2026-12-14T15:00:00.000Z', fetchedAt },
+        { pool: 'meta-muse', kind: 'seven_day', remainingPercent: 74, fetchedAt },
       ],
     });
     const names = buildSnapshot({ dir, now: NOW }).pools.map(entry => entry.pool);
