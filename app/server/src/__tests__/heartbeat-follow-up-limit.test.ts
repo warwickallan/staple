@@ -54,8 +54,8 @@ it("classifies every literal wake or retry reason in production source", () => {
       if (value !== undefined) constants.set(node.id.name!, value);
     }
   });
-  const add = (value: AstNode | undefined) => {
-    for (const reason of possibleValues(value, constants)) {
+  const add = (value: unknown) => {
+    for (const reason of possibleValues(asNode(value), constants)) {
       if (/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(reason)) reasons.add(reason);
     }
   };
@@ -264,6 +264,10 @@ type AstNode = {
   quasis?: { value: { cooked?: string | null } }[]; expressions?: AstNode[];
   consequent?: AstNode; alternate?: AstNode; left?: AstNode; right?: AstNode; expression?: AstNode;
 };
+
+function asNode(value: unknown): AstNode | undefined {
+  return value && typeof value === "object" && "type" in value ? value as AstNode : undefined;
+}
 
 function walk(node: AstNode | undefined, visit: (node: AstNode) => void): void {
   if (!node || typeof node !== "object") return;
