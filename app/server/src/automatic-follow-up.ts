@@ -28,6 +28,22 @@ const FOLLOW_UP_REASONS = new Set([
   "execution_review_participant_recovery",
 ]);
 
+/** Classified wake reasons that are not on the follow-up list (unchanged from main). Whether
+ * wait/busy lanes already on that list should leave it is a separate decision (#9). */
+const RESUMPTION_REASONS = new Set([
+  "server_restart",
+  "max_turns_continuation_retry",
+  "ai_connection_pool_retry",
+  "environment_provider_wait",
+  "runner_revision_retry",
+  "storage_unavailable_retry",
+  "native_safe_replacement",
+]);
+
+export function isResumptionReason(reason: string): boolean {
+  return RESUMPTION_REASONS.has(reason);
+}
+
 export function isAutomaticFollowUp(context: Record<string, unknown> | null | undefined): boolean {
   if (!context) return false;
   return FOLLOW_UP_REASONS.has(String(context.retryReason ?? "")) ||
