@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
+import { defaultIssueFilterState, resolveStoredShowAgentCreatedTasks } from "../lib/issue-filters";
 import { taskCollectionPreferencesStorageKey, TASK_COLLECTION_PREFERENCES_CHANGED, TASK_COLLECTION_PREFERENCES_VERSION } from "../lib/task-collection-preferences";
 
 /** Subscribe the collection's fetching owner to its persisted filter control. */
@@ -12,12 +13,12 @@ export function useShowAgentCreatedTasks(companyId: string | null, collectionKey
       const valid = envelope?.version === TASK_COLLECTION_PREFERENCES_VERSION
         && envelope.companyId === (companyId ?? "__unscoped__") && envelope.collectionKey === collectionKey;
       const view = valid ? envelope.viewState : legacy ? JSON.parse(legacy) : null;
-      return view?.showAgentCreatedTasks === true;
+      return resolveStoredShowAgentCreatedTasks(view);
     } catch {
-      return false;
+      return defaultIssueFilterState.showAgentCreatedTasks;
     }
   }, [companyId, collectionKey]);
-  return useSyncExternalStore(subscribe, getSnapshot, () => false);
+  return useSyncExternalStore(subscribe, getSnapshot, () => defaultIssueFilterState.showAgentCreatedTasks);
 }
 
 function subscribe(onChange: () => void) {

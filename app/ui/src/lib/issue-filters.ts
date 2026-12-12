@@ -59,7 +59,7 @@ export const defaultIssueFilterState: IssueFilterState = {
   workspaces: [],
   liveOnly: false,
   externalObjectStatuses: [],
-  showAgentCreatedTasks: false,
+  showAgentCreatedTasks: true,
   routineTasksOnly: false,
   updatedWithin: null,
   updatedFrom: null,
@@ -252,6 +252,15 @@ function normalizeIssueFilterValueArray(value: unknown): string[] {
   return value.filter((entry): entry is string => typeof entry === "string");
 }
 
+/** A missing or non-boolean stored choice uses the shown default. Only false hides agent-created tasks. */
+export function resolveStoredShowAgentCreatedTasks(view: unknown): boolean {
+  if (!view || typeof view !== "object" || !("showAgentCreatedTasks" in view)) {
+    return defaultIssueFilterState.showAgentCreatedTasks;
+  }
+  const value = (view as { showAgentCreatedTasks?: unknown }).showAgentCreatedTasks;
+  return typeof value === "boolean" ? value : defaultIssueFilterState.showAgentCreatedTasks;
+}
+
 export function normalizeIssueFilterState(value: unknown): IssueFilterState {
   if (!value || typeof value !== "object") return { ...defaultIssueFilterState };
   const candidate = value as Partial<Record<keyof IssueFilterState, unknown>>;
@@ -265,7 +274,7 @@ export function normalizeIssueFilterState(value: unknown): IssueFilterState {
     workspaces: normalizeIssueFilterValueArray(candidate.workspaces),
     liveOnly: candidate.liveOnly === true,
     externalObjectStatuses: normalizeIssueFilterValueArray(candidate.externalObjectStatuses),
-    showAgentCreatedTasks: candidate.showAgentCreatedTasks === true,
+    showAgentCreatedTasks: resolveStoredShowAgentCreatedTasks(candidate),
     routineTasksOnly: candidate.routineTasksOnly === true,
     updatedWithin: typeof candidate.updatedWithin === "string" && ISSUE_UPDATED_WITHIN_VALUES.has(candidate.updatedWithin)
       ? candidate.updatedWithin as IssueUpdatedWithin
@@ -472,6 +481,6 @@ export function countActiveIssueFilters(
   if (state.routineTasksOnly) count += 1;
   if (state.externalObjectStatuses.length > 0) count += 1;
   if (state.updatedWithin) count += 1;
-  if (enableAgentCreatedVisibilityFilter && state.showAgentCreatedTasks) count += 1;
+  if (enableAgentCreatedVisibilityFilter && state.showAgentCreatedTasks !== defaultIssueFilterState.showAgentCreatedTasks) count += 1;
   return count;
 }

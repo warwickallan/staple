@@ -227,11 +227,12 @@ and board-column membership keep their existing server order.
 Search and pagination apply the routine origin filter on the server. Creation-time
 sorting also runs before pagination, with task ID as a stable tie-breaker.
 
-Tasks and project lists hide agent-created and system-created tasks by default.
+Tasks and project lists show agent-created and system-created tasks by default.
 The Filters menu's **Show agent-created tasks** checkbox includes routine runs,
-recovery/watchdog tasks, chat-channel tasks, and other automation. Channel tasks
+recovery/watchdog tasks, chat-channel tasks, and other automation when it is on.
+Turning it off hides those tasks. Channel tasks
 remain bot-created for this filter even when a human starts the conversation. The choice is saved per company
-and collection; Clear filters restores the hidden default. Nested lists preserve
+and collection. A fresh browser with no saved choice shows these tasks, and Clear filters restores that shown default. Nested lists preserve
 ancestors and expandable subtasks as context without promoting unrelated automated
 work to independent results. Agent profiles, routine histories, and task-detail
 subtasks retain their full history.
@@ -264,8 +265,8 @@ checks preserve direct board comments on channel tasks. If both historical
 records are absent, the comment remains unclassified and keeps its previous
 behavior. A task origin alone cannot prove the source of an old comment.
 
-Inbox discovery searches and Blocked hide unrelated automatic tasks unless the
-checkbox is checked. The checkbox does not subscribe a person to automatic work.
+Inbox discovery searches and Blocked show unrelated automatic tasks unless the
+checkbox is turned off. The checkbox does not subscribe a person to automatic work.
 Source feeds and project task lists retain their existing access rules.
 
 ### Company Skills and Policy
