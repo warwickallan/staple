@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const SHA = /^[a-f0-9]{40}$/;
+const DIGEST = /^[a-f0-9]{64}$/;
+const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
+const BASE = 'http://127.0.0.1:3200';
+
+export function verifyArtifact(dir, requestedSha) {
+  assert.match(requestedSha, SHA, 'main commit must be a full lowercase SHA');
+  assert.ok(lstatSync(join(dir, 'manifest.json')).isFile(), 'manifest must be a regular file');
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.headSha, requestedSha, 'manifest headSha mismatch');
+  assert.equal(manifest.stapleSha, requestedSha, 'manifest stapleSha mismatch');
+  assert.equal(manifest.ref, 'refs/heads/main', 'artifact must come from main');
+  assert.ok(['push', 'workflow_dispatch'].includes(manifest.event), 'unexpected build event');
+  assert.match(manifest.version, VERSION, 'unsafe version');
+  assert.ok(Array.isArray(manifest.files) && manifest.files.length >= 2, 'missing manifest files');
+
+  const names = new Set();
+  const packages = [];
+  for (const entry of manifest.files) {
+    assert.equal(typeof entry.file, 'string');
+    assert.equal(basename(entry.file), entry.file, 'archive path is unsafe');
+    assert.match(entry.file, /^(?:[A-Za-z0-9][A-Za-z0-9._-]*\.tgz|SHA256SUMS)$/);
+    assert.ok(!names.has(entry.file), `duplicate file: ${entry.file}`);
+    names.add(entry.file);
+    assert.ok(Number.isSafeInteger(entry.size) && entry.size >= 0, `invalid size: ${entry.file}`);
+    assert.match(entry.sha256, DIGEST, `invalid SHA256: ${entry.file}`);
+    assert.ok(lstatSync(join(dir, entry.file)).isFile(), `not a regular file: ${entry.file}`);
+    const bytes = readFileSync(join(dir, entry.file));
+    assert.equal(bytes.length, entry.size, `size mismatch: ${entry.file}`);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256, `SHA256 mismatch: ${entry.file}`);
+    if (entry.file.endsWith('.tgz')) {
+      assert.ok(entry.name === 'paperclipai' || /^@paperclipai\/[a-z0-9][a-z0-9._-]*$/.test(entry.name), `unexpected package: ${entry.name}`);
+      packages.push(entry);
+    } else {
+      assert.equal(entry.name, undefined, 'SHA256SUMS cannot be a package');
+    }
+  }
+  assert.ok(names.has('SHA256SUMS'), 'missing SHA256SUMS');
+  assert.ok(packages.some(entry => entry.name === 'paperclipai'), 'missing paperclipai');
+  assert.equal(new Set(packages.map(entry => entry.name)).size, packages.length, 'duplicate package name');
+  assert.deepEqual(new Set(readdirSync(dir)), new Set(['manifest.json', ...names]), 'unexpected or missing artifact file');
+
+  const lines = readFileSync(join(dir, 'SHA256SUMS'), 'utf8').trimEnd().split('\n');
+  const expected = packages.map(entry => `${entry.sha256}  ${entry.file}`);
+  assert.deepEqual(lines.sort(), expected.sort(), 'SHA256SUMS does not match every tarball');
+  return { version: manifest.version, packages };
+}
+
+export function verifyInstall(dir, packages, version) {
+  const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+  const byName = new Map(packages.map(entry => [entry.name, entry.file]));
+  for (const [name] of byName) assert.ok(lock.packages?.[`node_modules/${name}`], `missing installed ${name}`);
+  for (const [path, entry] of Object.entries(lock.packages ?? {})) {
+    const match = path.match(/(?:^|\/)node_modules\/(paperclipai|@paperclipai\/[^/]+)$/);
+    if (!match) continue;
+    const file = byName.get(match[1]);
+    assert.ok(file, `unpacked Staple dependency: ${path}`);
+    assert.equal(entry.version, version, `wrong installed version: ${path}`);
+    assert.ok(entry.resolved?.startsWith('file:') && entry.resolved.endsWith(`/${file}`), `nonlocal Staple dependency: ${path}`);
+    const installed = JSON.parse(readFileSync(join(dir, path, 'package.json'), 'utf8'));
+    assert.equal(installed.version, version, `wrong package manifest: ${path}`);
+  }
+}
+
+export function dryRunPlan(sha, repro) {
+  const target = sha || '<newest successful Staple package run on main>';
+  return [
+    `Select successful main run for ${target} with gh (WSL, staple-test)` ,
+    'Download its exact staple-package-<sha> artifact inside /home/staple-test/installs',
+    'Verify manifest headSha/stapleSha/main ref, every tarball, SHA256SUMS and file inventory',
+    'Install local tarballs in a new /home/staple-test/installs/<version> folder; third-party dependencies may use npm registry',
+    'Check installed Staple packages came from local tarballs; record current pc target',
+    'Run stop-test.sh; move a legacy pc directory into installs if needed; repoint pc link; run start-test.sh',
+    'Wait for 127.0.0.1:3200/api/health; sign in to test board and read /api/companies',
+    ...(repro ? ['Run GH-7 acceptance (self mode), then GH-9 reproduction against :3200'] : []),
+    'On any post-stop failure, restore old pc target, start-test.sh, confirm health, exit non-zero',
+    'Retain the old install and write a log beside the new install',
+  ];
+}
+
+export async function smoke(loginPath) {
+  const health = await fetch(`${BASE}/api/health`, { signal: AbortSignal.timeout(5000) });
+  assert.ok(health.ok, `health returned HTTP ${health.status}`);
+  const match = readFileSync(loginPath, 'utf8').match(/^password:\s*(.+)$/m);
+  assert.ok(match, 'test board login file lacks password');
+  const login = await fetch(`${BASE}/api/auth/sign-in/email`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: BASE },
+    body: JSON.stringify({ email: 'warwick@staple.test', password: match[1].trim() }),
+    signal: AbortSignal.timeout(10000),
+  });
+  assert.ok(login.ok, `test board login returned HTTP ${login.status}`);
+  const cookie = login.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
+  assert.ok(cookie, 'test board login returned no cookie');
+  const board = await fetch(`${BASE}/api/companies`, { headers: { cookie }, signal: AbortSignal.timeout(10000) });
+  assert.ok(board.ok, `board read returned HTTP ${board.status}`);
+  assert.ok(Array.isArray(await board.json()), 'board read did not return a company list');
+  console.log('PASS health and authenticated board API read on :3200');
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const [command, ...args] = process.argv.slice(2);
+  try {
+    if (command === 'verify') console.log(JSON.stringify(verifyArtifact(args[0], args[1])));
+    else if (command === 'install-check') verifyInstall(args[0], JSON.parse(readFileSync(args[1], 'utf8')).packages, args[2]);
+    else if (command === 'plan') console.log(dryRunPlan(args[0] === '-' ? undefined : args[0], args[1] === 'repro').join('\n'));
+    else if (command === 'smoke') await smoke(args[0]);
+    else throw new Error(`unknown command: ${command}`);
+  } catch (error) { console.error(error.message); process.exitCode = 1; }
+}

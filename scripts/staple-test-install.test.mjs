@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { dryRunPlan, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
+
+const sha = '0123456789abcdef0123456789abcdef01234567';
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'staple-install-test-'));
+  const tarball = 'paperclipai-1.0.0.tgz';
+  const bytes = Buffer.from('fake tarball');
+  const sums = `${digest(bytes)}  ${tarball}\n`;
+  writeFileSync(join(dir, tarball), bytes);
+  writeFileSync(join(dir, 'SHA256SUMS'), sums);
+  const manifest = {
+    headSha: sha, stapleSha: sha, ref: 'refs/heads/main', event: 'push', version: '2026.1207.0-staple.g0123456789ab',
+    files: [
+      { file: tarball, name: 'paperclipai', size: bytes.length, sha256: digest(bytes) },
+      { file: 'SHA256SUMS', size: sums.length, sha256: digest(sums) },
+    ],
+  };
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
+  return { dir, manifest, tarball };
+}
+
+test('artifact checks main identity, every hash, checksum list, and inventory', () => {
+  const { dir, manifest, tarball } = fixture();
+  try {
+    assert.equal(verifyArtifact(dir, sha).version, manifest.version);
+    assert.throws(() => verifyArtifact(dir, 'a'.repeat(40)), /headSha mismatch/);
+    manifest.ref = 'refs/pull/36/merge';
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
+    assert.throws(() => verifyArtifact(dir, sha), /main/);
+    manifest.ref = 'refs/heads/main';
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
+    writeFileSync(join(dir, tarball), 'tampered');
+    assert.throws(() => verifyArtifact(dir, sha), /mismatch/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a checksum omission or unexpected artifact file fails closed', () => {
+  const { dir, manifest, tarball } = fixture();
+  try {
+    writeFileSync(join(dir, 'SHA256SUMS'), '');
+    manifest.files[1] = { file: 'SHA256SUMS', size: 0, sha256: digest('') };
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
+    assert.throws(() => verifyArtifact(dir, sha), /SHA256SUMS does not match/);
+    writeFileSync(join(dir, 'SHA256SUMS'), `${digest(readFileSync(join(dir, tarball)))}  ${tarball}\n`);
+    manifest.files[1] = { file: 'SHA256SUMS', size: readFileSync(join(dir, 'SHA256SUMS')).length, sha256: digest(readFileSync(join(dir, 'SHA256SUMS'))) };
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
+    writeFileSync(join(dir, 'extra.tgz'), 'unexpected');
+    assert.throws(() => verifyArtifact(dir, sha), /unexpected or missing/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('installed Staple packages must resolve to local tarballs', () => {
+  const { dir, manifest, tarball } = fixture();
+  try {
+    mkdirSync(join(dir, 'node_modules', 'paperclipai'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', 'paperclipai', 'package.json'), JSON.stringify({ version: manifest.version }));
+    const lock = { packages: { 'node_modules/paperclipai': { version: manifest.version, resolved: `file:./${tarball}` } } };
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+    assert.doesNotThrow(() => verifyInstall(dir, [manifest.files[0]], manifest.version));
+    lock.packages['node_modules/paperclipai'].resolved = 'https://registry.npmjs.org/paperclipai';
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+    assert.throws(() => verifyInstall(dir, [manifest.files[0]], manifest.version), /nonlocal/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('dry-run plan includes every stage and optional repro without touching files', () => {
+  const before = dryRunPlan(sha, false);
+  assert.match(before.join('\n'), /Download.*Verify.*Install.*stop-test.*health.*restore/s);
+  assert.ok(!before.join('\n').includes('GH-7'));
+  assert.match(dryRunPlan(undefined, true).join('\n'), /newest successful.*GH-7.*GH-9/s);
+});
