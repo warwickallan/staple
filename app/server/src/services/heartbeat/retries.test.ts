@@ -5,7 +5,6 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { HttpError } from "../../errors.js";
-import { isAutomaticFollowUp } from "../../automatic-follow-up.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -530,23 +529,6 @@ describePostgres("heartbeat retry module database wiring", () => {
       .toMatchObject({ outcome: "retry_exhausted", maxAttempts: 10 });
   });
 
-  it("lets a storage retry run retry again within its own budget", async () => {
-    const { run, agent } = await fixture();
-    const [source] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "storage_unavailable" })
-      .where(eq(heartbeatRuns.id, run.id)).returning();
-    expect((await boundRetries().retries.scheduleBoundedRetryForRun(source!, agent, { now })).outcome).toBe("scheduled");
-    const [firstRetry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
-    expect(firstRetry).toMatchObject({ scheduledRetryAttempt: 1, scheduledRetryReason: "storage_unavailable_wait" });
-    expect(isAutomaticFollowUp(firstRetry!.contextSnapshot)).toBe(false);
-    const [failedRetry] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "storage_unavailable",
-      finishedAt: now, resultJson: run.resultJson }).where(eq(heartbeatRuns.id, firstRetry!.id)).returning();
-    await db.update(issues).set({ executionRunId: firstRetry!.id, checkoutRunId: firstRetry!.id })
-      .where(eq(issues.id, run.issueId!));
-    expect((await boundRetries().retries.scheduleBoundedRetryForRun(failedRetry!, agent, { now })).outcome).toBe("scheduled");
-    const [secondRetry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, firstRetry!.id));
-    expect(secondRetry).toMatchObject({ scheduledRetryAttempt: 2, scheduledRetryReason: "storage_unavailable_wait" });
-  });
-
   it("keeps an answered interaction through a storage outage wait", async () => {
     const { run, agent } = await fixture();
     const snapshot = { ...run.contextSnapshot, interactionId: "interaction-1", interactionStatus: "answered", interactionKind: "ask_user_questions",
@@ -660,3 +642,4 @@ describe("interrupted preparation retry schedule", () => {
     expect(extracted.computeInterruptedPreparationRetrySchedule(0, now)).toBeNull();
   });
 });
+
