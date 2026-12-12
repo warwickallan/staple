@@ -81,3 +81,11 @@ test('new closed card reaches terminal state in the same apply', async () => {
   assert.equal(f.cards[0].status, 'done');
   assert.deepEqual(f.calls.filter(c => c.method !== 'GET').map(c => c.method), ['POST', 'PATCH']);
 });
+
+test('a card belongs only to the first issue it links', async () => {
+  const f = fixture([issue(11), issue(12, { state: 'closed', state_reason: 'completed' })],
+    [card('a', 11, { description: `${url(11)}\nSee also ${url(12)}` })]);
+  await f.run(true);
+  assert.equal(f.cards.find(c => c.id === 'a').status, 'backlog');
+  assert.equal(f.cards.filter(c => c.description.startsWith(url(12))).length, 1);
+});

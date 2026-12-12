@@ -58,7 +58,8 @@ export async function sync(config, { fetcher = fetch, env = process.env, log = c
     if (headers.get('X-Paperclip-Has-More') === 'false' || body.length < 100) break;
   }
   const byNumber = new Map();
-  for (const card of cards) for (const number of new Set(links(card.description, opts.repo))) {
+  // A card belongs to the first issue it links; later links are only mentions.
+  for (const card of cards) for (const number of links(card.description, opts.repo).slice(0, 1)) {
     const group = byNumber.get(number) ?? [];
     group.push(card);
     byNumber.set(number, group);
