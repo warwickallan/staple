@@ -17,17 +17,17 @@ Zero new npm dependencies, runs no model, never pings, has **no reset path**, an
 - **Read-only transcript tailing (`transcript.mjs`):** reads only `type`, `status`, `created_at`, `model`, `input_tokens`, `cache_read_tokens`, and `output_tokens` from `transcript_full.jsonl`. Never retains or prints `content` or keys/secrets.
 - **Context metric:** `context = input_tokens + cache_read_tokens`, `cacheHitRate = cache_read_tokens / context`.
 - **Policy thresholds (`policy.mjs`):**
-  - `200,000` (`bankAt`): `action: 'bank'`
-  - `230,000` (`rebankAt`): `action: 'bank'` (re-bank)
-  - `250,000` (`alertAt`): `action: 'bank_and_alert'` (bank + Buzz DM alert + JSONL alert; no reset)
-  - `150,000` (`coldBankAt`) after `10 minutes` idle (`coldIdleMs`): `action: 'bank'` (cold-idle bank; no pings, no auto-compact)
+  - `200,000` (`bankAt`): `action: 'bank'` (bank only; no Buzz DM, no JSONL alert)
+  - `230,000` (`rebankAt`): `action: 'bank'` (re-bank only; no Buzz DM, no JSONL alert)
+  - `250,000` (`alertAt`): `action: 'bank_and_alert'` (bank + Buzz DM alert + `alerts.jsonl` alert; no reset)
+  - `150,000` (`coldBankAt`) after `10 minutes` idle (`coldIdleMs`): `action: 'bank'` (cold-idle bank only; no pings, no auto-compact, no Buzz DM)
   - **No keep-alive pings, ever** (`pings: false` enforced as an invariant)
   - **`isDirty` default:** `isDirty` defaults to `true` until a bank is recorded for the current conversation turn.
-- **Safety metadata:** inspects `midTurn`, `< 60s` settle, `PAUSED` sentinels, bridge wake caps (`4` in `10m`, `30` in `24h`), optional read-only board API open-card check (`fetchBoardQueueStatus`), and `bank.md` read-back verification (`checkBankReadBack`).
-- **Buzz DM + JSONL alerts (`buzz.mjs`):**
-  - Sends a signed NIP-17 / NIP-59 `kind: 1059` **Buzz DM** (`wrapDmNow` from `buzzDir/lib.mjs`, waiting for relay `['OK', eventId, true]`) using the agent's `identityFile` (`loadIdentity`) to `alert.recipientPubkey` (64-hex or `npub1...` when `nip19` is available from `buzzDir`), and appends alert events to `alerts.jsonl`.
+- **Safety & board-queue gate (`evaluateWakeSafety`):** holds BOTH banking and alerting when `midTurn`, `< 60s` settle, `PAUSED` sentinel, bridge wake caps (`4` in `10m`, `30` in `24h`), or when a configured board API reports open assigned cards (`board_queue_not_empty`) or is unreachable/unknown (`board_queue_unknown`, fail-closed). When no `board` config is present (`boardConfigured: false`), offline standalone runs are not blocked. Also checks `bank.md` read-back (`checkBankReadBack`) as status metadata.
+- **Buzz DM + JSONL alerts (`buzz.mjs`, `250k` ONLY):**
+  - Only `250k` (`threshold_250k`) fires a signed NIP-17 / NIP-59 `kind: 1059` **Buzz DM** (`wrapDmNow` from `buzzDir/lib.mjs`, waiting for relay `['OK', eventId, true]`) and appends to `alerts.jsonl`.
   - Gated behind explicit `--notify-buzz` and `--write-status` flags. **`--dry-run` never sends Buzz DMs and never writes JSONL or status files.**
-  - `lastNotifiedThreshold` in `<id>.gauge-state.json` is updated **only** when a live Buzz alert DM succeeds (`ok: true`), or cleared to `null` when context drops below `200k` / `conversationId` changes.
+  - `lastLoggedAlertThreshold` (JSONL deduplication) and `lastNotifiedThreshold` (Buzz DM delivery) are tracked separately in `<id>.gauge-state.json`: `alerts.jsonl` receives at most one line per `250k` crossing across repeated `--write-status` runs, while `lastNotifiedThreshold` is updated **only** when a live Buzz alert DM succeeds (`ok: true`). Both reset to `null` when context drops below `250k` or `conversationId` changes.
 
 ## Usage
 

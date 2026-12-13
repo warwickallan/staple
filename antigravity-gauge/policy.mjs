@@ -20,8 +20,9 @@ export const DEFAULT_BRIDGE_CAPS = Object.freeze({
 });
 
 /**
- * Evaluate whether waking the conversation now is safe.
- * Never wakes mid-turn, while settling, when PAUSED, or when bridge wake caps are hit.
+ * Evaluate whether waking/acting on the conversation now is safe.
+ * Never acts mid-turn, while settling, when PAUSED, when bridge wake caps are hit,
+ * or when a configured board API reports an occupied or unknown build queue.
  */
 export function evaluateWakeSafety({
   midTurn = false,
@@ -31,6 +32,8 @@ export function evaluateWakeSafety({
   bridgeWakes = [],
   caps = DEFAULT_BRIDGE_CAPS,
   paused = false,
+  boardConfigured = false,
+  boardQueueEmpty = null,
 }) {
   const mergedCaps = { ...DEFAULT_BRIDGE_CAPS, ...caps };
   const validWakes = Array.isArray(bridgeWakes)
@@ -41,12 +44,17 @@ export function evaluateWakeSafety({
   const wakeCapped = wakesInWindow >= mergedCaps.maxWakes || wakesToday >= mergedCaps.maxPerDay;
   const idleFromTurnMs = lastTurnAt != null ? Math.max(0, now - lastTurnAt) : null;
   const settled = idleFromTurnMs !== null && idleFromTurnMs >= settleMs;
+  const boardBlocked = Boolean(boardConfigured) && boardQueueEmpty !== true;
+  const boardReason = !boardBlocked
+    ? null
+    : (boardQueueEmpty === false ? 'board_queue_not_empty' : 'board_queue_unknown');
 
   let blockedReason = null;
   if (paused) blockedReason = 'paused';
   else if (midTurn) blockedReason = 'mid_turn';
   else if (!settled) blockedReason = 'settling';
   else if (wakeCapped) blockedReason = 'wake_capped';
+  else if (boardBlocked) blockedReason = boardReason;
 
   return {
     wakeSafe: blockedReason === null,
@@ -54,6 +62,9 @@ export function evaluateWakeSafety({
     midTurn: Boolean(midTurn),
     settled,
     paused: Boolean(paused),
+    boardConfigured: Boolean(boardConfigured),
+    boardQueueEmpty: boardQueueEmpty ?? null,
+    boardBlocked,
     wakesInWindow,
     maxWakes: mergedCaps.maxWakes,
     wakesToday,
@@ -81,6 +92,8 @@ export function evaluateContextPolicy(facts, limitsInput = {}) {
     bridgeWakes: facts.bridgeWakes || [],
     caps: facts.wakeCaps,
     paused: Boolean(facts.paused),
+    boardConfigured: Boolean(facts.boardConfigured),
+    boardQueueEmpty: facts.boardQueueEmpty ?? null,
   });
 
   const tokens = facts.contextTokens;
@@ -89,6 +102,7 @@ export function evaluateContextPolicy(facts, limitsInput = {}) {
       action: 'none',
       reason: 'no_data',
       level: null,
+      wouldAction: null,
       wouldTrigger: null,
       wouldReason: null,
       wakeSafe: safety.wakeSafe,
@@ -141,6 +155,7 @@ export function evaluateContextPolicy(facts, limitsInput = {}) {
       action: 'none',
       reason: safety.blockedReason,
       level: candidate.level,
+      wouldAction: candidate.action,
       wouldTrigger: candidate.action,
       wouldReason: candidate.reason,
       wakeSafe: false,
@@ -153,6 +168,7 @@ export function evaluateContextPolicy(facts, limitsInput = {}) {
     action: candidate.action,
     reason: candidate.reason,
     level: candidate.level,
+    wouldAction: null,
     wouldTrigger: null,
     wouldReason: null,
     wakeSafe: safety.wakeSafe,
@@ -162,8 +178,9 @@ export function evaluateContextPolicy(facts, limitsInput = {}) {
 }
 
 /**
- * Determine which threshold band (if any) is currently crossed, and emit a
- * Buzz DM / JSONL alert payload only when transitioning into a new threshold band.
+ * Emit a Buzz DM / JSONL alert payload ONLY when context reaches 250k (`threshold_250k`)
+ * and alerting is not held by safety/board-queue gates.
+ * 200k, 230k, and 150k idle are bank-only and never alert.
  */
 export function detectThresholdCrossing({
   agentName,
@@ -179,37 +196,22 @@ export function detectThresholdCrossing({
     return { notify: false, threshold: null, severity: null, message: null };
   }
 
-  const effectiveReason = decision?.wouldReason || decision?.reason || '';
-  let threshold = null;
-  if (tokens >= limits.alertAt) {
-    threshold = 'alert_250k';
-  } else if (effectiveReason === 'cold_bank_150k') {
-    threshold = 'cold_bank_150k';
-  } else if (tokens >= limits.rebankAt) {
-    threshold = 'rebank_230k';
-  } else if (tokens >= limits.bankAt) {
-    threshold = 'bank_200k';
-  }
+  const is250kAlert = tokens >= limits.alertAt && decision?.action === 'bank_and_alert';
+  const threshold = is250kAlert ? 'threshold_250k' : null;
 
   const sameConversation = previousState?.conversationId === conversationId;
   const prevThreshold = sameConversation ? previousState?.lastNotifiedThreshold ?? null : null;
 
   if (!threshold || threshold === prevThreshold) {
-    return { notify: false, threshold, severity: threshold === 'alert_250k' ? 'alert' : null, message: null };
+    return { notify: false, threshold, severity: threshold ? 'alert' : null, message: null };
   }
 
   const hitPct = Math.round((metrics.cacheHitRate || 0) * 100);
   const k = Math.round(tokens / 1000);
   const shortId = String(conversationId || 'unknown').slice(0, 8);
-  const severity = threshold === 'alert_250k' ? 'alert' : 'info';
-  const actionNote = decision?.wouldTrigger
-    ? `${decision.wouldTrigger} deferred (${decision.blockedReason})`
-    : decision?.action || 'none';
-  const message = threshold === 'alert_250k'
-    ? `[antigravity-gauge] ALERT ${agentName} (${shortId}): context ${k}k (${hitPct}% hit) reached 250k -> ${actionNote} (manual UI /compact needed)`
-    : `[antigravity-gauge] ${agentName} (${shortId}): context ${k}k (${hitPct}% hit) crossed ${threshold} -> ${actionNote}`;
+  const message = `[antigravity-gauge] ALERT ${agentName} (${shortId}): context ${k}k (${hitPct}% hit) reached 250k -> bank_and_alert (manual UI /compact needed)`;
 
-  return { notify: true, threshold, severity, message };
+  return { notify: true, threshold, severity: 'alert', message };
 }
 
 /**

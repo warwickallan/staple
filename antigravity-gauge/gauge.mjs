@@ -264,6 +264,8 @@ export function evaluateAgent(agent, {
     hasBankFailed,
     bridgeWakes,
     paused,
+    boardConfigured: effectiveBoardQueue.configured,
+    boardQueueEmpty: effectiveBoardQueue.buildQueueEmpty,
   }, { ...DEFAULT_LIMITS, ...agent.thresholds, ...limits, pings: false });
 
   const buzzEvent = detectThresholdCrossing({
@@ -274,6 +276,15 @@ export function evaluateAgent(agent, {
     previousState,
     limitsInput: { ...DEFAULT_LIMITS, ...agent.thresholds, ...limits, pings: false },
   });
+
+  const prevLoggedThreshold = previousState?.conversationId === agent.conversationId
+    ? (previousState.lastLoggedAlertThreshold ?? null)
+    : null;
+  const shouldLogAlert = Boolean(
+    buzzEvent.threshold
+    && decision.action === 'bank_and_alert'
+    && prevLoggedThreshold !== buzzEvent.threshold,
+  );
 
   const idleMs = metrics.lastRealAt != null ? Math.max(0, now - metrics.lastRealAt) : null;
   return {
@@ -304,6 +315,7 @@ export function evaluateAgent(agent, {
       action: decision.action,
       reason: decision.reason,
       level: decision.level,
+      wouldAction: decision.wouldAction,
       wouldTrigger: decision.wouldTrigger,
       wouldReason: decision.wouldReason,
     },
@@ -315,6 +327,7 @@ export function evaluateAgent(agent, {
       jsonlPath: expandHome(agent.alert.jsonlPath || null),
     } : null,
     buzzEvent,
+    alertJsonlEvent: { log: shouldLogAlert, threshold: buzzEvent.threshold },
     summary: formatStatusSummary({ metrics, decision }),
   };
 }
@@ -397,7 +410,11 @@ export function loadPreviousGaugeState(statusDir, agentId) {
   }
 }
 
-export function writeStatusFile(statusDir, status, { postedThreshold = null, clearNotified = false } = {}) {
+export function writeStatusFile(statusDir, status, {
+  postedThreshold = null,
+  loggedThreshold = null,
+  clearAlertState = false,
+} = {}) {
   const resolvedDir = resolve(expandHome(statusDir));
   mkdirSync(resolvedDir, { recursive: true });
   const statusFile = resolveContainedStatePath(resolvedDir, status.agent, '.status.json');
@@ -406,17 +423,19 @@ export function writeStatusFile(statusDir, status, { postedThreshold = null, cle
 
   const gaugeStateFile = resolveContainedStatePath(resolvedDir, status.agent, '.gauge-state.json');
   const prev = loadPreviousGaugeState(resolvedDir, status.agent) || {};
-  const preservedNotified = prev.conversationId === status.conversationId && !clearNotified
-    ? (prev.lastNotifiedThreshold ?? null)
-    : null;
+  const sameConv = prev.conversationId === status.conversationId;
+  const preservedNotified = sameConv && !clearAlertState ? (prev.lastNotifiedThreshold ?? null) : null;
+  const preservedLogged = sameConv && !clearAlertState ? (prev.lastLoggedAlertThreshold ?? null) : null;
   const nextState = {
     conversationId: status.conversationId,
-    bankedTokens: prev.conversationId === status.conversationId ? (prev.bankedTokens || 0) : 0,
-    lastBankTurnAt: prev.conversationId === status.conversationId ? (prev.lastBankTurnAt ?? null) : null,
-    hasBankFailed: prev.conversationId === status.conversationId ? Boolean(prev.hasBankFailed) : false,
-    // Only record lastNotifiedThreshold when a live Buzz alert DM succeeded (`postedThreshold`),
-    // or clear to null when context drops below 200k / conversation changes.
+    bankedTokens: sameConv ? (prev.bankedTokens || 0) : 0,
+    lastBankTurnAt: sameConv ? (prev.lastBankTurnAt ?? null) : null,
+    hasBankFailed: sameConv ? Boolean(prev.hasBankFailed) : false,
+    // Record lastNotifiedThreshold ONLY when a live Buzz DM succeeded (`postedThreshold`),
+    // and lastLoggedAlertThreshold when an alerts.jsonl line was written (`loggedThreshold`).
+    // Both reset to null when context drops below 250k (`clearAlertState`) or conversationId changes.
     lastNotifiedThreshold: postedThreshold ?? preservedNotified,
+    lastLoggedAlertThreshold: loggedThreshold ?? preservedLogged,
     updatedAt: status.updatedAt,
   };
   writeFileSync(gaugeStateFile + '.tmp', JSON.stringify(nextState, null, 2) + '\n');
@@ -431,14 +450,14 @@ function formatHumanReport(statuses, { dryRun, statusDir }) {
     lines.push(`=== ${s.name} (${s.conversationId || 'standalone'}) ===`);
     lines.push(`  status: ${s.summary}`);
     lines.push(`  transcript: ${s.transcriptPath || 'none'} (exists=${s.transcriptExists}, lines=${s.metrics.transcriptLines}, plannerTurns=${s.metrics.plannerTurns})`);
-    lines.push(`  wakeSafety: safe=${s.wakeSafety.wakeSafe}, midTurn=${s.wakeSafety.midTurn}, settled=${s.wakeSafety.settled}, paused=${s.wakeSafety.paused}, wakes=${s.wakeSafety.wakesInWindow}/${s.wakeSafety.maxWakes} (10m) ${s.wakeSafety.wakesToday}/${s.wakeSafety.maxPerDay} (24h)`);
+    lines.push(`  wakeSafety: safe=${s.wakeSafety.wakeSafe}, midTurn=${s.wakeSafety.midTurn}, settled=${s.wakeSafety.settled}, paused=${s.wakeSafety.paused}, boardBlocked=${s.wakeSafety.boardBlocked}, wakes=${s.wakeSafety.wakesInWindow}/${s.wakeSafety.maxWakes} (10m) ${s.wakeSafety.wakesToday}/${s.wakeSafety.maxPerDay} (24h)`);
     lines.push(`  safetyMeta: boardQueue=${s.boardQueue.status}${s.boardQueue.openCardCount != null ? ` (open=${s.boardQueue.openCardCount})` : ''}${s.boardQueue.error ? ` [${s.boardQueue.error}]` : ''}, bankReadBack=${s.bankReadBack.verified} (${s.bankReadBack.reason})`);
     if (s.buzzEvent?.notify) {
       const recipient = s.alertConfig?.recipientPubkey || 'unconfigured';
       const jsonlTarget = s.alertConfig?.jsonlPath || join(statusDir, 'alerts.jsonl');
       if (dryRun) {
         lines.push(`  buzzAlert: [would send Buzz DM to ${recipient}] ${s.buzzEvent.message}`);
-        lines.push(`  alertJsonl: [would append JSONL ${jsonlTarget}]`);
+        if (s.alertJsonlEvent?.log) lines.push(`  alertJsonl: [would append JSONL ${jsonlTarget}]`);
       } else {
         lines.push(`  buzzAlert: ${s.buzzDelivery ? JSON.stringify(s.buzzDelivery) : 'pending'} | ${s.buzzEvent.message}`);
       }
@@ -494,7 +513,9 @@ export async function runCli(argv = process.argv.slice(2), { fetchImpl = globalT
     });
 
     let postedThreshold = null;
-    const clearNotified = status.buzzEvent?.threshold === null;
+    let loggedThreshold = null;
+    const belowAlertThreshold = status.metrics.contextTokens == null
+      || status.metrics.contextTokens < status.thresholds.alertAt;
 
     if (!opts.dryRun && opts.notifyBuzz && status.buzzEvent?.notify) {
       const alert = status.alertConfig;
@@ -518,14 +539,13 @@ export async function runCli(argv = process.argv.slice(2), { fetchImpl = globalT
     }
 
     if (!opts.dryRun && opts.writeStatus) {
-      writeStatusFile(opts.statusDir, status, { postedThreshold, clearNotified });
-      if (status.buzzEvent?.notify) {
+      if (status.alertJsonlEvent?.log) {
         const jsonlTarget = status.alertConfig?.jsonlPath || join(opts.statusDir, 'alerts.jsonl');
         appendAlertJsonl(jsonlTarget, {
           at: status.updatedAt,
           agent: status.agent,
           conversationId: status.conversationId,
-          threshold: status.buzzEvent.threshold,
+          threshold: status.alertJsonlEvent.threshold,
           severity: status.buzzEvent.severity,
           contextTokens: status.metrics.contextTokens,
           cacheHitRate: status.metrics.cacheHitRate,
@@ -533,7 +553,13 @@ export async function runCli(argv = process.argv.slice(2), { fetchImpl = globalT
           message: status.buzzEvent.message,
           buzzDelivery: status.buzzDelivery || { ok: false, skipped: !opts.notifyBuzz },
         });
+        loggedThreshold = status.alertJsonlEvent.threshold;
       }
+      writeStatusFile(opts.statusDir, status, {
+        postedThreshold,
+        loggedThreshold,
+        clearAlertState: belowAlertThreshold,
+      });
     }
 
     statuses.push(status);

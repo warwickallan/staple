@@ -241,47 +241,118 @@ test('transcript reader: handles tail window fallback on files larger than tailB
   }
 });
 
-test('buzz threshold crossing: alerts only on transition, distinguishes 250k alert, resets on new conversation', () => {
-  const first = detectThresholdCrossing({
+test('policy & alerts: 200k, 230k, and 150k idle are bank-only (0 alerts); only 250k triggers alert', async () => {
+  const bank200 = evaluateContextPolicy(baseFacts({ contextTokens: 205_000 }));
+  assert.equal(bank200.action, 'bank');
+  assert.equal(detectThresholdCrossing({
     agentName: 'Carbon',
     conversationId: 'conv-a',
     metrics: { contextTokens: 205_000, cacheHitRate: 0.96 },
-    decision: { action: 'bank', reason: 'bank_200k' },
-    previousState: null,
-  });
-  assert.equal(first.notify, true);
-  assert.equal(first.threshold, 'bank_200k');
-  assert.equal(first.severity, 'info');
+    decision: bank200,
+  }).notify, false);
 
-  const repeat = detectThresholdCrossing({
+  const bank230 = evaluateContextPolicy(baseFacts({ contextTokens: 235_000, bankedTokens: 205_000 }));
+  assert.equal(bank230.action, 'bank');
+  assert.equal(detectThresholdCrossing({
     agentName: 'Carbon',
     conversationId: 'conv-a',
-    metrics: { contextTokens: 215_000, cacheHitRate: 0.96 },
-    decision: { action: 'none', reason: 'already_banked' },
-    previousState: { conversationId: 'conv-a', lastNotifiedThreshold: 'bank_200k' },
-  });
-  assert.equal(repeat.notify, false);
+    metrics: { contextTokens: 235_000, cacheHitRate: 0.96 },
+    decision: bank230,
+  }).notify, false);
+
+  const cold150 = evaluateContextPolicy(baseFacts({
+    contextTokens: 155_000,
+    lastRealAt: NOW - 10 * M,
+    lastTurnAt: NOW - 2 * M,
+  }));
+  assert.equal(cold150.action, 'bank');
+  assert.equal(cold150.reason, 'cold_bank_150k');
+  assert.equal(detectThresholdCrossing({
+    agentName: 'Carbon',
+    conversationId: 'conv-a',
+    metrics: { contextTokens: 155_000, cacheHitRate: 0.95 },
+    decision: cold150,
+  }).notify, false);
+
+  const at250 = evaluateContextPolicy(baseFacts({ contextTokens: 252_000, bankedTokens: 235_000 }));
+  assert.equal(at250.action, 'bank_and_alert');
+  assert.equal(at250.reason, 'threshold_250k');
 
   const alert250 = detectThresholdCrossing({
     agentName: 'Carbon',
     conversationId: 'conv-a',
     metrics: { contextTokens: 252_000, cacheHitRate: 0.95 },
-    decision: { action: 'bank_and_alert', reason: 'threshold_250k' },
-    previousState: { conversationId: 'conv-a', lastNotifiedThreshold: 'rebank_230k' },
+    decision: at250,
+    previousState: null,
   });
   assert.equal(alert250.notify, true);
-  assert.equal(alert250.threshold, 'alert_250k');
+  assert.equal(alert250.threshold, 'threshold_250k');
   assert.equal(alert250.severity, 'alert');
   assert.match(alert250.message, /manual UI \/compact needed/);
+
+  const repeat250 = detectThresholdCrossing({
+    agentName: 'Carbon',
+    conversationId: 'conv-a',
+    metrics: { contextTokens: 258_000, cacheHitRate: 0.95 },
+    decision: at250,
+    previousState: { conversationId: 'conv-a', lastNotifiedThreshold: 'threshold_250k' },
+  });
+  assert.equal(repeat250.notify, false);
 
   const newConv = detectThresholdCrossing({
     agentName: 'Carbon',
     conversationId: 'conv-b',
-    metrics: { contextTokens: 205_000, cacheHitRate: 0.96 },
-    decision: { action: 'bank', reason: 'bank_200k' },
-    previousState: { conversationId: 'conv-a', lastNotifiedThreshold: 'bank_200k' },
+    metrics: { contextTokens: 252_000, cacheHitRate: 0.95 },
+    decision: at250,
+    previousState: { conversationId: 'conv-a', lastNotifiedThreshold: 'threshold_250k' },
   });
   assert.equal(newConv.notify, true);
+
+  // End-to-end CLI check: at 235k with --write-status --notify-buzz, 0 DMs and 0 alerts.jsonl lines
+  const dir = mkdtempSync(join(tmpdir(), 'ag-gauge-bankonly-'));
+  try {
+    const convId = 'conv-235k';
+    const tDir = join(dir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(tDir, { recursive: true });
+    writeFileSync(join(tDir, 'transcript_full.jsonl'), JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-13T11:55:00Z',
+      input_tokens: 5000,
+      cache_read_tokens: 230000,
+    }) + '\n');
+    const cfgPath = join(dir, 'conversations.json');
+    const jsonlPath = join(dir, 'alerts.jsonl');
+    const statusDir = join(dir, 'status');
+    writeFileSync(cfgPath, JSON.stringify({
+      antigravityRoot: dir,
+      conversations: [{
+        id: 'carbon',
+        name: 'Carbon',
+        conversationId: convId,
+        alert: { buzzDir: dir, identityFile: join(dir, 'id.txt'), recipientPubkey: PUBKEY_HEX, jsonlPath },
+      }],
+    }));
+    let dmCalls = 0;
+    await runCli([
+      '--config', cfgPath,
+      '--status-dir', statusDir,
+      '--write-status',
+      '--notify-buzz',
+      '--now', '2026-12-13T12:00:00Z',
+    ], {
+      libLoader: async () => {
+        dmCalls += 1;
+        return {};
+      },
+      log: () => {},
+    });
+    assert.equal(dmCalls, 0);
+    assert.equal(existsSync(jsonlPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('buzz.mjs: validates pubkey, signs kind 1059 DM, awaits relay OK/failure, and appends JSONL', async () => {
@@ -410,14 +481,17 @@ test('CLI --dry-run & live --notify-buzz: dry-run writes/sends nothing; live upd
     assert.equal(parsedDry.dryRun, true);
     assert.equal(parsedDry.conversations[0].decision.action, 'bank_and_alert');
     assert.equal(parsedDry.conversations[0].buzzEvent.notify, true);
-    assert.equal(parsedDry.conversations[0].buzzEvent.threshold, 'alert_250k');
+    assert.equal(parsedDry.conversations[0].buzzEvent.threshold, 'threshold_250k');
 
-    // 2. Live --write-status --notify-buzz when relay returns OK=false -> leaves lastNotifiedThreshold null
+    // 2. Repeated --write-status WITHOUT --notify-buzz appends alerts.jsonl EXACTLY ONCE,
+    //    leaves lastNotifiedThreshold null, and does not duplicate on subsequent runs or failed DMs
     let relayOk = false;
+    let dmAttempts = 0;
     const mockLibLoader = async () => ({
       loadIdentity: () => ({ sk: new Uint8Array(32), pk: 'b'.repeat(64) }),
       wrapDmNow: (_sk, recipientPk, text) => ({ id: 'dm-1', kind: 1059, tags: [['p', recipientPk]], content: text }),
       connect: async () => {
+        dmAttempts += 1;
         const ws = new EventEmitter();
         ws.send = (raw) => {
           const m = JSON.parse(raw);
@@ -434,18 +508,41 @@ test('CLI --dry-run & live --notify-buzz: dry-run writes/sends nothing; live upd
       '--config', cfgPath,
       '--status-dir', statusDir,
       '--write-status',
+      '--now', '2026-12-13T11:58:00Z',
+      '--json',
+    ], { libLoader: mockLibLoader, log: () => {} });
+    assert.equal(dmAttempts, 0);
+    assert.equal(loadPreviousGaugeState(statusDir, 'carbon').lastLoggedAlertThreshold, 'threshold_250k');
+    assert.equal(loadPreviousGaugeState(statusDir, 'carbon').lastNotifiedThreshold, null);
+    assert.equal(readFileSync(jsonlPath, 'utf-8').trim().split('\n').length, 1);
+
+    // Second --write-status without --notify-buzz -> still 1 line in alerts.jsonl
+    await runCli([
+      '--config', cfgPath,
+      '--status-dir', statusDir,
+      '--write-status',
+      '--now', '2026-12-13T11:59:00Z',
+      '--json',
+    ], { libLoader: mockLibLoader, log: () => {} });
+    assert.equal(readFileSync(jsonlPath, 'utf-8').trim().split('\n').length, 1);
+
+    // 3. Live --write-status --notify-buzz when relay returns OK=false -> leaves lastNotifiedThreshold null, still 1 JSONL line
+    await runCli([
+      '--config', cfgPath,
+      '--status-dir', statusDir,
+      '--write-status',
       '--notify-buzz',
       '--now', '2026-12-13T12:00:00Z',
       '--json',
     ], { libLoader: mockLibLoader, log: () => {} });
 
     const stateAfterFail = loadPreviousGaugeState(statusDir, 'carbon');
+    assert.equal(dmAttempts, 1);
     assert.equal(stateAfterFail.lastNotifiedThreshold, null);
-    const jsonlAfterFail = readFileSync(jsonlPath, 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(jsonlAfterFail.length, 1);
-    assert.equal(jsonlAfterFail[0].buzzDelivery.ok, false);
+    assert.equal(stateAfterFail.lastLoggedAlertThreshold, 'threshold_250k');
+    assert.equal(readFileSync(jsonlPath, 'utf-8').trim().split('\n').length, 1);
 
-    // 3. Retry when relay returns OK=true -> records lastNotifiedThreshold = 'alert_250k'
+    // 4. Retry when relay returns OK=true -> sends DM once, records lastNotifiedThreshold = 'threshold_250k', still 1 JSONL line
     relayOk = true;
     await runCli([
       '--config', cfgPath,
@@ -457,13 +554,12 @@ test('CLI --dry-run & live --notify-buzz: dry-run writes/sends nothing; live upd
     ], { libLoader: mockLibLoader, log: () => {} });
 
     const stateAfterOk = loadPreviousGaugeState(statusDir, 'carbon');
-    assert.equal(stateAfterOk.lastNotifiedThreshold, 'alert_250k');
-    const jsonlAfterOk = readFileSync(jsonlPath, 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(jsonlAfterOk.length, 2);
-    assert.equal(jsonlAfterOk[1].buzzDelivery.ok, true);
+    assert.equal(dmAttempts, 2);
+    assert.equal(stateAfterOk.lastNotifiedThreshold, 'threshold_250k');
+    assert.equal(stateAfterOk.lastLoggedAlertThreshold, 'threshold_250k');
+    assert.equal(readFileSync(jsonlPath, 'utf-8').trim().split('\n').length, 1);
 
-    // 4. Subsequent run at same threshold does NOT re-send DM
-    let connectCalls = 0;
+    // 5. Subsequent run at same threshold does NOT re-send DM or append JSONL
     await runCli([
       '--config', cfgPath,
       '--status-dir', statusDir,
@@ -471,22 +567,17 @@ test('CLI --dry-run & live --notify-buzz: dry-run writes/sends nothing; live upd
       '--notify-buzz',
       '--now', '2026-12-13T12:02:00Z',
       '--json',
-    ], {
-      libLoader: async () => {
-        connectCalls += 1;
-        return mockLibLoader();
-      },
-      log: () => {},
-    });
-    assert.equal(connectCalls, 0);
+    ], { libLoader: mockLibLoader, log: () => {} });
+    assert.equal(dmAttempts, 2);
+    assert.equal(readFileSync(jsonlPath, 'utf-8').trim().split('\n').length, 1);
 
-    // 5. Context drops below 200k (manual /compact in UI) -> clears lastNotifiedThreshold back to null
+    // 6. Context drops below 250k (e.g. 240k or manual /compact) -> clears BOTH lastNotifiedThreshold and lastLoggedAlertThreshold
     writeFileSync(transcriptFile, JSON.stringify({
       step_index: 3,
       type: 'PLANNER_RESPONSE',
       status: 'DONE',
       created_at: '2026-12-13T12:03:00Z',
-      input_tokens: 25000,
+      input_tokens: 240000,
       cache_read_tokens: 0,
     }) + '\n');
     await runCli([
@@ -497,7 +588,9 @@ test('CLI --dry-run & live --notify-buzz: dry-run writes/sends nothing; live upd
       '--now', '2026-12-13T12:05:00Z',
       '--json',
     ], { libLoader: mockLibLoader, log: () => {} });
-    assert.equal(loadPreviousGaugeState(statusDir, 'carbon').lastNotifiedThreshold, null);
+    const clearedState = loadPreviousGaugeState(statusDir, 'carbon');
+    assert.equal(clearedState.lastNotifiedThreshold, null);
+    assert.equal(clearedState.lastLoggedAlertThreshold, null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -568,15 +661,63 @@ test('board API queue check, bank read-back, and traversal-safe state paths', as
     assert.equal(sanitizeStateId('..'), 'unknown');
 
     const convId = '22222222-2222-2222-2222-222222222222';
+    const transcriptDir = join(dir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(transcriptDir, { recursive: true });
+    writeFileSync(join(transcriptDir, 'transcript_full.jsonl'), JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(Date.now() - 120_000).toISOString(),
+      input_tokens: 5000,
+      cache_read_tokens: 250000,
+    }) + '\n');
+
     writeStatusFile(statusDir, {
       updatedAt: '2026-12-13T12:00:00.000Z',
       agent: '../outside',
       conversationId: convId,
-      buzzEvent: { notify: true, threshold: 'bank_200k', message: 'crossed 200k' },
+      buzzEvent: { notify: true, threshold: 'threshold_250k', message: 'reached 250k' },
     });
     assert.equal(loadPreviousGaugeState(statusDir, '../outside').lastNotifiedThreshold, null);
+    assert.equal(loadPreviousGaugeState(statusDir, '../outside').lastLoggedAlertThreshold, null);
     assert.equal(JSON.parse(readFileSync(escapedFile, 'utf-8')).lastNotifiedThreshold, 'should-not-read');
 
+    // Configured non-empty queue holds BOTH banking and alerting (0 Buzz DMs, 0 alerts.jsonl)
+    mode = 'occupied';
+    const heldOccupied = await evaluateConversation({
+      id: 'carbon',
+      name: 'Carbon',
+      conversationId: convId,
+      bankedStatePath: bankPath,
+      board: boardCfg,
+    }, { antigravityRoot: dir, now: Date.now() });
+    assert.equal(heldOccupied.boardQueue.buildQueueEmpty, false);
+    assert.equal(heldOccupied.wakeSafety.boardBlocked, true);
+    assert.equal(heldOccupied.wakeSafety.blockedReason, 'board_queue_not_empty');
+    assert.equal(heldOccupied.decision.action, 'none');
+    assert.equal(heldOccupied.decision.wouldAction, 'bank_and_alert');
+    assert.equal(heldOccupied.decision.reason, 'board_queue_not_empty');
+    assert.equal(heldOccupied.buzzEvent.notify, false);
+    assert.equal(heldOccupied.alertJsonlEvent.log, false);
+
+    // Configured unreachable/unknown queue fails closed and holds BOTH banking and alerting
+    const heldUnknown = await evaluateConversation({
+      id: 'carbon',
+      name: 'Carbon',
+      conversationId: convId,
+      bankedStatePath: bankPath,
+      board: { ...boardCfg, tokenFile: join(dir, 'missing-token.json') },
+    }, { antigravityRoot: dir, now: Date.now() });
+    assert.equal(heldUnknown.boardQueue.status, 'unknown');
+    assert.equal(heldUnknown.wakeSafety.boardBlocked, true);
+    assert.equal(heldUnknown.wakeSafety.blockedReason, 'board_queue_unknown');
+    assert.equal(heldUnknown.decision.action, 'none');
+    assert.equal(heldUnknown.decision.wouldAction, 'bank_and_alert');
+    assert.equal(heldUnknown.buzzEvent.notify, false);
+    assert.equal(heldUnknown.alertJsonlEvent.log, false);
+
+    // Configured empty queue allows bank_and_alert + Buzz DM + alerts.jsonl
+    mode = 'empty';
     const evaluated = await evaluateConversation({
       id: 'carbon',
       name: 'Carbon',
@@ -585,7 +726,35 @@ test('board API queue check, bank read-back, and traversal-safe state paths', as
       board: boardCfg,
     }, { antigravityRoot: dir, now: Date.now() });
     assert.equal(evaluated.boardQueue.buildQueueEmpty, true);
+    assert.equal(evaluated.wakeSafety.boardBlocked, false);
     assert.equal(evaluated.bankReadBack.verified, true);
+    assert.equal(evaluated.decision.action, 'bank_and_alert');
+    assert.equal(evaluated.buzzEvent.notify, true);
+    assert.equal(evaluated.alertJsonlEvent.log, true);
+
+    // Verify CLI with configured occupied queue sends 0 DMs and writes 0 alerts.jsonl lines
+    mode = 'occupied';
+    const cfgOccupied = join(dir, 'cfg-occupied.json');
+    const jsonlOccupied = join(dir, 'occupied-alerts.jsonl');
+    writeFileSync(cfgOccupied, JSON.stringify({
+      antigravityRoot: dir,
+      conversations: [{
+        id: 'carbon',
+        name: 'Carbon',
+        conversationId: convId,
+        board: boardCfg,
+        alert: { buzzDir: dir, identityFile: join(dir, 'id.txt'), recipientPubkey: PUBKEY_HEX, jsonlPath: jsonlOccupied },
+      }],
+    }));
+    let occupiedDmCalls = 0;
+    await runCli([
+      '--config', cfgOccupied,
+      '--status-dir', join(dir, 'occupied-status'),
+      '--write-status',
+      '--notify-buzz',
+    ], { libLoader: async () => { occupiedDmCalls += 1; return {}; }, log: () => {} });
+    assert.equal(occupiedDmCalls, 0);
+    assert.equal(existsSync(jsonlOccupied), false);
   } finally {
     await new Promise((resolveClose) => server.close(resolveClose));
     rmSync(dir, { recursive: true, force: true });
