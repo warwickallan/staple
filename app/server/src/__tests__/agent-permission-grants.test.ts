@@ -165,4 +165,40 @@ describe("Board agent permission grants", () => {
     await expect(access.hasPermission(f.companyId, "agent", f.agentId, "agents:invite")).resolves.toBe(false);
     await expect(grants(f)).resolves.toEqual([]);
   });
+
+  it("backfills a revocable company settings grant only for eligible existing CEO seats", async () => {
+    const f = await seed();
+    await db.update(agents).set({ role: "ceo" }).where(eq(agents.id, f.agentId));
+    const otherSeats = [
+      { role: "engineer", status: "idle", membership: "active" },
+      { role: "ceo", status: "pending_approval", membership: "active" },
+      { role: "ceo", status: "terminated", membership: "active" },
+      { role: "ceo", status: "idle", membership: "active", lifecycleHolds: ["setup"] },
+      { role: "ceo", status: "idle", membership: "suspended" },
+      { role: "ceo", status: "idle", membership: null },
+    ].map((seat) => ({ ...seat, id: randomUUID() }));
+    await db.insert(agents).values(otherSeats.map(({ id, role, status, lifecycleHolds }) => ({
+      id, companyId: f.companyId, name: id, adapterType: "process", role, status, lifecycleHolds,
+    })));
+    await db.insert(companyMemberships).values(otherSeats.flatMap(({ id, membership }) => membership ? [{
+      companyId: f.companyId, principalType: "agent", principalId: id, membershipRole: "member", status: membership,
+    }] : []));
+
+    const migration = await readFile(new URL(
+      "../../../packages/db/src/migrations/0516_legacy_ceo_company_settings_grant.sql", import.meta.url,
+    ), "utf8");
+    await db.execute(sql.raw(migration));
+    await db.execute(sql.raw(migration));
+
+    const seatGrants = await db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, f.companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+    ));
+    expect(seatGrants).toEqual([
+      expect.objectContaining({ principalId: f.agentId, permissionKey: "company:manage_settings", scope: null }),
+    ]);
+    const access = accessService(db);
+    await expect(access.hasPermission(f.companyId, "agent", f.agentId, "company:manage_settings")).resolves.toBe(true);
+    await expect(access.hasPermission(f.companyId, "agent", otherSeats[0].id, "company:manage_settings")).resolves.toBe(false);
+  });
 });
