@@ -188,7 +188,7 @@ describeEmbeddedPostgres("pending approval agent config integrity", () => {
     });
   });
 
-  it("keeps a CEO's hiring authority as saved when another permission changes", async () => {
+  it("keeps the legacy hiring flag off when unrelated permissions change", async () => {
     const companyId = await seedCompany();
     const service = agentService(db);
     const insertCeo = (permissions: Record<string, unknown>) => db.insert(agents).values({
@@ -199,11 +199,11 @@ describeEmbeddedPostgres("pending approval agent config integrity", () => {
 
     const legacy = await insertCeo({});
     await service.updatePermissions(legacy.id, { canCreateSkills: false } as never);
-    expect(await stored(legacy.id)).toMatchObject({ canCreateAgents: true, canCreateSkills: false });
+    expect(await stored(legacy.id)).toMatchObject({ canCreateAgents: false, canCreateSkills: false });
 
     const unrecorded = await insertCeo({ canCreateAgents: false, canCreateSkills: true });
     await service.updatePermissions(unrecorded.id, { canCreateSkills: false } as never);
-    expect(await stored(unrecorded.id)).toMatchObject({ canCreateAgents: true, canCreateSkills: false });
+    expect(await stored(unrecorded.id)).toMatchObject({ canCreateAgents: false, canCreateSkills: false });
 
     const denial = { actorType: "user", actorId: "board-user", at: "2026-11-08T00:00:00.000Z" };
     const denied = await insertCeo({ canCreateAgents: false, canCreateSkills: true, ceoHiringDeniedBy: denial });

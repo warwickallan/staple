@@ -4,13 +4,14 @@ import { type BudgetServiceHooks } from "./budgets.js";
 
 import { and, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, agentConfigRevisions, agentApiKeys, heartbeatRuns } from "@paperclipai/db";
+import { agents, agentConfigRevisions, agentApiKeys, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
 import { isUuidLike, normalizeAgentApiKeyScope, normalizeAgentUrlKey, type AgentApiKeyScope } from "@paperclipai/shared";
 
 import { conflict, notFound, unprocessable } from "../errors.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
-import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { normalizeAgentPermissions, permissionsImplyLowTrust } from "../lib/agent-permissions.js";
+import { accessService } from "./access.js";
 
 import {
   agentRecordQueries,
@@ -44,7 +45,11 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
 
     getById,
 
-    updatePermissions: async (id: string, permissions: Record<string, unknown> & { canCreateAgents: boolean }, options?: { actorAgentId?: string | null }) => {
+    updatePermissions: async (
+      id: string,
+      permissions: Record<string, unknown> & { canCreateAgents: boolean },
+      options?: { actorAgentId?: string | null; hiringControl?: { grantedByUserId: string | null } },
+    ) => {
       const existing = await getById(id);
       if (!existing) return null;
       if (existing.status === "pending_approval") {
@@ -62,11 +67,29 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         if (!current) return null;
         if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before board approval");
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
+        const nextPermissions = normalizeAgentPermissions({ ...current.permissions, ...protectedPermissions });
+        if (options?.hiringControl) {
+          const hiringEnabled = nextPermissions.canCreateAgents && !permissionsImplyLowTrust(nextPermissions);
+          nextPermissions.canCreateAgents = hiringEnabled;
+          const access = accessService(tx as unknown as Db);
+          if (hiringEnabled) {
+            await access.ensureMembership(current.companyId, "agent", id, "member", "active");
+            await tx.insert(principalPermissionGrants).values({
+              companyId: current.companyId,
+              principalType: "agent",
+              principalId: id,
+              permissionKey: "agents:create",
+              grantedByUserId: options.hiringControl.grantedByUserId,
+            }).onConflictDoNothing();
+          } else {
+            await access.setPrincipalPermission(current.companyId, "agent", id, "agents:create", false, null);
+          }
+        }
         await notifyAttentionRetentionWork(tx, { companyId: current.companyId });
         return tx
         .update(agents)
         .set({
-          permissions: normalizeAgentPermissions({ ...current.permissions, ...protectedPermissions }, { role: current.role }),
+          permissions: nextPermissions,
           updatedAt: new Date(),
         })
         .where(eq(agents.id, id))

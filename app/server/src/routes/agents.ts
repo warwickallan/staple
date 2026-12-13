@@ -8,7 +8,7 @@ import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
-import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
@@ -1374,6 +1374,19 @@ export function agentRoutes(
     };
   }
 
+  async function agentHiringEnabled(
+    agent: { id: string; companyId: string },
+    grants: Awaited<ReturnType<typeof access.listPrincipalGrants>>,
+  ) {
+    if (!grants.some((grant) => grant.permissionKey === "agents:create")) return false;
+    const decision = await access.decide({
+      actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key" },
+      action: "agents:create",
+      resource: { type: "company", companyId: agent.companyId },
+    });
+    return decision.allowed;
+  }
+
   async function buildAgentDetail(
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     options?: { restricted?: boolean },
@@ -1389,6 +1402,7 @@ export function agentRoutes(
 
     return {
       ...baseAgent,
+      permissions: { ...baseAgent?.permissions, canCreateAgents: await agentHiringEnabled(agent, accessState.grants) },
       chainOfCommand,
       access: accessState,
     };
@@ -5190,8 +5204,8 @@ export function agentRoutes(
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
-      const savedCanCreateAgents = normalizeAgentPermissions(existing.permissions, { role: existing.role }).canCreateAgents;
-      if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedCanCreateAgents) {
+      const grants = await access.listPrincipalGrants(existing.companyId, "agent", existing.id);
+      if (req.body.canCreateAgents || grants.some((grant) => grant.permissionKey === "agents:create")) {
         await assertCanCreateAgentsForCompany(req, existing.companyId, { hiring: true });
       }
     } else {
@@ -5208,7 +5222,10 @@ export function agentRoutes(
           at: new Date().toISOString(),
         } }
       : req.body;
-    const agent = await svc.updatePermissions(id, permissionsPatch, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
+    const agent = await svc.updatePermissions(id, permissionsPatch, {
+      actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+      hiringControl: { grantedByUserId: req.actor.type === "board" ? (req.actor.userId ?? null) : null },
+    });
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -5217,11 +5234,6 @@ export function agentRoutes(
     const effectiveCanAssignTasks =
       agent.role === "ceo" || Boolean(agent.permissions?.canCreateAgents) || req.body.canAssignTasks;
     await access.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
-    // The toggle is the visible hiring control: turning it off also removes an
-    // explicit agents:create grant that would otherwise still allow hiring.
-    if (req.body.canCreateAgents === false) {
-      await access.setPrincipalPermission(agent.companyId, "agent", agent.id, "agents:create", false, null);
-    }
     await access.setPrincipalPermission(
       agent.companyId,
       "agent",
