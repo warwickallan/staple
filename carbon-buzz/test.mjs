@@ -52,6 +52,8 @@ const start = () => {
   exited = new Promise((r) => proc.once('exit', r));
 };
 const stop = async () => { proc.kill(); await exited; };
+// PR 67 check (Rook, 13 Dec): never wait on `exited` without a limit. True if the bridge exited in time; if not, it is killed.
+const exitedWithin = async (ms = 9000) => { const ok = await Promise.race([exited.then(() => true), wait(ms).then(() => false)]); if (!ok) { proc.kill(); await Promise.race([exited, wait(2000)]); } return ok; };
 let fails = 0; const t = (n, ok) => { if (!ok) fails++; console.log((ok ? 'PASS ' : 'FAIL ') + n); };
 const listening = () => until(() => [...socks].some((s) => !older.has(s) && Object.values(s.subs).some((f) => f.kinds[0] === 9)));
 try {
@@ -107,8 +109,9 @@ try {
   // (a) PR 66 review, finding 3: the claimed file is KEPT. On restart the retry must rebuild the same event, so it's one post.
   const crashTok = tok(wakes()[n]);   // the "fourth" wake's token, not used yet
   mode = 'crash'; writeFileSync(join(outbox, 'c1.json'), JSON.stringify({ token: crashTok, text: 'crash reply' }));
-  await until(() => posts.some((p) => p.content === 'crash reply')); await exited;
-  const firstId = posts.find((p) => p.content === 'crash reply').id;
+  { const posted = await until(() => posts.some((p) => p.content === 'crash reply')), gone = await exitedWithin();
+    t('crash case (a): the relay accepted the reply and the bridge then exited', posted && gone); }
+  const firstId = posts.find((p) => p.content === 'crash reply')?.id;
   start(); await listening();
   t('a crash after the relay accepted does not publish the reply twice (same event id on retry)',
     await until(() => !readdirSync(outbox).some((x) => x.startsWith('c1.json'))) && posts.filter((p) => p.content === 'crash reply').every((p) => p.id === firstId));
@@ -117,7 +120,8 @@ try {
   // (b) Worst case: the sent file is already gone, but nothing recorded the token as used (the old code removed the file first).
   const crashTok2 = tok(wakes()[n + 1]);   // the "fake" wake's token, not used yet
   mode = 'crash'; writeFileSync(join(outbox, 'c3.json'), JSON.stringify({ token: crashTok2, text: 'crash reply two' }));
-  await until(() => posts.some((p) => p.content === 'crash reply two')); await exited;
+  { const posted = await until(() => posts.some((p) => p.content === 'crash reply two')), gone = await exitedWithin();
+    t('crash case (b): the relay accepted the reply and the bridge then exited', posted && gone); }
   for (const f of readdirSync(outbox).filter((x) => x.startsWith('c3.json'))) rmSync(join(outbox, f));
   writeFileSync(join(outbox, 'c4.json'), JSON.stringify({ token: crashTok2, text: 'reuse after crash two' }));
   start(); await listening();
