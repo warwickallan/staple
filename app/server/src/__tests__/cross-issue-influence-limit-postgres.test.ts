@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -112,5 +112,110 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, runId)));
     expect(recorded.filter((row) => row.action === "issue.cross_issue_influence_observed")).toHaveLength(20);
     expect(recorded.filter((row) => row.action === "issue.cross_issue_influence_cap_rejected")).toHaveLength(1);
+  });
+
+  it("serializes concurrent runless writes at the daily cap and isolates them from per-run counters", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const sourceIssueId = randomUUID();
+    const targetIssueId = randomUUID();
+    const now = new Date("2026-08-12T12:00:00.000Z");
+    const expiredAt = new Date(now.getTime() - 24 * 60 * 60 * 1000 - 1_000);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip Daily",
+      issuePrefix: `D${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      defaultResponsibleUserId: "board-user",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Chat Coder",
+      role: "engineer",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "running",
+      responsibleUserId: "board-user",
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    // One stale entry (>24h ago) should not count against today's budget, while
+    // 18 recent runless entries leave slots 19 and 20 for concurrent callers.
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        runId: null,
+        action: "issue.cross_issue_influence_observed",
+        entityType: "issue",
+        entityId: targetIssueId,
+        createdAt: expiredAt,
+      },
+      ...Array.from({ length: 18 }, () => ({
+        companyId,
+        actorType: "agent" as const,
+        actorId: agentId,
+        agentId,
+        runId: null,
+        action: "issue.cross_issue_influence_observed",
+        entityType: "issue",
+        entityId: targetIssueId,
+        createdAt: new Date(now.getTime() - 60_000),
+      })),
+    ]);
+
+    const runlessInput = {
+      companyId,
+      runId: null,
+      allowWithoutRun: true,
+      agentId,
+      targetIssueId,
+      targetIssueIdentifier: "CAP-3",
+      kind: "comment" as const,
+      now,
+    };
+    const decisions = await Promise.all([
+      observeCrossIssueInfluence(db, runlessInput),
+      observeCrossIssueInfluence(db, { ...runlessInput, kind: "update" }),
+      observeCrossIssueInfluence(db, runlessInput),
+    ]);
+
+    expect(decisions.map((decision) => decision?.allowed).sort()).toEqual([false, true, true]);
+    expect(decisions.map((decision) => decision?.count).sort((a, b) => Number(a) - Number(b)))
+      .toEqual([19, 20, 21]);
+    expect(decisions.every((decision) => decision?.scope === "daily")).toBe(true);
+
+    // Exhausting the daily runless counter must not consume the heartbeat run's per-run budget.
+    const runScopedDecision = await observeCrossIssueInfluence(db, {
+      companyId,
+      runId,
+      agentId,
+      targetIssueId,
+      targetIssueIdentifier: "CAP-3",
+      kind: "comment",
+      now,
+    });
+    expect(runScopedDecision).toMatchObject({ allowed: true, count: 1, cap: 20 });
+
+    const runlessRows = await db
+      .select({ action: activityLog.action })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.agentId, agentId),
+        isNull(activityLog.runId),
+      ));
+    expect(runlessRows.filter((row) => row.action === "issue.cross_issue_influence_observed")).toHaveLength(21);
+    expect(runlessRows.filter((row) => row.action === "issue.cross_issue_influence_cap_rejected")).toHaveLength(1);
   });
 });

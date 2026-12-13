@@ -1685,6 +1685,117 @@ describeEmbeddedPostgres("authorization service", () => {
     })).resolves.toMatchObject({ allowed: true, reason: "allow_self" });
   });
 
+  it("governs tasks:write_without_run by agent grant, status, membership, company scope, trust presets, and active responsible user", async () => {
+    const company = await createCompany(db, "WriteWithoutRun");
+    const otherCompany = await createCompany(db, "WriteWithoutRunForeign");
+    const caller = await createAgent(db, company.id);
+    const activeUserId = await createUser(db, { id: `writer-owner-${randomUUID()}` });
+    const viewerUserId = await createUser(db, { id: `writer-viewer-${randomUUID()}` });
+    const issue = await createIssue(db, company.id, { title: "Target card" });
+    const foreignIssue = await createIssue(db, otherCompany.id, { title: "Foreign card" });
+    const authz = authorizationService(db);
+
+    await db.insert(companyMemberships).values([
+      { companyId: company.id, principalType: "user", principalId: activeUserId, status: "active", membershipRole: "operator" },
+      { companyId: company.id, principalType: "user", principalId: viewerUserId, status: "active", membershipRole: "viewer" },
+      { companyId: company.id, principalType: "agent", principalId: caller.id, status: "active", membershipRole: "member" },
+    ]);
+
+    const decideWriteWithoutRun = (overrides: Partial<AuthorizationActor> = {}, resourceIssue = issue) =>
+      authz.decide({
+        actor: {
+          type: "agent",
+          agentId: caller.id,
+          companyId: company.id,
+          source: "agent_key",
+          onBehalfOfUserId: activeUserId,
+          ...overrides,
+        },
+        action: "tasks:write_without_run",
+        resource: { type: "issue", companyId: resourceIssue.companyId, issueId: resourceIssue.id },
+      });
+
+    // Denied by default without explicit grant.
+    await expect(decideWriteWithoutRun()).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_missing_grant",
+    });
+
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id,
+      principalType: "agent",
+      principalId: caller.id,
+      permissionKey: "tasks:write_without_run",
+      scope: null,
+      grantedByUserId: activeUserId,
+    });
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, caller.id));
+
+    await expect(decideWriteWithoutRun()).resolves.toMatchObject({
+      allowed: true,
+      reason: "allow_explicit_grant",
+      grant: { permissionKey: "tasks:write_without_run" },
+    });
+
+    // Foreign company denied.
+    await expect(decideWriteWithoutRun({}, foreignIssue)).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_company_boundary",
+    });
+
+    // Paused, terminated, and pending_approval callers are denied even with a grant.
+    for (const status of ["paused", "terminated", "pending_approval"] as const) {
+      await db.update(agents).set({ status }).where(eq(agents.id, caller.id));
+      await expect(decideWriteWithoutRun(), status).resolves.toMatchObject({
+        allowed: false,
+        reason: "deny_missing_membership",
+      });
+    }
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, caller.id));
+
+    // Viewer or missing responsible user cannot authorize runless writes.
+    await expect(decideWriteWithoutRun({ onBehalfOfUserId: viewerUserId })).resolves.toMatchObject({
+      allowed: false,
+      code: "RESPONSIBLE_USER_UNAUTHORIZED",
+    });
+    await expect(decideWriteWithoutRun({ onBehalfOfUserId: "missing-user" })).resolves.toMatchObject({
+      allowed: false,
+      code: "RESPONSIBLE_USER_UNAVAILABLE",
+    });
+
+    // Scoped keys (skill_test, task_bridge) and low_trust_review preset are denied.
+    await expect(decideWriteWithoutRun({
+      keyScope: { kind: "skill_test", issueId: issue.id },
+    })).resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+    await expect(decideWriteWithoutRun({
+      keyId: randomUUID(),
+      keyScope: { kind: "task_bridge", parentIssueId: issue.id },
+    })).resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+
+    await db.update(agents).set({
+      permissions: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: company.id } },
+      },
+    }).where(eq(agents.id, caller.id));
+    await expect(decideWriteWithoutRun()).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_low_trust_boundary",
+    });
+    await db.update(agents).set({ permissions: {} }).where(eq(agents.id, caller.id));
+
+    // Suspended company membership denies even active idle seat with grant.
+    await db.update(companyMemberships).set({ status: "suspended" }).where(and(
+      eq(companyMemberships.companyId, company.id),
+      eq(companyMemberships.principalType, "agent"),
+      eq(companyMemberships.principalId, caller.id),
+    ));
+    await expect(decideWriteWithoutRun()).resolves.toMatchObject({
+      allowed: false,
+      reason: "deny_missing_membership",
+    });
+  });
+
   it("allows mentioned agents to read and comment on assigned issues without granting issue mutation", async () => {
     const company = await createCompany(db, "MentionCommentAuth");
     const allowedProject = await createProject(db, company.id, "MentionAllowed");

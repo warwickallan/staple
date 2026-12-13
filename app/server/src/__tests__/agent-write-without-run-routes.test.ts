@@ -1,0 +1,874 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import type { Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq, isNull, ne } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agentApiKeys,
+  agents,
+  agentWakeupRequests,
+  authUsers,
+  boardApiKeys,
+  companies,
+  companyMemberships,
+  createDb,
+  heartbeatRuns,
+  issueComments,
+  issues,
+  principalPermissionGrants,
+} from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import { createApp } from "../app.js";
+import { CROSS_ISSUE_INFLUENCE_LIMIT } from "../services/cross-issue-influence-limit.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const describePostgres = support.supported ? describe : describe.skip;
+if (!support.supported) {
+  console.warn(`Skipping agent write without run route tests: ${support.reason}`);
+}
+
+const ADAPTER = "agent_write_without_run_fixture";
+const HEARTBEAT = {
+  enabled: false,
+  wakeOnDemand: false,
+  wakeOnAssignment: false,
+  intervalSec: 0,
+  maxConcurrentRuns: 1,
+};
+const hash = (token: string) => createHash("sha256").update(token).digest("hex");
+
+/**
+ * Verifies GH-49: an explicitly board-granted active agent seat can comment on
+ * and update same-company cards with its agent key and no heartbeat run, while
+ * ungranted/revoked/restricted actors stay fail-closed, audit entries preserve
+ * real attribution (`runId: null`), no unintended wakes occur, and the daily
+ * cap (20) is enforced separately from the per-run cap.
+ */
+describePostgres("agent card writes without a heartbeat run (tasks:write_without_run)", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let home: string;
+  let previousHome: string | undefined;
+  let previousDatabaseUrl: string | undefined;
+  let server: Server | undefined;
+  let app: Awaited<ReturnType<typeof createApp>> | undefined;
+  let baseUrl = "";
+  const startedRuns: string[] = [];
+
+  const companyAId = randomUUID();
+  const companyBId = randomUUID();
+  const boardUserId = `board-owner-${randomUUID()}`;
+  const viewerUserId = `board-viewer-${randomUUID()}`;
+
+  const writerId = randomUUID();
+  const peerId = randomUUID();
+  const lowTrustId = randomUUID();
+  const foreignAgentId = randomUUID();
+
+  const activeRunId = randomUUID();
+  const ownOpenIssueId = randomUUID();
+  const ownUnlockedInProgressId = randomUUID();
+  const ownLockedInProgressId = randomUUID();
+  const unassignedIssueId = randomUUID();
+  const peerOpenIssueId = randomUUID();
+  const doneIssueId = randomUUID();
+  const dmThreadId = randomUUID();
+  const foreignIssueId = randomUUID();
+
+  const boardToken = `pcp_board_${randomUUID()}`;
+  const writerToken = `pcp_agent_${randomUUID()}`;
+  const viewerBoundToken = `pcp_agent_viewer_${randomUUID()}`;
+  const skillTestToken = `pcp_agent_skill_${randomUUID()}`;
+  const taskBridgeToken = `pcp_agent_bridge_${randomUUID()}`;
+  const lowTrustToken = `pcp_agent_low_${randomUUID()}`;
+
+  beforeAll(async () => {
+    previousHome = process.env.PAPERCLIP_HOME;
+    previousDatabaseUrl = process.env.DATABASE_URL;
+    home = await mkdtemp(join(tmpdir(), "agent-write-without-run-"));
+    process.env.PAPERCLIP_HOME = home;
+    delete process.env.DATABASE_URL;
+    database = await startEmbeddedPostgresTestDatabase("agent-write-without-run-");
+    db = createDb(database.connectionString);
+
+    registerServerAdapter({
+      type: ADAPTER,
+      supportsLocalAgentJwt: false,
+      execute: async (input) => {
+        startedRuns.push(input.runId);
+        return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
+      },
+      testEnvironment: async () => ({
+        adapterType: ADAPTER,
+        status: "pass",
+        checks: [],
+        testedAt: new Date().toISOString(),
+      }),
+    });
+
+    await db.insert(companies).values([
+      {
+        id: companyAId,
+        name: "Chat Write Co",
+        issuePrefix: `CW${companyAId.slice(0, 4).toUpperCase()}`,
+        defaultResponsibleUserId: boardUserId,
+      },
+      {
+        id: companyBId,
+        name: "Foreign Co",
+        issuePrefix: `FC${companyBId.slice(0, 4).toUpperCase()}`,
+        defaultResponsibleUserId: boardUserId,
+      },
+    ]);
+
+    await db.insert(authUsers).values([
+      {
+        id: boardUserId,
+        name: "Owner",
+        email: `${boardUserId}@example.test`,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: viewerUserId,
+        name: "Viewer",
+        email: `${viewerUserId}@example.test`,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+
+    await db.insert(companyMemberships).values([
+      {
+        companyId: companyAId,
+        principalType: "user",
+        principalId: boardUserId,
+        status: "active",
+        membershipRole: "owner",
+      },
+      {
+        companyId: companyAId,
+        principalType: "user",
+        principalId: viewerUserId,
+        status: "active",
+        membershipRole: "viewer",
+      },
+      {
+        companyId: companyBId,
+        principalType: "user",
+        principalId: boardUserId,
+        status: "active",
+        membershipRole: "owner",
+      },
+      {
+        companyId: companyAId,
+        principalType: "agent",
+        principalId: writerId,
+        status: "active",
+        membershipRole: "member",
+      },
+      {
+        companyId: companyAId,
+        principalType: "agent",
+        principalId: peerId,
+        status: "active",
+        membershipRole: "member",
+      },
+      {
+        companyId: companyAId,
+        principalType: "agent",
+        principalId: lowTrustId,
+        status: "active",
+        membershipRole: "member",
+      },
+      {
+        companyId: companyBId,
+        principalType: "agent",
+        principalId: foreignAgentId,
+        status: "active",
+        membershipRole: "member",
+      },
+    ]);
+
+    await db.insert(agents).values([
+      {
+        id: writerId,
+        companyId: companyAId,
+        name: "Writer Seat",
+        adapterType: ADAPTER,
+        status: "idle",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: HEARTBEAT },
+      },
+      {
+        id: peerId,
+        companyId: companyAId,
+        name: "Peer Seat",
+        adapterType: ADAPTER,
+        status: "idle",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: HEARTBEAT },
+      },
+      {
+        id: lowTrustId,
+        companyId: companyAId,
+        name: "Low Trust Seat",
+        adapterType: ADAPTER,
+        status: "idle",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: HEARTBEAT },
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: companyAId },
+          },
+        },
+      },
+      {
+        id: foreignAgentId,
+        companyId: companyBId,
+        name: "Foreign Seat",
+        adapterType: ADAPTER,
+        status: "idle",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: HEARTBEAT },
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values({
+      id: activeRunId,
+      companyId: companyAId,
+      agentId: writerId,
+      status: "running",
+      responsibleUserId: boardUserId,
+      contextSnapshot: { issueId: ownLockedInProgressId },
+    });
+
+    await db.insert(issues).values([
+      {
+        id: ownOpenIssueId,
+        companyId: companyAId,
+        title: "Writer todo card",
+        status: "todo",
+        assigneeAgentId: writerId,
+        responsibleUserId: boardUserId,
+        issueNumber: 1,
+      },
+      {
+        id: ownUnlockedInProgressId,
+        companyId: companyAId,
+        title: "Writer unlocked in_progress card",
+        status: "in_progress",
+        assigneeAgentId: writerId,
+        checkoutRunId: null,
+        executionRunId: null,
+        responsibleUserId: boardUserId,
+        issueNumber: 2,
+      },
+      {
+        id: ownLockedInProgressId,
+        companyId: companyAId,
+        title: "Writer live-run in_progress card",
+        status: "in_progress",
+        assigneeAgentId: writerId,
+        checkoutRunId: activeRunId,
+        executionRunId: activeRunId,
+        responsibleUserId: boardUserId,
+        issueNumber: 3,
+      },
+      {
+        id: unassignedIssueId,
+        companyId: companyAId,
+        title: "Unassigned card",
+        status: "todo",
+        assigneeAgentId: null,
+        responsibleUserId: boardUserId,
+        issueNumber: 4,
+      },
+      {
+        id: peerOpenIssueId,
+        companyId: companyAId,
+        title: "Peer todo card",
+        status: "todo",
+        assigneeAgentId: peerId,
+        responsibleUserId: boardUserId,
+        issueNumber: 5,
+      },
+      {
+        id: doneIssueId,
+        companyId: companyAId,
+        title: "Completed peer card",
+        status: "done",
+        assigneeAgentId: peerId,
+        responsibleUserId: boardUserId,
+        issueNumber: 6,
+      },
+      {
+        id: dmThreadId,
+        companyId: companyAId,
+        title: "DM conversation thread",
+        status: "in_progress",
+        assigneeAgentId: writerId,
+        conversationAgentId: writerId,
+        conversationUserId: boardUserId,
+        conversationState: "active",
+        responsibleUserId: boardUserId,
+        issueNumber: 7,
+      },
+      {
+        id: foreignIssueId,
+        companyId: companyBId,
+        title: "Foreign card",
+        status: "todo",
+        assigneeAgentId: foreignAgentId,
+        responsibleUserId: boardUserId,
+        issueNumber: 1,
+      },
+    ]);
+
+    await db.insert(agentApiKeys).values([
+      {
+        companyId: companyAId,
+        agentId: writerId,
+        name: "Writer chat key",
+        keyHash: hash(writerToken),
+        responsibleUserId: boardUserId,
+      },
+      {
+        companyId: companyAId,
+        agentId: writerId,
+        name: "Viewer-bound key",
+        keyHash: hash(viewerBoundToken),
+        responsibleUserId: viewerUserId,
+      },
+      {
+        companyId: companyAId,
+        agentId: writerId,
+        name: "Skill test key",
+        keyHash: hash(skillTestToken),
+        responsibleUserId: boardUserId,
+        scopeConfig: { kind: "skill_test", issueId: ownOpenIssueId },
+      },
+      {
+        companyId: companyAId,
+        agentId: writerId,
+        name: "Task bridge key",
+        keyHash: hash(taskBridgeToken),
+        responsibleUserId: boardUserId,
+        scopeConfig: { kind: "task_bridge", parentIssueId: ownOpenIssueId },
+      },
+      {
+        companyId: companyAId,
+        agentId: lowTrustId,
+        name: "Low trust key",
+        keyHash: hash(lowTrustToken),
+        responsibleUserId: boardUserId,
+      },
+    ]);
+
+    await db.insert(boardApiKeys).values({
+      userId: boardUserId,
+      name: "Board",
+      keyHash: hash(boardToken),
+    });
+
+    await db.insert(principalPermissionGrants).values({
+      companyId: companyAId,
+      principalType: "user",
+      principalId: boardUserId,
+      permissionKey: "users:manage_permissions",
+      scope: null,
+      grantedByUserId: boardUserId,
+    });
+
+    app = await createApp(db, {
+      uiMode: "none",
+      serverPort: 0,
+      bindHost: "127.0.0.1",
+      allowedHostnames: ["127.0.0.1"],
+      deploymentMode: "authenticated",
+      deploymentExposure: "private",
+      authReady: true,
+      companyDeletionEnabled: false,
+      managedPluginAutoInstall: [],
+      storageService: createStorageService(createLocalDiskStorageProvider(home)),
+      decisionServiceOptions: { wakeOriginAgent: async () => null },
+    });
+    await app.locals.bundledPluginsStartup;
+    server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => server!.once("listening", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    baseUrl = `http://127.0.0.1:${address.port}`;
+  }, 180_000);
+
+  afterAll(async () => {
+    unregisterServerAdapter(ADAPTER);
+    await app?.locals.paperclipShutdown?.();
+    if (server) {
+      await new Promise<void>((resolve, reject) =>
+        server!.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+    await db?.$client.end({ timeout: 5 });
+    await database?.cleanup();
+    if (home) await rm(home, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+    else process.env.PAPERCLIP_HOME = previousHome;
+    if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previousDatabaseUrl;
+  }, 60_000);
+
+  async function requestJson(
+    method: "POST" | "PATCH",
+    path: string,
+    token: string,
+    body: Record<string, unknown>,
+    extraHeaders: Record<string, string> = {},
+  ) {
+    const response = await fetch(`${baseUrl}/api${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        ...extraHeaders,
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+    return { status: response.status, body: parsed, text };
+  }
+
+  it("refuses runless comments and updates by default when tasks:write_without_run is not granted", async () => {
+    const commentDenied = await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "Should fail without grant" },
+    );
+    expect(commentDenied.status, commentDenied.text).toBe(403);
+    expect(commentDenied.body?.details).toMatchObject({
+      code: "cross_issue_influence_run_context_required",
+    });
+
+    const patchUpdateDenied = await requestJson(
+      "PATCH",
+      `/issues/${ownOpenIssueId}`,
+      writerToken,
+      { title: "Denied title" },
+    );
+    expect(patchUpdateDenied.status, patchUpdateDenied.text).toBe(403);
+    expect(patchUpdateDenied.body?.details).toMatchObject({
+      code: "cross_issue_influence_run_context_required",
+    });
+
+    const patchCommentDenied = await requestJson(
+      "PATCH",
+      `/issues/${ownOpenIssueId}`,
+      writerToken,
+      { comment: "Denied patch comment" },
+    );
+    expect(patchCommentDenied.status, patchCommentDenied.text).toBe(403);
+    expect(patchCommentDenied.body?.details).toMatchObject({
+      code: "cross_issue_influence_run_context_required",
+    });
+
+    const existingComments = await db
+      .select()
+      .from(issueComments)
+      .where(eq(issueComments.issueId, ownOpenIssueId));
+    expect(existingComments).toHaveLength(0);
+    expect(startedRuns).toHaveLength(0);
+  }, 60_000);
+
+  it("allows granted agent seat to comment and update cards without a run, audits as agent with runId null, and triggers no unintended wakes", async () => {
+    const granted = await requestJson(
+      "PATCH",
+      `/agents/${writerId}/permission-grants`,
+      boardToken,
+      { permissionKey: "tasks:write_without_run", enabled: true },
+    );
+    expect(granted.status, granted.text).toBe(200);
+
+    // 1. Comment on own card (including an @mention of peerId).
+    const ownComment = await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: `Progress from chat [Peer](agent://${peerId})` },
+    );
+    expect(ownComment.status, ownComment.text).toBe(201);
+    expect(ownComment.body).toMatchObject({
+      authorAgentId: writerId,
+      createdByRunId: null,
+      onBehalfOfUserId: boardUserId,
+    });
+
+    // 2. PATCH update on own unlocked in_progress card without runId.
+    const ownInProgressUpdate = await requestJson(
+      "PATCH",
+      `/issues/${ownUnlockedInProgressId}`,
+      writerToken,
+      { title: "Updated from external chat", description: "Fresh notes" },
+    );
+    expect(ownInProgressUpdate.status, ownInProgressUpdate.text).toBe(200);
+    expect(ownInProgressUpdate.body).toMatchObject({
+      id: ownUnlockedInProgressId,
+      title: "Updated from external chat",
+    });
+
+    // 3. PATCH field update + comment on unassigned card.
+    const unassignedUpdate = await requestJson(
+      "PATCH",
+      `/issues/${unassignedIssueId}`,
+      writerToken,
+      { priority: "high", comment: "Triaged from external chat" },
+    );
+    expect(unassignedUpdate.status, unassignedUpdate.text).toBe(200);
+
+    // 4. Comment on peer's todo card (wakeOnDemand: false) and on a done card.
+    const peerComment = await requestJson(
+      "POST",
+      `/issues/${peerOpenIssueId}/comments`,
+      writerToken,
+      { body: "Coordination note from chat" },
+    );
+    expect(peerComment.status, peerComment.text).toBe(201);
+
+    const doneComment = await requestJson(
+      "POST",
+      `/issues/${doneIssueId}/comments`,
+      writerToken,
+      { body: "Post-close note from chat" },
+    );
+    expect(doneComment.status, doneComment.text).toBe(201);
+
+    // Audit checks: real agent attribution, responsibleUserId set, runId: null.
+    const commentAudit = await db
+      .select()
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyAId),
+        eq(activityLog.entityId, ownOpenIssueId),
+        eq(activityLog.action, "issue.comment_added"),
+      ));
+    expect(commentAudit).toHaveLength(1);
+    expect(commentAudit[0]).toMatchObject({
+      actorType: "agent",
+      actorId: writerId,
+      agentId: writerId,
+      runId: null,
+      responsibleUserId: boardUserId,
+    });
+
+    const updateAudit = await db
+      .select()
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyAId),
+        eq(activityLog.entityId, ownUnlockedInProgressId),
+        eq(activityLog.action, "issue.updated"),
+      ));
+    expect(updateAudit).toHaveLength(1);
+    expect(updateAudit[0]).toMatchObject({
+      actorType: "agent",
+      actorId: writerId,
+      agentId: writerId,
+      runId: null,
+      responsibleUserId: boardUserId,
+    });
+
+    // No auto-wake checks: zero wake requests and zero extra runs started.
+    const extraRuns = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyAId), ne(heartbeatRuns.id, activeRunId)));
+    expect(extraRuns).toHaveLength(0);
+    const wakeRequests = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.companyId, companyAId));
+    expect(wakeRequests).toHaveLength(0);
+    expect(startedRuns).toHaveLength(0);
+
+    // Live run checkout lock on in_progress card still protects active runs.
+    const lockedConflict = await requestJson(
+      "PATCH",
+      `/issues/${ownLockedInProgressId}`,
+      writerToken,
+      { title: "Attempt stomp" },
+    );
+    expect(lockedConflict.status, lockedConflict.text).toBe(409);
+
+    // Internal DM threads & /agents/me/chat/messages still require a run.
+    const dmCommentDenied = await requestJson(
+      "POST",
+      `/issues/${dmThreadId}/comments`,
+      writerToken,
+      { body: "No run DM comment" },
+    );
+    expect(dmCommentDenied.status, dmCommentDenied.text).toBe(403);
+
+    const dmPatchDenied = await requestJson(
+      "PATCH",
+      `/issues/${dmThreadId}`,
+      writerToken,
+      { title: "No run DM patch" },
+    );
+    expect([401, 403]).toContain(dmPatchDenied.status);
+
+    const chatMsgDenied = await requestJson(
+      "POST",
+      "/agents/me/chat/messages",
+      writerToken,
+      { message: "Hello" },
+    );
+    expect(chatMsgDenied.status, chatMsgDenied.text).toBe(403);
+  }, 60_000);
+
+  it("enforces revocation, paused/terminated status, membership, company scope, viewer ceiling, scoped keys, low trust, and bogus run headers", async () => {
+    // Bogus/nonexistent X-Paperclip-Run-Id never falls back to runless mode.
+    const spoofedHeader = await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "Bogus run header" },
+      { "x-paperclip-run-id": "not-a-valid-run" },
+    );
+    expect(spoofedHeader.status, spoofedHeader.text).toBe(403);
+    expect(spoofedHeader.body?.details).toMatchObject({
+      code: "cross_issue_influence_run_context_required",
+    });
+
+    const nonexistentRunHeader = await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "Fake run UUID" },
+      { "x-paperclip-run-id": randomUUID() },
+    );
+    expect(nonexistentRunHeader.status, nonexistentRunHeader.text).toBe(403);
+
+    // Foreign company card refused.
+    const foreignDenied = await requestJson(
+      "POST",
+      `/issues/${foreignIssueId}/comments`,
+      writerToken,
+      { body: "Cross company" },
+    );
+    expect([403, 404]).toContain(foreignDenied.status);
+
+    // Viewer responsible user, skill_test, and task_bridge keys refused.
+    expect((await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      viewerBoundToken,
+      { body: "Viewer responsible user" },
+    )).status).toBe(403);
+    expect((await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      skillTestToken,
+      { body: "Skill test key" },
+    )).status).toBe(403);
+    expect((await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      taskBridgeToken,
+      { body: "Task bridge key" },
+    )).status).toBe(403);
+
+    // Low-trust preset refused even if board granted tasks:write_without_run.
+    await requestJson(
+      "PATCH",
+      `/agents/${lowTrustId}/permission-grants`,
+      boardToken,
+      { permissionKey: "tasks:write_without_run", enabled: true },
+    );
+    expect((await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      lowTrustToken,
+      { body: "Low trust agent" },
+    )).status).toBe(403);
+
+    // Paused agent seat denied 403; terminated and pending_approval rejected at auth.
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, writerId));
+    expect((await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "Paused seat" },
+    )).status).toBe(403);
+
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, writerId));
+    expect((await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "Terminated seat" },
+    )).status).toBe(401);
+
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, writerId));
+
+    // Suspended membership denied 403.
+    await db.update(companyMemberships).set({ status: "suspended" }).where(and(
+      eq(companyMemberships.companyId, companyAId),
+      eq(companyMemberships.principalType, "agent"),
+      eq(companyMemberships.principalId, writerId),
+    ));
+    expect((await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "Suspended membership" },
+    )).status).toBe(403);
+
+    await db.update(companyMemberships).set({ status: "active" }).where(and(
+      eq(companyMemberships.companyId, companyAId),
+      eq(companyMemberships.principalType, "agent"),
+      eq(companyMemberships.principalId, writerId),
+    ));
+
+    // Revoke grant -> immediate 403 again.
+    const revoked = await requestJson(
+      "PATCH",
+      `/agents/${writerId}/permission-grants`,
+      boardToken,
+      { permissionKey: "tasks:write_without_run", enabled: false },
+    );
+    expect(revoked.status, revoked.text).toBe(200);
+    const afterRevoke = await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "After revoke" },
+    );
+    expect(afterRevoke.status, afterRevoke.text).toBe(403);
+    expect(afterRevoke.body?.details).toMatchObject({
+      code: "cross_issue_influence_run_context_required",
+    });
+  }, 60_000);
+
+  it("caps runless writes at 20 per rolling day while leaving run-scoped per-run counters isolated", async () => {
+    await requestJson(
+      "PATCH",
+      `/agents/${writerId}/permission-grants`,
+      boardToken,
+      { permissionKey: "tasks:write_without_run", enabled: true },
+    );
+    await db.delete(activityLog);
+
+    // Seed 18 runless observations within the active 24h window.
+    await db.insert(activityLog).values(
+      Array.from({ length: CROSS_ISSUE_INFLUENCE_LIMIT - 2 }, () => ({
+        companyId: companyAId,
+        actorType: "agent" as const,
+        actorId: writerId,
+        agentId: writerId,
+        runId: null,
+        responsibleUserId: boardUserId,
+        action: "issue.cross_issue_influence_observed",
+        entityType: "issue",
+        entityId: ownOpenIssueId,
+      })),
+    );
+
+    // 19th write: comment succeeds.
+    const nineteenth = await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "Nineteenth daily runless write" },
+    );
+    expect(nineteenth.status, nineteenth.text).toBe(201);
+
+    // 20th write: PATCH update succeeds.
+    const twentieth = await requestJson(
+      "PATCH",
+      `/issues/${unassignedIssueId}`,
+      writerToken,
+      { title: "Twentieth daily runless write" },
+    );
+    expect(twentieth.status, twentieth.text).toBe(200);
+
+    // 21st write: comment refused fail-closed with 429 daily cap.
+    const twentyFirstComment = await requestJson(
+      "POST",
+      `/issues/${ownOpenIssueId}/comments`,
+      writerToken,
+      { body: "Twenty-first should fail closed" },
+    );
+    expect(twentyFirstComment.status, twentyFirstComment.text).toBe(429);
+    expect(twentyFirstComment.body?.details).toMatchObject({
+      code: "cross_issue_influence_cap_exceeded",
+      scope: "daily",
+      cap: 20,
+      count: 21,
+      mode: "enforce",
+    });
+    expect(String((twentyFirstComment.body?.details as { boundary?: string })?.boundary)).toContain("20");
+
+    // 22nd write: PATCH update also shares the daily counter and refuses 429.
+    const twentySecondPatch = await requestJson(
+      "PATCH",
+      `/issues/${unassignedIssueId}`,
+      writerToken,
+      { title: "Should also hit daily cap" },
+    );
+    expect(twentySecondPatch.status, twentySecondPatch.text).toBe(429);
+
+    const rejectedLogs = await db
+      .select()
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyAId),
+        eq(activityLog.agentId, writerId),
+        isNull(activityLog.runId),
+        eq(activityLog.action, "issue.cross_issue_influence_cap_rejected"),
+      ));
+    expect(rejectedLogs).toHaveLength(2);
+
+    // Run-scoped write with an active heartbeat run still uses its per-run
+    // counter (starts at 1) and is not blocked by the exhausted daily cap.
+    const runScopedComment = await requestJson(
+      "POST",
+      `/issues/${peerOpenIssueId}/comments`,
+      writerToken,
+      { body: "Run-scoped comment after daily cap" },
+      { "x-paperclip-run-id": activeRunId },
+    );
+    expect(runScopedComment.status, runScopedComment.text).toBe(201);
+    expect(runScopedComment.body).toMatchObject({
+      authorAgentId: writerId,
+      createdByRunId: activeRunId,
+    });
+
+    const runCapLogs = await db
+      .select()
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyAId),
+        eq(activityLog.runId, activeRunId),
+        eq(activityLog.action, "issue.cross_issue_influence_observed"),
+      ));
+    expect(runCapLogs).toHaveLength(1);
+    expect(runCapLogs[0]?.details).toMatchObject({ count: 1, cap: 20, kind: "comment" });
+  }, 60_000);
+});

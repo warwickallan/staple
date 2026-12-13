@@ -14,6 +14,7 @@ function counterDb(
   let observedCount = initialCount;
   const inserted: Array<Record<string, unknown>> = [];
   const tx = {
+    execute: async () => [],
     select: (selection: Record<string, unknown>) => ({
       from: () => ({
         where: () => {
@@ -237,5 +238,106 @@ describe("cross-issue influence limit rollout", () => {
     expect(fake.inserted).toEqual([
       expect.objectContaining({ action: "issue.cross_issue_influence_cap_rejected" }),
     ]);
+  });
+
+  it("records runless daily writes against the per-agent 24-hour counter when explicitly authorized", async () => {
+    const fake = counterDb(0, null);
+    const now = CROSS_ISSUE_INFLUENCE_ENFORCE_AT;
+    const decision = await observeCrossIssueInfluence(fake.db as never, {
+      companyId: "22222222-2222-4222-8222-222222222222",
+      runId: null,
+      allowWithoutRun: true,
+      agentId: "33333333-3333-4333-8333-333333333333",
+      responsibleUserId: "user-1",
+      targetIssueId: "55555555-5555-4555-8555-555555555555",
+      targetIssueIdentifier: "TSK-9",
+      kind: "comment",
+      now,
+    });
+    expect(decision).toMatchObject({
+      allowed: true,
+      mode: "enforce",
+      scope: "daily",
+      count: 1,
+      cap: 20,
+    });
+    expect(fake.inserted).toEqual([
+      expect.objectContaining({
+        action: "issue.cross_issue_influence_observed",
+        runId: null,
+        responsibleUserId: "user-1",
+        createdAt: now,
+        details: expect.objectContaining({
+          scope: "daily",
+          withoutRun: true,
+          kind: "comment",
+        }),
+      }),
+    ]);
+  });
+
+  it("fails closed on the twenty-first runless write in the 24-hour window", async () => {
+    const fake = counterDb(CROSS_ISSUE_INFLUENCE_LIMIT, null);
+    const rejected = await observeCrossIssueInfluence(fake.db as never, {
+      companyId: "22222222-2222-4222-8222-222222222222",
+      runId: null,
+      allowWithoutRun: true,
+      agentId: "33333333-3333-4333-8333-333333333333",
+      targetIssueId: "55555555-5555-4555-8555-555555555555",
+      kind: "update",
+      now: CROSS_ISSUE_INFLUENCE_ENFORCE_AT,
+    });
+    expect(rejected).toMatchObject({
+      allowed: false,
+      mode: "enforce",
+      scope: "daily",
+      count: CROSS_ISSUE_INFLUENCE_LIMIT + 1,
+      cap: CROSS_ISSUE_INFLUENCE_LIMIT,
+    });
+    expect(fake.inserted).toEqual([
+      expect.objectContaining({
+        action: "issue.cross_issue_influence_cap_rejected",
+        runId: null,
+        details: expect.objectContaining({ scope: "daily", withoutRun: true }),
+      }),
+    ]);
+    const capError = crossIssueInfluenceLimitError(rejected!, {
+      actorLabel: "Fable",
+      issueIdentifier: "TSK-9",
+    });
+    expect(capError.details).toMatchObject({
+      code: "cross_issue_influence_cap_exceeded",
+      scope: "daily",
+      cap: 20,
+      count: 21,
+    });
+    expect(capError.details.boundary).toContain("Daily runless write cap of 20 writes");
+  });
+
+  it("still fails closed when runId is omitted without allowWithoutRun or when a bogus runId accompanies allowWithoutRun", async () => {
+    const fake = counterDb();
+    await expect(observeCrossIssueInfluence(fake.db as never, {
+      companyId: "22222222-2222-4222-8222-222222222222",
+      runId: null,
+      agentId: "33333333-3333-4333-8333-333333333333",
+      targetIssueId: "55555555-5555-4555-8555-555555555555",
+      kind: "comment",
+    })).rejects.toMatchObject({
+      status: 403,
+      details: { code: "cross_issue_influence_run_context_required" },
+    });
+
+    await expect(observeCrossIssueInfluence(fake.db as never, {
+      companyId: "22222222-2222-4222-8222-222222222222",
+      runId: "spoofed-run-header",
+      allowWithoutRun: true,
+      agentId: "33333333-3333-4333-8333-333333333333",
+      targetIssueId: "55555555-5555-4555-8555-555555555555",
+      kind: "comment",
+    })).rejects.toMatchObject({
+      status: 403,
+      details: { code: "cross_issue_influence_run_context_required" },
+    });
+    expect(fake.inserted).toEqual([]);
   });
 });

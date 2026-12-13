@@ -196,6 +196,7 @@ function companyIdForResource(resource: AuthorizationResource) {
 function plainAuthorizationActionPhrase(action: AuthorizationAction): string {
   switch (action) {
     case "tasks:assign": return "assign this task";
+    case "tasks:write_without_run": return "write to tasks without a heartbeat run";
     case "issue:mutate": return "change this task";
     case "issue:comment": return "comment on this task";
     case "issue:read": return "view this task";
@@ -831,6 +832,25 @@ function activeResponsibleUserCanAuthorizeAgentGrantedSkillChange(
   );
 }
 
+function activeResponsibleUserCanAuthorizeAgentWriteWithoutRun(
+  action: AuthorizationAction,
+  membership: ResponsibleUserSnapshot["activeMembership"],
+  agentDecision: AuthorizationDecision,
+  actorAgentId: string | null | undefined,
+) {
+  return Boolean(
+    action === "tasks:write_without_run" &&
+    membership &&
+    membership.status === "active" &&
+    membership.membershipRole !== "viewer" &&
+    agentDecision.allowed &&
+    agentDecision.reason === "allow_explicit_grant" &&
+    agentDecision.grant?.principalType === "agent" &&
+    agentDecision.grant.principalId === actorAgentId &&
+    agentDecision.grant.permissionKey === "tasks:write_without_run",
+  );
+}
+
 function scopeBoolean(scope: Record<string, unknown> | null | undefined, key: string) {
   return scope?.[key] === true;
 }
@@ -1435,7 +1455,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "inbox:manage" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
-      input.action === "secrets:propose"
+      input.action === "secrets:propose" ||
+      input.action === "tasks:write_without_run"
     ) {
       return lowTrustDeny(
         `${LOW_TRUST_REVIEW_PRESET} agents cannot use company-wide or privileged ${input.action} APIs by default.`,
@@ -1614,7 +1635,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "project:write_workspace" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
-      input.action === "secrets:propose"
+      input.action === "secrets:propose" ||
+      input.action === "tasks:write_without_run"
     ) {
       return denyBridge("Task bridge keys cannot use company-wide, peer-agent, project, runtime, or secret APIs.");
     }
@@ -1686,7 +1708,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
       input.action === "secrets:propose" ||
-      input.action === "tasks:assign"
+      input.action === "tasks:assign" ||
+      input.action === "tasks:write_without_run"
     ) {
       return denySkillTest("Skill-test run tokens cannot use company-wide, peer-agent, project, runtime, secret, or task-create APIs.");
     }
@@ -2677,6 +2700,33 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
+    if (input.action === "tasks:write_without_run") {
+      // A paused, terminated, or pending_approval agent cannot write to issues
+      // outside a heartbeat run even if it still holds a key or grant.
+      if (!isSimpleAssignableAgentStatus(actorAgent.status) || actorAgent.status === "paused") {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "Actor agent is not active for writing without a run.",
+        });
+      }
+      const grantDecision = await decidePrincipalGrant({
+        companyId,
+        principalType: "agent",
+        principalId: actorAgentId,
+        action: input.action,
+        permissionKey: "tasks:write_without_run",
+        scope: input.scope,
+      });
+      if (grantDecision.allowed) return grantDecision;
+      return deny({
+        action: input.action,
+        reason: grantDecision.reason === "deny_missing_membership" ? "deny_missing_membership" : "deny_missing_grant",
+        explanation: "Agent does not have permission to write to tasks without a heartbeat run.",
+        grant: grantDecision.grant,
+      });
+    }
+
     if (taskAssignmentAction) {
       if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
         return deny({
@@ -2872,6 +2922,20 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // grant. The responsible-user intersection still requires an active
       // non-viewer user, but does not require duplicating that grant on the
       // responsible user's board account for standard heartbeat JWTs.
+      return agentDecision;
+    }
+
+    if (
+      activeResponsibleUserCanAuthorizeAgentWriteWithoutRun(
+        input.action,
+        snapshot.activeMembership,
+        agentDecision,
+        input.actor.agentId,
+      )
+    ) {
+      // Runless card writes are granted explicitly to the agent seat by a
+      // board user; the responsible user must still be an active non-viewer
+      // company member without duplicating the agent-seat grant on the human.
       return agentDecision;
     }
 
