@@ -150,7 +150,10 @@ export function shouldRouteAgentlessCompanyToOnboarding(params: {
   agentsLoaded: boolean;
   agentsRefreshing?: boolean;
   agentCount: number;
+  /** The founder finished with no agents. Do not send them back to onboarding. */
+  humanLed?: boolean;
 }): boolean {
+  if (params.humanLed) return false;
   if (!params.agentsLoaded) return false;
   if (params.agentsRefreshing) return false;
   if (params.agentCount > 0) return false;

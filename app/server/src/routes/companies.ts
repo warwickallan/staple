@@ -1221,6 +1221,10 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const company = await svc.create({
       ...req.body,
       defaultResponsibleUserId: req.body.defaultResponsibleUserId ?? ownerPrincipalId,
+      // Ownerless work and budget stops land on the founding human. A chief
+      // executive is not required for either.
+      defaultDecisionOwnerUserId: ownerPrincipalId,
+      budgetOwnerUserId: ownerPrincipalId,
     });
     await access.ensureMembership(company.id, "user", ownerPrincipalId, "owner", "active");
     await access.ensureRoleDefaultGrants(

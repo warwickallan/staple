@@ -3,6 +3,10 @@
 One line each, newest first: what went wrong or nearly did, and what to do instead. A PR that teaches something adds its
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
 
+## 13 December 2026: a company with no agent can be finished
+
+- **An empty agent list is not an unfinished company.** Remember when the founder starts human-led, and file a new hire as a peer. A chief executive stays optional. *(#16)*
+
 ## 12 December 2026: caught by cross-family checks and real runs
 
 - **A check that reads a command's output can't prevent what the command already did.** Prove a command is free before making it a default. *(PR #65, Rook: the `agy usage` "no model turn" check ran after agy.)*
