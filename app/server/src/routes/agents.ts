@@ -1318,11 +1318,6 @@ export function agentRoutes(
     };
   }
 
-  function canCreateAgents(agent: { role: string; permissions: Record<string, unknown> | null | undefined }) {
-    if (!agent.permissions || typeof agent.permissions !== "object") return false;
-    return Boolean((agent.permissions as Record<string, unknown>).canCreateAgents);
-  }
-
   async function buildAgentAccessState(agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
     const membership = await access.getMembership(agent.companyId, "agent", agent.id);
     const grants = membership
@@ -1339,7 +1334,7 @@ export function agentRoutes(
       };
     }
 
-    if (canCreateAgents(agent)) {
+    if (await agentHiringEnabled(agent, grants)) {
       return {
         canAssignTasks: true,
         taskAssignSource: "agent_creator" as const,

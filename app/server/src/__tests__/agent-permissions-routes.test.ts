@@ -2284,6 +2284,38 @@ describe("agent permission routes", () => {
     expect(res.body.access.taskAssignSource).toBe("agent_creator");
   });
 
+  it.each([
+    ["the agents:create grant with canCreateAgents false", false, true, "agent_creator"],
+    ["canCreateAgents true without the agents:create grant", true, false, "simple_default"],
+  ])("derives agent creator access from the agents:create grant, not the flag: %s", async (_name, flag, granted, source) => {
+    mockAgentService.getById.mockResolvedValue({ ...baseAgent, permissions: { canCreateAgents: flag } });
+    mockAccessService.listPrincipalGrants.mockResolvedValue(granted ? [{
+      id: "grant-create",
+      companyId,
+      principalType: "agent",
+      principalId: agentId,
+      permissionKey: "agents:create",
+      scope: null,
+      grantedByUserId: "board-user",
+      createdAt: new Date("2026-03-19T00:00:00.000Z"),
+      updatedAt: new Date("2026-03-19T00:00:00.000Z"),
+    }] : []);
+
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+
+    expect(res.status).toBe(200);
+    expect(res.body.permissions.canCreateAgents).toBe(granted);
+    expect(res.body.access.taskAssignSource).toBe(source);
+  }, 15_000);
+
   it("preserves disabled skill creation when unrelated permission updates omit that field", async () => {
     mockAgentService.updatePermissions.mockResolvedValue({
       ...baseAgent,
