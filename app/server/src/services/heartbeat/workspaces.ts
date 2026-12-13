@@ -3696,17 +3696,22 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const configuredCwd = forceTaskDirectory ? null
       : opts?.configuredCwd !== undefined ? opts.configuredCwd
       : readNonEmptyString(parseObject(agent.adapterConfig).cwd);
+    const failConfiguredCwd = (error: unknown) => {
+      const detail = scrubGitCredentialText(error instanceof Error ? error.message : String(error));
+      return new WorkspaceValidationFailure(
+        `Configured agent workspace is unavailable: ${detail}. Repair the configured working directory, then retry.`,
+        { workspaceValidation: { reason: "configured_workspace_unavailable", issueId, resolvedWorkspaceSource: "agent_home" } },
+      );
+    };
+    // path.resolve would turn a relative path, or a Windows drive path on a POSIX server,
+    // into a directory under this server's own cwd. Reject it before resolving.
+    if (configuredCwd && !path.isAbsolute(configuredCwd)) {
+      throw failConfiguredCwd(new Error(`Working directory must be an absolute path: "${configuredCwd}"`));
+    }
     const cwd = configuredCwd ? path.resolve(configuredCwd)
       : issueId ? await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId })
       : resolveDefaultAgentWorkspaceDir(agent.id);
     if (configuredCwd) {
-      const failConfiguredCwd = (error: unknown) => {
-        const detail = scrubGitCredentialText(error instanceof Error ? error.message : String(error));
-        return new WorkspaceValidationFailure(
-          `Configured agent workspace is unavailable: ${detail}. Repair the configured working directory, then retry.`,
-          { workspaceValidation: { reason: "configured_workspace_unavailable", issueId, resolvedWorkspaceSource: "task_session" } },
-        );
-      };
       // Check the path before source admission interprets it as a repository
       // directory. Any creation still follows source admission.
       try {
