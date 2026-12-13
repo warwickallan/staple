@@ -6,6 +6,12 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MobileBottomNav } from "./MobileBottomNav";
 
+const navFlags = vi.hoisted(() => ({
+  agentChatEnabled: false,
+  coordinatorWorkspaceEnabled: true,
+  combinedInboxTasksEnabled: false,
+}));
+
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1", selectedCompany: { issuePrefix: "PAP" } }),
 }));
@@ -15,15 +21,15 @@ vi.mock("../context/DialogContext", () => ({
 }));
 
 vi.mock("@/hooks/useAgentChatEnabled", () => ({
-  useAgentChatEnabled: () => ({ enabled: false }),
+  useAgentChatEnabled: () => ({ enabled: navFlags.agentChatEnabled }),
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
-  useCoordinatorWorkspaceEnabled: () => ({ enabled: true }),
+  useCoordinatorWorkspaceEnabled: () => ({ enabled: navFlags.coordinatorWorkspaceEnabled }),
 }));
 
 vi.mock("@/hooks/useCombinedInboxTasksEnabled", () => ({
-  useCombinedInboxTasksEnabled: () => ({ enabled: false }),
+  useCombinedInboxTasksEnabled: () => ({ enabled: navFlags.combinedInboxTasksEnabled }),
 }));
 
 vi.mock("@/hooks/useCompanyHomePath", () => ({
@@ -47,6 +53,9 @@ describe("MobileBottomNav", () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    navFlags.agentChatEnabled = false;
+    navFlags.coordinatorWorkspaceEnabled = true;
+    navFlags.combinedInboxTasksEnabled = false;
     container = document.createElement("div");
     document.body.appendChild(container);
   });
@@ -72,5 +81,33 @@ describe("MobileBottomNav", () => {
     expect(badge?.textContent).toBe("96");
     expect(badge?.className).toContain("left-3");
     expect(badge?.className).not.toContain("-right-2");
+  });
+
+  it.each([
+    { name: "coordinator", flags: { coordinatorWorkspaceEnabled: true }, slots: 5 },
+    { name: "standard", flags: { coordinatorWorkspaceEnabled: false }, slots: 6 },
+    {
+      name: "agent chat with combined inbox",
+      flags: { coordinatorWorkspaceEnabled: false, agentChatEnabled: true, combinedInboxTasksEnabled: true },
+      slots: 6,
+    },
+  ])("shows company Approvals at the end of the $name mobile nav and truncates it in narrow slots", ({ flags, slots }) => {
+    Object.assign(navFlags, flags);
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <MobileBottomNav visible />
+        </MemoryRouter>,
+      );
+    });
+
+    const approvals = container.querySelector<HTMLAnchorElement>('a[href="/PAP/approvals"]');
+    expect(approvals).not.toBeNull();
+    expect(approvals?.textContent).toBe("Approvals");
+    expect(approvals?.className).toContain("min-w-0");
+    expect(approvals?.querySelector("span.truncate")?.textContent).toBe("Approvals");
+    expect(approvals?.parentElement?.lastElementChild).toBe(approvals);
+    expect(container.querySelector(".grid")?.getAttribute("style")).toContain(`repeat(${slots}`);
   });
 });
