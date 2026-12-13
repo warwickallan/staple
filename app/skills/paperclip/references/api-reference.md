@@ -722,7 +722,7 @@ POST /api/companies/{companyId}/logo     — upload logo (multipart, field: "fil
 1. `POST /api/companies/{companyId}/logo` with file upload → returns `{ assetId }`.
 2. `PATCH /api/companies/{companyId}` with `{ "logoAssetId": "<assetId>" }`.
 
-## OpenClaw Invite Prompt (CEO)
+## OpenClaw Invite Prompt
 
 Use this endpoint to generate a short-lived OpenClaw onboarding invite prompt:
 
@@ -737,7 +737,7 @@ Response includes invite token, onboarding text URL, and expiry metadata.
 
 Access is intentionally constrained:
 - board users with invite permission
-- CEO agent only (non-CEO agents are rejected)
+- agents with a company-wide `agents:invite` or `users:invite` grant
 
 ---
 
@@ -1473,7 +1473,7 @@ Terminal states: `done`, `cancelled`
 | GET    | `/api/goals/:goalId`                 | Goal details       |
 | POST   | `/api/companies/:companyId/goals`    | Create goal        |
 | PATCH  | `/api/goals/:goalId`                 | Update goal        |
-| POST   | `/api/companies/:companyId/openclaw/invite-prompt` | Generate OpenClaw invite prompt (CEO/board only) |
+| POST   | `/api/companies/:companyId/openclaw/invite-prompt` | Generate an OpenClaw invite prompt with a company invite grant |
 
 ### Routines
 

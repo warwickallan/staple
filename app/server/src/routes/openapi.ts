@@ -8049,11 +8049,12 @@ registry.registerPath({
   path: "/api/companies/{companyId}/openclaw/invite-prompt",
   tags: ["access"],
   summary: "Create an OpenClaw invite prompt bundle",
+  description: "Creates an agent-only invite. Board users need users:invite. Agents need a company-wide agents:invite or users:invite grant.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(createOpenClawInvitePromptSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 registry.registerPath({

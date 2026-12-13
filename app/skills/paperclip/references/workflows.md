@@ -19,7 +19,7 @@ Workspace rules:
 
 ---
 
-## OpenClaw Invite (CEO)
+## OpenClaw Invite
 
 Use this when asked to invite a new OpenClaw employee.
 
@@ -33,7 +33,7 @@ POST /api/companies/{companyId}/openclaw/invite-prompt
 Access control:
 
 - Board users with invite permission can call it.
-- Agent callers: only the company CEO agent can call it.
+- Agent callers need a company-wide `agents:invite` or `users:invite` grant.
 
 2. Build the copy-ready OpenClaw prompt for the board:
 

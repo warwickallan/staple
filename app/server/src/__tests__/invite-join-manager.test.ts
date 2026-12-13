@@ -2,32 +2,35 @@ import { describe, expect, it } from "vitest";
 import { resolveJoinRequestAgentManagerId } from "../routes/access.js";
 
 describe("resolveJoinRequestAgentManagerId", () => {
-  it("returns null when no CEO exists in the company agent list", () => {
-    const managerId = resolveJoinRequestAgentManagerId([
-      { id: "a1", role: "cto", reportsTo: null },
-      { id: "a2", role: "engineer", reportsTo: "a1" },
-    ]);
+  it("returns null when no available agent has an invite grant", async () => {
+    const managerId = await resolveJoinRequestAgentManagerId([
+      { id: "without-grant", status: "idle", reportsTo: null },
+      { id: "pending", status: "pending_approval", reportsTo: null },
+      { id: "paused", status: "paused", reportsTo: null },
+      { id: "terminated", status: "terminated", reportsTo: null },
+      { id: "setup", status: "idle", reportsTo: null, lifecycleHolds: ["setup"] },
+    ], async (agentId) => agentId !== "without-grant");
 
     expect(managerId).toBeNull();
   });
 
-  it("selects the root CEO when available", () => {
-    const managerId = resolveJoinRequestAgentManagerId([
-      { id: "ceo-child", role: "ceo", reportsTo: "manager-1" },
-      { id: "manager-1", role: "cto", reportsTo: null },
-      { id: "ceo-root", role: "ceo", reportsTo: null },
-    ]);
+  it("prefers a granted root agent to a granted agent with a manager", async () => {
+    const managerId = await resolveJoinRequestAgentManagerId([
+      { id: "child", status: "idle", reportsTo: "ungranted-root" },
+      { id: "ungranted-root", status: "idle", reportsTo: null },
+      { id: "granted-root", status: "idle", reportsTo: null },
+    ], async (agentId) => agentId !== "ungranted-root");
 
-    expect(managerId).toBe("ceo-root");
+    expect(managerId).toBe("granted-root");
   });
 
-  it("falls back to the first CEO when no root CEO is present", () => {
-    const managerId = resolveJoinRequestAgentManagerId([
-      { id: "ceo-1", role: "ceo", reportsTo: "mgr" },
-      { id: "ceo-2", role: "ceo", reportsTo: "mgr" },
-      { id: "mgr", role: "cto", reportsTo: null },
-    ]);
+  it("selects the first granted agent when no root agent is granted", async () => {
+    const managerId = await resolveJoinRequestAgentManagerId([
+      { id: "child-1", status: "idle", reportsTo: "ungranted-root" },
+      { id: "child-2", status: "idle", reportsTo: "ungranted-root" },
+      { id: "ungranted-root", status: "idle", reportsTo: null },
+    ], async (agentId) => agentId !== "ungranted-root");
 
-    expect(managerId).toBe("ceo-1");
+    expect(managerId).toBe("child-1");
   });
 });

@@ -54,7 +54,7 @@ import {
   PERMISSION_KEYS,
   isUuidLike,
 } from "@paperclipai/shared";
-import type { DeploymentExposure, DeploymentMode, HumanCompanyMembershipRole } from "@paperclipai/shared";
+import type { DeploymentExposure, DeploymentMode, HumanCompanyMembershipRole, PermissionKey } from "@paperclipai/shared";
 import {
   forbidden,
   conflict,
@@ -2274,21 +2274,28 @@ export function agentJoinGrantsFromDefaults(
 
 type JoinRequestManagerCandidate = {
   id: string;
-  role: string;
+  status: string;
   reportsTo: string | null;
+  lifecycleHolds?: readonly string[];
 };
 
-export function resolveJoinRequestAgentManagerId(
-  candidates: JoinRequestManagerCandidate[]
-): string | null {
-  const ceoCandidates = candidates.filter(
-    (candidate) => candidate.role === "ceo"
-  );
-  if (ceoCandidates.length === 0) return null;
-  const rootCeo = ceoCandidates.find(
-    (candidate) => candidate.reportsTo === null
-  );
-  return (rootCeo ?? ceoCandidates[0] ?? null)?.id ?? null;
+export async function resolveJoinRequestAgentManagerId(
+  candidates: JoinRequestManagerCandidate[],
+  hasInviteGrant: (agentId: string) => Promise<boolean>,
+): Promise<string | null> {
+  let fallback: string | null = null;
+  for (const candidate of candidates) {
+    if (
+      candidate.status === "pending_approval" ||
+      candidate.status === "terminated" ||
+      candidate.status === "paused" ||
+      candidate.lifecycleHolds?.includes("setup")
+    ) continue;
+    if (!await hasInviteGrant(candidate.id)) continue;
+    if (candidate.reportsTo === null) return candidate.id;
+    fallback ??= candidate.id;
+  }
+  return fallback;
 }
 
 function isInviteTokenHashCollisionError(error: unknown) {
@@ -3129,7 +3136,7 @@ export function accessRoutes(
   async function assertCompanyPermission(
     req: Request,
     companyId: string,
-    permissionKey: any
+    permissionKey: PermissionKey
   ) {
     assertCompanyAccess(req, companyId);
     if (req.actor.type === "agent") {
@@ -3157,22 +3164,23 @@ export function accessRoutes(
     req: Request,
     companyId: string
   ) {
-    assertCompanyAccess(req, companyId);
-    if (req.actor.type === "agent") {
-      if (!req.actor.agentId) throw forbidden("Agent authentication required");
-      const actorAgent = await agents.getById(req.actor.agentId);
-      if (!actorAgent || actorAgent.companyId !== companyId) {
-        throw forbidden("Agent key cannot access another company");
-      }
-      if (actorAgent.role !== "ceo") {
-        throw forbidden("Only CEO agents can generate OpenClaw invite prompts");
-      }
-      return;
+    if (req.actor.type !== "agent") {
+      return assertCompanyPermission(req, companyId, "users:invite");
     }
-    if (req.actor.type !== "board") throw unauthorized();
-    if (isLocalImplicit(req)) return;
-    const allowed = await access.canUser(companyId, req.actor.userId, "users:invite");
-    if (!allowed) throw forbidden("Permission denied");
+    assertCompanyAccess(req, companyId);
+    if (!req.actor.agentId) throw forbidden("Agent authentication required");
+    const actorAgent = await agents.getById(req.actor.agentId);
+    if (!actorAgent || actorAgent.companyId !== companyId) {
+      throw forbidden("Agent key cannot access another company");
+    }
+    if (!await hasAgentInviteGrant(companyId, actorAgent.id)) {
+      throw forbidden("Permission denied");
+    }
+  }
+
+  async function hasAgentInviteGrant(companyId: string, agentId: string) {
+    return await access.hasPermission(companyId, "agent", agentId, "agents:invite")
+      || access.hasPermission(companyId, "agent", agentId, "users:invite");
   }
 
   async function createCompanyInviteForCompany(input: {
@@ -4371,12 +4379,10 @@ export function accessRoutes(
       } else {
         assertLegacyAgentInviteAdapterType(existing.adapterType);
         const existingAgents = await agents.list(companyId);
-        const managerId = resolveJoinRequestAgentManagerId(existingAgents);
-        if (!managerId) {
-          throw conflict(
-            "Join request cannot be approved because this company has no active CEO"
-          );
-        }
+        const managerId = await resolveJoinRequestAgentManagerId(
+          existingAgents,
+          (agentId) => hasAgentInviteGrant(companyId, agentId),
+        );
 
         const agentName = deduplicateAgentName(
           existing.agentName ?? "New Agent",
