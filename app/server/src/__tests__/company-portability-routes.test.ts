@@ -19,7 +19,7 @@ const mockAgentService = vi.hoisted(() => ({
 
 const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
-  hasPermission: vi.fn(),
+  decide: vi.fn(),
 }));
 
 const mockBudgetService = vi.hoisted(() => ({
@@ -340,8 +340,9 @@ describe("company portability routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     // This CEO fixture represents a legacy CEO receiving the 0516 backfill grant.
-    mockAccessService.hasPermission.mockImplementation(async (_companyId: string, _principalType: string, principalId: string, permissionKey: string) =>
-      principalId === ceoAgentId && permissionKey === "company:manage_settings");
+    mockAccessService.decide.mockImplementation(async ({ actor, action }) => ({
+      allowed: actor.agentId === ceoAgentId && action === "company:manage_settings",
+    }));
     mockAgentService.getById.mockImplementation(async (id: string) => ({
       id,
       companyId,
@@ -421,7 +422,7 @@ describe("company portability routes", () => {
   });
 
   it("allows agents with the company grant to use export preview routes", async () => {
-    mockAccessService.hasPermission.mockResolvedValue(true);
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
     mockCompanyPortabilityService.previewExport.mockResolvedValue({
       rootPath: "paperclip",
       manifest: { agents: [], skills: [], projects: [], issues: [], envInputs: [], includes: { company: true, agents: true, projects: true, issues: false, skills: false }, company: null, schemaVersion: 1, generatedAt: new Date().toISOString(), source: null },
@@ -448,7 +449,7 @@ describe("company portability routes", () => {
   });
 
   it("allows agents with the company grant to export through legacy and plural bundle routes", async () => {
-    mockAccessService.hasPermission.mockResolvedValue(true);
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
     mockCompanyPortabilityService.exportBundle.mockResolvedValue(createExportResult());
     const app = await createApp({
       type: "agent",
@@ -1280,8 +1281,11 @@ describe("company portability routes", () => {
   });
 
   it("refuses a CEO agent whose hiring is denied when its import would create agents", async () => {
-    (mockAccessService as Record<string, unknown>).decide = vi.fn(async () => ({
-      allowed: false, action: "agents:create", reason: "deny_missing_grant", explanation: "Missing permission: agents:create.",
+    mockAccessService.decide.mockImplementation(async ({ action }) => ({
+      allowed: action === "company:manage_settings",
+      action,
+      reason: "deny_missing_grant",
+      explanation: "Missing permission: agents:create.",
     }));
     mockCompanyPortabilityService.importBundle.mockImplementationOnce(async (_body: unknown, _user: unknown, options: { assertCanCreateAgents?: () => Promise<void> }) => {
       await options.assertCanCreateAgents?.();
@@ -1294,7 +1298,7 @@ describe("company portability routes", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(res.body.error).toContain("Missing permission: agents:create.");
     expect(res.body.error).toContain("Importing new agents is hiring");
-    expect((mockAccessService as unknown as { decide: ReturnType<typeof vi.fn> }).decide).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
       action: "agents:create", resource: { type: "company", companyId },
     }));
     expect(mockLogActivity).not.toHaveBeenCalled();

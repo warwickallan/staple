@@ -373,8 +373,12 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     if (!actorAgent || actorAgent.companyId !== companyId) {
       throw forbidden("Agent key cannot access another company");
     }
-    const hasCompanySettingsGrant = await access.hasPermission(companyId, "agent", req.actor.agentId, "company:manage_settings");
-    if (!hasCompanySettingsGrant) {
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "company:manage_settings",
+      resource: { type: "company", companyId },
+    });
+    if (!decision.allowed) {
       throw forbidden("Missing permission: company:manage_settings");
     }
   }

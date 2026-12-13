@@ -24,7 +24,7 @@ const mockAgentService = vi.hoisted(() => ({
 const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
   ensureRoleDefaultGrants: vi.fn(),
-  hasPermission: vi.fn(),
+  decide: vi.fn(),
 }));
 
 const mockBudgetService = vi.hoisted(() => ({
@@ -217,7 +217,7 @@ function resetMockDefaults() {
     if (id === "engineer-agent-a") return { id, companyId: companyAId, role: "engineer" };
     return null;
   });
-  mockAccessService.hasPermission.mockResolvedValue(false);
+  mockAccessService.decide.mockResolvedValue({ allowed: false });
   mockAgentService.list.mockResolvedValue([]);
   mockCompanyPortabilityService.exportBundle.mockResolvedValue(exportResult());
   mockCompanyPortabilityService.previewExport.mockResolvedValue(exportPreviewResult());
@@ -410,22 +410,38 @@ describe("company route cross-company authorization", () => {
     "allows a same-company non-CEO with the company grant: $label",
     async ({ request: buildRequest }) => {
       const engineerAgentId = "engineer-agent-a";
-      mockAccessService.hasPermission.mockResolvedValue(true);
+      mockAccessService.decide.mockResolvedValue({ allowed: true });
       const app = await createApp(companyAAgentActor(engineerAgentId));
 
       await buildRequest(app).expect(200);
 
-      expect(mockAccessService.hasPermission).toHaveBeenCalledWith(
-        companyAId,
-        "agent",
-        engineerAgentId,
-        "company:manage_settings",
-      );
+      expect(mockAccessService.decide).toHaveBeenCalledWith({
+        actor: expect.objectContaining({ agentId: engineerAgentId }),
+        action: "company:manage_settings",
+        resource: { type: "company", companyId: companyAId },
+      });
     },
   );
 
+  it("enforces the authorization decision for a company settings grant", async () => {
+    const actor = {
+      ...companyACeoActor(),
+      keyScope: { kind: "skill_test", issueId: "55555555-5555-4555-8555-555555555555" },
+    };
+    mockAccessService.decide.mockResolvedValue({ allowed: false });
+    const app = await createApp(actor);
+
+    await request(app).patch(`/api/companies/${companyAId}`).send({ description: "Settings" }).expect(403);
+    expect(mockAccessService.decide).toHaveBeenCalledWith({
+      actor: expect.objectContaining({ keyScope: actor.keyScope }),
+      action: "company:manage_settings",
+      resource: { type: "company", companyId: companyAId },
+    });
+    expect(mockCompanyService.update).not.toHaveBeenCalled();
+  });
+
   it("allows a same-company CEO to use CEO-safe company routes without allowing board-only lifecycle routes", async () => {
-    mockAccessService.hasPermission.mockResolvedValue(true);
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
     const app = await createApp(companyACeoActor());
 
     await request(app).get(`/api/companies/${companyAId}`).expect(200);

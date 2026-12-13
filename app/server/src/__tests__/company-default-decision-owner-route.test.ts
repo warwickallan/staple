@@ -19,7 +19,7 @@ const mockAgentService = vi.hoisted(() => ({
 const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
   getMembership: vi.fn(),
-  hasPermission: vi.fn(),
+  decide: vi.fn(),
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
@@ -93,7 +93,7 @@ describe("PATCH /api/companies/:companyId defaultDecisionOwnerUserId", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     vi.clearAllMocks();
-    mockAccessService.hasPermission.mockResolvedValue(false);
+    mockAccessService.decide.mockResolvedValue({ allowed: false });
     mockCompanyService.getById.mockResolvedValue(createCompany());
   });
 
@@ -155,7 +155,7 @@ describe("PATCH /api/companies/:companyId defaultDecisionOwnerUserId", () => {
   });
 
   it("does not let agents change the default decision owner", async () => {
-    mockAccessService.hasPermission.mockResolvedValue(true);
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
     mockAgentService.getById.mockResolvedValue({ id: "agent-1", companyId: "company-1", role: "ceo" });
     const app = await createApp({
       type: "agent",
@@ -182,7 +182,7 @@ describe("PATCH /api/companies/:companyId budgetOwnerUserId", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     vi.clearAllMocks();
-    mockAccessService.hasPermission.mockResolvedValue(false);
+    mockAccessService.decide.mockResolvedValue({ allowed: false });
     mockCompanyService.getById.mockResolvedValue(createCompany());
   });
 
@@ -231,7 +231,7 @@ describe("PATCH /api/companies/:companyId budgetOwnerUserId", () => {
   });
 
   it("does not let agents change the budget owner", async () => {
-    mockAccessService.hasPermission.mockResolvedValue(true);
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
     mockAgentService.getById.mockResolvedValue({ id: "agent-1", companyId: "company-1", role: "ceo" });
     const app = await createApp({
       type: "agent",

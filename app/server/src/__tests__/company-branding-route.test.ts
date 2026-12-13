@@ -18,7 +18,7 @@ const mockAgentService = vi.hoisted(() => ({
 
 const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
-  hasPermission: vi.fn(),
+  decide: vi.fn(),
 }));
 
 const mockBudgetService = vi.hoisted(() => ({
@@ -100,7 +100,7 @@ describe("PATCH /api/companies/:companyId/branding", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     vi.clearAllMocks();
-    mockAccessService.hasPermission.mockResolvedValue(false);
+    mockAccessService.decide.mockResolvedValue({ allowed: false });
   });
 
   it("rejects agent callers without the company settings grant", async () => {
@@ -150,7 +150,7 @@ describe("PATCH /api/companies/:companyId/branding", () => {
   });
 
   it("allows agent callers with the company settings grant to update branding fields", async () => {
-    mockAccessService.hasPermission.mockResolvedValue(true);
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
     const company = createCompany();
     mockAgentService.getById.mockResolvedValue({
       id: "agent-1",
@@ -260,7 +260,7 @@ describe("PATCH /api/companies/:companyId", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     vi.clearAllMocks();
-    mockAccessService.hasPermission.mockResolvedValue(false);
+    mockAccessService.decide.mockResolvedValue({ allowed: false });
   });
 
   it("rejects ungranted agent callers before loading the company or validating settings body shape", async () => {
@@ -288,7 +288,7 @@ describe("PATCH /api/companies/:companyId", () => {
   });
 
   it("allows granted agent callers to update only branding fields through the general settings route", async () => {
-    mockAccessService.hasPermission.mockResolvedValue(true);
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
     const company = createCompany();
     mockAgentService.getById.mockResolvedValue({
       id: "agent-1",
@@ -320,7 +320,7 @@ describe("PATCH /api/companies/:companyId", () => {
   });
 
   it("rejects CEO agent attempts to update lifecycle, budget, consent, or prefix fields", async () => {
-    mockAccessService.hasPermission.mockResolvedValue(true);
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
     const company = createCompany();
     mockAgentService.getById.mockResolvedValue({
       id: "agent-1",
