@@ -1,0 +1,21 @@
+{
+  "stateFile": "./data/state.json",
+  "limits": {
+    "maxPerWindow": 12,
+    "windowMs": 600000,
+    "maxPerDay": 30,
+    "dayMs": 86400000
+  },
+  "agents": {
+    "carbon": {
+      "name": "Carbon",
+      "conversationId": "00000000-0000-0000-0000-000000000000",
+      "role": "Staple Antigravity builder and checker"
+    },
+    "gravity": {
+      "name": "Gravity",
+      "conversationId": "11111111-1111-1111-1111-111111111111",
+      "role": "Antigravity peer agent"
+    }
+  }
+}
