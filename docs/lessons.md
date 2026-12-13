@@ -5,7 +5,7 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## 13 December 2026
 
-- **Append an UNANSWERED line; don't rewrite the bridge log.** The wake path appends `log.jsonl` while the check reads it, and a full rewrite can drop a `woke` line. *(GH-21.)*
+- **Append an UNANSWERED line; don't rewrite the bridge log.** The wake path appends `log.jsonl` while the check reads it, and a full rewrite can drop a `woke` line. *(PR #103, GH-21.)*
 
 ## 12 December 2026: caught by cross-family checks and real runs
 
