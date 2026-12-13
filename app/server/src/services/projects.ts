@@ -1075,9 +1075,21 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
               and not exists (select 1 from issue_access_grants g where g.issue_id = i.id
                 and g.subject_type = principal.kind and g.subject_id = principal.id and g.revoked_at is null)`);
         } else if (updated && updates.visibility === "open" && existingProject.visibility === "private") {
-          await tx.execute(sql`${protectedTasks(updated.companyId)} update issues i set visibility = 'open', updated_at = now()
+          await tx.execute(sql`${protectedTasks(updated.companyId)}, protected_ancestry as (
+              select i.id as root_task_id, i.id, i.parent_id, i.privacy_parent_issue_id, i.project_id
+                from issues i join protected_tasks t on t.id = i.id
+                where i.company_id = ${updated.companyId} and i.visibility = 'private' and i.privacy_root_issue_id is null
+              union
+              select child.root_task_id, ancestor.id, ancestor.parent_id, ancestor.privacy_parent_issue_id, ancestor.project_id
+                from issues ancestor join protected_ancestry child
+                  on ancestor.id = child.parent_id or ancestor.id = child.privacy_parent_issue_id
+                where ancestor.company_id = ${updated.companyId}
+            ) update issues i set visibility = 'open', updated_at = now()
             from protected_tasks p where i.id = p.id and i.company_id = ${updated.companyId}
-              and i.visibility = 'private' and i.privacy_root_issue_id is null`);
+              and i.visibility = 'private' and i.privacy_root_issue_id is null
+              and not exists (select 1 from protected_ancestry a join projects still_private
+                on still_private.id = a.project_id and still_private.company_id = ${updated.companyId}
+                where a.root_task_id = i.id and still_private.visibility = 'private')`);
         }
         return updated ?? null;
       });
