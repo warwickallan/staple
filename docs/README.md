@@ -1,0 +1,25 @@
+# Staple Knowledge Index
+
+Durable Markdown lives here in git; live status and coordination stay in records (#39, #20). Never copy card state, issue status, or open-item lists into files.
+
+## Live records (query via tools, never mirror in Markdown)
+- **Staple map (`#6`):** agreed product plan, decisions, and Tier 1–4 build order (`gh issue view 6 -R warwickallan/staple`).
+- **GitHub issues (`#<n>`):** job scope and acceptance criteria (`gh issue view <n> -R warwickallan/staple`).
+- **Paperclip cards (`STA-*`):** live owner, status, and next step (one parent card per issue, sub-cards per job).
+- **Pull requests (`.github/pull_request_template.md`):** what changed, how it was proved, what wasn't tested, cross-family check, `Decision:`, and `Lesson:`.
+
+## Repo Markdown (durable, versioned)
+- [`../AGENTS.md`](../AGENTS.md): worker boot and routing map (kept under one page).
+- [`../MARLEY-CONTRACT.md`](../MARLEY-CONTRACT.md): standing five engineering rules and working agreement.
+- [`lessons.md`](lessons.md): one-line-per-lesson log; update in the same PR as the `Lesson:` line.
+- `../work/` (git-ignored): local working notes and staged drafts, never committed.
+
+## Dated background (9–10 Dec 2026 — historical, not live plan)
+- [`../START-HERE.md`](../START-HERE.md): early continuity brief kept by GPT.
+- [`../2026-12-09-CARBON-TECHNICAL-BASELINE.md`](../2026-12-09-CARBON-TECHNICAL-BASELINE.md) and `../AntiGravity/`: early technical proposals and audits.
+
+Superseded on live plan and workflow by `#6` and `../AGENTS.md`.
+
+## Fresh-session start
+1. Read `AGENTS.md`, `MARLEY-CONTRACT.md`, this index, and `docs/lessons.md`.
+2. Query `#6`, the target issue, recent PRs, and your Paperclip card via CLI/tools before acting.
