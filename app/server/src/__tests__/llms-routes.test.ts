@@ -6,10 +6,18 @@ const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
 }));
 
+const mockAccessService = vi.hoisted(() => ({
+  decide: vi.fn(),
+}));
+
 const mockListServerAdapters = vi.hoisted(() => vi.fn());
 
 vi.mock("../services/agents.js", () => ({
   agentService: () => mockAgentService,
+}));
+
+vi.mock("../services/access.js", () => ({
+  accessService: () => mockAccessService,
 }));
 
 vi.mock("../adapters/index.js", () => ({
@@ -17,6 +25,10 @@ vi.mock("../adapters/index.js", () => ({
 }));
 
 function registerModuleMocks() {
+  vi.doMock("../services/access.js", () => ({
+    accessService: () => mockAccessService,
+  }));
+
   vi.doMock("../services/agents.js", () => ({
     agentService: () => mockAgentService,
   }));
@@ -106,5 +118,33 @@ describe("llm routes", () => {
     expect(res.text).toContain("tailnet-name.ts.net:8642");
     expect(res.text).toContain("http://host.docker.internal:8642");
     expect(res.text).toContain("https://hermes-gateway.example");
+  });
+
+  it.each([
+    ["the agents:create grant with canCreateAgents false", false, true, 200],
+    ["canCreateAgents true without the agents:create grant", true, false, 403],
+  ])("gates agent reflection on the agents:create grant, not the flag: %s", async (_name, flag, granted, status) => {
+    mockAgentService.getById.mockResolvedValue({
+      id: "agent-1",
+      companyId: "company-1",
+      role: "engineer",
+      permissions: { canCreateAgents: flag },
+    });
+    mockAccessService.decide.mockResolvedValue({
+      allowed: granted,
+      reason: granted ? "allow_explicit_grant" : "deny_missing_grant",
+      explanation: "test",
+    });
+    const actor = { type: "agent", agentId: "agent-1", companyId: "company-1", source: "agent_key" };
+    const app = await createApp(actor);
+
+    const res = await request(app).get("/api/llms/agent-configuration.txt");
+
+    expect(res.status).toBe(status);
+    expect(mockAccessService.decide).toHaveBeenCalledWith({
+      actor,
+      action: "agents:create",
+      resource: { type: "company", companyId: "company-1" },
+    });
   });
 });

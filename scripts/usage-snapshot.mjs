@@ -6,7 +6,12 @@
 // manual.json is what Warwick types from his apps:
 //   { "pools": [ { "pool": "openai", "kind": "seven_day", "remainingPercent": 98,
 //       "resetsAt": "2026-12-19T00:00:00.000Z", "fetchedAt": "2026-12-12T14:00:00.000Z" } ] }
-// A seven_day (or weekly/week) window wins when one is present. A figure older than
+// A seven_day (or weekly/week) window stays the headline figure when one is present, and money is worked out from it.
+// A five_hour window is shown beside it (fiveHour) because the 5-hour limit is what actually stops Codex (#52).
+// Order uses the window that bites first: of the live seven_day and five_hour windows, the one with the least
+// percent left (closest to its limit). Its reset time is the ordering clock, so a pool with a nearly spent
+// five_hour window sorts ahead of one with a lower seven_day figure but slack five_hour. A five_hour window
+// already past its reset is ignored; without a five_hour window the bite is the seven_day, as before. A figure older than
 // two hours, or whose reset time has passed, is stale and stays out of the use-first order.
 // Nothing read is "unknown". Numbers are never estimated.
 // <pool>.json, for any of the six pools, is a reader file in the same shape as anthropic.json, written by
@@ -117,9 +122,11 @@ function pickWindow(windows) {
   if (!usable.length) return null;
   const weekly = usable.filter(window => WEEKLY_KINDS.has(window.kind.toLowerCase()));
   const candidates = weekly.length ? weekly : usable;
-  candidates.sort((a, b) => a.remainingPercent - b.remainingPercent
-    || (a.resetsAt ?? Number.POSITIVE_INFINITY) - (b.resetsAt ?? Number.POSITIVE_INFINITY));
-  return candidates[0];
+  const byLeast = (a, b) => a.remainingPercent - b.remainingPercent
+    || (a.resetsAt ?? Number.POSITIVE_INFINITY) - (b.resetsAt ?? Number.POSITIVE_INFINITY);
+  candidates.sort(byLeast);
+  const fiveHour = usable.filter(window => window.kind.toLowerCase() === 'five_hour').sort(byLeast)[0] ?? null;
+  return { ...candidates[0], fiveHour };
 }
 
 function weeklyValue(kind, pricePerMonth, remainingPercent) {
@@ -131,6 +138,17 @@ function readingFrom(input, now) {
   const fetchedMs = instant(input.fetchedAt);
   const resetMs = typeof input.resetsAt === 'number' ? input.resetsAt : instant(input.resetsAt);
   const expired = resetMs !== null && resetMs <= now.getTime();
+  const hoursToReset = resetMs === null ? 'unknown' : Math.round(((resetMs - now.getTime()) / 3600000) * 100) / 100;
+  // A five_hour window already past its reset has rolled over, so it is not shown and cannot bite.
+  const five = input.fiveHour;
+  const fiveMs = five?.resetsAt ?? null;
+  const fiveLive = five && (fiveMs === null || fiveMs > now.getTime());
+  const fiveHour = fiveLive ? {
+    remainingPercent: five.remainingPercent,
+    resetsAt: fiveMs === null ? 'unknown' : new Date(fiveMs).toISOString(),
+    hoursToReset: fiveMs === null ? 'unknown' : Math.round(((fiveMs - now.getTime()) / 3600000) * 100) / 100,
+  } : 'unknown';
+  const fiveBites = fiveLive && input.window !== 'five_hour' && five.remainingPercent < input.remainingPercent;
   return {
     pool: input.pool,
     remainingPercent: input.remainingPercent,
@@ -142,7 +160,10 @@ function readingFrom(input, now) {
     window: input.window,
     priceGBPPerMonth: PRICES_GBP_PER_MONTH[input.pool],
     valueLeftGBP: weeklyValue(input.window, PRICES_GBP_PER_MONTH[input.pool], input.remainingPercent),
-    hoursToReset: resetMs === null ? 'unknown' : Math.round(((resetMs - now.getTime()) / 3600000) * 100) / 100,
+    hoursToReset,
+    fiveHour,
+    bites: fiveBites ? 'five_hour' : input.window,
+    bitesHoursToReset: fiveBites ? fiveHour.hoursToReset : hoursToReset,
   };
 }
 
@@ -167,6 +188,7 @@ function poolFileReading(doc, pool, now) {
     fetchedAt: doc.fetchedAt,
     confidence: token(doc.confidence, /^[a-z0-9-]{1,80}$/i, defaults.confidence),
     window: window.kind,
+    fiveHour: window.fiveHour,
   }, now);
 }
 
@@ -199,6 +221,7 @@ function manualReadings(doc, now) {
       fetchedAt: entry.fetchedAt ?? doc.fetchedAt,
       confidence: token(entry.confidence, /^[a-z0-9-]{1,80}$/i, 'manual-entry'),
       window: window.kind,
+      fiveHour: window.fiveHour,
     }, now));
   }
   return found;
@@ -217,12 +240,15 @@ function unknownPool(pool) {
     priceGBPPerMonth: PRICES_GBP_PER_MONTH[pool],
     valueLeftGBP: 'unknown',
     hoursToReset: 'unknown',
+    fiveHour: 'unknown',
+    bites: 'unknown',
+    bitesHoursToReset: 'unknown',
   };
 }
 
 function group(pool) {
-  // An empty pool has nothing to use first, however soon it resets.
-  if (pool.stale || untrusted(pool) || pool.remainingPercent === 0) return 2;
+  // An empty pool has nothing to use first, however soon it resets. That includes an empty five_hour window.
+  if (pool.stale || untrusted(pool) || pool.remainingPercent === 0 || pool.fiveHour?.remainingPercent === 0) return 2;
   const hours = typeof pool.hoursToReset === 'number' && pool.hoursToReset > 0;
   const value = typeof pool.valueLeftGBP === 'number';
   if (hours && value) return 0;
@@ -239,7 +265,10 @@ function compareRows(a, b) {
     const aFree = a.priceGBPPerMonth === 0;
     const bFree = b.priceGBPPerMonth === 0;
     if (aFree !== bFree) return aFree ? 1 : -1;
-    if (a.hoursToReset !== b.hoursToReset) return a.hoursToReset - b.hoursToReset;
+    // Order by when the window that bites first resets (see the header).
+    const aHours = typeof a.bitesHoursToReset === 'number' ? a.bitesHoursToReset : a.hoursToReset;
+    const bHours = typeof b.bitesHoursToReset === 'number' ? b.bitesHoursToReset : b.hoursToReset;
+    if (aHours !== bHours) return aHours - bHours;
   }
   if (group(a) < 2 && a.valueLeftGBP !== b.valueLeftGBP) return b.valueLeftGBP - a.valueLeftGBP;
   return a.index - b.index;
@@ -252,7 +281,10 @@ export function formatSummary(snapshot) {
     const reset = typeof pool.hoursToReset === 'number' ? `${hours(pool.hoursToReset)}h` : 'reset unknown';
     const age = (pool.stale ? 'stale' : 'fresh') + (untrusted(pool) ? ', untrusted' : '');
     const money = typeof pool.valueLeftGBP === 'number' ? `£${pool.valueLeftGBP.toFixed(2)} left` : 'value unknown';
-    return `${pool.pool} ${money}, ${reset} (${pool.remainingPercent}%, ${age})`;
+    const five = pool.fiveHour !== 'unknown' && pool.window !== 'five_hour'
+      ? ` 5h ${pool.fiveHour.remainingPercent}% left, ${typeof pool.fiveHour.hoursToReset === 'number' ? hours(pool.fiveHour.hoursToReset) + 'h' : 'reset unknown'}`
+      : '';
+    return `${pool.pool} ${money}, ${reset} (${pool.remainingPercent}%, ${age})${five}`;
   }).join('; ');
 }
 

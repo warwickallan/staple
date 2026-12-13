@@ -5,19 +5,16 @@ import { forbidden } from "../errors.js";
 import { listServerAdapters } from "../adapters/index.js";
 import { hermesGatewayAgentConfigurationDoc } from "../adapters/hermes-gateway-doc.js";
 import { agentService } from "../services/agents.js";
+import { accessService } from "../services/access.js";
 
 const pluginOnlyAdapterDocs = new Map<string, string>([
   ["hermes_gateway", hermesGatewayAgentConfigurationDoc],
 ]);
 
-function hasCreatePermission(agent: { role: string; permissions: Record<string, unknown> | null | undefined }) {
-  if (!agent.permissions || typeof agent.permissions !== "object") return false;
-  return Boolean((agent.permissions as Record<string, unknown>).canCreateAgents);
-}
-
 export function llmRoutes(db: Db) {
   const router = Router();
   const agentsSvc = agentService(db);
+  const access = accessService(db);
 
   async function assertCanRead(req: Request) {
     if (req.actor.type === "board") return;
@@ -25,7 +22,15 @@ export function llmRoutes(db: Db) {
       throw forbidden("Board or permitted agent authentication required");
     }
     const actorAgent = await agentsSvc.getById(req.actor.agentId);
-    if (!actorAgent || !hasCreatePermission(actorAgent)) {
+    if (!actorAgent) {
+      throw forbidden("Missing permission to read agent configuration reflection");
+    }
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "agents:create",
+      resource: { type: "company", companyId: actorAgent.companyId },
+    });
+    if (!decision.allowed) {
       throw forbidden("Missing permission to read agent configuration reflection");
     }
   }

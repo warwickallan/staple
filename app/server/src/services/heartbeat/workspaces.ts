@@ -56,6 +56,7 @@ import {
 import {
   parseObject,
   asNumber,
+  ensureAbsoluteDirectory,
 } from "../../adapters/utils.js";
 import {
   resolveDefaultAgentWorkspaceDir,
@@ -3695,11 +3696,40 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const configuredCwd = forceTaskDirectory ? null
       : opts?.configuredCwd !== undefined ? opts.configuredCwd
       : readNonEmptyString(parseObject(agent.adapterConfig).cwd);
+    const failConfiguredCwd = (error: unknown) => {
+      const detail = scrubGitCredentialText(error instanceof Error ? error.message : String(error));
+      return new WorkspaceValidationFailure(
+        `Configured agent workspace is unavailable: ${detail}. Repair the configured working directory, then retry.`,
+        { workspaceValidation: { reason: "configured_workspace_unavailable", issueId, resolvedWorkspaceSource: "agent_home" } },
+      );
+    };
+    // path.resolve would turn a relative path, or a Windows drive path on a POSIX server,
+    // into a directory under this server's own cwd. Reject it before resolving.
+    if (configuredCwd && !path.isAbsolute(configuredCwd)) {
+      throw failConfiguredCwd(new Error(`Working directory must be an absolute path: "${configuredCwd}"`));
+    }
     const cwd = configuredCwd ? path.resolve(configuredCwd)
       : issueId ? await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId })
       : resolveDefaultAgentWorkspaceDir(agent.id);
-    await retainCurrentWorkspaceSource(cwd);
-    await fs.mkdir(cwd, { recursive: true });
+    if (configuredCwd) {
+      // Check the path before source admission interprets it as a repository
+      // directory. Any creation still follows source admission.
+      try {
+        const stats = await fs.stat(cwd);
+        if (!stats.isDirectory()) throw new Error(`Working directory is not a directory: "${cwd}"`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw failConfiguredCwd(error);
+      }
+      await retainCurrentWorkspaceSource(cwd);
+      try {
+        await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
+      } catch (error) {
+        throw failConfiguredCwd(error);
+      }
+    } else {
+      await retainCurrentWorkspaceSource(cwd);
+      await fs.mkdir(cwd, { recursive: true });
+    }
     const warnings: string[] = [];
     if (sessionCwd && sessionCwdLooksUnsafe) {
       warnings.push(

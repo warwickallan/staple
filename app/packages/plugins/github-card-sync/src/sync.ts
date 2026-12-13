@@ -52,8 +52,12 @@ function firstIssueNumber(description: string | null, repo: string): number | nu
 
 export function plan(issues: GitHubIssue[], cards: Card[], config: Config): Action[] {
   const byNumber = new Map<number, Card[]>();
+  const cancelled = new Set<number>();
   for (const card of cards) {
+    // Only live parent cards match an issue; sub-cards and cancelled history are ignored.
+    if (card.parentId) continue;
     const number = firstIssueNumber(card.description, config.repo);
+    if (card.status === "cancelled") { if (number !== null) cancelled.add(number); continue; }
     if (number !== null) byNumber.set(number, [...(byNumber.get(number) ?? []), card]);
   }
   const actions: Action[] = [];
@@ -68,6 +72,8 @@ export function plan(issues: GitHubIssue[], cards: Card[], config: Config): Acti
     if (!labelled) { if (group.length) actions.push({ type: "unlabelled", number: issue.number, card: group[0]!.id }); continue; }
     const desired = issue.state === "closed" ? (issue.state_reason === "not_planned" ? "cancelled" : "done") : null;
     if (!group.length) {
+      // A cancelled parent only stops a closed issue getting a fresh terminal card every run.
+      if (desired && cancelled.has(issue.number)) continue;
       actions.push({ type: "create", number: issue.number, title: `GH-${issue.number}: ${issue.title}`, description: `https://github.com/${config.repo}/issues/${issue.number}\n`, status: desired ?? "backlog" });
       continue;
     }

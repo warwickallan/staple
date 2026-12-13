@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { readFile } from "node:fs/promises";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -2155,7 +2156,39 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
-  it("preserves legacy CEO agent creator authority", async () => {
+  it("migrates effective legacy hiring for active members and preserves scoped grants", async () => {
+    const company = await createCompany(db, "HireMigration");
+    const ceo = await createAgent(db, company.id, { role: "ceo", permissions: { canCreateAgents: false } });
+    const denied = await createAgent(db, company.id, { role: "ceo", permissions: {
+      canCreateAgents: false, ceoHiringDeniedBy: { actorType: "user", actorId: "board-user", at: "2026-11-08T00:00:00Z" },
+    } });
+    const legacyWorker = await createAgent(db, company.id, { permissions: { canCreateAgents: true } });
+    const unprivileged = await createAgent(db, company.id);
+    const lowTrust = await createAgent(db, company.id, { permissions: { canCreateAgents: true, trustPreset: LOW_TRUST_REVIEW_PRESET } });
+    const noMembership = await createAgent(db, company.id, { role: "ceo" });
+    const scoped = await createAgent(db, company.id, { role: "ceo" });
+    await db.insert(companyMemberships).values([ceo, denied, legacyWorker, unprivileged, lowTrust].map((agent) => ({
+      companyId: company.id, principalType: "agent", principalId: agent.id, status: "active", membershipRole: "member",
+    })));
+    const scope = { agentIds: [legacyWorker.id] };
+    await grantAgentPermission(db, company.id, scoped.id, "agents:create", scope);
+    const migration = await readFile(new URL(
+      "../../../packages/db/src/migrations/0514_staple_backfill_agent_hiring_grants.sql", import.meta.url,
+    ), "utf8");
+    await db.execute(sql.raw(migration));
+    const grants = await db.select({ principalId: principalPermissionGrants.principalId, scope: principalPermissionGrants.scope })
+      .from(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.companyId, company.id),
+        eq(principalPermissionGrants.permissionKey, "agents:create"),
+      ));
+    expect(grants).toHaveLength(3);
+    expect(grants).toEqual(expect.arrayContaining([
+      { principalId: ceo.id, scope: null }, { principalId: legacyWorker.id, scope: null }, { principalId: scoped.id, scope },
+    ]));
+    expect(grants.some((grant) => grant.principalId === noMembership.id)).toBe(false);
+  });
+
+  it("denies CEO hiring without an explicit grant", async () => {
     const company = await createCompany(db, "Legacy");
     const actorAgent = await createAgent(db, company.id, { role: "ceo" });
 
@@ -2166,8 +2199,8 @@ describeEmbeddedPostgres("authorization service", () => {
     });
 
     expect(decision).toMatchObject({
-      allowed: true,
-      reason: "allow_legacy_agent_creator",
+      allowed: false,
+      reason: "deny_missing_grant",
     });
   });
 
@@ -2191,9 +2224,7 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
-  it("keeps CEO hiring when a false was saved without a board-recorded denial", async () => {
-    // Stale full-object saves, import updates and the low-trust default can
-    // all save false on a CEO without the board choosing to restrict it.
+  it("denies CEO hiring without a grant even when an old save omitted the denial marker", async () => {
     const company = await createCompany(db, "CeoUnrecordedFalse");
     const actorAgent = await createAgent(db, company.id, {
       role: "ceo",
@@ -2206,27 +2237,32 @@ describeEmbeddedPostgres("authorization service", () => {
       resource: { type: "company", companyId: company.id },
     });
 
-    expect(decision).toMatchObject({ allowed: true, reason: "allow_legacy_agent_creator" });
+    expect(decision).toMatchObject({ allowed: false, reason: "deny_missing_grant" });
   });
 
-  it("grants hire authority through the persisted new-agent default", async () => {
-    const company = await createCompany(db, "DefaultHire");
-    // The service create path persists the create-context default
-    // (canCreateAgents: true for standard trust); enforcement reads it back.
+  it.each(["engineer", "ceo"])("fails closed after revoking a %s hiring grant with a stale legacy flag", async (role) => {
+    const company = await createCompany(db, "HireRevoked");
     const actorAgent = await createAgent(db, company.id, {
-      role: "engineer",
+      role,
       permissions: { canCreateAgents: true, canCreateSkills: true },
     });
-
-    const decision = await authorizationService(db).decide({
+    await grantAgentPermission(db, company.id, actorAgent.id, "agents:create");
+    const input = {
       actor: { type: "agent", agentId: actorAgent.id, companyId: company.id, source: "agent_jwt" },
       action: "agents:create",
       resource: { type: "company", companyId: company.id },
-    });
+    } as const;
 
-    expect(decision).toMatchObject({
-      allowed: true,
-      reason: "allow_legacy_agent_creator",
+    await expect(authorizationService(db).decide(input)).resolves.toMatchObject({
+      allowed: true, reason: "allow_explicit_grant",
+    });
+    await db.delete(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, company.id),
+      eq(principalPermissionGrants.principalId, actorAgent.id),
+      eq(principalPermissionGrants.permissionKey, "agents:create"),
+    ));
+    await expect(authorizationService(db).decide(input)).resolves.toMatchObject({
+      allowed: false, reason: "deny_missing_grant",
     });
   });
 

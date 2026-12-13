@@ -2258,6 +2258,18 @@ describe("agent permission routes", () => {
       ...baseAgent,
       permissions: { canCreateAgents: true },
     });
+    // Agent-creator access now comes from the agents:create grant (#8), not the flag.
+    mockAccessService.listPrincipalGrants.mockResolvedValue([{
+      id: "grant-create",
+      companyId,
+      principalType: "agent",
+      principalId: agentId,
+      permissionKey: "agents:create",
+      scope: null,
+      grantedByUserId: "board-user",
+      createdAt: new Date("2026-03-19T00:00:00.000Z"),
+      updatedAt: new Date("2026-03-19T00:00:00.000Z"),
+    }]);
 
     const app = await createApp({
       type: "board",
@@ -2284,6 +2296,38 @@ describe("agent permission routes", () => {
     expect(res.body.access.taskAssignSource).toBe("agent_creator");
   });
 
+  it.each([
+    ["the agents:create grant with canCreateAgents false", false, true, "agent_creator"],
+    ["canCreateAgents true without the agents:create grant", true, false, "simple_default"],
+  ])("derives agent creator access from the agents:create grant, not the flag: %s", async (_name, flag, granted, source) => {
+    mockAgentService.getById.mockResolvedValue({ ...baseAgent, permissions: { canCreateAgents: flag } });
+    mockAccessService.listPrincipalGrants.mockResolvedValue(granted ? [{
+      id: "grant-create",
+      companyId,
+      principalType: "agent",
+      principalId: agentId,
+      permissionKey: "agents:create",
+      scope: null,
+      grantedByUserId: "board-user",
+      createdAt: new Date("2026-03-19T00:00:00.000Z"),
+      updatedAt: new Date("2026-03-19T00:00:00.000Z"),
+    }] : []);
+
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+
+    expect(res.status).toBe(200);
+    expect(res.body.permissions.canCreateAgents).toBe(granted);
+    expect(res.body.access.taskAssignSource).toBe(source);
+  }, 15_000);
+
   it("preserves disabled skill creation when unrelated permission updates omit that field", async () => {
     mockAgentService.updatePermissions.mockResolvedValue({
       ...baseAgent,
@@ -2306,7 +2350,7 @@ describe("agent permission routes", () => {
     expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, {
       canCreateAgents: false,
       canAssignTasks: true,
-    }, { actorAgentId: null });
+    }, { actorAgentId: null, hiringControl: { grantedByUserId: "board-user" } });
     expect(res.body.permissions.canCreateSkills).toBe(false);
   });
 
@@ -2347,10 +2391,7 @@ describe("agent permission routes", () => {
     expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, expect.objectContaining({
       canCreateAgents: false,
       ceoHiringDeniedBy: expect.objectContaining({ actorType: "user", actorId: "board-user", at: expect.any(String) }),
-    }), { actorAgentId: null });
-
-    // The toggle is authoritative: turning it off also removes an explicit agents:create grant.
-    expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(companyId, "agent", agentId, "agents:create", false, null);
+    }), { actorAgentId: null, hiringControl: { grantedByUserId: "board-user" } });
 
     // A low-trust CEO moved to standard trust while the visible toggle stays off is recorded too.
     mockAgentService.updatePermissions.mockClear();
@@ -2360,7 +2401,7 @@ describe("agent permission routes", () => {
       .send({ canCreateAgents: false, canAssignTasks: true, trustPreset: "standard" }));
     expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, expect.objectContaining({
       trustPreset: "standard", canCreateAgents: false, ceoHiringDeniedBy: expect.objectContaining({ actorId: "board-user" }),
-    }), { actorAgentId: null });
+    }), { actorAgentId: null, hiringControl: { grantedByUserId: "board-user" } });
 
     // An earlier record is kept rather than restamped.
     const earlier = { actorType: "user", actorId: "first-board-user", at: "2026-11-01T00:00:00.000Z" };
@@ -2369,7 +2410,7 @@ describe("agent permission routes", () => {
     await requestApp(app, (baseUrl) => request(baseUrl)
       .patch(`/api/agents/${agentId}/permissions`)
       .send({ canCreateAgents: false, canCreateSkills: false, canAssignTasks: true }));
-    expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, expect.objectContaining({ ceoHiringDeniedBy: earlier }), { actorAgentId: null });
+    expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, expect.objectContaining({ ceoHiringDeniedBy: earlier }), { actorAgentId: null, hiringControl: { grantedByUserId: "board-user" } });
 
     // Other roles get no record.
     mockAgentService.updatePermissions.mockClear();
@@ -2377,7 +2418,7 @@ describe("agent permission routes", () => {
     await requestApp(app, (baseUrl) => request(baseUrl)
       .patch(`/api/agents/${agentId}/permissions`)
       .send({ canCreateAgents: false, canAssignTasks: true }));
-    expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, { canCreateAgents: false, canAssignTasks: true }, { actorAgentId: null });
+    expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, { canCreateAgents: false, canAssignTasks: true }, { actorAgentId: null, hiringControl: { grantedByUserId: "board-user" } });
   });
 
   it("rejects CEO permission updates outside the caller company scope", async () => {
