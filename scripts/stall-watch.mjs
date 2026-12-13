@@ -15,8 +15,10 @@
 //
 // promises.json is one promise or a list: { owner, action, dueAt, workRef }.
 // Defaults, all overridable via --config or flags: assigned 15 min, promise
-// grace 5 min, in progress 2 h (sooner when that card's own due time is sooner
-// and no promise already covers it), then the deputy, then Warwick, 30 min apart.
+// grace 5 min, in progress 2 h (sooner when that card's own due time —
+// nextActionDueAt, dueAt, or Paperclip monitorNextCheckAt — is sooner and no
+// promise already covers it), in_review with an overdue monitor/due time,
+// then the deputy, then Warwick, 30 min apart.
 // The same would-wake is not written twice inside the cooldown, and each level
 // is written once per stall. Nothing is sent.
 
@@ -285,7 +287,7 @@ export function evaluate({ cards = [], promises = [], now, config = DEFAULTS, pr
       if (progress == null) continue;
       let opensAt = progress + progressWindow;
       let sooner = false;
-      const dueRaw = card.nextActionDueAt ?? card.dueAt;
+      const dueRaw = card.nextActionDueAt ?? card.dueAt ?? card.monitorNextCheckAt;
       const dueMs = parseTime(dueRaw);
       if (!covered && dueMs != null && dueMs + graceMs < opensAt) {
         opensAt = dueMs + graceMs;
@@ -293,16 +295,41 @@ export function evaluate({ cards = [], promises = [], now, config = DEFAULTS, pr
       }
       const resolved = resolvedLevel(nowMs, opensAt, escalateMs, owner, deputy, config.warwick);
       if (!resolved) continue;
+      const note = sooner ? (person(card.monitorNotes) ?? person(card.nextAction)) : null;
+      const dueLabel = note ? `"${note}" due ${dueRaw}` : `due ${dueRaw}`;
       const base = sooner
-        ? `in progress, due sooner than ${config.inProgressHours} h: due ${dueRaw}`
+        ? `in progress, due sooner than ${config.inProgressHours} h: ${dueLabel}`
         : `in progress with no change for ${config.inProgressHours} h`;
       const why = resolved.level <= 0
         ? base
         : `${base}; escalate to ${resolved.target === config.warwick ? config.warwick : `deputy ${resolved.target}`}`;
       consider(alerts, emitted, line({
         now, target: resolved.target, why, condition: 'in-progress-stale', level: resolved.level,
-        workRef, owner, dueAt: sooner ? dueRaw : null, progressAt: iso(progress), episode: `progress:${iso(progress)}`,
+        workRef, owner, action: note, dueAt: sooner ? dueRaw : null, progressAt: iso(progress), episode: `progress:${iso(progress)}`,
       }), nowMs, cooldownMs, config.warwick, refs);
+    }
+
+    if (status === 'in_review') {
+      const dueRaw = card.nextActionDueAt ?? card.dueAt ?? card.monitorNextCheckAt;
+      const dueMs = parseTime(dueRaw);
+      if (!covered && dueMs != null) {
+        const opensAt = dueMs + graceMs;
+        if (nowMs >= opensAt && !((progress != null && progress >= dueMs) || ackedSince(card, nowMs, dueMs))) {
+          const resolved = resolvedLevel(nowMs, opensAt, escalateMs, owner, deputy, config.warwick);
+          if (resolved) {
+            const note = person(card.monitorNotes) ?? person(card.nextAction);
+            const dueLabel = note ? `"${note}" due ${dueRaw}` : `due ${dueRaw}`;
+            const base = `in review, wake more than ${config.promiseGraceMinutes} min overdue: ${dueLabel}`;
+            const why = resolved.level <= 0
+              ? base
+              : `${base}; escalate to ${resolved.target === config.warwick ? config.warwick : `deputy ${resolved.target}`}`;
+            consider(alerts, emitted, line({
+              now, target: resolved.target, why, condition: 'monitor-overdue', level: resolved.level,
+              workRef, owner, action: note, dueAt: dueRaw, progressAt: iso(progress), episode: `monitor:${dueRaw}`,
+            }), nowMs, cooldownMs, config.warwick, refs);
+          }
+        }
+      }
     }
   }
 
