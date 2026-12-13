@@ -411,3 +411,77 @@ test('the command writes the 06:05 line and a one-line summary', () => {
     assert.equal(readFileSync(out, 'utf8').trim().split(/\r?\n/).length, 1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('Paperclip monitorNextCheckAt + monitorNotes trigger sooner on in_progress and overdue on in_review, staying quiet without a due time', () => {
+  const inProgressMonitored = {
+    id: 'STA-52',
+    status: 'in_progress',
+    assigneeAgentId: 'marley',
+    deputy: 'rook',
+    monitorNextCheckAt: DUE,
+    monitorNotes: 'back in 10 minutes',
+    updatedAt: PROMISE_AT,
+  };
+  assert.deepEqual(
+    evaluate({ cards: [inProgressMonitored], promises: [], now: at('2026-12-12T06:04:59.000Z'), config: DEFAULTS, prior: [] }),
+    [],
+  );
+  const flaggedInProgress = evaluate({
+    cards: [inProgressMonitored], promises: [], now: at(FLAG_AT), config: DEFAULTS, prior: [],
+  });
+  assert.equal(flaggedInProgress.length, 1);
+  assert.equal(flaggedInProgress[0].wouldWake, 'marley');
+  assert.equal(flaggedInProgress[0].action, 'back in 10 minutes');
+  assert.equal(flaggedInProgress[0].dueAt, DUE);
+  assert.match(flaggedInProgress[0].why, /due sooner.*"back in 10 minutes"/);
+
+  const inReviewQuiet = {
+    id: 'STA-53',
+    status: 'in_review',
+    assigneeAgentId: 'marley',
+    monitorNextCheckAt: null,
+    updatedAt: '2026-12-12T01:00:00.000Z',
+  };
+  assert.deepEqual(
+    evaluate({ cards: [inReviewQuiet], promises: [], now: at('2026-12-12T12:00:00.000Z'), config: DEFAULTS, prior: [] }),
+    [],
+  );
+
+  const inReviewMonitored = {
+    id: 'STA-54',
+    status: 'in_review',
+    assigneeAgentId: 'marley',
+    deputy: 'rook',
+    monitorNextCheckAt: DUE,
+    monitorNotes: 'check PR CI',
+    updatedAt: PROMISE_AT,
+  };
+  assert.deepEqual(
+    evaluate({ cards: [inReviewMonitored], promises: [], now: at('2026-12-12T06:04:59.000Z'), config: DEFAULTS, prior: [] }),
+    [],
+  );
+  const flaggedInReview = evaluate({
+    cards: [inReviewMonitored], promises: [], now: at(FLAG_AT), config: DEFAULTS, prior: [],
+  });
+  assert.equal(flaggedInReview.length, 1);
+  assert.equal(flaggedInReview[0].condition, 'monitor-overdue');
+  assert.equal(flaggedInReview[0].wouldWake, 'marley');
+  assert.equal(flaggedInReview[0].action, 'check PR CI');
+  assert.equal(flaggedInReview[0].dueAt, DUE);
+  assert.match(flaggedInReview[0].why, /check PR CI/);
+
+  const escalatedInReview = evaluate({
+    cards: [inReviewMonitored], promises: [], now: at(DEPUTY_AT), config: DEFAULTS, prior: flaggedInReview,
+  });
+  assert.equal(escalatedInReview.length, 1);
+  assert.equal(escalatedInReview[0].wouldWake, 'rook');
+
+  const progressedAfterDue = {
+    ...inReviewMonitored,
+    events: [{ at: '2026-12-12T06:02:00.000Z', kind: 'progress' }],
+  };
+  assert.deepEqual(
+    evaluate({ cards: [progressedAfterDue], promises: [], now: at(FLAG_AT), config: DEFAULTS, prior: [] }),
+    [],
+  );
+});
