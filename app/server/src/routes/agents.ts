@@ -5226,8 +5226,12 @@ export function agentRoutes(
       return;
     }
 
-    const effectiveCanAssignTasks =
-      agent.role === "ceo" || Boolean(agent.permissions?.canCreateAgents) || req.body.canAssignTasks;
+    // Hiring is the agents:create grant (updatePermissions has just synced it), not the legacy flag.
+    const hiringEnabled = await agentHiringEnabled(
+      agent,
+      await access.listPrincipalGrants(agent.companyId, "agent", agent.id),
+    );
+    const effectiveCanAssignTasks = agent.role === "ceo" || hiringEnabled || req.body.canAssignTasks;
     await access.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
     await access.setPrincipalPermission(
       agent.companyId,
