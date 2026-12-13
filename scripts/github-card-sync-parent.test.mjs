@@ -71,3 +71,19 @@ test('idempotent: a second run over the same state changes nothing (dry run and 
   assert.deepEqual(await f.run(true), []);
   assert.equal(f.writes(), writesAfterFirst, 'no further writes (so no wakes) on the second run');
 });
+
+// A closed issue maps by state_reason: not_planned is cancelled, every other reason (completed, duplicate, reopened, null, missing, unknown) is done.
+for (const [reason, status] of [['not_planned', 'cancelled'], ['completed', 'done'], ['duplicate', 'done'], ['reopened', 'done'], [null, 'done'], [undefined, 'done'], ['something_new', 'done']]) {
+  test(`closed issue with state_reason ${String(reason)} creates a ${status} card`, async () => {
+    const f = fixture([issue(20, { state: 'closed', state_reason: reason })], []);
+    assert.deepEqual((await f.run()).map(a => [a.type, a.status]), [['create', status]]);
+  });
+  test(`closed issue with state_reason ${String(reason)} updates a backlog card to ${status}`, async () => {
+    const f = fixture([issue(21, { state: 'closed', state_reason: reason })], [card('c', 21)]);
+    assert.deepEqual(await f.run(), [{ type: 'update', number: 21, card: 'c', status }]);
+  });
+  test(`closed issue with state_reason ${String(reason)} and a cancelled parent does not create a card`, async () => {
+    const f = fixture([issue(22, { state: 'closed', state_reason: reason })], [card('old', 22, { status: 'cancelled' })]);
+    assert.deepEqual(await f.run(), []);
+  });
+}
