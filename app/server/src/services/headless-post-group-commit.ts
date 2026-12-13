@@ -373,7 +373,7 @@ async function runCoalescedChannelPostsBatch(
           (active.projectId !== null && privateProjectIds.has(active.projectId))
             ? "private"
             : "open";
-        const privacyRootIssueId = issueVisibility === "private" ? newIssueId : null;
+        const privacyRootIssueId = active.channel.visibility === "private" ? newIssueId : null;
 
         return {
           ...active,

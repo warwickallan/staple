@@ -1016,6 +1016,13 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       expect(task.visibility).toBe("private");
       expect(await canActorReadIssuePrivacy(db, peer, task)).toBe(false);
     }
+    for (const task of tasks) {
+      if (task.title === "Private channel post") {
+        expect(task.privacyRootIssueId).toBe(task.id);
+      } else {
+        expect(task.privacyRootIssueId).toBeNull();
+      }
+    }
 
     await projectService(db).update(project.id, { visibility: "open" });
 

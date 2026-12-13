@@ -1669,7 +1669,7 @@ export function createScheduledBoardPostsWorker(
                   projectId: ch.defaultProjectId ?? null,
                   visibility: issueVisibility,
                   privacyRootIssueId:
-                    issueVisibility === "private" ? newIssueId : null,
+                    ch.visibility === "private" ? newIssueId : null,
                   title,
                   description,
                   status,
