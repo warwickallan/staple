@@ -2258,6 +2258,18 @@ describe("agent permission routes", () => {
       ...baseAgent,
       permissions: { canCreateAgents: true },
     });
+    // Agent-creator access now comes from the agents:create grant (#8), not the flag.
+    mockAccessService.listPrincipalGrants.mockResolvedValue([{
+      id: "grant-create",
+      companyId,
+      principalType: "agent",
+      principalId: agentId,
+      permissionKey: "agents:create",
+      scope: null,
+      grantedByUserId: "board-user",
+      createdAt: new Date("2026-03-19T00:00:00.000Z"),
+      updatedAt: new Date("2026-03-19T00:00:00.000Z"),
+    }]);
 
     const app = await createApp({
       type: "board",
