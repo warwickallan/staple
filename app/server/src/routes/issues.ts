@@ -14718,7 +14718,7 @@ export function issueRoutes(
       if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
       const managedIssue = await resolveManagedIssueForPrivacy(req, res, issue);
       if (!managedIssue) return;
-      if (managedIssue.privacyRootIssueId === null) {
+      if (managedIssue.privacyRootIssueId === null && issue.visibility !== "private") {
         res.status(409).json({ error: "Open issues do not require access grants" });
         return;
       }
