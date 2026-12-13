@@ -320,3 +320,79 @@ test('invalid source JSON fails and does not write a snapshot', () => {
     assert.equal(existsSync(join(dir, 'snapshot.json')), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+function readerDoc(poolName, windows) {
+  return {
+    pool: poolName, source: 'reader', confidence: 'cli-reported',
+    fetchedAt: new Date(NOW.getTime() - 10 * 60 * 1000).toISOString(), windows,
+  };
+}
+
+test('a five_hour window is shown beside the seven_day figure, which stays the headline', () => {
+  const dir = tempDir();
+  try {
+    writeJson(dir, 'openai.json', readerDoc('openai', [
+      { kind: 'seven_day', usedPercent: 20, remainingPercent: 80, resetsAt: '2026-12-15T15:00:00.000Z' },
+      { kind: 'five_hour', usedPercent: 95, remainingPercent: 5, resetsAt: '2026-12-12T17:00:00.000Z' },
+    ]));
+    const snapshot = buildSnapshot({ dir, now: NOW });
+    const row = pool(snapshot, 'openai');
+    assert.equal(row.window, 'seven_day');
+    assert.equal(row.remainingPercent, 80);
+    assert.deepEqual(row.fiveHour, { remainingPercent: 5, resetsAt: '2026-12-12T17:00:00.000Z', hoursToReset: 2 });
+    assert.equal(row.bites, 'five_hour');
+    assert.match(snapshot.summary, /openai £3\.70 left, 72h \(80%, fresh\) 5h 5% left, 2h/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('pools are ordered by the window that bites first, not by seven_day alone', () => {
+  const dir = tempDir();
+  try {
+    // grok: lower seven_day figure and a sooner weekly reset, but a slack five_hour window, so the weekly bites.
+    writeJson(dir, 'grok.json', readerDoc('grok', [
+      { kind: 'seven_day', usedPercent: 60, remainingPercent: 40, resetsAt: '2026-12-13T15:00:00.000Z' },
+      { kind: 'five_hour', usedPercent: 10, remainingPercent: 90, resetsAt: '2026-12-12T19:00:00.000Z' },
+    ]));
+    // openai: plenty of seven_day left, but five_hour nearly spent, and that is what stops Codex.
+    writeJson(dir, 'openai.json', readerDoc('openai', [
+      { kind: 'seven_day', usedPercent: 20, remainingPercent: 80, resetsAt: '2026-12-15T15:00:00.000Z' },
+      { kind: 'five_hour', usedPercent: 95, remainingPercent: 5, resetsAt: '2026-12-12T17:00:00.000Z' },
+    ]));
+    const snapshot = buildSnapshot({ dir, now: NOW });
+    assert.equal(pool(snapshot, 'grok').bites, 'seven_day');
+    assert.equal(pool(snapshot, 'openai').bites, 'five_hour');
+    assert.deepEqual(snapshot.pools.slice(0, 2).map(entry => entry.pool), ['openai', 'grok']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a pool with no five_hour window orders as before and shows fiveHour unknown', () => {
+  const dir = tempDir();
+  try {
+    writeJson(dir, 'anthropic.json', anthropic());
+    const snapshot = buildSnapshot({ dir, now: NOW });
+    const row = pool(snapshot, 'anthropic');
+    assert.equal(row.fiveHour, 'unknown');
+    assert.equal(row.bites, 'seven_day');
+    assert.equal(row.hoursToReset, 25);
+    assert.doesNotMatch(snapshot.summary, /5h \d/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a five_hour window already past its reset is ignored, and an empty one takes the pool out of the order', () => {
+  const dir = tempDir();
+  try {
+    writeJson(dir, 'grok.json', readerDoc('grok', [
+      { kind: 'seven_day', usedPercent: 50, remainingPercent: 50, resetsAt: '2026-12-13T15:00:00.000Z' },
+      { kind: 'five_hour', usedPercent: 99, remainingPercent: 1, resetsAt: '2026-12-12T14:00:00.000Z' },
+    ]));
+    writeJson(dir, 'openai.json', readerDoc('openai', [
+      { kind: 'seven_day', usedPercent: 10, remainingPercent: 90, resetsAt: '2026-12-13T16:00:00.000Z' },
+      { kind: 'five_hour', usedPercent: 100, remainingPercent: 0, resetsAt: '2026-12-12T17:00:00.000Z' },
+    ]));
+    const snapshot = buildSnapshot({ dir, now: NOW });
+    assert.equal(pool(snapshot, 'grok').fiveHour, 'unknown');
+    assert.equal(pool(snapshot, 'grok').bites, 'seven_day');
+    assert.equal(snapshot.pools[0].pool, 'grok');
+    assert.ok(snapshot.pools.findIndex(entry => entry.pool === 'openai') > 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
