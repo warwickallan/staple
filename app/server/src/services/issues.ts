@@ -11220,20 +11220,27 @@ export function issueService(db: Db) {
         if (privacyParentIssueId) {
           const [source] = await tx.select().from(issues)
             .where(and(eq(issues.id, privacyParentIssueId), eq(issues.companyId, companyId)));
+          const sourceProjectId = source?.projectId;
+          const sourceInPrivateProject = sourceProjectId
+            ? (await tx.select({ id: projects.id }).from(projects)
+              .where(and(eq(projects.id, sourceProjectId), eq(projects.companyId, companyId), eq(projects.visibility, "private"))).limit(1)).length > 0
+            : false;
           if (!source) privacyParentIssueId = null;
           else if (
             source.visibility === "private" ||
-            (source.projectId && await tx.select({ id: projects.id }).from(projects)
-              .where(and(eq(projects.id, source.projectId), eq(projects.visibility, "private"))).limit(1).then(rows => rows.length > 0)) ||
+            sourceInPrivateProject ||
             (source.channelId && await tx.select({ id: channels.id }).from(channels)
               .where(and(eq(channels.id, source.channelId), eq(channels.companyId, companyId), eq(channels.visibility, "private"))).limit(1).then(rows => rows.length > 0))
           ) {
             visibility = "private";
-            privacyRootIssueId = source.privacyRootIssueId ?? source.id;
+            // A null-root source is project-only when the project itself is
+            // private, or when it inherited that project boundary already.
+            privacyRootIssueId = source.privacyRootIssueId ??
+              (sourceInPrivateProject || source.privacyParentIssueId ? null : source.id);
             inheritedPrivateSubtree = true;
           }
         }
-        if (visibility === "private" && !privacyRootIssueId) {
+        if (issueData.visibility === "private" && !privacyRootIssueId) {
           issueData.id ??= randomUUID();
           privacyRootIssueId = issueData.id;
         }
@@ -11247,10 +11254,9 @@ export function issueService(db: Db) {
           if (!selectedProject) throw notFound("Project not found");
           if (selectedProject.visibility === "private") {
             visibility = "private";
-            if (!privacyRootIssueId) {
-              issueData.id ??= randomUUID();
-              privacyRootIssueId = issueData.id;
-            }
+            // Project visibility already protects this task. Keep the privacy
+            // root empty so reopening the project can restore project-only
+            // tasks (and their descendants) without exposing private tasks.
           }
         }
 
