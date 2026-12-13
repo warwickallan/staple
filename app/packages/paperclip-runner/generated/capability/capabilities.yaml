@@ -742,8 +742,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:725",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L725:openclaw-invite-prompt-ceo",
-      "heading": "OpenClaw Invite Prompt (CEO)",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L725:openclaw-invite-prompt",
+      "heading": "OpenClaw Invite Prompt",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -1561,8 +1561,8 @@
     {
       "id": "skill:skills/paperclip/references/workflows.md:22",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/workflows.md#L22:openclaw-invite-ceo",
-      "heading": "OpenClaw Invite (CEO)",
+      "sourceAnchor": "skills/paperclip/references/workflows.md#L22:openclaw-invite",
+      "heading": "OpenClaw Invite",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"

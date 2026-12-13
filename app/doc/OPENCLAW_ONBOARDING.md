@@ -28,9 +28,10 @@ Security/control note:
 - The OpenClaw invite prompt is created from a controlled endpoint:
   - `POST /api/companies/{companyId}/openclaw/invite-prompt`
   - board users with invite permission can call it
-  - agent callers are limited to the company CEO agent
+  - agent callers need a company-wide `agents:invite` or `users:invite` grant
 
 5. Approve the join request in Paperclip UI, then confirm the OpenClaw agent appears in CLA agents.
+   The agent reports to an available agent with an invite grant when one exists.
 
 6. Gateway preflight (required before task tests).
 - Confirm the created agent uses `openclaw_gateway` (not `openclaw`).

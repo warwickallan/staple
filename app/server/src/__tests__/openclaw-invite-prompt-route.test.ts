@@ -21,6 +21,14 @@ const mockAccessService = vi.hoisted(() => ({
 
 const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
+  list: vi.fn(),
+}));
+
+const mockRequestHire = vi.hoisted(() => vi.fn());
+
+vi.mock("../services/agent-lifecycle.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/agent-lifecycle.js")>(),
+  createAgentLifecycle: () => ({ requestHire: mockRequestHire }),
 }));
 
 const mockBoardAuthService = vi.hoisted(() => ({
@@ -42,9 +50,9 @@ vi.mock("../services/index.js", () => ({
   accessService: () => mockAccessService,
   agentService: () => mockAgentService,
   boardAuthService: () => mockBoardAuthService,
-  deduplicateAgentName: vi.fn(),
+  deduplicateAgentName: (name: string) => name,
   logActivity: mockLogActivity,
-  notifyHireApproved: vi.fn(),
+  notifyHireApproved: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("../storage/index.js", () => ({
@@ -142,17 +150,18 @@ describe("POST /companies/:companyId/openclaw/invite-prompt", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockAccessService.canUser.mockResolvedValue(false);
+    mockAccessService.hasPermission.mockResolvedValue(false);
     mockAgentService.getById.mockReset();
     mockLogActivity.mockResolvedValue(undefined);
     mockStorage.headObject.mockResolvedValue({ exists: true, contentLength: 3, contentType: "image/png" });
   });
 
-  it("rejects non-CEO agent callers", async () => {
+  it("requires an explicit invite grant for an agent caller", async () => {
     const db = createDbStub();
     mockAgentService.getById.mockResolvedValue({
       id: "agent-1",
       companyId: "company-1",
-      role: "engineer",
+      role: "ceo",
     });
     const app = createApp(
       {
@@ -169,7 +178,7 @@ describe("POST /companies/:companyId/openclaw/invite-prompt", () => {
       .send({});
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Only CEO agents");
+    expect(db.insert).not.toHaveBeenCalled();
   });
 
   it("rejects CEO agent callers outside the target company scope", async () => {
@@ -194,13 +203,17 @@ describe("POST /companies/:companyId/openclaw/invite-prompt", () => {
     expect((db as any).__insertValues).not.toHaveBeenCalled();
   });
 
-  it("allows CEO agent callers and creates an agent-only invite", async () => {
+  it.each(["agents:invite", "users:invite"])("allows an explicit %s grant and creates an agent-only invite", async (grant) => {
     const db = createDbStub([companyBranding], [logoAsset]);
     mockAgentService.getById.mockResolvedValue({
       id: "agent-1",
       companyId: "company-1",
-      role: "ceo",
+      role: "engineer",
     });
+    mockAccessService.hasPermission.mockImplementation(
+      async (companyId, principalType, principalId, permissionKey) =>
+        companyId === "company-1" && principalType === "agent" && principalId === "agent-1" && permissionKey === grant,
+    );
     const app = createApp(
       {
         type: "agent",
@@ -294,5 +307,68 @@ describe("POST /companies/:companyId/openclaw/invite-prompt", () => {
 
     expect(res.status).toBe(403);
     expect(res.body.error).toBe("Permission denied");
+  });
+});
+
+describe("POST /companies/:companyId/join-requests/:requestId/approve", () => {
+  const board = {
+    type: "board",
+    userId: "user-1",
+    companyIds: ["company-1"],
+    source: "session",
+    isInstanceAdmin: false,
+  };
+  const joinRequest = {
+    id: "join-1",
+    companyId: "company-1",
+    inviteId: "invite-1",
+    requestType: "agent",
+    status: "pending_approval",
+    agentName: "New Agent",
+    adapterType: "process",
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockAccessService.canUser.mockImplementation(
+      async (_companyId, _userId, permissionKey) => permissionKey === "joins:approve",
+    );
+    mockAccessService.hasPermission.mockResolvedValue(false);
+    mockRequestHire.mockResolvedValue({ id: "new-agent" });
+  });
+
+  it.each([
+    { label: "with no eligible manager", managerId: null, candidates: [] },
+    { label: "with a granted manager", managerId: "manager-1", candidates: [{ id: "manager-1", status: "idle", reportsTo: null }] },
+  ])("approves an agent join $label", async ({ candidates, managerId }) => {
+    mockAgentService.list.mockResolvedValue(candidates);
+    mockAccessService.hasPermission.mockImplementation(
+      async (companyId, principalType, principalId, key) =>
+        companyId === "company-1" && principalType === "agent" && principalId === managerId && key === "agents:invite",
+    );
+    const approved = { ...joinRequest, status: "approved", createdAgentId: "new-agent" };
+    const db = {
+      select: vi.fn()
+        .mockReturnValueOnce(createSelectChain([joinRequest]))
+        .mockReturnValueOnce(createSelectChain([{ id: "invite-1", defaultsPayload: null }])),
+      transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback({
+        execute: vi.fn().mockResolvedValue(undefined),
+        update: () => ({
+          set: () => ({
+            where: () => ({ returning: async () => [approved] }),
+          }),
+        }),
+      }),
+    };
+
+    const res = await request(createApp(board, db))
+      .post("/api/companies/company-1/join-requests/join-1/approve");
+
+    expect(res.status).toBe(200);
+    expect(mockRequestHire).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({ reportsTo: managerId }),
+    );
+    expect(res.body).toMatchObject(approved);
   });
 });

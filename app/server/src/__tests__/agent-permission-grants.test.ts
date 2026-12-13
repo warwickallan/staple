@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, createDb,
   principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
@@ -9,6 +10,7 @@ import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js
 import { agentCommentaryRoutes } from "../routes/agent-commentary.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { accessService } from "../services/access.js";
 import * as activityLogging from "../services/activity-log.js";
 
 describe("Board agent permission grants", () => {
@@ -123,5 +125,44 @@ describe("Board agent permission grants", () => {
       expect((await request(owner(f)).patch(path(f)).send(grant)).status).toBe(500);
       expect(await grants(f)).toEqual([]);
     } finally { failure.mockRestore(); }
+  });
+
+  it("backfills a revocable OpenClaw-only grant for eligible existing CEO seats", async () => {
+    const f = await seed();
+    await db.update(agents).set({ role: "ceo" }).where(eq(agents.id, f.agentId));
+    const otherSeats = [
+      { role: "engineer", status: "idle", membership: "active" },
+      { role: "ceo", status: "pending_approval", membership: "active" },
+      { role: "ceo", status: "terminated", membership: "active" },
+      { role: "ceo", status: "idle", membership: "active", lifecycleHolds: ["setup"] },
+      { role: "ceo", status: "idle", membership: "suspended" },
+      { role: "ceo", status: "idle", membership: null },
+    ].map((seat) => ({ ...seat, id: randomUUID() }));
+    await db.insert(agents).values(otherSeats.map(({ id, role, status, lifecycleHolds }) => ({
+      id, companyId: f.companyId, name: id, adapterType: "process", role, status, lifecycleHolds,
+    })));
+    await db.insert(companyMemberships).values(otherSeats.flatMap(({ id, membership }) => membership ? [{
+      companyId: f.companyId, principalType: "agent", principalId: id, membershipRole: "member", status: membership,
+    }] : []));
+
+    const migration = await readFile(new URL(
+      "../../../packages/db/src/migrations/0515_legacy_ceo_agent_invite_grant.sql", import.meta.url,
+    ), "utf8");
+    await db.execute(sql.raw(migration));
+    await db.execute(sql.raw(migration));
+
+    const seatGrants = await db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, f.companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+    ));
+    expect(seatGrants).toEqual([
+      expect.objectContaining({ principalId: f.agentId, permissionKey: "agents:invite", scope: null }),
+    ]);
+    const access = accessService(db);
+    await expect(access.hasPermission(f.companyId, "agent", f.agentId, "agents:invite")).resolves.toBe(true);
+    await expect(access.hasPermission(f.companyId, "agent", f.agentId, "users:invite")).resolves.toBe(false);
+    await request(owner(f)).patch(path(f)).send({ permissionKey: "agents:invite", enabled: false }).expect(200);
+    await expect(access.hasPermission(f.companyId, "agent", f.agentId, "agents:invite")).resolves.toBe(false);
+    await expect(grants(f)).resolves.toEqual([]);
   });
 });
