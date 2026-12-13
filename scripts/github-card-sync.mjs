@@ -59,7 +59,10 @@ export async function sync(config, { fetcher = fetch, env = process.env, log = c
   }
   const byNumber = new Map();
   // A card belongs to the first issue it links; later links are only mentions.
-  for (const card of cards) for (const number of links(card.description, opts.repo).slice(0, 1)) {
+  // Only live parent cards match an issue; sub-cards and cancelled history are ignored.
+  const cancelled = new Set();
+  for (const card of cards.filter(card => !card.parentId)) for (const number of links(card.description, opts.repo).slice(0, 1)) {
+    if (card.status === 'cancelled') { cancelled.add(number); continue; }
     const group = byNumber.get(number) ?? [];
     group.push(card);
     byNumber.set(number, group);
@@ -72,6 +75,8 @@ export async function sync(config, { fetcher = fetch, env = process.env, log = c
     if (!labelled.has(issue.number)) { if (group.length) actions.push({ type: 'unlabelled', number: issue.number, card: group[0].id }); continue; }
     const desired = issue.state === 'closed' ? (issue.state_reason === 'not_planned' ? 'cancelled' : issue.state_reason === 'completed' ? 'done' : null) : null;
     if (!group.length) {
+      // A cancelled parent only stops a closed issue getting a fresh terminal card every run.
+      if (desired && cancelled.has(issue.number)) continue;
       actions.push({ type: 'create', number: issue.number, title: `GH-${issue.number}: ${issue.title}`, description: `https://github.com/${opts.repo}/issues/${issue.number}\n`, status: desired ?? 'backlog' });
       continue;
     }
