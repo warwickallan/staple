@@ -1224,6 +1224,7 @@ export const PERMISSION_KEYS = [
   "inbox:manage",
   "users:invite",
   "users:manage_permissions",
+  "company:manage_settings",
   "tasks:assign",
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",

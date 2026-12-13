@@ -19,6 +19,7 @@ const mockAgentService = vi.hoisted(() => ({
 
 const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
+  hasPermission: vi.fn(),
 }));
 
 const mockBudgetService = vi.hoisted(() => ({
@@ -338,6 +339,9 @@ describe("company portability routes", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // This CEO fixture represents a legacy CEO receiving the 0516 backfill grant.
+    mockAccessService.hasPermission.mockImplementation(async (_companyId: string, _principalType: string, principalId: string, permissionKey: string) =>
+      principalId === ceoAgentId && permissionKey === "company:manage_settings");
     mockAgentService.getById.mockImplementation(async (id: string) => ({
       id,
       companyId,
@@ -362,7 +366,7 @@ describe("company portability routes", () => {
     });
   });
 
-  it("rejects non-CEO agents from CEO-safe export preview routes", async () => {
+  it("rejects agents without the company grant from export preview routes", async () => {
     const app = await createApp({
       type: "agent",
       agentId: engineerAgentId,
@@ -376,11 +380,11 @@ describe("company portability routes", () => {
       .send(exportRequest);
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Only CEO agents");
+    expect(res.body.error).toContain("Missing permission: company:manage_settings");
     expect(mockCompanyPortabilityService.previewExport).not.toHaveBeenCalled();
   });
 
-  it("rejects non-CEO export preview callers before validating request shape", async () => {
+  it("rejects ungranted export preview callers before validating request shape", async () => {
     const app = await createApp({
       type: "agent",
       agentId: engineerAgentId,
@@ -394,11 +398,11 @@ describe("company portability routes", () => {
       .send({ agents: [123] });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Only CEO agents");
+    expect(res.body.error).toContain("Missing permission: company:manage_settings");
     expect(mockCompanyPortabilityService.previewExport).not.toHaveBeenCalled();
   });
 
-  it("rejects non-CEO agents from legacy and CEO-safe export bundle routes", async () => {
+  it("rejects agents without the company grant from legacy and plural export routes", async () => {
     const app = await createApp({
       type: "agent",
       agentId: engineerAgentId,
@@ -411,12 +415,13 @@ describe("company portability routes", () => {
       const res = await request(app).post(path).send(exportRequest);
 
       expect(res.status).toBe(403);
-      expect(res.body.error).toContain("Only CEO agents");
+      expect(res.body.error).toContain("Missing permission: company:manage_settings");
     }
     expect(mockCompanyPortabilityService.exportBundle).not.toHaveBeenCalled();
   });
 
-  it("allows CEO agents to use company-scoped export preview routes", async () => {
+  it("allows agents with the company grant to use export preview routes", async () => {
+    mockAccessService.hasPermission.mockResolvedValue(true);
     mockCompanyPortabilityService.previewExport.mockResolvedValue({
       rootPath: "paperclip",
       manifest: { agents: [], skills: [], projects: [], issues: [], envInputs: [], includes: { company: true, agents: true, projects: true, issues: false, skills: false }, company: null, schemaVersion: 1, generatedAt: new Date().toISOString(), source: null },
@@ -428,7 +433,7 @@ describe("company portability routes", () => {
     });
     const app = await createApp({
       type: "agent",
-      agentId: ceoAgentId,
+      agentId: engineerAgentId,
       companyId,
       source: "agent_key",
       runId: "run-1",
@@ -442,11 +447,12 @@ describe("company portability routes", () => {
     expect(res.body.rootPath).toBe("paperclip");
   });
 
-  it("allows CEO agents to export through legacy and CEO-safe bundle routes", async () => {
+  it("allows agents with the company grant to export through legacy and plural bundle routes", async () => {
+    mockAccessService.hasPermission.mockResolvedValue(true);
     mockCompanyPortabilityService.exportBundle.mockResolvedValue(createExportResult());
     const app = await createApp({
       type: "agent",
-      agentId: ceoAgentId,
+      agentId: engineerAgentId,
       companyId,
       source: "agent_key",
       runId: "run-1",
@@ -856,7 +862,7 @@ describe("company portability routes", () => {
       });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Only CEO agents");
+    expect(res.body.error).toContain("Missing permission: company:manage_settings");
     expect(mockCompanyPortabilityService.previewImport).not.toHaveBeenCalled();
   });
 
@@ -874,7 +880,7 @@ describe("company portability routes", () => {
       .send({ target: { mode: "existing_company", companyId: "not-a-uuid" } });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Only CEO agents");
+    expect(res.body.error).toContain("Missing permission: company:manage_settings");
     expect(mockCompanyPortabilityService.previewImport).not.toHaveBeenCalled();
   });
 
@@ -897,7 +903,7 @@ describe("company portability routes", () => {
       });
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Only CEO agents");
+    expect(res.body.error).toContain("Missing permission: company:manage_settings");
     expect(mockCompanyPortabilityService.importBundle).not.toHaveBeenCalled();
   });
 

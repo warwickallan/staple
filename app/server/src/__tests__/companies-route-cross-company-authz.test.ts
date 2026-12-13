@@ -24,6 +24,7 @@ const mockAgentService = vi.hoisted(() => ({
 const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
   ensureRoleDefaultGrants: vi.fn(),
+  hasPermission: vi.fn(),
 }));
 
 const mockBudgetService = vi.hoisted(() => ({
@@ -41,6 +42,11 @@ const mockCompanyArtifactsService = vi.hoisted(() => ({
   list: vi.fn(),
 }));
 
+const mockExportFidelity = vi.hoisted(() => ({
+  build: vi.fn(),
+  collect: vi.fn(),
+}));
+
 const mockFeedbackService = vi.hoisted(() => ({
   listFeedbackTraces: vi.fn(),
 }));
@@ -55,6 +61,8 @@ function registerCompanyRouteMocks() {
     companyArtifactsService: () => mockCompanyArtifactsService,
     companyPortabilityService: () => mockCompanyPortabilityService,
     companyService: () => mockCompanyService,
+    buildExportFidelityReport: mockExportFidelity.build,
+    collectExportFidelityCounts: mockExportFidelity.collect,
     feedbackService: () => mockFeedbackService,
     logActivity: mockLogActivity,
   }));
@@ -152,6 +160,44 @@ function importResult(companyId = companyBId) {
   };
 }
 
+const companyManagementRequests = [
+  {
+    label: "PATCH /companies/:companyId",
+    request: (app: express.Express) => request(app).patch(`/api/companies/${companyAId}`).send({ description: "Updated" }),
+    reachesSuccess: true,
+  },
+  {
+    label: "PATCH /companies/:companyId/branding",
+    request: (app: express.Express) => request(app).patch(`/api/companies/${companyAId}/branding`).send({ description: "Updated" }),
+    reachesSuccess: true,
+  },
+  {
+    label: "POST /companies/:companyId/export",
+    request: (app: express.Express) => request(app).post(`/api/companies/${companyAId}/export`).send(exportRequest),
+    reachesSuccess: true,
+  },
+  {
+    label: "POST /companies/:companyId/exports/preview",
+    request: (app: express.Express) => request(app).post(`/api/companies/${companyAId}/exports/preview`).send(exportRequest),
+    reachesSuccess: true,
+  },
+  {
+    label: "GET /companies/:companyId/export/fidelity",
+    request: (app: express.Express) => request(app).get(`/api/companies/${companyAId}/export/fidelity`),
+    reachesSuccess: true,
+  },
+  {
+    label: "POST /companies/:companyId/imports/preview",
+    request: (app: express.Express) => request(app).post(`/api/companies/${companyAId}/imports/preview`).send(importRequest(companyAId)),
+    reachesSuccess: true,
+  },
+  {
+    label: "POST /companies/:companyId/imports/apply",
+    request: (app: express.Express) => request(app).post(`/api/companies/${companyAId}/imports/apply`).send(importRequest(companyAId)),
+    reachesSuccess: true,
+  },
+];
+
 function resetMockDefaults() {
   mockCompanyService.getById.mockImplementation(async (id: string) => {
     if (id === companyAId || id === companyBId) return createCompany(id);
@@ -168,13 +214,17 @@ function resetMockDefaults() {
   mockCompanyService.remove.mockImplementation(async (id: string) => createCompany(id));
   mockAgentService.getById.mockImplementation(async (id: string) => {
     if (id === ceoAgentId) return { id, companyId: companyAId, role: "ceo" };
+    if (id === "engineer-agent-a") return { id, companyId: companyAId, role: "engineer" };
     return null;
   });
+  mockAccessService.hasPermission.mockResolvedValue(false);
   mockAgentService.list.mockResolvedValue([]);
   mockCompanyPortabilityService.exportBundle.mockResolvedValue(exportResult());
   mockCompanyPortabilityService.previewExport.mockResolvedValue(exportPreviewResult());
   mockCompanyPortabilityService.previewImport.mockResolvedValue({ ok: true });
   mockCompanyPortabilityService.importBundle.mockResolvedValue(importResult());
+  mockExportFidelity.collect.mockResolvedValue({});
+  mockExportFidelity.build.mockReturnValue({ ok: true });
 }
 
 function assertNoTargetMutationSideEffects() {
@@ -183,15 +233,20 @@ function assertNoTargetMutationSideEffects() {
   expect(mockCompanyService.remove).not.toHaveBeenCalled();
   expect(mockCompanyPortabilityService.exportBundle).not.toHaveBeenCalled();
   expect(mockCompanyPortabilityService.previewExport).not.toHaveBeenCalled();
+  expect(mockExportFidelity.collect).not.toHaveBeenCalled();
   expect(mockCompanyPortabilityService.previewImport).not.toHaveBeenCalled();
   expect(mockCompanyPortabilityService.importBundle).not.toHaveBeenCalled();
   expect(mockLogActivity).not.toHaveBeenCalled();
 }
 
 function companyACeoActor() {
+  return companyAAgentActor(ceoAgentId);
+}
+
+function companyAAgentActor(agentId: string) {
   return {
     type: "agent",
-    agentId: ceoAgentId,
+    agentId,
     companyId: companyAId,
     source: "agent_key",
     runId: "run-1",
@@ -341,7 +396,36 @@ describe("company route cross-company authorization", () => {
     assertNoTargetMutationSideEffects();
   });
 
+  it.each(companyManagementRequests)("denies a same-company CEO without the company grant: $label", async ({ request: buildRequest }) => {
+    const app = await createApp(companyACeoActor());
+
+    const res = await buildRequest(app);
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("company:manage_settings");
+    assertNoTargetMutationSideEffects();
+  });
+
+  it.each(companyManagementRequests.filter((route) => route.reachesSuccess))(
+    "allows a same-company non-CEO with the company grant: $label",
+    async ({ request: buildRequest }) => {
+      const engineerAgentId = "engineer-agent-a";
+      mockAccessService.hasPermission.mockResolvedValue(true);
+      const app = await createApp(companyAAgentActor(engineerAgentId));
+
+      await buildRequest(app).expect(200);
+
+      expect(mockAccessService.hasPermission).toHaveBeenCalledWith(
+        companyAId,
+        "agent",
+        engineerAgentId,
+        "company:manage_settings",
+      );
+    },
+  );
+
   it("allows a same-company CEO to use CEO-safe company routes without allowing board-only lifecycle routes", async () => {
+    mockAccessService.hasPermission.mockResolvedValue(true);
     const app = await createApp(companyACeoActor());
 
     await request(app).get(`/api/companies/${companyAId}`).expect(200);
