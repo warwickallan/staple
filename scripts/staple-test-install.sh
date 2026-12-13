@@ -9,18 +9,23 @@ repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 repro=false
 dry_run=false
-backup_done=false
 health_timeout=300
 requested_sha=
 artifact_dir=
 switch_started=false
+backup_stopped=false
+backup_file=
+backup_stage_dir=
 
 on_exit() {
   local status=$?
   trap - EXIT
   trap '' INT TERM HUP PIPE
   set +e
-  if ((status != 0)) && $switch_started; then restore_old || true; fi
+  if [[ -n "$backup_stage_dir" && -d "$backup_stage_dir" && ! -L "$backup_stage_dir" ]]; then rm -rf -- "$backup_stage_dir"; fi
+  if ((status != 0)) && $switch_started; then restore_old || true
+  elif ((status != 0)) && $backup_stopped; then restart_old || true
+  fi
   exit "$status"
 }
 trap on_exit EXIT
@@ -28,12 +33,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--backup-done] [--health-timeout-seconds N] [--artifact-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
+usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
 while (($#)); do
   case "$1" in
     --dry-run) dry_run=true ;;
     --repro) repro=true ;;
-    --backup-done) backup_done=true ;;
+    --backup-done) usage; exit 2 ;;
     --artifact-dir)
       shift
       if (($# == 0)) || [[ -z $1 ]]; then usage; exit 2; fi
@@ -63,7 +68,7 @@ if $dry_run; then
   exit 0
 fi
 
-required_commands=(npm node readlink)
+required_commands=(npm node readlink tar gzip flock)
 if [[ -z "$artifact_dir" ]]; then required_commands+=(gh); fi
 for command in "${required_commands[@]}"; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
 for file in "$home/start-test.sh" "$home/stop-test.sh"; do
@@ -81,11 +86,42 @@ fi
 case "$(readlink -f -- "$STAPLE_TEST_LOGIN")" in "$home"/*) ;; *) echo 'Test board login must be inside /home/staple-test.' >&2; exit 2 ;; esac
 node "$helper" login-check "$STAPLE_TEST_LOGIN"
 [[ ! -L "$installs" ]] || { echo 'installs must not be a symlink.' >&2; exit 2; }
+umask 077
+lock_file="$home/.staple-test-install.lock"
+exec 9>"$lock_file"
+flock -n 9 || { echo 'Another Staple test install is running.' >&2; exit 2; }
 old_target=$(readlink -f -- "$pc")
 case "$old_target" in "$installs"/*) ;; *) echo 'Current pc link must point into /home/staple-test/installs/.' >&2; exit 2 ;; esac
-if ! $backup_done; then
-  echo 'Before switching, Mack must snapshot the embedded-Postgres data directory and rerun with --backup-done. Code rollback cannot undo database migrations.' >&2
-  exit 2
+instance="$home/.paperclip/instances/default"
+[[ ! -L "$instance" && -d "$instance" ]] || { echo 'Expected test instance folder is missing or a symlink.' >&2; exit 2; }
+[[ ! -L "$instance/.env" && -f "$instance/.env" ]] || { echo 'Instance .env is missing or not a regular file; refusing to switch.' >&2; exit 2; }
+[[ ! -L "$instance/config.json" && -f "$instance/config.json" ]] || { echo 'Instance config.json is missing or not a regular file; refusing to switch.' >&2; exit 2; }
+[[ ! -L "$instance/secrets" && -d "$instance/secrets" && ! -L "$instance/secrets/master.key" && -f "$instance/secrets/master.key" ]] || { echo 'Instance secrets/master.key is missing or not a regular file; refusing to switch.' >&2; exit 2; }
+if grep -Eq '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL[[:space:]]*=' "$instance/.env"; then
+  echo 'Instance .env configures DATABASE_URL; refusing an ambiguous database backup.' >&2; exit 2
+fi
+node "$helper" check-instance-env "$instance/.env" "$home/.paperclip" default || exit 2
+backup_paths=$(node "$helper" backup-paths "$instance/config.json" "$instance") || exit 2
+mapfile -t resolved_backup_paths <<< "$backup_paths"
+database_dir=${resolved_backup_paths[0]:-}
+database_archive_path=${resolved_backup_paths[1]:-}
+database_external=${resolved_backup_paths[2]:-}
+[[ -n "$database_dir" && -n "$database_archive_path" && ( "$database_external" == true || "$database_external" == false ) ]] || { echo 'Could not resolve configured embedded database path; refusing to switch.' >&2; exit 2; }
+database_realpath=$(readlink -f -- "$database_dir") || { echo 'Could not resolve configured database directory; refusing to switch.' >&2; exit 2; }
+[[ "$database_realpath" == "$database_dir" ]] || { echo 'Configured database path traverses a symlink; refusing to switch.' >&2; exit 2; }
+case "$database_archive_path" in
+  .|..|.env|config.json|secrets|secrets/*|data|data/storage|data/storage/*)
+    echo 'Configured database path conflicts with required instance archive paths; refusing to switch.' >&2; exit 2 ;;
+esac
+[[ ! -L "$database_dir" && -d "$database_dir" && ! -L "$database_dir/PG_VERSION" && -f "$database_dir/PG_VERSION" ]] || { echo 'Configured embedded database is missing or not a real directory; refusing to switch.' >&2; exit 2; }
+[[ -z $(find "$database_dir" ! -type d ! -type f -print -quit) ]] || { echo 'Configured embedded database contains symlinks or special files; refusing to switch.' >&2; exit 2; }
+[[ -z $(find "$instance/secrets" ! -type d ! -type f -print -quit) ]] || { echo 'Instance secrets contain symlinks or special files; refusing to switch.' >&2; exit 2; }
+if [[ -e "$instance/data/storage" || -L "$instance/data/storage" ]]; then
+  [[ ! -L "$instance/data" && -d "$instance/data" && ! -L "$instance/data/storage" && -d "$instance/data/storage" ]] || { echo 'Optional instance data/storage is not a real directory; refusing to switch.' >&2; exit 2; }
+  [[ -z $(find "$instance/data/storage" ! -type d ! -type f -print -quit) ]] || { echo 'Optional instance data/storage contains symlinks or special files; refusing to switch.' >&2; exit 2; }
+  include_storage=true
+else
+  include_storage=false
 fi
 mkdir -p -- "$installs"
 
@@ -162,7 +198,7 @@ wait_health() {
 restore_old() {
   local result=0
   echo 'Switch failed; restoring previous install.' >&2
-  if ! "$home/stop-test.sh"; then
+  if ! "$home/stop-test.sh" 9>&-; then
     echo 'Rollback stop failed; leaving pc and service untouched. Mack must intervene.' >&2
     return 1
   fi
@@ -179,18 +215,86 @@ restore_old() {
     return 1
   fi
   if ((result == 0)); then
-    "$home/start-test.sh" || result=1
+    "$home/start-test.sh" 9>&- || result=1
   fi
   if ((result == 0)); then wait_health "$old_version" || result=1; fi
   if ((result == 0)); then echo "Rollback healthy: $old_target"; else echo 'Rollback needs Mack to intervene.' >&2; fi
   return "$result"
 }
 
+restart_old() {
+  echo 'Backup failed before the install switch; restarting the existing service.' >&2
+  if [[ -e "$pc" || -L "$pc" ]]; then
+    [[ -L "$pc" && $(readlink -f -- "$pc") == "$old_target" ]] || { echo 'pc changed unexpectedly; refusing to start a service.' >&2; return 1; }
+  else
+    echo 'pc is missing; refusing to start a service.' >&2; return 1
+  fi
+  "$home/start-test.sh" 9>&- || { echo 'Existing service restart failed; Mack must intervene.' >&2; return 1; }
+  wait_health "$old_version" || { echo 'Existing service health did not recover after backup failure.' >&2; return 1; }
+  echo "Existing install healthy after backup failure: $old_target"
+  if [[ -n ${new_dir:-} && -d "$new_dir" ]]; then
+    echo "Staged candidate retained at $new_dir; move it aside before retrying this release."
+  fi
+}
+
+backup_dir="$home/backups"
+[[ ! -L "$backup_dir" ]] || { echo 'Backups folder must not be a symlink.' >&2; exit 1; }
+mkdir -p -m 700 -- "$backup_dir"
+chmod 700 -- "$backup_dir"
+backup_file="$backup_dir/staple-pre-$sha-$(date -u +%Y%m%dT%H%M%SZ)-$$.tgz"
+[[ ! -e "$backup_file" && ! -L "$backup_file" ]] || { echo 'Backup archive path already exists; refusing to overwrite it.' >&2; exit 1; }
+backup_partial="$backup_file.partial"
+[[ ! -e "$backup_partial" && ! -L "$backup_partial" ]] || { echo 'Partial backup path already exists; refusing to overwrite it.' >&2; exit 1; }
+umask 077
+unset TAR_OPTIONS
+backup_stopped=true
+"$home/stop-test.sh" 9>&-
+[[ ! -e "$database_dir/postmaster.pid" ]] || { echo 'Embedded PostgreSQL still has postmaster.pid after stop; refusing to archive or switch.' >&2; exit 1; }
+backup_stage_dir=$(mktemp -d "$backup_dir/.stage-$sha-XXXXXX")
+chmod 700 -- "$backup_stage_dir"
+ln -sT -- "$instance/.env" "$backup_stage_dir/.env"
+ln -sT -- "$instance/config.json" "$backup_stage_dir/config.json"
+ln -sT -- "$instance/secrets" "$backup_stage_dir/secrets"
+archive_paths=(.env config.json secrets)
+if [[ "$database_external" == true ]]; then
+  ln -sT -- "$database_dir" "$backup_stage_dir/external-db"
+  archive_paths+=(external-db)
+else
+  database_stage_path="$backup_stage_dir/$database_archive_path"
+  mkdir -p -- "$(dirname -- "$database_stage_path")"
+  ln -sT -- "$database_dir" "$database_stage_path"
+  archive_paths+=("$database_archive_path")
+fi
+if $include_storage; then
+  mkdir -p -- "$backup_stage_dir/data"
+  ln -sT -- "$instance/data/storage" "$backup_stage_dir/data/storage"
+  archive_paths+=(data/storage)
+fi
+tar --dereference -czf "$backup_partial" -C "$backup_stage_dir" "${archive_paths[@]}"
+chmod 600 -- "$backup_partial"
+gzip -t -- "$backup_partial"
+tar --dereference -dzf "$backup_partial" -C "$backup_stage_dir" "${archive_paths[@]}"
+archive_listing="$backup_partial.entries"
+tar -tzf "$backup_partial" > "$archive_listing"
+chmod 600 -- "$archive_listing"
+required_archive_entries=(.env config.json secrets/master.key)
+if [[ "$database_external" == true ]]; then required_archive_entries+=(external-db/PG_VERSION)
+else required_archive_entries+=("$database_archive_path/PG_VERSION"); fi
+for entry in "${required_archive_entries[@]}"; do
+  grep -Fxq -- "$entry" "$archive_listing" || { echo 'Backup archive is missing a required instance or database file.' >&2; exit 1; }
+done
+if $include_storage; then grep -Fxq 'data/storage/' "$archive_listing" || { echo 'Backup archive is missing configured local storage.' >&2; exit 1; }; fi
+rm -- "$archive_listing"
+rm -rf -- "$backup_stage_dir"
+backup_stage_dir=
+mv -- "$backup_partial" "$backup_file"
+echo "Verified private pre-install backup: $backup_file"
+
 switch_started=true
-"$home/stop-test.sh"
+backup_stopped=false
 rm -- "$pc"
 ln -s -- "$new_dir" "$pc"
-"$home/start-test.sh"
+"$home/start-test.sh" 9>&-
 wait_health "$version"
 node "$helper" no-login
 node "$helper" smoke "$STAPLE_TEST_LOGIN"

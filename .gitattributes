@@ -1,0 +1,3 @@
+scripts/staple-test-install.sh text eol=lf
+scripts/staple-test-backup-archive.test.sh text eol=lf
+scripts/staple-test-installer-failure-fixture.test.sh text eol=lf
