@@ -635,11 +635,11 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     expect(wakeRequests[0]).toMatchObject({
       agentId: peerId,
       status: "skipped",
-      reason: "issue_commented",
+      reason: "heartbeat.wakeOnDemand.disabled",
       payload: expect.objectContaining({
         issueId: peerOpenIssueId,
-        heartbeatSkip: expect.objectContaining({
-          reason: "heartbeat.wakeOnDemand.disabled",
+        executionWait: expect.objectContaining({
+          wakeOnDemand: false,
         }),
       }),
     });
