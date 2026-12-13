@@ -15,13 +15,16 @@ import {
   issueComments,
   issueRelations,
   issues,
+  projectAccessMembers,
   projects,
+  scheduledBoardPosts,
   type Db,
 } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { issueRoutes } from "../routes/issues.js";
+import { canActorReadIssuePrivacy, type AuthorizationActor } from "../services/authorization.js";
 import {
   mintTimeOrderedUuid,
   resolveHeadlessActor,
@@ -29,8 +32,10 @@ import {
   touchChannelsLastActivity,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { executeCoalescedChannelPost } from "../services/headless-post-group-commit.js";
 import { issueService } from "../services/issues.js";
+import { projectService } from "../services/projects.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -964,6 +969,63 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     );
     expect(unreadIds).toContain(assignedChannelTask.body.id);
     expect(unreadIds).not.toContain(passiveChannelPost.body.id);
+  });
+
+  it("restores channel posts, batch tasks, and scheduled tasks with project-only privacy", async () => {
+    const app = createAuthenticatedApp();
+    const [project] = await db.update(projects).set({ visibility: "private" })
+      .where(eq(projects.id, webProjectId)).returning();
+    await db.insert(projectAccessMembers).values({
+      companyId, projectId: project.id, subjectType: "user", subjectId: ownerUserId,
+    });
+    const openChannel = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "project-posts", defaultProjectId: project.id })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "private-posts", visibility: "private", defaultProjectId: project.id })
+      .expect(201);
+    for (const [channel, text] of [
+      ["project-posts", "Project post"],
+      ["private-posts", "Private channel post"],
+    ]) {
+      await request(app).post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", ownerUserId).send({ channel, text }).expect(201);
+    }
+    await request(app).post(`/api/companies/${companyId}/issues/batch`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ projectId: project.id, tasks: [{ key: "batch", title: "Project batch task" }] })
+      .expect(201);
+    await db.insert(scheduledBoardPosts).values({
+      companyId, channelId: openChannel.body.id, target: "project-posts",
+      message: "Project scheduled task", authorUserId: ownerUserId, nextRunAt: new Date(0),
+    });
+    const worker = createScheduledBoardPostsWorker(db, { onWakeAssignee: async () => {} });
+    expect(await worker.runDueScheduledPosts()).toBe(1);
+
+    const loadTasks = () => db.select().from(issues).where(eq(issues.projectId, project.id)).orderBy(issues.title);
+    const peer = { type: "board", userId: peerUserId, source: "session", companyIds: [companyId] } satisfies AuthorizationActor;
+    const tasks = await loadTasks();
+    expect(tasks.map(task => task.title)).toEqual([
+      "Private channel post", "Project batch task", "Project post", "Project scheduled task",
+    ]);
+    for (const task of tasks) {
+      expect(task.visibility).toBe("private");
+      expect(await canActorReadIssuePrivacy(db, peer, task)).toBe(false);
+    }
+
+    await projectService(db).update(project.id, { visibility: "open" });
+
+    const [privatePost, ...projectTasks] = await loadTasks();
+    expect(privatePost).toMatchObject({ visibility: "private", privacyRootIssueId: privatePost.id });
+    expect(await canActorReadIssuePrivacy(db, peer, privatePost)).toBe(false);
+    for (const task of projectTasks) {
+      expect(task).toMatchObject({ visibility: "open", privacyRootIssueId: null });
+      expect(await canActorReadIssuePrivacy(db, peer, task)).toBe(true);
+    }
   });
 
   it("7. enforces project:read in resolveProjectReference, filters tasks/threads in SQL before LIMIT, and cascades parent channel privatization", async () => {
