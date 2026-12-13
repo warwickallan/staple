@@ -134,6 +134,14 @@ try {
   writeFileSync(join(outbox, 'c4.json'), JSON.stringify({ token: crashTok2, text: 'reuse after crash two' }));
   start(); await listening();
   t('a crash with the sent file gone still leaves the token used', await until(() => existsSync(join(outbox, 'c4.json.rejected'))) && !posts.some((p) => p.content === 'reuse after crash two'));
+  // Buzz threads are flat (Mack, 13 Dec): a mention INSIDE a thread must be answered on the thread root, not on the message,
+  // or the relay refuses it ("root tag does not match thread ancestry").
+  const root = say('thread root, no mention'); const nw = wakes().length;
+  emit(nt.finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000), tags: [['h', ROOM], ['e', root.id, '', 'root'], ['e', root.id, '', 'reply']], content: '@Carbon in a thread' }, other));
+  await until(() => wakes().length === nw + 1);
+  writeFileSync(join(outbox, 'th.json'), JSON.stringify({ token: tok(wakes()[nw]), text: 'thread reply' }));
+  t('a reply to a mention inside a thread points at the thread root', await until(() => posts.some((p) => p.content === 'thread reply')) &&
+    posts.find((p) => p.content === 'thread reply').tags.some((x) => x[0] === 'e' && x[1] === root.id));
   // Wait until the cap is reached, then make sure nothing more arrives (rather than hoping 3.5 s is enough).
   for (let i = 0; i < 5; i++) say('@Carbon loop ' + i); await until(() => wakes().length >= 10); await wait(2000);
   t('runaway chatter is capped', wakes().length === 10);

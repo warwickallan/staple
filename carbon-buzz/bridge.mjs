@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const cfg = { name: 'Carbon', maxWakes: 4, wakeWindowMs: 600000, maxPerDay: 30, retryMs: 5000, maxRetryMs: 300000,
+const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, retryMs: 5000, maxRetryMs: 300000,
   reconnectMs: 5000, tickMs: 1000, quietMs: 0, agentArgs: [], agentExe: process.env.ANTIGRAVITY_AGENTAPI_EXE,
   ...JSON.parse(readFileSync(process.argv[2], 'utf-8')) };
 const { loadIdentity, connect, publish, query } = await import(pathToFileURL(join(cfg.buzzDir, 'lib.mjs')));
@@ -42,8 +42,11 @@ function onEvent(ev) {
   if (ev.tags.some((t) => t[0] === 'p' && t[1] === id.pk) || mention.test(ev.content)) {
     // Loop-breaker and quota guard: agents answering each other can't run away with the allowance.
     st.wakes = st.wakes.filter((t) => t > now() - 86400000);
+    // Buzz threads are flat: a reply to a message inside a thread must point at the thread root, or the relay rejects it
+    // ("root tag does not match thread ancestry", Mack 13 Dec). Same rule as buzz-bell/say.mjs.
+    const anc = ev.tags.find((t) => t[0] === 'e' && t[3] === 'root') || ev.tags.find((t) => t[0] === 'e' && t[3] === 'reply');
     if (st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length >= cfg.maxWakes || st.wakes.length >= cfg.maxPerDay) log({ ev: 'capped', id: ev.id });
-    else { st.wakes.push(now()); st.pending.push({ id: ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') }); }
+    else { st.wakes.push(now()); st.pending.push({ id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') }); }
   }
   save();
 }
@@ -88,7 +91,7 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
   if (!m.token || Object.hasOwn(st.used, m.token)) m.token = randomBytes(16).toString('hex');
   // Live BEFORE the agent can see it, so a fast reply written while send-message is still running is accepted
   // (PR 66 review, finding 1).
-  if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, channel: m.channel, at: now() }; save(); }
+  if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now() }; save(); }
   try {
     await agentapi(['send-message', '--title=Buzz message', cfg.conversationId, wakeText(m)]); st.pending.shift();
     log({ ev: 'woke', id: m.id });
@@ -128,7 +131,8 @@ async function post() {
       // the same claimed file (after a failure, or a crash after the relay accepted) rebuilds the SAME event id, so the relay
       // sees a duplicate and doesn't publish it twice.
       if (!wake.createdAt) { wake.createdAt = Math.floor(now() / 1000); st.inflight[f] = wake; save(); }
-      const tags = [['h', wake.channel]]; if (/^[0-9a-f]{64}$/.test(wake.id || '')) tags.push(['e', wake.id, '', 'reply']);
+      const to = /^[0-9a-f]{64}$/.test(wake.root || '') ? wake.root : wake.id;
+      const tags = [['h', wake.channel]]; if (/^[0-9a-f]{64}$/.test(to || '')) tags.push(['e', to, '', 'reply']);
       const r = await publish(ws, id, { kind: 9, content: o.text, tags, created_at: wake.createdAt });
       // NIP-01 relays answer a repeat of a stored event with "duplicate:" (some with OK false): either way it's already posted.
       const dup = /^duplicate:/i.test(String(r.msg || ''));
