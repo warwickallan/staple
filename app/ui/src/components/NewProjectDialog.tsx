@@ -4,10 +4,14 @@ import { PROJECT_COLORS, type Project, type ProjectRepository } from "@paperclip
 import { X } from "lucide-react";
 import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
+import { accessApi } from "../api/access";
+import { agentsApi } from "../api/agents";
+import { goalsApi } from "../api/goals";
 import { projectsApi } from "../api/projects";
 import { describeError } from "../api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import { trackRecentProject } from "../lib/recent-projects";
+import { ProjectGoalPicker, eligibleCompanyAgents, formatAgentOptionLabel } from "./ProjectGoalPicker";
 import { ProjectTile } from "./ProjectTile";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { QueryErrorState, useQueryView } from "./QueryView";
@@ -29,10 +33,30 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const [name, setName] = useState("");
   const [color] = useState(() => PROJECT_COLORS[Math.floor(Math.random() * PROJECT_COLORS.length)]!);
   const [repos, setRepos] = useState<ProjectRepository[]>([]);
+  const [leadAgentId, setLeadAgentId] = useState("");
+  const [decisionOwnerUserId, setDecisionOwnerUserId] = useState("");
+  const [goalIds, setGoalIds] = useState<string[]>([]);
   const [connecting, setConnecting] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null);
   const environments = useQuery({ queryKey: queryKeys.projects.environments(companyId), queryFn: () => projectsApi.environmentOptions(companyId), gcTime: 0 });
+  const { data: companyAgents = [] } = useQuery({
+    queryKey: queryKeys.agents.list(companyId),
+    queryFn: () => agentsApi.list(companyId),
+    enabled: Boolean(companyId),
+  });
+  const { data: companyGoals = [] } = useQuery({
+    queryKey: queryKeys.goals.list(companyId),
+    queryFn: () => goalsApi.list(companyId),
+    enabled: Boolean(companyId),
+  });
+  const { data: userDirectory } = useQuery({
+    queryKey: queryKeys.access.companyUserDirectory(companyId),
+    queryFn: () => accessApi.listUserDirectory(companyId),
+    enabled: Boolean(companyId),
+  });
+  const leadAgentOptions = eligibleCompanyAgents(companyAgents);
+  const decisionOwnerOptions = (userDirectory?.users ?? []).filter((entry) => entry.user?.id);
   const environmentView = useQueryView(environments);
   const options = environmentView.data;
   const groupOf = (id: string | null | undefined) => options?.groups.find(group => group.environments.some(environment => environment.id === id));
@@ -42,10 +66,20 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const environmentReady = Boolean(environmentView.kind !== "error" && options && (!options.error || selectedGroup) && (!options.groups.length || selectedGroup));
 
   const create = useMutation({
-    mutationFn: () => projectsApi.create(companyId, { name: name.trim(), color, status: "planned", repositoryIds: repos.map((repo) => repo.id), ...(selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}) }),
+    mutationFn: () => projectsApi.create(companyId, {
+      name: name.trim(),
+      color,
+      status: "planned",
+      repositoryIds: repos.map((repo) => repo.id),
+      ...(leadAgentId ? { leadAgentId } : {}),
+      ...(decisionOwnerUserId ? { decisionOwnerUserId } : {}),
+      ...(goalIds.length > 0 ? { goalIds } : {}),
+      ...(selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}),
+    }),
     onSuccess: async (project) => {
       trackRecentProject(project.id, companyId);
       void client.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
+      void client.invalidateQueries({ queryKey: queryKeys.responsibilities.all });
       await onCreated?.(project);
       onClose();
     },
@@ -72,23 +106,81 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
               className="h-10 w-full min-w-0 border-0 bg-transparent text-base outline-none placeholder:text-muted-foreground md:text-sm" />
           </div>
         </div>
-        <div role="region" aria-label="Source repositories" tabIndex={0} className="min-h-0 overflow-y-auto overscroll-contain px-5 pb-1 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
-          {options && options.groups.length > 1 && <div className="mb-4 space-y-2">
-            <label htmlFor="project-environment" className="text-sm font-medium">Available in</label>
-            <NativeSelect id="project-environment" value={selectedGroup?.environments[0].id ?? ""} disabled={create.isPending}
-              onChange={event => setSelectedEnvironmentId(event.target.value)}>
-              {!selectedGroup && <option value="" disabled>Select environments</option>}
-              {options.groups.map(group => <option key={group.environments[0].id} value={group.environments[0].id}>
-                {group.environments.map(environment => environment.name).join(", ")}
-              </option>)}
-            </NativeSelect>
-            <p className="text-xs text-muted-foreground">These environments can share this project's working files. The storage choice stays with the project.</p>
-          </div>}
-          {(environmentView.kind === "loading" || environmentView.kind === "reconnecting") && <p role="status" className="mb-3 text-sm text-muted-foreground">Loading environments…</p>}
-          {environmentView.kind === "error" && <QueryErrorState error={environmentView.error} size="inline" action="load project environments"
-            className="mb-3" onRetry={environmentView.retry} retrying={environmentView.isFetching} />}
-          {options?.error && !selectedGroup && <p role="alert" className="mb-3 text-sm text-destructive">{options.error}</p>}
-          <ProjectRepositoryInput companyId={companyId} selected={repos} onChange={setRepos} onConnect={() => setConnecting(true)} disabled={create.isPending} />
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 pb-2">
+          <div role="region" aria-label="Source repositories" tabIndex={0} className="outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
+            {options && options.groups.length > 1 && <div className="mb-4 space-y-2">
+              <label htmlFor="project-environment" className="text-sm font-medium">Available in</label>
+              <NativeSelect id="project-environment" value={selectedGroup?.environments[0].id ?? ""} disabled={create.isPending}
+                onChange={event => setSelectedEnvironmentId(event.target.value)}>
+                {!selectedGroup && <option value="" disabled>Select environments</option>}
+                {options.groups.map(group => <option key={group.environments[0].id} value={group.environments[0].id}>
+                  {group.environments.map(environment => environment.name).join(", ")}
+                </option>)}
+              </NativeSelect>
+              <p className="text-xs text-muted-foreground">These environments can share this project's working files. The storage choice stays with the project.</p>
+            </div>}
+            {(environmentView.kind === "loading" || environmentView.kind === "reconnecting") && <p role="status" className="mb-3 text-sm text-muted-foreground">Loading environments…</p>}
+            {environmentView.kind === "error" && <QueryErrorState error={environmentView.error} size="inline" action="load project environments"
+              className="mb-3" onRetry={environmentView.retry} retrying={environmentView.isFetching} />}
+            {options?.error && !selectedGroup && <p role="alert" className="mb-3 text-sm text-destructive">{options.error}</p>}
+            <ProjectRepositoryInput companyId={companyId} selected={repos} onChange={setRepos} onConnect={() => setConnecting(true)} disabled={create.isPending} />
+          </div>
+          <div className="space-y-3 border-t border-border/60 pt-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label htmlFor="new-project-lead-agent" className="text-xs font-medium text-muted-foreground">
+                  Project lead
+                </label>
+                <NativeSelect
+                  id="new-project-lead-agent"
+                  aria-label="Project lead"
+                  data-testid="new-project-lead-agent"
+                  value={leadAgentId}
+                  disabled={create.isPending}
+                  onChange={(event) => setLeadAgentId(event.target.value)}
+                >
+                  <option value="">No lead agent</option>
+                  {leadAgentOptions.map((agent) => (
+                    <option key={agent.id} value={agent.id}>
+                      {formatAgentOptionLabel(agent)}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="new-project-decision-owner" className="text-xs font-medium text-muted-foreground">
+                  Decision owner
+                </label>
+                <NativeSelect
+                  id="new-project-decision-owner"
+                  aria-label="Decision owner"
+                  data-testid="new-project-decision-owner"
+                  value={decisionOwnerUserId}
+                  disabled={create.isPending}
+                  onChange={(event) => setDecisionOwnerUserId(event.target.value)}
+                >
+                  <option value="">Company default</option>
+                  {decisionOwnerOptions.map((entry) => (
+                    <option key={entry.user!.id} value={entry.user!.id}>
+                      {entry.user!.name || entry.user!.email || entry.user!.id}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-muted-foreground">Goals</span>
+              <ProjectGoalPicker
+                goals={companyGoals}
+                selectedGoalIds={goalIds}
+                onChange={setGoalIds}
+                disabled={create.isPending}
+                disablePortal
+                triggerTestId="new-project-add-goal"
+                buttonLabel={goalIds.length > 0 ? "Edit goals" : "Add goal"}
+              />
+            </div>
+          </div>
         </div>
         {create.status === "error" && <p role="alert" className="px-5 pt-3 text-sm text-destructive">{describeError(create.error).body}</p>}
         <div className="flex shrink-0 justify-between gap-2 px-5 py-5">

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary } from "@paperclipai/shared";
+import { accessApi } from "../api/access";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -51,6 +52,7 @@ import {
 } from "../hooks/useResourceMemberships";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { canEditCompanyResources } from "../lib/issuePrivacy";
 
 /* ── Top-level tab types ── */
 
@@ -390,6 +392,10 @@ export function ProjectDetail() {
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
+  const boardAccessQuery = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+  });
   const {
     slots: pluginDetailSlots,
     isLoading: pluginDetailSlotsLoading,
@@ -478,6 +484,7 @@ export function ProjectDetail() {
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
       invalidateProject();
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
+      if (data.leadAgentId !== undefined) queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.all });
     },
   });
 
@@ -612,6 +619,7 @@ export function ProjectDetail() {
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
       invalidateProject();
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
+      if (data.leadAgentId !== undefined) queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.all });
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "saved");
       scheduleFieldReset(field, 1800);
@@ -718,6 +726,7 @@ export function ProjectDetail() {
     return <QueryErrorState size="page" error={error} action="load this project" onRetry={projectView.retry} retrying={projectView.isFetching} />;
   }
   if (!project) return null;
+  const canMutateProject = canEditCompanyResources(project.companyId, boardAccessQuery.data);
   const showLeftProjectNotice =
     classicWorkspace && projectMembershipState === "left" && !dismissedLeftProjectIds.has(project.id);
   const projectMembershipPending =
@@ -788,20 +797,28 @@ export function ProjectDetail() {
       ) : null}
       <div className="flex items-start gap-3">
         <div className="h-7 flex items-center">
-          <ProjectTilePicker
-            color={project.color ?? null}
-            icon={project.icon ?? null}
-            onSelectIcon={(icon) => updateProject.mutate({ icon })}
-            onSelectColor={(color) => updateProject.mutate({ color })}
-          />
+          {canMutateProject ? (
+            <ProjectTilePicker
+              color={project.color ?? null}
+              icon={project.icon ?? null}
+              onSelectIcon={(icon) => updateProject.mutate({ icon })}
+              onSelectColor={(color) => updateProject.mutate({ color })}
+            />
+          ) : (
+            <ProjectTile color={project.color ?? null} icon={project.icon ?? null} size="md" />
+          )}
         </div>
         <div className="min-w-0 space-y-2">
-          <InlineEditor
-            value={project.name}
-            onSave={(name) => updateProject.mutate({ name })}
-            as="h2"
-            className="text-xl font-bold"
-          />
+          {canMutateProject ? (
+            <InlineEditor
+              value={project.name}
+              onSave={(name) => updateProject.mutate({ name })}
+              as="h2"
+              className="text-xl font-bold"
+            />
+          ) : (
+            <h2 className="text-xl font-bold">{project.name}</h2>
+          )}
           {project.pauseReason === "budget" ? (
             <div className="inline-flex items-center gap-2 rounded-full border border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200">
               <span className="h-2 w-2 rounded-full bg-red-400" />

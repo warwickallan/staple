@@ -36,6 +36,7 @@ import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, workspaceOperationService } from "../services/index.js";
 import { conflict, forbidden, unprocessable } from "../errors.js";
+import { authorizationDeniedDetails } from "../services/authorization.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
@@ -79,6 +80,16 @@ export function projectRoutes(db: Db) {
     return resolveProjectRepositorySelection(ids, available.repositories, existing);
   }
   const access = accessService(db);
+
+  async function assertAgentCanMutateProject(req: Request, companyId: string, projectId?: string | null) {
+    if (req.actor.type !== "agent") return;
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "project:mutate",
+      resource: projectId ? { type: "project", companyId, projectId } : { type: "company", companyId },
+    });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
   const secretsSvc = secretService(db);
   const workspaceOperations = workspaceOperationService(db);
   const instanceSettings = instanceSettingsService(db);
@@ -391,6 +402,7 @@ export function projectRoutes(db: Db) {
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    await assertAgentCanMutateProject(req, companyId);
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
       workspace?: Parameters<typeof svc.createWorkspace>[1];
       repositoryIds?: string[];
@@ -523,6 +535,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProject(req, existing.companyId, existing.id);
     const body = { ...req.body };
     if (body.visibility !== undefined) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing))) return;
@@ -1076,6 +1089,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProject(req, existing.companyId, existing.id);
     const project = await svc.remove(id);
     if (!project) {
       res.status(404).json({ error: "Project not found" });

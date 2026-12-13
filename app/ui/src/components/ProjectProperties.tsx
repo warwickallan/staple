@@ -1,6 +1,5 @@
 import { authApi } from "@/api/auth";
 import { accessApi } from "@/api/access";
-import { canManageProjectPrivacy } from "@/lib/issuePrivacy";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useState, type ReactNode } from "react";
 import { Link } from "@/lib/router";
@@ -8,12 +7,16 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project, SharedWorkspaceConcurrency } from "@paperclipai/shared";
 import { ProjectGitAuthorization } from "./ProjectGitAuthorization";
 import { ProjectRepositories } from "./ProjectRepositories";
-import { cn, formatDate } from "../lib/utils";
+import { cn, formatDate, agentUrl } from "../lib/utils";
+import { agentsApi } from "../api/agents";
+import { goalsApi } from "../api/goals";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
 import { secretsApi } from "../api/secrets";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
+import { canEditCompanyResources, canManageProjectPrivacy } from "@/lib/issuePrivacy";
+import { ProjectGoalPicker, eligibleCompanyAgents, formatAgentOptionLabel } from "./ProjectGoalPicker";
 import { Separator } from "@/components/ui/separator";
 import { NativeSelect } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
@@ -46,6 +49,7 @@ export type ProjectConfigFieldKey =
   | "description"
   | "status"
   | "visibility"
+  | "lead_agent"
   | "decision_owner"
   | "goals"
   | "env"
@@ -228,12 +232,14 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
 
   const commitField = (field: ProjectConfigFieldKey, data: Record<string, unknown>) => {
     if (onFieldUpdate) {
-      onFieldUpdate(field, data);
+      void Promise.resolve(onFieldUpdate(field, data)).catch(() => undefined);
       return;
     }
     onUpdate?.(data);
   };
   const fieldState = (field: ProjectConfigFieldKey): ProjectFieldSaveState => getFieldSaveState?.(field) ?? "idle";
+  const companyId = project.companyId || selectedCompanyId || "";
+  const canMutate = Boolean(onUpdate || onFieldUpdate) && canEditCompanyResources(companyId, privacyAccess);
 
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
@@ -269,12 +275,32 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
       queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(selectedCompanyId) });
     },
   });
-  // PAP-749 task 1d: members populate the decision owner picker.
-  const { data: companyMembers } = useQuery({
-    queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
-    queryFn: () => accessApi.listMembers(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && Boolean(onUpdate || onFieldUpdate),
+  // Active company users populate the decision owner (human sponsor) picker.
+  const { data: userDirectory } = useQuery({
+    queryKey: queryKeys.access.companyUserDirectory(companyId),
+    queryFn: () => accessApi.listUserDirectory(companyId),
+    enabled: Boolean(companyId) && Boolean(onUpdate || onFieldUpdate || project.decisionOwnerUserId),
   });
+  const { data: companyAgents = [] } = useQuery({
+    queryKey: queryKeys.agents.list(companyId),
+    queryFn: () => agentsApi.list(companyId),
+    enabled: Boolean(companyId) && Boolean(onUpdate || onFieldUpdate || project.leadAgentId),
+  });
+  const { data: companyGoals = [] } = useQuery({
+    queryKey: queryKeys.goals.list(companyId),
+    queryFn: () => goalsApi.list(companyId),
+    enabled: Boolean(companyId) && Boolean(onUpdate || onFieldUpdate),
+  });
+  const leadAgentOptions = eligibleCompanyAgents(companyAgents, project.leadAgentId);
+  const selectedLeadAgent = project.leadAgentId
+    ? companyAgents.find((agent) => agent.id === project.leadAgentId) ?? null
+    : null;
+  const decisionOwnerOptions = (userDirectory?.users ?? []).filter((entry) => entry.user?.id);
+  const projectGoalIds = project.goalIds?.length
+    ? project.goalIds
+    : project.goalId
+      ? [project.goalId]
+      : [];
   const providerConfiguration = project.workspaceProvider;
   const projectStoragePluginId = project.executionWorkspacePolicy?.storageProviderPluginId ?? null;
   const showStorageAvailability = Boolean(projectStoragePluginId || providerConfiguration?.providers.length);
@@ -459,7 +485,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
       </AlertDialog>
       <div className="space-y-1 pb-4">
         <PropertyRow label={<FieldLabel label="Name" state={fieldState("name")} />}>
-          {onUpdate || onFieldUpdate ? (
+          {canMutate ? (
             <DraftInput
               value={project.name}
               onCommit={(name) => commitField("name", { name })}
@@ -476,7 +502,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
           alignStart
           valueClassName="space-y-0.5"
         >
-          {onUpdate || onFieldUpdate ? (
+          {canMutate ? (
             <InlineEditor
               value={project.description ?? ""}
               onSave={(description) => commitField("description", { description })}
@@ -505,7 +531,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                   }
                   commitField("visibility", { visibility: "private" });
                 }}
-                disabled={!canManagePrivacy || (!onUpdate && !onFieldUpdate)}
+                disabled={!canManagePrivacy || !canMutate}
               />
               <span>{project.visibility === "private" ? "Private" : "Open to company"}</span>
             </label>
@@ -517,28 +543,88 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
             {project.visibility === "private" ? <ProjectAccessMembers project={project} canManage={canManagePrivacy} /> : null}
           </div>
         </PropertyRow>
+        <PropertyRow label={<FieldLabel label="Project lead" state={fieldState("lead_agent")} />} alignStart>
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <NativeSelect
+                aria-label="Project lead"
+                data-testid="project-lead-agent"
+                value={project.leadAgentId ?? ""}
+                disabled={!canMutate}
+                onChange={(event) =>
+                  commitField("lead_agent", {
+                    leadAgentId: event.target.value === "" ? null : event.target.value,
+                  })
+                }
+              >
+                <option value="">No lead agent</option>
+                {leadAgentOptions.map((agent) => (
+                  <option key={agent.id} value={agent.id}>
+                    {formatAgentOptionLabel(agent)}
+                  </option>
+                ))}
+                {project.leadAgentId && !leadAgentOptions.some((agent) => agent.id === project.leadAgentId) ? (
+                  <option value={project.leadAgentId}>
+                    Assigned agent ({project.leadAgentId.slice(0, 8)})
+                  </option>
+                ) : null}
+              </NativeSelect>
+              {selectedLeadAgent ? (
+                <Link
+                  to={agentUrl(selectedLeadAgent)}
+                  className="text-xs text-muted-foreground hover:text-foreground hover:underline"
+                >
+                  Open agent
+                </Link>
+              ) : null}
+            </div>
+            <p className="text-(length:--text-micro) text-muted-foreground">
+              Coordinates delivery across this project. Individual tasks can still be assigned to other executors.
+            </p>
+          </div>
+        </PropertyRow>
         <PropertyRow label={<FieldLabel label="Decision owner" state={fieldState("decision_owner")} />} alignStart>
           <div className="space-y-1">
             <NativeSelect
               aria-label="Decision owner"
               data-testid="project-decision-owner"
               value={project.decisionOwnerUserId ?? ""}
-              disabled={!onUpdate && !onFieldUpdate}
+              disabled={!canMutate}
               onChange={(event) =>
                 commitField("decision_owner", { decisionOwnerUserId: event.target.value === "" ? null : event.target.value })
               }
             >
               <option value="">Company default</option>
-              {(companyMembers?.members ?? [])
-                .filter((member) => member.user?.id)
-                .map((member) => (
-                  <option key={member.user!.id} value={member.user!.id}>
-                    {member.user!.name || member.user!.email || member.user!.id}
-                  </option>
-                ))}
+              {decisionOwnerOptions.map((entry) => (
+                <option key={entry.user!.id} value={entry.user!.id}>
+                  {entry.user!.name || entry.user!.email || entry.user!.id}
+                </option>
+              ))}
+              {project.decisionOwnerUserId && !decisionOwnerOptions.some((entry) => entry.user!.id === project.decisionOwnerUserId) ? (
+                <option value={project.decisionOwnerUserId}>
+                  Selected user ({project.decisionOwnerUserId.slice(0, 8)})
+                </option>
+              ) : null}
             </NativeSelect>
             <p className="text-(length:--text-micro) text-muted-foreground">
-              A Needs You card on this project's work that names no person goes to this user's For you list.
+              Human sponsor for this project. A Needs You card on this project's work that names no person goes to this user's For you list.
+            </p>
+          </div>
+        </PropertyRow>
+        <PropertyRow label={<FieldLabel label="Goals" state={fieldState("goals")} />} alignStart>
+          <div className="space-y-1" data-testid="project-goals">
+            <ProjectGoalPicker
+              goals={companyGoals}
+              selectedGoalIds={projectGoalIds}
+              selectedGoalRefs={project.goals}
+              linkGoals
+              disabled={!canMutate}
+              triggerTestId="project-add-goal"
+              buttonLabel={projectGoalIds.length > 0 ? "Edit goals" : "Add goal"}
+              onChange={(goalIds) => commitField("goals", { goalIds })}
+            />
+            <p className="text-(length:--text-micro) text-muted-foreground">
+              Link the organization or team goals this project advances.
             </p>
           </div>
         </PropertyRow>
@@ -552,6 +638,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
           <div className="space-y-2">
             <EnvironmentVariablesEditor
               footerHint={null}
+              disabled={!canMutate}
               value={project.env ?? {}}
               secrets={availableSecrets}
               userSecretDefinitions={userSecretDefinitions}
@@ -1085,7 +1172,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
 
       </div>
 
-      {onArchive && (
+      {onArchive && canMutate && (
         <>
           <Separator className="my-4" />
           <div className="space-y-4 py-4">

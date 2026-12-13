@@ -12,3 +12,8 @@ server/src/__tests__/preauthorised-peer-wake.test.ts
 server/src/__tests__/heartbeat-follow-up-limit.test.ts
 server/src/__tests__/legacy-continuation-authority.test.ts
 server/src/services/heartbeat/run-completion.test.ts
+server/src/__tests__/project-lead-goal-routes.test.ts
+server/src/__tests__/project-decision-owner-route.test.ts
+server/src/__tests__/project-goal-validation.test.ts
+server/src/__tests__/goal-parent-company-validation.test.ts
+ui/src/components/ProjectAndGoalOwnership.test.tsx
