@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkMemory, formatReport, linksIn, parseFrontmatter, similarity, todayPatterns, withoutProvenance } from './memory-check.mjs';
+import { checkMemory, fieldOf, formatReport, linksIn, parseFrontmatter, similarity, todayPatterns, withoutProvenance } from './memory-check.mjs';
 
 // Fixtures are made-up memory folders: no real agent memory.
 const here = dirname(fileURLToPath(import.meta.url));
@@ -25,7 +25,7 @@ test('a clean folder passes with no findings; code blocks and inline code are ig
   const r = checkMemory(fixture('clean'), { today: TODAY });
   assert.equal(r.result, 'PASS');
   assert.deepEqual(r.findings, []);
-  assert.equal(r.files, 3);
+  assert.equal(r.files, 4);
 });
 
 test('the faulty folder reports every planted fault, at the right level', () => {
@@ -54,7 +54,7 @@ test('exit code: 1 only on errors, 0 on warnings or a clean pass, 2 on bad usage
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
   const clean = run(fixture('clean'), '--today', TODAY);
   assert.equal(clean.status, 0);
-  assert.match(clean.stdout, /^memory-check: PASS {2}3 files, 0 errors, 0 warnings/);
+  assert.match(clean.stdout, /^memory-check: PASS {2}4 files, 0 errors, 0 warnings/);
   const faulty = run(fixture('faulty'), '--today', TODAY);
   assert.equal(faulty.status, 1);
   assert.match(faulty.stdout, /^memory-check: FAIL {2}9 files, 6 errors, 7 warnings/);
@@ -123,6 +123,31 @@ test("a provenance date in brackets after a name isn't live state; other dates o
   assert.ok(flagged('Check again (today, 13 Dec).'), 'a lower-case word is not a name');
   const dir = tmp({ 'MEMORY.md': '- [A](a.md): a rule (Warwick, 13 Dec)\n', 'a.md': fact('A', 'An example', 'user', 'Agreed (Marley, 13 Dec).') });
   try { assert.equal(checkMemory(dir, { today: TODAY }).result, 'PASS'); } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Marley's pilot, 13 Dec, finding 1 (material): Claude Code memory nests the type under metadata:.
+test('type may sit under metadata:, as Claude Code memory writes it; a missing type is still an error', () => {
+  const fm = parseFrontmatter('---\nname: A\ndescription: x\nmetadata:\n  type: feedback\n  origin: example\n---\n');
+  assert.deepEqual(fm.fields.metadata, { type: 'feedback', origin: 'example' });
+  assert.equal(fieldOf(fm.fields, 'type'), 'feedback');
+  assert.equal(fieldOf({ type: 'user', metadata: { type: 'feedback' } }, 'type'), 'user', 'top level wins');
+  const dir = tmp({
+    'MEMORY.md': '- [A](a.md) [B](b.md) [C](c.md)\n',
+    'a.md': '---\nname: A\ndescription: First example\nmetadata:\n  type: feedback\n---\nText.\n',
+    'b.md': '---\nname: B\ndescription: Second different example\nmetadata:\n  origin: example\n---\nText.\n',
+    'c.md': '---\nname: C\ndescription: Third unrelated sample\nmetadata:\n  type: gossip\n---\nText.\n',
+  });
+  try { assert.deepEqual(rules(checkMemory(dir, { today: TODAY })), ['error b.md frontmatter', 'warn c.md type']); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.match(parseFrontmatter('---\nmetadata:\n  type: a\n  type: b\n---\n').reason, /metadata\.type" appears twice/);
+});
+
+// Marley's pilot, 13 Dec, finding 2: a line that opens with the date and a colon is provenance.
+test('a line that opens with a date and a colon is provenance; a date later in the line is not', () => {
+  const live = todayPatterns(TODAY);
+  const flagged = (s) => live.some(r => r.test(withoutProvenance(s, live)));
+  for (const s of ['13 Dec: Warwick set the rule.', '- 13 Dec 2026: done.', '- **2026-12-13:** agreed.', '1. Sun 13 Dec: noted.', '13 December: x']) assert.ok(!flagged(s), s);
+  for (const s of ['Deploy on 13 Dec: tonight.', 'Note: deploy 13 Dec.', '- Next run 2026-12-13: book it.']) assert.ok(flagged(s), s);
 });
 
 test('near-duplicate descriptions use word overlap, and the report names file and line', () => {

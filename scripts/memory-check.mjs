@@ -10,7 +10,7 @@
 // WARN (exit 0): a type outside user/feedback/project/reference; near-identical descriptions; a fact file the
 //   index never mentions; an index line over 150 characters; a line that reads as live state ("pending",
 //   "awaiting", "next step", or today's date, unless the date is provenance in brackets after a name, such as
-//   "(Warwick, 13 Dec)"). Live state belongs on the card, not in memory (#71, Pax point 1).
+//   "(Warwick, 13 Dec)", or the date opens the line before a colon, such as "13 Dec: ..."). Live state belongs on the card, not in memory (#71, Pax point 1).
 // Fenced and inline code are ignored. Content is reported by file and line only; the checker repairs nothing.
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -31,18 +31,31 @@ export function parseFrontmatter(text) {
   const end = lines.findIndex((l, i) => i > 0 && l.trim() === '---');
   if (end < 0) return { ok: false, reason: 'frontmatter is not closed' };
   const fields = {};
-  let last = null;
+  let last = null, map = null;   // map: a key with no value whose indented 'key: value' lines nest under it
   for (let i = 1; i < end; i++) {
     const line = lines[i];
     if (!line.trim() || line.trim().startsWith('#')) continue;
     const m = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
+    const nested = /^\s+([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
     if (m) {
       if (Object.hasOwn(fields, m[1])) return { ok: false, reason: `"${m[1]}" appears twice`, line: i + 1 };
-      fields[m[1]] = unquote(m[2]); last = m[1];
-    } else if (/^\s+\S/.test(line) && last) fields[last] = `${fields[last]} ${line.trim()}`.trim();
+      fields[m[1]] = unquote(m[2]); last = m[1]; map = m[2].trim() ? null : m[1];
+    } else if (nested && map) {
+      if (typeof fields[map] !== 'object') fields[map] = {};
+      if (Object.hasOwn(fields[map], nested[1])) return { ok: false, reason: `"${map}.${nested[1]}" appears twice`, line: i + 1 };
+      fields[map][nested[1]] = unquote(nested[2]);
+    } else if (/^\s+\S/.test(line) && last && typeof fields[last] === 'string') fields[last] = `${fields[last]} ${line.trim()}`.trim();
     else return { ok: false, reason: `unreadable frontmatter line`, line: i + 1 };
   }
   return { ok: true, fields, bodyStart: end + 1 };
+}
+
+// A field at the top level, or nested under metadata: (Claude Code memory writes 'metadata:' then '  type: feedback').
+export function fieldOf(fields, key) {
+  const top = fields[key];
+  if (typeof top === 'string' && top) return top;
+  const nested = fields.metadata && typeof fields.metadata === 'object' ? fields.metadata[key] : null;
+  return typeof nested === 'string' && nested ? nested : null;
 }
 
 const unquote = (v) => { const s = v.trim(); return /^(['"]).*\1$/.test(s) ? s.slice(1, -1) : s; };
@@ -75,8 +88,14 @@ export function todayPatterns(today) {
 
 // A date in brackets after a name is provenance, not live state: "(Warwick, 13 Dec)" (Marley, 13 Dec).
 // Only that bracket is dropped before the date check, so a bare date elsewhere on the line is still flagged.
+// So is a line that starts with a date and a colon: "13 Dec: ..." or "- **2026-12-13:** ..." (Marley's pilot, 13 Dec).
 export function withoutProvenance(line, patterns) {
-  return line.replace(/\(\s*[A-Z][^(),]{0,40},\s*([^()]{1,40})\)/g, (whole, rest) => (patterns.some(r => r.test(rest)) ? '' : whole));
+  const lead = /^(\s*(?:[-*+]\s+|\d+\.\s+)?(?:\*\*|__)?)([^:*_]{1,40}?)((?:\*\*|__)?\s*:(?:\*\*|__)?)/.exec(line);
+  // The part before the colon must be the date alone (a weekday may go with it): "Deploy on 13 Dec: ..." is still live.
+  const onlyDate = lead && patterns.some(r => r.test(lead[2]))
+    && /^[\s,.()-]*$/.test(patterns.reduce((s, r) => s.replace(new RegExp(r.source, 'gi'), ''), lead[2]).replace(/\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\b/gi, ''));
+  const rest = onlyDate ? lead[1] + line.slice(lead[0].length) : line;
+  return rest.replace(/\(\s*[A-Z][^(),]{0,40},\s*([^()]{1,40})\)/g, (whole, inner) => (patterns.some(r => r.test(inner)) ? '' : whole));
 }
 
 const words = (s) => new Set(String(s).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean));
@@ -119,9 +138,10 @@ export function checkMemory(dir, { today = new Date().toISOString().slice(0, 10)
   for (const f of facts) {
     const fm = parseFrontmatter(readFileSync(f, 'utf8'));
     if (!fm.ok) { add('error', f, fm.line ?? 1, 'frontmatter', fm.reason); continue; }
-    const missing = REQUIRED.filter(k => !fm.fields[k]);
+    const missing = REQUIRED.filter(k => !fieldOf(fm.fields, k));
     if (missing.length) add('error', f, 1, 'frontmatter', `missing ${missing.join(', ')}`);
-    if (fm.fields.type && !TYPES.includes(fm.fields.type.toLowerCase())) add('warn', f, 1, 'type', `type "${fm.fields.type}" is not one of ${TYPES.join(', ')}`);
+    const type = fieldOf(fm.fields, 'type');
+    if (type && !TYPES.includes(type.toLowerCase())) add('warn', f, 1, 'type', `type "${type}" is not one of ${TYPES.join(', ')}`);
     if (fm.fields.name) {
       const key = fm.fields.name.trim().toLowerCase();
       if (names.has(key)) add('error', f, 1, 'duplicate', `same name as ${relative(root, names.get(key)).split(sep).join('/')}`);
