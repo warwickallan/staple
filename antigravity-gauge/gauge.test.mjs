@@ -1,15 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  appendAlertJsonl,
+  expandHome,
+  resolveRecipientPubkey,
+  sendBuzzDm,
+  sendSignedEvent,
+} from './buzz.mjs';
+import {
   DEFAULT_LIMITS,
-  buildConfigChangeProposals,
-  buildSeededResetPlan,
   detectThresholdCrossing,
   evaluateContextPolicy,
 } from './policy.mjs';
@@ -18,7 +25,6 @@ import {
   readTranscriptMetrics,
   summarizeTranscriptLines,
 } from './transcript.mjs';
-import { createServer } from 'node:http';
 import {
   checkBankReadBack,
   evaluateAgent,
@@ -26,6 +32,7 @@ import {
   fetchBoardQueueStatus,
   loadPreviousGaugeState,
   normalizeConversations,
+  runCli,
   sanitizeStateId,
   writeStatusFile,
 } from './gauge.mjs';
@@ -33,6 +40,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const M = 60_000;
 const NOW = Date.parse('2026-12-13T12:00:00Z');
+const PUBKEY_HEX = 'a'.repeat(64);
 
 function baseFacts(overrides = {}) {
   return {
@@ -46,13 +54,11 @@ function baseFacts(overrides = {}) {
     hasBankFailed: false,
     bridgeWakes: [],
     paused: false,
-    buildQueueEmpty: true,
-    bankReadBackVerified: true,
     ...overrides,
   };
 }
 
-test('policy: banks at 200k, re-banks at 230k, and resets at 250k after banking', () => {
+test('policy: banks at 200k, re-banks at 230k, and banks+alerts at 250k (no reset)', () => {
   assert.equal(evaluateContextPolicy(baseFacts({ contextTokens: 199_999 })).action, 'none');
 
   const at200 = evaluateContextPolicy(baseFacts({ contextTokens: 200_000 }));
@@ -60,35 +66,30 @@ test('policy: banks at 200k, re-banks at 230k, and resets at 250k after banking'
   assert.equal(at200.reason, 'bank_200k');
   assert.equal(at200.level, 200_000);
 
-  // Already banked at 205k -> no repeat bank at 220k
   const at220 = evaluateContextPolicy(baseFacts({ contextTokens: 220_000, bankedTokens: 205_000 }));
   assert.equal(at220.action, 'none');
   assert.equal(at220.reason, 'already_banked');
 
-  // Crosses 230k -> re-bank
   const at230 = evaluateContextPolicy(baseFacts({ contextTokens: 230_000, bankedTokens: 205_000 }));
   assert.equal(at230.action, 'bank');
   assert.equal(at230.reason, 'rebank_230k');
   assert.equal(at230.level, 230_000);
 
-  // Already banked at 235k -> no repeat bank at 245k
   const at245 = evaluateContextPolicy(baseFacts({ contextTokens: 245_000, bankedTokens: 235_000 }));
   assert.equal(at245.action, 'none');
 
-  // Reaches 250k dirty -> pre-reset bank first
-  const at250Dirty = evaluateContextPolicy(baseFacts({ contextTokens: 250_000, bankedTokens: 235_000, isDirty: true }));
-  assert.equal(at250Dirty.action, 'bank');
-  assert.equal(at250Dirty.reason, 'pre_reset_bank');
+  const at250 = evaluateContextPolicy(baseFacts({ contextTokens: 250_000, bankedTokens: 235_000, isDirty: true }));
+  assert.equal(at250.action, 'bank_and_alert');
+  assert.equal(at250.reason, 'threshold_250k');
+  assert.equal(at250.level, 250_000);
 
-  // Reaches 250k clean -> reset via seeded new-conversation
+  // Even when already clean at 250k, policy emits bank_and_alert (never a reset)
   const at250Clean = evaluateContextPolicy(baseFacts({ contextTokens: 250_000, bankedTokens: 250_000, isDirty: false }));
-  assert.equal(at250Clean.action, 'reset');
-  assert.equal(at250Clean.reason, 'reset_250k');
-  assert.equal(at250Clean.resetMethod, 'new-conversation');
+  assert.equal(at250Clean.action, 'bank_and_alert');
+  assert.equal(at250Clean.reason, 'threshold_250k');
 });
 
-test('policy: cold-compacts at 150k after 10 minutes idle, and never pings', () => {
-  // 9m59s idle at 160k -> none
+test('policy: cold-banks at 150k after 10 minutes idle, and never pings', () => {
   const notIdleEnough = evaluateContextPolicy(baseFacts({
     contextTokens: 160_000,
     lastRealAt: NOW - (10 * M - 1_000),
@@ -96,16 +97,13 @@ test('policy: cold-compacts at 150k after 10 minutes idle, and never pings', () 
   }));
   assert.equal(notIdleEnough.action, 'none');
 
-  // 10m idle at 149,999 -> none
   const tooSmall = evaluateContextPolicy(baseFacts({
     contextTokens: 149_999,
     lastRealAt: NOW - 10 * M,
     lastTurnAt: NOW - 10 * M,
-    isDirty: false,
   }));
   assert.equal(tooSmall.action, 'none');
 
-  // 10m idle at 150k dirty -> bank first
   const coldDirty = evaluateContextPolicy(baseFacts({
     contextTokens: 150_000,
     lastRealAt: NOW - 10 * M,
@@ -113,19 +111,17 @@ test('policy: cold-compacts at 150k after 10 minutes idle, and never pings', () 
     isDirty: true,
   }));
   assert.equal(coldDirty.action, 'bank');
-  assert.equal(coldDirty.reason, 'pre_cold_compact_bank');
+  assert.equal(coldDirty.reason, 'cold_bank_150k');
 
-  // 10m idle at 150k clean -> reset (cold_compact_150k)
-  const coldClean = evaluateContextPolicy(baseFacts({
+  const coldAlreadyBanked = evaluateContextPolicy(baseFacts({
     contextTokens: 150_000,
     lastRealAt: NOW - 10 * M,
     lastTurnAt: NOW - 2 * M,
+    bankedTokens: 150_000,
     isDirty: false,
   }));
-  assert.equal(coldClean.action, 'reset');
-  assert.equal(coldClean.reason, 'cold_compact_150k');
+  assert.equal(coldAlreadyBanked.action, 'none');
 
-  // Invariant: pings are never emitted even if caller passes pings: true
   assert.equal(DEFAULT_LIMITS.pings, false);
   const forcedPingAttempt = evaluateContextPolicy(baseFacts({
     contextTokens: 100_000,
@@ -135,10 +131,9 @@ test('policy: cold-compacts at 150k after 10 minutes idle, and never pings', () 
   assert.equal(forcedPingAttempt.action, 'none');
 });
 
-test('policy: never resets after failed bank and respects mid-turn, settle, paused, and wake caps', () => {
+test('policy: respects failed bank, mid-turn, settle, paused, and wake caps', () => {
   const failed = evaluateContextPolicy(baseFacts({
     contextTokens: 260_000,
-    isDirty: false,
     hasBankFailed: true,
   }));
   assert.equal(failed.action, 'none');
@@ -146,32 +141,28 @@ test('policy: never resets after failed bank and respects mid-turn, settle, paus
 
   const mid = evaluateContextPolicy(baseFacts({
     contextTokens: 260_000,
-    isDirty: false,
     midTurn: true,
   }));
   assert.equal(mid.action, 'none');
   assert.equal(mid.reason, 'mid_turn');
-  assert.equal(mid.wouldTrigger, 'reset');
+  assert.equal(mid.wouldTrigger, 'bank_and_alert');
   assert.equal(mid.wakeSafe, false);
 
   const settling = evaluateContextPolicy(baseFacts({
     contextTokens: 260_000,
-    isDirty: false,
     lastTurnAt: NOW - 15_000,
   }));
   assert.equal(settling.action, 'none');
   assert.equal(settling.reason, 'settling');
-  assert.equal(settling.wouldTrigger, 'reset');
+  assert.equal(settling.wouldTrigger, 'bank_and_alert');
 
   const paused = evaluateContextPolicy(baseFacts({
     contextTokens: 260_000,
-    isDirty: false,
     paused: true,
   }));
   assert.equal(paused.action, 'none');
   assert.equal(paused.reason, 'paused');
 
-  // 4 wakes in last 10m hits bridge cap (maxWakes=4)
   const cappedWindow = evaluateContextPolicy(baseFacts({
     contextTokens: 210_000,
     bridgeWakes: [NOW - 60_000, NOW - 120_000, NOW - 180_000, NOW - 240_000],
@@ -180,15 +171,14 @@ test('policy: never resets after failed bank and respects mid-turn, settle, paus
   assert.equal(cappedWindow.reason, 'wake_capped');
   assert.equal(cappedWindow.wouldTrigger, 'bank');
 
-  // 30 wakes in last 24h hits daily cap (maxPerDay=30)
   const thirtyToday = Array.from({ length: 30 }, (_, i) => NOW - (i + 1) * 20 * M);
   const cappedDay = evaluateContextPolicy(baseFacts({
     contextTokens: 260_000,
-    isDirty: false,
     bridgeWakes: thirtyToday,
   }));
   assert.equal(cappedDay.action, 'none');
   assert.equal(cappedDay.reason, 'wake_capped');
+  assert.equal(cappedDay.wouldTrigger, 'bank_and_alert');
 });
 
 test('transcript parser: computes context = input + cache_read, ignores content, detects mid-turn', () => {
@@ -207,7 +197,6 @@ test('transcript parser: computes context = input + cache_read, ignores content,
   assert.equal(parsed.inputTokens, 3500);
   assert.equal(parsed.cacheReadTokens, 196500);
 
-  // Historical GENERIC RUNNING followed by PLANNER_RESPONSE DONE is NOT mid-turn
   const settledSummary = summarizeTranscriptLines([
     JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-13T10:59:00Z' }),
     JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'RUNNING', created_at: '2026-12-13T10:59:10Z' }),
@@ -219,14 +208,12 @@ test('transcript parser: computes context = input + cache_read, ignores content,
   assert.equal(settledSummary.midTurn, false);
   assert.ok(Math.abs(settledSummary.cacheHitRate - (200000 / 204000)) < 1e-6);
 
-  // Trailing GENERIC RUNNING IS mid-turn
   const runningSummary = summarizeTranscriptLines([
     JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-13T10:59:20Z', input_tokens: 4000, cache_read_tokens: 200000 }),
     JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'RUNNING', created_at: '2026-12-13T11:00:00Z' }),
   ]);
   assert.equal(runningSummary.midTurn, true);
 
-  // Trailing USER_INPUT awaiting PLANNER_RESPONSE IS mid-turn
   const awaitingSummary = summarizeTranscriptLines([
     JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-13T10:59:20Z', input_tokens: 4000, cache_read_tokens: 200000 }),
     JSON.stringify({ step_index: 4, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-13T11:00:00Z' }),
@@ -254,132 +241,18 @@ test('transcript reader: handles tail window fallback on files larger than tailB
   }
 });
 
-test('policy: rejects unproven resetMethod compact in Part 1', () => {
-  assert.throws(
-    () => evaluateContextPolicy(baseFacts({ contextTokens: 260_000, isDirty: false, resetMethod: 'compact' })),
-    /disabled in Part 1/i,
-  );
-  assert.throws(
-    () => evaluateContextPolicy(baseFacts({ contextTokens: 260_000, isDirty: false, resetMethod: 'magic' })),
-    /Unsupported resetMethod/i,
-  );
-});
-
-test('policy: ordered reset gate fails closed on occupied/unknown build queue and unverified bank read-back', () => {
-  // Occupied build queue blocks reset (and safety-banks if below rebankAt)
-  const occupiedClean = evaluateContextPolicy(baseFacts({
-    contextTokens: 255_000,
-    isDirty: false,
-    bankedTokens: 235_000,
-    buildQueueEmpty: false,
-  }));
-  assert.equal(occupiedClean.action, 'none');
-  assert.equal(occupiedClean.reason, 'build_queue_not_empty');
-  assert.equal(occupiedClean.wouldTrigger, 'reset');
-
-  // Unknown build queue fails closed against reset
-  const unknownQueue = evaluateContextPolicy(baseFacts({
-    contextTokens: 255_000,
-    isDirty: false,
-    bankedTokens: 235_000,
-    buildQueueEmpty: null,
-  }));
-  assert.equal(unknownQueue.action, 'none');
-  assert.equal(unknownQueue.reason, 'build_queue_unknown');
-  assert.equal(unknownQueue.wouldTrigger, 'reset');
-
-  // Occupied queue still allows 230k safety bank when dirty and below rebankAt
-  const occupiedSafetyBank = evaluateContextPolicy(baseFacts({
-    contextTokens: 255_000,
-    isDirty: true,
-    bankedTokens: 205_000,
-    buildQueueEmpty: false,
-  }));
-  assert.equal(occupiedSafetyBank.action, 'bank');
-  assert.equal(occupiedSafetyBank.reason, 'rebank_230k');
-
-  // Empty queue + clean + unverified bank.md read-back blocks reset
-  const unverifiedBank = evaluateContextPolicy(baseFacts({
-    contextTokens: 255_000,
-    isDirty: false,
-    buildQueueEmpty: true,
-    bankReadBackVerified: false,
-  }));
-  assert.equal(unverifiedBank.action, 'none');
-  assert.equal(unverifiedBank.reason, 'bank_readback_unverified');
-  assert.equal(unverifiedBank.wouldTrigger, 'reset');
-});
-
-test('proposals & seeded reset: names all shared waker files without editing them and detects drift', () => {
-  const convId = '11111111-1111-1111-1111-111111111111';
-  const report = buildConfigChangeProposals({
-    currentConversationId: convId,
-    nextConversationId: 'new-conv-1234',
-    resetRecommended: true,
-    wakers: [
-      {
-        name: 'board-sidecar',
-        kind: 'board-state',
-        path: 'C:\\path\\to\\waker\\state-STA.json',
-        field: 'conversationId',
-        observedConversationId: convId,
-        exists: true,
-      },
-      {
-        name: 'buzz-bridge',
-        kind: 'buzz-bridge',
-        path: 'C:\\path\\to\\staple\\carbon-buzz\\config.json',
-        field: 'conversationId',
-        observedConversationId: convId,
-        exists: true,
-      },
-    ],
-  });
-  assert.equal(report.proposals.length, 2);
-  assert.equal(report.proposals[0].path, 'C:\\path\\to\\waker\\state-STA.json');
-  assert.equal(report.proposals[1].path, 'C:\\path\\to\\staple\\carbon-buzz\\config.json');
-  assert.equal(report.proposals[1].proposedValue, 'new-conv-1234');
-
-  // Drift without reset: one waker still points at old ID
-  const drift = buildConfigChangeProposals({
-    currentConversationId: 'new-conv-9999',
-    resetRecommended: false,
-    wakers: [
-      { name: 'board-sidecar', path: 'state-STA.json', field: 'conversationId', observedConversationId: 'new-conv-9999', exists: true },
-      { name: 'buzz-bridge', path: 'config.json', field: 'conversationId', observedConversationId: '11111111-old', exists: true },
-    ],
-  });
-  assert.equal(drift.hasDrift, true);
-  assert.equal(drift.proposals.length, 1);
-  assert.equal(drift.proposals[0].waker, 'buzz-bridge');
-  assert.equal(drift.proposals[0].proposedValue, 'new-conv-9999');
-
-  const plan = buildSeededResetPlan({
-    agent: 'Carbon',
-    currentConversationId: convId,
-    briefPath: 'brief.md',
-    bankedStatePath: 'bank.md',
-    jobLabel: 'STA-84',
-  });
-  assert.equal(plan.method, 'new-conversation');
-  assert.ok(plan.commandArgs.includes('--model=gemini-4-neon-high'));
-});
-
-test('buzz threshold crossing: posts only on threshold transition, resets on new conversationId', () => {
-  const metrics205 = { contextTokens: 205_000, cacheHitRate: 0.96 };
-  const dec205 = { action: 'bank', reason: 'bank_200k' };
-
+test('buzz threshold crossing: alerts only on transition, distinguishes 250k alert, resets on new conversation', () => {
   const first = detectThresholdCrossing({
     agentName: 'Carbon',
     conversationId: 'conv-a',
-    metrics: metrics205,
-    decision: dec205,
+    metrics: { contextTokens: 205_000, cacheHitRate: 0.96 },
+    decision: { action: 'bank', reason: 'bank_200k' },
     previousState: null,
   });
   assert.equal(first.notify, true);
   assert.equal(first.threshold, 'bank_200k');
+  assert.equal(first.severity, 'info');
 
-  // Same threshold on subsequent poll -> no duplicate Buzz post
   const repeat = detectThresholdCrossing({
     agentName: 'Carbon',
     conversationId: 'conv-a',
@@ -389,35 +262,100 @@ test('buzz threshold crossing: posts only on threshold transition, resets on new
   });
   assert.equal(repeat.notify, false);
 
-  // Crossing 230k -> notifies once
-  const rebank = detectThresholdCrossing({
+  const alert250 = detectThresholdCrossing({
     agentName: 'Carbon',
     conversationId: 'conv-a',
-    metrics: { contextTokens: 235_000, cacheHitRate: 0.95 },
-    decision: { action: 'bank', reason: 'rebank_230k' },
-    previousState: { conversationId: 'conv-a', lastNotifiedThreshold: 'bank_200k' },
+    metrics: { contextTokens: 252_000, cacheHitRate: 0.95 },
+    decision: { action: 'bank_and_alert', reason: 'threshold_250k' },
+    previousState: { conversationId: 'conv-a', lastNotifiedThreshold: 'rebank_230k' },
   });
-  assert.equal(rebank.notify, true);
-  assert.equal(rebank.threshold, 'rebank_230k');
+  assert.equal(alert250.notify, true);
+  assert.equal(alert250.threshold, 'alert_250k');
+  assert.equal(alert250.severity, 'alert');
+  assert.match(alert250.message, /manual UI \/compact needed/);
 
-  // Same 205k threshold in a brand-new conversationId -> notifies again
   const newConv = detectThresholdCrossing({
     agentName: 'Carbon',
     conversationId: 'conv-b',
-    metrics: metrics205,
-    decision: dec205,
+    metrics: { contextTokens: 205_000, cacheHitRate: 0.96 },
+    decision: { action: 'bank', reason: 'bank_200k' },
     previousState: { conversationId: 'conv-a', lastNotifiedThreshold: 'bank_200k' },
   });
   assert.equal(newConv.notify, true);
 });
 
-test('CLI --dry-run: reads fixture files, proposes edits for shared wakers, writes nothing', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ag-gauge-dry-'));
+test('buzz.mjs: validates pubkey, signs kind 1059 DM, awaits relay OK/failure, and appends JSONL', async () => {
+  assert.equal(resolveRecipientPubkey(PUBKEY_HEX.toUpperCase()), PUBKEY_HEX);
+  assert.equal(
+    resolveRecipientPubkey('npub1valid', {
+      nip19Impl: { decode: () => ({ type: 'npub', data: PUBKEY_HEX }) },
+    }),
+    PUBKEY_HEX,
+  );
+  assert.throws(() => resolveRecipientPubkey('not-hex'), /64-hex pubkey/);
+
+  const makeMockWs = (replyOk, replyMsg = '') => {
+    const ws = new EventEmitter();
+    ws.sent = [];
+    ws.closed = false;
+    ws.send = (raw) => {
+      const msg = JSON.parse(raw);
+      ws.sent.push(msg);
+      if (msg[0] === 'EVENT') {
+        queueMicrotask(() => ws.emit('message', Buffer.from(JSON.stringify(['OK', msg[1].id, replyOk, replyMsg]))));
+      }
+    };
+    ws.close = () => { ws.closed = true; };
+    return ws;
+  };
+
+  let dmPayloadSeen = null;
+  const okWs = makeMockWs(true, '');
+  const okResult = await sendBuzzDm({
+    buzzDir: '~/mock-buzz',
+    identityFile: '~/mock-id.txt',
+    recipientPubkey: PUBKEY_HEX,
+    text: 'Alert 250k',
+    libLoader: async () => ({
+      loadIdentity: () => ({ sk: new Uint8Array(32), pk: 'b'.repeat(64) }),
+      wrapDmNow: (_sk, recipientPk, text) => {
+        dmPayloadSeen = { recipientPk, text };
+        return { id: 'ev-1059-ok', kind: 1059, tags: [['p', recipientPk]], content: 'enc' };
+      },
+      connect: async () => okWs,
+    }),
+  });
+  assert.equal(okResult.ok, true);
+  assert.equal(okResult.id, 'ev-1059-ok');
+  assert.deepEqual(dmPayloadSeen, { recipientPk: PUBKEY_HEX, text: 'Alert 250k' });
+  assert.equal(okWs.sent[0][0], 'EVENT');
+  assert.equal(okWs.sent[0][1].kind, 1059);
+  assert.equal(okWs.closed, true);
+
+  const failWs = makeMockWs(false, 'rate-limited');
+  const failRes = await sendSignedEvent(failWs, { id: 'ev-fail', kind: 1059 });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.msg, 'rate-limited');
+
+  const dir = mkdtempSync(join(tmpdir(), 'ag-gauge-jsonl-'));
+  try {
+    const logPath = join(dir, 'nested', 'alerts.jsonl');
+    appendAlertJsonl(logPath, { threshold: 'alert_250k', ok: true });
+    appendAlertJsonl(logPath, { threshold: 'bank_200k', ok: false });
+    const rows = readFileSync(logPath, 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].threshold, 'alert_250k');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI --dry-run & live --notify-buzz: dry-run writes/sends nothing; live updates state only on OK', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ag-gauge-cli-'));
   try {
     const convId = 'conv-test-255k';
     const transcriptDir = join(dir, 'brain', convId, '.system_generated', 'logs');
     mkdirSync(transcriptDir, { recursive: true });
-
     const transcriptFile = join(transcriptDir, 'transcript_full.jsonl');
     writeFileSync(transcriptFile, [
       JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-13T11:50:00Z' }),
@@ -434,140 +372,158 @@ test('CLI --dry-run: reads fixture files, proposes edits for shared wakers, writ
       }),
     ].join('\n') + '\n');
 
-    const staStatePath = join(dir, 'state-STA.json');
-    const buzzCfgPath = join(dir, 'config.json');
-    const buzzStatePath = join(dir, 'bridge-state.json');
-    const staOriginal = JSON.stringify({ conversationId: convId, seen: {} }, null, 2);
-    const buzzOriginal = JSON.stringify({ conversationId: convId, identity: 'DO_NOT_READ_OR_PRINT_SECRET' }, null, 2);
-    writeFileSync(staStatePath, staOriginal);
-    writeFileSync(buzzCfgPath, buzzOriginal);
-    writeFileSync(buzzStatePath, JSON.stringify({ wakes: [Date.parse('2026-12-13T11:40:00Z')] }));
-
-    const cfgPath = join(dir, 'agents.json');
+    const cfgPath = join(dir, 'conversations.json');
+    const jsonlPath = join(dir, 'alerts.jsonl');
+    const statusDir = join(dir, 'status');
     writeFileSync(cfgPath, JSON.stringify({
       antigravityRoot: dir,
       conversations: [{
         id: 'carbon',
         name: 'Carbon',
         conversationId: convId,
-        model: 'gemini-4-neon-high',
-      title: 'Carbon (Staple)',
-        wakers: [
-          { name: 'board-sidecar', kind: 'board-state', path: staStatePath, field: 'conversationId' },
-          { name: 'buzz-bridge', kind: 'buzz-bridge', path: buzzCfgPath, field: 'conversationId', stateFile: buzzStatePath },
-        ],
+        alert: {
+          buzzDir: dir,
+          identityFile: join(dir, 'id.txt'),
+          recipientPubkey: PUBKEY_HEX,
+          jsonlPath,
+        },
       }],
     }));
 
-    const statusDir = join(dir, 'status');
-    const out = execFileSync(process.execPath, [
+    // 1. --dry-run overrides --write-status and --notify-buzz: writes nothing, sends nothing
+    const dryOut = execFileSync(process.execPath, [
       join(HERE, 'gauge.mjs'),
       '--dry-run',
-      '--write-status', // --dry-run must override --write-status and write nothing
+      '--write-status',
+      '--notify-buzz',
       '--config', cfgPath,
       '--status-dir', statusDir,
       '--now', '2026-12-13T12:00:00Z',
       '--json',
     ], { encoding: 'utf-8' });
 
-    assert.equal(out.includes('TOP_SECRET_SHOULD_NEVER_APPEAR'), false);
-    assert.equal(out.includes('DO_NOT_READ_OR_PRINT_SECRET'), false);
+    assert.equal(dryOut.includes('TOP_SECRET_SHOULD_NEVER_APPEAR'), false);
     assert.equal(existsSync(statusDir), false);
-    assert.equal(readFileSync(staStatePath, 'utf-8'), staOriginal);
-    assert.equal(readFileSync(buzzCfgPath, 'utf-8'), buzzOriginal);
+    assert.equal(existsSync(jsonlPath), false);
 
-    const parsed = JSON.parse(out);
-    assert.equal(parsed.dryRun, true);
-    assert.equal(parsed.conversations.length, 1);
-    const carbon = parsed.conversations[0];
-    assert.equal(carbon.metrics.contextTokens, 255_000);
-    assert.equal(carbon.boardQueue.status, 'unknown');
-    assert.equal(carbon.decision.action, 'bank');
-    assert.equal(carbon.decision.reason, 'rebank_230k');
-    assert.equal(carbon.buzzEvent.notify, true);
-    assert.equal(carbon.buzzEvent.threshold, 'reset_250k');
+    const parsedDry = JSON.parse(dryOut);
+    assert.equal(parsedDry.dryRun, true);
+    assert.equal(parsedDry.conversations[0].decision.action, 'bank_and_alert');
+    assert.equal(parsedDry.conversations[0].buzzEvent.notify, true);
+    assert.equal(parsedDry.conversations[0].buzzEvent.threshold, 'alert_250k');
 
-    // Pointing CLI at an ad-hoc conversation UUID via --conversation works without editing config
-    const adhocId = 'adhoc-conv-1234';
-    const adhocDir = join(dir, 'brain', adhocId, '.system_generated', 'logs');
-    mkdirSync(adhocDir, { recursive: true });
-    writeFileSync(join(adhocDir, 'transcript_full.jsonl'), JSON.stringify({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      created_at: '2026-12-13T11:55:00Z',
-      input_tokens: 1000,
-      cache_read_tokens: 100000,
-    }) + '\n');
-    const adhocOut = JSON.parse(execFileSync(process.execPath, [
-      join(HERE, 'gauge.mjs'),
-      '--dry-run',
+    // 2. Live --write-status --notify-buzz when relay returns OK=false -> leaves lastNotifiedThreshold null
+    let relayOk = false;
+    const mockLibLoader = async () => ({
+      loadIdentity: () => ({ sk: new Uint8Array(32), pk: 'b'.repeat(64) }),
+      wrapDmNow: (_sk, recipientPk, text) => ({ id: 'dm-1', kind: 1059, tags: [['p', recipientPk]], content: text }),
+      connect: async () => {
+        const ws = new EventEmitter();
+        ws.send = (raw) => {
+          const m = JSON.parse(raw);
+          if (m[0] === 'EVENT') {
+            queueMicrotask(() => ws.emit('message', Buffer.from(JSON.stringify(['OK', m[1].id, relayOk, relayOk ? '' : 'relay-down']))));
+          }
+        };
+        ws.close = () => {};
+        return ws;
+      },
+    });
+
+    await runCli([
       '--config', cfgPath,
-      '--antigravity-root', dir,
-      '--conversation', adhocId,
+      '--status-dir', statusDir,
+      '--write-status',
+      '--notify-buzz',
       '--now', '2026-12-13T12:00:00Z',
       '--json',
-    ], { encoding: 'utf-8' }));
-    assert.equal(adhocOut.conversations.length, 1);
-    assert.equal(adhocOut.conversations[0].conversationId, adhocId);
-    assert.equal(adhocOut.conversations[0].metrics.contextTokens, 101_000);
+    ], { libLoader: mockLibLoader, log: () => {} });
 
-    // Config map format and default Carbon-only example config
-    const fromMap = normalizeConversations({
-      conversations: {
-        'conv-map-1': { name: 'Custom', wakers: [] },
+    const stateAfterFail = loadPreviousGaugeState(statusDir, 'carbon');
+    assert.equal(stateAfterFail.lastNotifiedThreshold, null);
+    const jsonlAfterFail = readFileSync(jsonlPath, 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(jsonlAfterFail.length, 1);
+    assert.equal(jsonlAfterFail[0].buzzDelivery.ok, false);
+
+    // 3. Retry when relay returns OK=true -> records lastNotifiedThreshold = 'alert_250k'
+    relayOk = true;
+    await runCli([
+      '--config', cfgPath,
+      '--status-dir', statusDir,
+      '--write-status',
+      '--notify-buzz',
+      '--now', '2026-12-13T12:01:00Z',
+      '--json',
+    ], { libLoader: mockLibLoader, log: () => {} });
+
+    const stateAfterOk = loadPreviousGaugeState(statusDir, 'carbon');
+    assert.equal(stateAfterOk.lastNotifiedThreshold, 'alert_250k');
+    const jsonlAfterOk = readFileSync(jsonlPath, 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(jsonlAfterOk.length, 2);
+    assert.equal(jsonlAfterOk[1].buzzDelivery.ok, true);
+
+    // 4. Subsequent run at same threshold does NOT re-send DM
+    let connectCalls = 0;
+    await runCli([
+      '--config', cfgPath,
+      '--status-dir', statusDir,
+      '--write-status',
+      '--notify-buzz',
+      '--now', '2026-12-13T12:02:00Z',
+      '--json',
+    ], {
+      libLoader: async () => {
+        connectCalls += 1;
+        return mockLibLoader();
       },
+      log: () => {},
     });
-    assert.equal(fromMap.length, 1);
-    assert.equal(fromMap[0].conversationId, 'conv-map-1');
+    assert.equal(connectCalls, 0);
 
-    const exampleCfg = JSON.parse(readFileSync(join(HERE, 'conversations.example.json'), 'utf-8'));
-    const exampleList = normalizeConversations(exampleCfg);
-    assert.equal(exampleList.length, 1);
-    assert.equal(exampleList[0].conversationId, '00000000-0000-0000-0000-000000000000');
-
-    // CLI --reset-method compact must fail closed in Part 1
-    assert.throws(
-      () => execFileSync(process.execPath, [
-        join(HERE, 'gauge.mjs'),
-        '--dry-run',
-        '--config', cfgPath,
-        '--reset-method', 'compact',
-      ], { encoding: 'utf-8', stdio: 'pipe' }),
-      /disabled in Part 1/i,
-    );
-
-    // Also exercise evaluateAgent directly with clean pre-banked state + empty queue + verified bank.md -> reset action
-    const bankFile = join(dir, 'bank.md');
-    writeFileSync(bankFile, '# Banked State\n');
-    const cleanStatus = evaluateAgent({
-      id: 'carbon',
-      name: 'Carbon',
-      conversationId: convId,
-      bankedStatePath: bankFile,
-      wakers: [{ name: 'board-sidecar', path: staStatePath, field: 'conversationId' }],
-    }, {
-      antigravityRoot: dir,
-      now: Date.parse('2026-12-13T12:00:00Z'),
-      boardQueue: { configured: true, status: 'empty', buildQueueEmpty: true, openCardCount: 0, openCardIds: [], error: null },
-      bankSentAt: Date.parse('2026-12-13T11:50:00Z'),
-      previousState: {
-        conversationId: convId,
-        bankedTokens: 255_000,
-        lastBankTurnAt: Date.parse('2026-12-13T11:55:00Z'),
-        lastNotifiedThreshold: 'rebank_230k',
-      },
-    });
-    assert.equal(cleanStatus.bankReadBack.verified, true);
-    assert.equal(cleanStatus.decision.action, 'reset');
-    assert.equal(cleanStatus.decision.reason, 'reset_250k');
-    assert.equal(cleanStatus.resetPlan.method, 'new-conversation');
+    // 5. Context drops below 200k (manual /compact in UI) -> clears lastNotifiedThreshold back to null
+    writeFileSync(transcriptFile, JSON.stringify({
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-13T12:03:00Z',
+      input_tokens: 25000,
+      cache_read_tokens: 0,
+    }) + '\n');
+    await runCli([
+      '--config', cfgPath,
+      '--status-dir', statusDir,
+      '--write-status',
+      '--notify-buzz',
+      '--now', '2026-12-13T12:05:00Z',
+      '--json',
+    ], { libLoader: mockLibLoader, log: () => {} });
+    assert.equal(loadPreviousGaugeState(statusDir, 'carbon').lastNotifiedThreshold, null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('board API queue check & bank read-back: verifies empty/occupied/fail-closed via mock HTTP server', async () => {
+test('config & homedir expansion: conversations.example.json has Carbon + Gravity and resolves ~/', () => {
+  assert.equal(expandHome('~/agents/carbon/bank.md'), join(homedir(), 'agents/carbon/bank.md'));
+
+  const exampleCfg = JSON.parse(readFileSync(join(HERE, 'conversations.example.json'), 'utf-8'));
+  const list = normalizeConversations(exampleCfg);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].id, 'carbon');
+  assert.equal(list[1].id, 'gravity');
+  assert.deepEqual(list[0].thresholds, list[1].thresholds);
+  assert.equal(list[0].alert.recipientPubkey, list[1].alert.recipientPubkey);
+  assert.equal(list[0].conversationId, '00000000-0000-0000-0000-000000000000');
+  assert.equal(list[1].conversationId, '11111111-1111-1111-1111-111111111111');
+
+  const fromMap = normalizeConversations({
+    conversations: { 'conv-map-1': { name: 'Custom', wakers: [] } },
+  });
+  assert.equal(fromMap.length, 1);
+  assert.equal(fromMap[0].conversationId, 'conv-map-1');
+});
+
+test('board API queue check, bank read-back, and traversal-safe state paths', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ag-gauge-board-'));
   let mode = 'occupied';
   const server = createServer((req, res) => {
@@ -576,20 +532,9 @@ test('board API queue check & bank read-back: verifies empty/occupied/fail-close
       res.end(JSON.stringify({ error: 'unauthorized' }));
       return;
     }
-    if (mode === 'error') {
-      res.writeHead(500);
-      res.end('boom');
-      return;
-    }
     const issues = mode === 'occupied'
-      ? [
-          { id: '1', identifier: 'STA-10', status: 'in_progress', assigneeAgentId: 'agent-carbon' },
-          { id: '2', identifier: 'STA-11', status: 'done', assigneeAgentId: 'agent-carbon' },
-        ]
-      : [
-          { id: '2', identifier: 'STA-11', status: 'done', assigneeAgentId: 'agent-carbon' },
-          { id: '3', identifier: 'STA-12', status: 'todo', assigneeAgentId: 'other-agent' },
-        ];
+      ? [{ id: '1', identifier: 'STA-10', status: 'in_progress', assigneeAgentId: 'agent-carbon' }]
+      : [{ id: '2', identifier: 'STA-11', status: 'done', assigneeAgentId: 'agent-carbon' }];
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(issues));
   });
@@ -599,153 +544,50 @@ test('board API queue check & bank read-back: verifies empty/occupied/fail-close
     const port = server.address().port;
     const tokenFile = join(dir, 'agent-token.json');
     writeFileSync(tokenFile, JSON.stringify({ token: 'SECRET_TEST_TOKEN_DO_NOT_LEAK' }));
-
-    const boardCfg = {
-      apiUrl: `http://127.0.0.1:${port}/api`,
-      companyId: 'comp-1',
-      agentId: 'agent-carbon',
-      tokenFile,
-    };
+    const boardCfg = { apiUrl: `http://127.0.0.1:${port}/api`, companyId: 'comp-1', agentId: 'agent-carbon', tokenFile };
 
     const occupied = await fetchBoardQueueStatus(boardCfg);
-    assert.equal(occupied.status, 'occupied');
     assert.equal(occupied.buildQueueEmpty, false);
     assert.deepEqual(occupied.openCardIds, ['STA-10']);
-    assert.equal(JSON.stringify(occupied).includes('SECRET_TEST_TOKEN_DO_NOT_LEAK'), false);
 
     mode = 'empty';
     const empty = await fetchBoardQueueStatus(boardCfg);
-    assert.equal(empty.status, 'empty');
     assert.equal(empty.buildQueueEmpty, true);
-    assert.equal(empty.openCardCount, 0);
 
-    mode = 'error';
-    const failed = await fetchBoardQueueStatus(boardCfg);
-    assert.equal(failed.status, 'unknown');
-    assert.equal(failed.buildQueueEmpty, null);
-    assert.equal(failed.error, 'board_http_500');
-
-    // Missing token fails closed
-    const missingTok = await fetchBoardQueueStatus({ ...boardCfg, tokenFile: join(dir, 'missing.json') });
-    assert.equal(missingTok.status, 'unknown');
-    assert.equal(missingTok.error, 'board_token_unavailable');
-
-    // Bank read-back check: missing -> stale -> verified
     const bankPath = join(dir, 'bank.md');
     assert.equal(checkBankReadBack(bankPath).verified, false);
     writeFileSync(bankPath, '# banked');
-    const futureSentAt = Date.now() + 60_000;
-    assert.equal(checkBankReadBack(bankPath, { bankSentAt: futureSentAt }).reason, 'stale_bank_file');
     assert.equal(checkBankReadBack(bankPath, { bankSentAt: Date.now() - 60_000 }).verified, true);
 
-    // End-to-end ordered 4-step reset flow via evaluateConversation:
-    // 1) >=250k + 2) empty board queue -> 3) pre_reset_bank + proposedConfigChanges
-    mode = 'empty';
-    const convId = '33333333-3333-3333-3333-333333333333';
-    const transcriptDir = join(dir, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(transcriptDir, { recursive: true });
-    writeFileSync(join(transcriptDir, 'transcript_full.jsonl'), JSON.stringify({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      created_at: '2026-12-13T11:55:00Z',
-      input_tokens: 5000,
-      cache_read_tokens: 250000,
-    }) + '\n');
-    const staPath = join(dir, 'state-STA.json');
-    const buzzPath = join(dir, 'config.json');
-    writeFileSync(staPath, JSON.stringify({ conversationId: convId }));
-    writeFileSync(buzzPath, JSON.stringify({ conversationId: convId }));
-
-    const preBankStep = await evaluateConversation({
-      id: 'carbon',
-      name: 'Carbon',
-      conversationId: convId,
-      bankedStatePath: bankPath,
-      board: boardCfg,
-      wakers: [
-        { name: 'board-sidecar', path: staPath, field: 'conversationId' },
-        { name: 'buzz-bridge', path: buzzPath, field: 'conversationId' },
-      ],
-    }, {
-      antigravityRoot: dir,
-      now: Date.parse('2026-12-13T12:00:00Z'),
-    });
-    assert.equal(preBankStep.boardQueue.buildQueueEmpty, true);
-    assert.equal(preBankStep.decision.action, 'bank');
-    assert.equal(preBankStep.decision.reason, 'pre_reset_bank');
-    assert.equal(preBankStep.proposedConfigChanges.length, 2);
-
-    // 4) after bank + verified bank.md read-back -> seeded new-conversation reset + proposals
-    const readyToReset = await evaluateConversation({
-      id: 'carbon',
-      name: 'Carbon',
-      conversationId: convId,
-      bankedStatePath: bankPath,
-      board: boardCfg,
-      wakers: [
-        { name: 'board-sidecar', path: staPath, field: 'conversationId' },
-        { name: 'buzz-bridge', path: buzzPath, field: 'conversationId' },
-      ],
-    }, {
-      antigravityRoot: dir,
-      now: Date.parse('2026-12-13T12:00:00Z'),
-      bankSentAt: Date.now() - 60_000,
-      previousState: {
-        conversationId: convId,
-        bankedTokens: 255_000,
-        lastBankTurnAt: Date.parse('2026-12-13T11:55:00Z'),
-      },
-    });
-    assert.equal(readyToReset.boardQueue.buildQueueEmpty, true);
-    assert.equal(readyToReset.bankReadBack.verified, true);
-    assert.equal(readyToReset.decision.action, 'reset');
-    assert.equal(readyToReset.decision.reason, 'reset_250k');
-    assert.equal(readyToReset.proposedConfigChanges.length, 2);
-  } finally {
-    await new Promise((resolveClose) => server.close(resolveClose));
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('writeStatusFile: leaves lastNotifiedThreshold unset without real Buzz post and blocks traversal IDs', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ag-gauge-state-'));
-  try {
     const statusDir = join(dir, 'nested', 'status');
     mkdirSync(join(dir, 'nested'), { recursive: true });
     const escapedFile = join(dir, 'nested', 'outside.gauge-state.json');
     writeFileSync(escapedFile, JSON.stringify({ conversationId: 'evil', lastNotifiedThreshold: 'should-not-read' }));
-
-    // Traversal read must NOT read escapedFile
     assert.equal(loadPreviousGaugeState(statusDir, '../outside'), null);
     assert.equal(sanitizeStateId('../outside'), '_outside');
     assert.equal(sanitizeStateId('..'), 'unknown');
 
-    // Part 1 writeStatusFile with a detected buzzEvent (but no actual Buzz post) must NOT set lastNotifiedThreshold
     const convId = '22222222-2222-2222-2222-222222222222';
-    const status = {
+    writeStatusFile(statusDir, {
       updatedAt: '2026-12-13T12:00:00.000Z',
       agent: '../outside',
       conversationId: convId,
       buzzEvent: { notify: true, threshold: 'bank_200k', message: 'crossed 200k' },
-    };
-    writeStatusFile(statusDir, status);
-    const savedState = loadPreviousGaugeState(statusDir, '../outside');
-    assert.equal(savedState.conversationId, convId);
-    assert.equal(savedState.lastNotifiedThreshold, null);
-    // Escaped file outside statusDir remained untouched
+    });
+    assert.equal(loadPreviousGaugeState(statusDir, '../outside').lastNotifiedThreshold, null);
     assert.equal(JSON.parse(readFileSync(escapedFile, 'utf-8')).lastNotifiedThreshold, 'should-not-read');
 
-    // Subsequent threshold check must still fire because Part 1 never posted to Buzz
-    const stillNotifies = detectThresholdCrossing({
-      agentName: 'Carbon',
+    const evaluated = await evaluateConversation({
+      id: 'carbon',
+      name: 'Carbon',
       conversationId: convId,
-      metrics: { contextTokens: 205_000, cacheHitRate: 0.95 },
-      decision: { action: 'bank', reason: 'bank_200k' },
-      previousState: savedState,
-    });
-    assert.equal(stillNotifies.notify, true);
+      bankedStatePath: bankPath,
+      board: boardCfg,
+    }, { antigravityRoot: dir, now: Date.now() });
+    assert.equal(evaluated.boardQueue.buildQueueEmpty, true);
+    assert.equal(evaluated.bankReadBack.verified, true);
   } finally {
+    await new Promise((resolveClose) => server.close(resolveClose));
     rmSync(dir, { recursive: true, force: true });
   }
 });

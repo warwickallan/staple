@@ -1,7 +1,8 @@
 // Read-only Antigravity context gauge CLI & evaluator (GH-84 Part 1).
-// Inspects transcript_full.jsonl (token + timing fields only) and shared waker configs,
-// evaluates policy, proposes shared-conversation config edits, and formats threshold events.
-// Runs no model and never edits live config/state files.
+// Inspects transcript_full.jsonl (token + timing fields only), shared waker configs,
+// board queue, and bank.md read-back; evaluates bank-and-alert policy; and optionally
+// sends Buzz DMs (kind 1059) + appends alerts.jsonl when explicitly enabled.
+// Runs no model, never pings, has no reset path, and never edits live config/state files.
 //
 // Usage:
 //   node antigravity-gauge/gauge.mjs --dry-run [--config <path>] [--conversation <id>] [--json]
@@ -9,19 +10,18 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { appendAlertJsonl, expandHome, sendBuzzDm } from './buzz.mjs';
 import {
   DEFAULT_LIMITS,
-  buildConfigChangeProposals,
-  buildSeededResetPlan,
   detectThresholdCrossing,
   evaluateContextPolicy,
   formatStatusSummary,
-  validateResetMethod,
 } from './policy.mjs';
 import { readTranscriptMetrics } from './transcript.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CONFIG_PATH = join(HERE, 'conversations.example.json');
+const TERMINAL_CARD_STATUSES = new Set(['done', 'cancelled', 'closed']);
 
 /**
  * Normalize configured conversations from either `conversations` (array or map)
@@ -47,11 +47,12 @@ export function normalizeConversations(cfg) {
  * (prevents accidental exposure of unrelated fields or secrets).
  */
 export function readAllowlistedJsonField(filePath, fieldName) {
-  if (!filePath || !existsSync(filePath)) {
+  const expanded = expandHome(filePath);
+  if (!expanded || !existsSync(expanded)) {
     return { exists: false, value: null };
   }
   try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf-8').replace(/^\uFEFF/, ''));
+    const parsed = JSON.parse(readFileSync(expanded, 'utf-8').replace(/^\uFEFF/, ''));
     const val = parsed && typeof parsed === 'object' ? parsed[fieldName] : undefined;
     return { exists: true, value: val ?? null };
   } catch {
@@ -60,11 +61,11 @@ export function readAllowlistedJsonField(filePath, fieldName) {
 }
 
 /**
- * Resolve transcript_full.jsonl path for an agent.
+ * Resolve transcript_full.jsonl path for a conversation using os.homedir() / ANTIGRAVITY_HOME.
  */
 export function resolveTranscriptPath(agent, antigravityRoot) {
-  if (agent.transcriptPath) return agent.transcriptPath;
-  const root = antigravityRoot || process.env.ANTIGRAVITY_HOME || join(homedir(), '.gemini', 'antigravity');
+  if (agent.transcriptPath) return expandHome(agent.transcriptPath);
+  const root = expandHome(antigravityRoot) || expandHome(process.env.ANTIGRAVITY_HOME) || join(homedir(), '.gemini', 'antigravity');
   if (!agent.conversationId) return null;
   return join(root, 'brain', agent.conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
 }
@@ -80,7 +81,8 @@ export function inspectWakers(wakers = []) {
 
   for (const w of wakers) {
     const field = w.field || 'conversationId';
-    const convRes = readAllowlistedJsonField(w.path, field);
+    const wakerPath = expandHome(w.path);
+    const convRes = readAllowlistedJsonField(wakerPath, field);
     const observedConversationId = typeof convRes.value === 'string' ? convRes.value : null;
 
     let wakesCount = null;
@@ -93,13 +95,14 @@ export function inspectWakers(wakers = []) {
       }
     }
 
-    const wakerPaused = Boolean(w.pauseFile && existsSync(w.pauseFile));
+    const pausePath = expandHome(w.pauseFile);
+    const wakerPaused = Boolean(pausePath && existsSync(pausePath));
     if (wakerPaused) paused = true;
 
     inspected.push({
-      name: w.name || w.path,
+      name: w.name || wakerPath,
       kind: w.kind || 'config',
-      path: w.path,
+      path: wakerPath,
       field,
       exists: convRes.exists,
       observedConversationId,
@@ -111,21 +114,20 @@ export function inspectWakers(wakers = []) {
   return { inspected, bridgeWakes, paused };
 }
 
-const TERMINAL_CARD_STATUSES = new Set(['done', 'cancelled', 'closed']);
-
 /**
  * Read-only check of the agent's banked state file (e.g. bank.md) to verify
- * read-back / write completion before any reset is allowed.
+ * read-back / write completion.
  */
 export function checkBankReadBack(bankedStatePath, { bankSentAt = null, minBytes = 1 } = {}) {
-  if (!bankedStatePath) {
+  const resolvedPath = expandHome(bankedStatePath);
+  if (!resolvedPath) {
     return { configured: false, verified: false, exists: false, size: 0, mtimeMs: null, mtimeIso: null, reason: 'no_bank_path' };
   }
-  if (!existsSync(bankedStatePath)) {
+  if (!existsSync(resolvedPath)) {
     return { configured: true, verified: false, exists: false, size: 0, mtimeMs: null, mtimeIso: null, reason: 'missing_bank_file' };
   }
   try {
-    const st = statSync(bankedStatePath);
+    const st = statSync(resolvedPath);
     const hasBytes = st.size >= minBytes;
     const afterSent = bankSentAt == null || st.mtimeMs >= bankSentAt;
     const verified = hasBytes && afterSent;
@@ -216,18 +218,16 @@ export async function fetchBoardQueueStatus(board, { fetchImpl = globalThis.fetc
 }
 
 /**
- * Evaluate one agent end-to-end (read-only).
+ * Evaluate one conversation end-to-end (read-only).
  */
 export function evaluateAgent(agent, {
   antigravityRoot = null,
   now = Date.now(),
   previousState = null,
-  resetMethod = 'new-conversation',
   boardQueue = null,
   bankSentAt = null,
   limits = {},
 } = {}) {
-  const validResetMethod = validateResetMethod(resetMethod);
   const transcriptPath = resolveTranscriptPath(agent, antigravityRoot);
   const metrics = readTranscriptMetrics(transcriptPath);
   const { inspected, bridgeWakes, paused } = inspectWakers(agent.wakers || []);
@@ -264,35 +264,7 @@ export function evaluateAgent(agent, {
     hasBankFailed,
     bridgeWakes,
     paused,
-    buildQueueEmpty: effectiveBoardQueue.buildQueueEmpty,
-    bankReadBackVerified: bankReadBack.verified,
-    resetMethod: validResetMethod,
-  }, limits);
-
-  const resetNeeded = decision.action === 'reset'
-    || decision.reason === 'pre_reset_bank'
-    || decision.reason === 'pre_cold_compact_bank'
-    || decision.wouldTrigger === 'reset'
-    || decision.wouldReason === 'pre_reset_bank'
-    || decision.wouldReason === 'pre_cold_compact_bank';
-
-  const proposalReport = buildConfigChangeProposals({
-    currentConversationId: agent.conversationId,
-    wakers: inspected,
-    resetRecommended: resetNeeded,
-  });
-
-  const resetPlan = resetNeeded
-    ? buildSeededResetPlan({
-        agent: agent.name || agent.id,
-        currentConversationId: agent.conversationId,
-        model: agent.model || 'gemini-4-neon-high',
-        title: agent.title,
-        briefPath: agent.briefPath || null,
-        bankedStatePath: agent.bankedStatePath || null,
-        jobLabel: agent.jobLabel || null,
-      })
-    : null;
+  }, { ...DEFAULT_LIMITS, ...agent.thresholds, ...limits, pings: false });
 
   const buzzEvent = detectThresholdCrossing({
     agentName: agent.name || agent.id,
@@ -300,18 +272,18 @@ export function evaluateAgent(agent, {
     metrics,
     decision,
     previousState,
-    limitsInput: limits,
+    limitsInput: { ...DEFAULT_LIMITS, ...agent.thresholds, ...limits, pings: false },
   });
 
   const idleMs = metrics.lastRealAt != null ? Math.max(0, now - metrics.lastRealAt) : null;
-  const status = {
+  return {
     updatedAt: new Date(now).toISOString(),
     agent: agent.id || agent.name,
     name: agent.name || agent.id,
     conversationId: agent.conversationId || null,
     transcriptPath,
     transcriptExists: metrics.exists,
-    thresholds: { ...DEFAULT_LIMITS, ...limits, pings: false },
+    thresholds: { ...DEFAULT_LIMITS, ...agent.thresholds, ...limits, pings: false },
     metrics: {
       contextTokens: metrics.contextTokens,
       inputTokens: metrics.inputTokens,
@@ -334,17 +306,17 @@ export function evaluateAgent(agent, {
       level: decision.level,
       wouldTrigger: decision.wouldTrigger,
       wouldReason: decision.wouldReason,
-      resetMethod: decision.resetMethod,
     },
     wakers: inspected,
-    configDrift: proposalReport.hasDrift,
-    proposedConfigChanges: proposalReport.proposals,
-    resetPlan,
+    alertConfig: agent.alert ? {
+      buzzDir: expandHome(agent.alert.buzzDir || null),
+      identityFile: expandHome(agent.alert.identityFile || null),
+      recipientPubkey: agent.alert.recipientPubkey || null,
+      jsonlPath: expandHome(agent.alert.jsonlPath || null),
+    } : null,
     buzzEvent,
     summary: formatStatusSummary({ metrics, decision }),
   };
-
-  return status;
 }
 
 /**
@@ -358,6 +330,7 @@ export async function evaluateConversation(agent, opts = {}) {
 export function parseCliArgs(argv) {
   const opts = {
     dryRun: false,
+    notifyBuzz: false,
     configPath: DEFAULT_CONFIG_PATH,
     conversationFilter: null,
     antigravityRoot: null,
@@ -366,20 +339,19 @@ export function parseCliArgs(argv) {
     writeStatus: false,
     json: false,
     now: Date.now(),
-    resetMethod: 'new-conversation',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--notify-buzz') opts.notifyBuzz = true;
     else if (a === '--json') opts.json = true;
     else if (a === '--write-status') opts.writeStatus = true;
-    else if (a === '--config' && argv[i + 1]) opts.configPath = resolve(argv[++i]);
+    else if (a === '--config' && argv[i + 1]) opts.configPath = resolve(expandHome(argv[++i]));
     else if ((a === '--conversation' || a === '--agent') && argv[i + 1]) opts.conversationFilter = argv[++i];
-    else if (a === '--antigravity-root' && argv[i + 1]) opts.antigravityRoot = resolve(argv[++i]);
-    else if (a === '--transcript' && argv[i + 1]) opts.transcriptPath = resolve(argv[++i]);
-    else if (a === '--status-dir' && argv[i + 1]) opts.statusDir = resolve(argv[++i]);
-    else if (a === '--reset-method' && argv[i + 1]) opts.resetMethod = argv[++i];
+    else if (a === '--antigravity-root' && argv[i + 1]) opts.antigravityRoot = resolve(expandHome(argv[++i]));
+    else if (a === '--transcript' && argv[i + 1]) opts.transcriptPath = resolve(expandHome(argv[++i]));
+    else if (a === '--status-dir' && argv[i + 1]) opts.statusDir = resolve(expandHome(argv[++i]));
     else if (a === '--now' && argv[i + 1]) {
       const raw = argv[++i];
       const parsed = /^\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
@@ -391,7 +363,6 @@ export function parseCliArgs(argv) {
       throw new Error(`Unknown or incomplete argument: ${a}`);
     }
   }
-  opts.resetMethod = validateResetMethod(opts.resetMethod);
   return opts;
 }
 
@@ -407,7 +378,7 @@ export function sanitizeStateId(rawId) {
 }
 
 function resolveContainedStatePath(statusDir, rawId, suffix) {
-  const root = resolve(statusDir);
+  const root = resolve(expandHome(statusDir));
   const safeId = sanitizeStateId(rawId);
   const candidate = resolve(root, `${safeId}${suffix}`);
   if (!candidate.startsWith(root + sep)) {
@@ -426,15 +397,16 @@ export function loadPreviousGaugeState(statusDir, agentId) {
   }
 }
 
-export function writeStatusFile(statusDir, status, { postedThreshold = null } = {}) {
-  mkdirSync(statusDir, { recursive: true });
-  const statusFile = resolveContainedStatePath(statusDir, status.agent, '.status.json');
+export function writeStatusFile(statusDir, status, { postedThreshold = null, clearNotified = false } = {}) {
+  const resolvedDir = resolve(expandHome(statusDir));
+  mkdirSync(resolvedDir, { recursive: true });
+  const statusFile = resolveContainedStatePath(resolvedDir, status.agent, '.status.json');
   writeFileSync(statusFile + '.tmp', JSON.stringify(status, null, 2) + '\n');
   renameSync(statusFile + '.tmp', statusFile);
 
-  const gaugeStateFile = resolveContainedStatePath(statusDir, status.agent, '.gauge-state.json');
-  const prev = loadPreviousGaugeState(statusDir, status.agent) || {};
-  const preservedNotified = prev.conversationId === status.conversationId
+  const gaugeStateFile = resolveContainedStatePath(resolvedDir, status.agent, '.gauge-state.json');
+  const prev = loadPreviousGaugeState(resolvedDir, status.agent) || {};
+  const preservedNotified = prev.conversationId === status.conversationId && !clearNotified
     ? (prev.lastNotifiedThreshold ?? null)
     : null;
   const nextState = {
@@ -442,7 +414,8 @@ export function writeStatusFile(statusDir, status, { postedThreshold = null } = 
     bankedTokens: prev.conversationId === status.conversationId ? (prev.bankedTokens || 0) : 0,
     lastBankTurnAt: prev.conversationId === status.conversationId ? (prev.lastBankTurnAt ?? null) : null,
     hasBankFailed: prev.conversationId === status.conversationId ? Boolean(prev.hasBankFailed) : false,
-    // Part 1 never posts to Buzz: preserve prior value unless an actual post (Part 1b) confirms postedThreshold.
+    // Only record lastNotifiedThreshold when a live Buzz alert DM succeeded (`postedThreshold`),
+    // or clear to null when context drops below 200k / conversation changes.
     lastNotifiedThreshold: postedThreshold ?? preservedNotified,
     updatedAt: status.updatedAt,
   };
@@ -451,37 +424,35 @@ export function writeStatusFile(statusDir, status, { postedThreshold = null } = 
   return statusFile;
 }
 
-function formatHumanReport(statuses, { dryRun }) {
+function formatHumanReport(statuses, { dryRun, statusDir }) {
   const lines = [];
-  if (dryRun) lines.push('[dry-run] Read-only gauge check (no model run, no Buzz post, no files modified)');
+  if (dryRun) lines.push('[dry-run] Read-only gauge check (no model run, no Buzz DM sent, no files modified)');
   for (const s of statuses) {
     lines.push(`=== ${s.name} (${s.conversationId || 'standalone'}) ===`);
     lines.push(`  status: ${s.summary}`);
     lines.push(`  transcript: ${s.transcriptPath || 'none'} (exists=${s.transcriptExists}, lines=${s.metrics.transcriptLines}, plannerTurns=${s.metrics.plannerTurns})`);
     lines.push(`  wakeSafety: safe=${s.wakeSafety.wakeSafe}, midTurn=${s.wakeSafety.midTurn}, settled=${s.wakeSafety.settled}, paused=${s.wakeSafety.paused}, wakes=${s.wakeSafety.wakesInWindow}/${s.wakeSafety.maxWakes} (10m) ${s.wakeSafety.wakesToday}/${s.wakeSafety.maxPerDay} (24h)`);
-    lines.push(`  resetGate: boardQueue=${s.boardQueue.status}${s.boardQueue.openCardCount != null ? ` (open=${s.boardQueue.openCardCount})` : ''}${s.boardQueue.error ? ` [${s.boardQueue.error}]` : ''}, bankReadBack=${s.bankReadBack.verified} (${s.bankReadBack.reason})`);
+    lines.push(`  safetyMeta: boardQueue=${s.boardQueue.status}${s.boardQueue.openCardCount != null ? ` (open=${s.boardQueue.openCardCount})` : ''}${s.boardQueue.error ? ` [${s.boardQueue.error}]` : ''}, bankReadBack=${s.bankReadBack.verified} (${s.bankReadBack.reason})`);
     if (s.buzzEvent?.notify) {
-      lines.push(`  buzzEvent: [would post] ${s.buzzEvent.message}`);
-    } else {
-      lines.push(`  buzzEvent: none (threshold=${s.buzzEvent?.threshold || 'none'})`);
-    }
-    if (s.proposedConfigChanges.length > 0) {
-      lines.push(`  proposedConfigChanges (${s.proposedConfigChanges.length}, Mack applies; gauge never edits):`);
-      for (const p of s.proposedConfigChanges) {
-        lines.push(`    - ${p.waker}: ${p.path} -> ${p.field}: ${JSON.stringify(p.currentValue)} => ${JSON.stringify(p.proposedValue)}`);
+      const recipient = s.alertConfig?.recipientPubkey || 'unconfigured';
+      const jsonlTarget = s.alertConfig?.jsonlPath || join(statusDir, 'alerts.jsonl');
+      if (dryRun) {
+        lines.push(`  buzzAlert: [would send Buzz DM to ${recipient}] ${s.buzzEvent.message}`);
+        lines.push(`  alertJsonl: [would append JSONL ${jsonlTarget}]`);
+      } else {
+        lines.push(`  buzzAlert: ${s.buzzDelivery ? JSON.stringify(s.buzzDelivery) : 'pending'} | ${s.buzzEvent.message}`);
       }
-    }
-    if (s.resetPlan) {
-      lines.push(`  resetPlan: ${s.resetPlan.method} (model=${s.resetPlan.model}, title=${JSON.stringify(s.resetPlan.title)}, seedBytes=${s.resetPlan.seedPromptLength})`);
+    } else {
+      lines.push(`  buzzAlert: none (threshold=${s.buzzEvent?.threshold || 'none'})`);
     }
   }
   return lines.join('\n');
 }
 
-export async function runCli(argv = process.argv.slice(2), { fetchImpl = globalThis.fetch } = {}) {
+export async function runCli(argv = process.argv.slice(2), { fetchImpl = globalThis.fetch, libLoader = null, log = console.log } = {}) {
   const opts = parseCliArgs(argv);
   if (opts.help) {
-    console.log('Usage: node gauge.mjs --dry-run [--config <path>] [--conversation <id>] [--antigravity-root <dir>] [--transcript <path>] [--status-dir <dir>] [--write-status] [--json] [--now <iso|ms>]');
+    log('Usage: node gauge.mjs --dry-run [--config <path>] [--conversation <id>] [--antigravity-root <dir>] [--transcript <path>] [--status-dir <dir>] [--write-status] [--notify-buzz] [--json] [--now <iso|ms>]');
     return 0;
   }
 
@@ -515,23 +486,63 @@ export async function runCli(argv = process.argv.slice(2), { fetchImpl = globalT
   const statuses = [];
   for (const target of targets) {
     const prev = loadPreviousGaugeState(opts.statusDir, target.id || target.name || target.conversationId);
-    statuses.push(await evaluateConversation(target, {
+    const status = await evaluateConversation(target, {
       antigravityRoot,
       now: opts.now,
       previousState: prev,
-      resetMethod: opts.resetMethod,
       fetchImpl,
-    }));
-  }
+    });
 
-  if (opts.writeStatus && !opts.dryRun) {
-    for (const s of statuses) writeStatusFile(opts.statusDir, s);
+    let postedThreshold = null;
+    const clearNotified = status.buzzEvent?.threshold === null;
+
+    if (!opts.dryRun && opts.notifyBuzz && status.buzzEvent?.notify) {
+      const alert = status.alertConfig;
+      if (alert?.buzzDir && alert?.identityFile && alert?.recipientPubkey) {
+        try {
+          const delivery = await sendBuzzDm({
+            buzzDir: alert.buzzDir,
+            identityFile: alert.identityFile,
+            recipientPubkey: alert.recipientPubkey,
+            text: status.buzzEvent.message,
+            libLoader,
+          });
+          status.buzzDelivery = delivery;
+          if (delivery.ok) postedThreshold = status.buzzEvent.threshold;
+        } catch (err) {
+          status.buzzDelivery = { ok: false, msg: String(err?.message || err).slice(0, 200) };
+        }
+      } else {
+        status.buzzDelivery = { ok: false, msg: 'alert_config_incomplete' };
+      }
+    }
+
+    if (!opts.dryRun && opts.writeStatus) {
+      writeStatusFile(opts.statusDir, status, { postedThreshold, clearNotified });
+      if (status.buzzEvent?.notify) {
+        const jsonlTarget = status.alertConfig?.jsonlPath || join(opts.statusDir, 'alerts.jsonl');
+        appendAlertJsonl(jsonlTarget, {
+          at: status.updatedAt,
+          agent: status.agent,
+          conversationId: status.conversationId,
+          threshold: status.buzzEvent.threshold,
+          severity: status.buzzEvent.severity,
+          contextTokens: status.metrics.contextTokens,
+          cacheHitRate: status.metrics.cacheHitRate,
+          action: status.decision.action,
+          message: status.buzzEvent.message,
+          buzzDelivery: status.buzzDelivery || { ok: false, skipped: !opts.notifyBuzz },
+        });
+      }
+    }
+
+    statuses.push(status);
   }
 
   if (opts.json) {
-    console.log(JSON.stringify({ dryRun: opts.dryRun, conversations: statuses }, null, 2));
+    log(JSON.stringify({ dryRun: opts.dryRun, conversations: statuses }, null, 2));
   } else {
-    console.log(formatHumanReport(statuses, { dryRun: opts.dryRun }));
+    log(formatHumanReport(statuses, { dryRun: opts.dryRun, statusDir: opts.statusDir }));
   }
   return 0;
 }
