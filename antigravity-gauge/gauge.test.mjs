@@ -18,8 +18,12 @@ import {
   readTranscriptMetrics,
   summarizeTranscriptLines,
 } from './transcript.mjs';
+import { createServer } from 'node:http';
 import {
+  checkBankReadBack,
   evaluateAgent,
+  evaluateConversation,
+  fetchBoardQueueStatus,
   loadPreviousGaugeState,
   normalizeConversations,
   sanitizeStateId,
@@ -42,6 +46,8 @@ function baseFacts(overrides = {}) {
     hasBankFailed: false,
     bridgeWakes: [],
     paused: false,
+    buildQueueEmpty: true,
+    bankReadBackVerified: true,
     ...overrides,
   };
 }
@@ -251,12 +257,57 @@ test('transcript reader: handles tail window fallback on files larger than tailB
 test('policy: rejects unproven resetMethod compact in Part 1', () => {
   assert.throws(
     () => evaluateContextPolicy(baseFacts({ contextTokens: 260_000, isDirty: false, resetMethod: 'compact' })),
-    /unproven and disabled/i,
+    /disabled in Part 1/i,
   );
   assert.throws(
     () => evaluateContextPolicy(baseFacts({ contextTokens: 260_000, isDirty: false, resetMethod: 'magic' })),
     /Unsupported resetMethod/i,
   );
+});
+
+test('policy: ordered reset gate fails closed on occupied/unknown build queue and unverified bank read-back', () => {
+  // Occupied build queue blocks reset (and safety-banks if below rebankAt)
+  const occupiedClean = evaluateContextPolicy(baseFacts({
+    contextTokens: 255_000,
+    isDirty: false,
+    bankedTokens: 235_000,
+    buildQueueEmpty: false,
+  }));
+  assert.equal(occupiedClean.action, 'none');
+  assert.equal(occupiedClean.reason, 'build_queue_not_empty');
+  assert.equal(occupiedClean.wouldTrigger, 'reset');
+
+  // Unknown build queue fails closed against reset
+  const unknownQueue = evaluateContextPolicy(baseFacts({
+    contextTokens: 255_000,
+    isDirty: false,
+    bankedTokens: 235_000,
+    buildQueueEmpty: null,
+  }));
+  assert.equal(unknownQueue.action, 'none');
+  assert.equal(unknownQueue.reason, 'build_queue_unknown');
+  assert.equal(unknownQueue.wouldTrigger, 'reset');
+
+  // Occupied queue still allows 230k safety bank when dirty and below rebankAt
+  const occupiedSafetyBank = evaluateContextPolicy(baseFacts({
+    contextTokens: 255_000,
+    isDirty: true,
+    bankedTokens: 205_000,
+    buildQueueEmpty: false,
+  }));
+  assert.equal(occupiedSafetyBank.action, 'bank');
+  assert.equal(occupiedSafetyBank.reason, 'rebank_230k');
+
+  // Empty queue + clean + unverified bank.md read-back blocks reset
+  const unverifiedBank = evaluateContextPolicy(baseFacts({
+    contextTokens: 255_000,
+    isDirty: false,
+    buildQueueEmpty: true,
+    bankReadBackVerified: false,
+  }));
+  assert.equal(unverifiedBank.action, 'none');
+  assert.equal(unverifiedBank.reason, 'bank_readback_unverified');
+  assert.equal(unverifiedBank.wouldTrigger, 'reset');
 });
 
 test('proposals & seeded reset: names all shared waker files without editing them and detects drift', () => {
@@ -430,9 +481,9 @@ test('CLI --dry-run: reads fixture files, proposes edits for shared wakers, writ
     assert.equal(parsed.conversations.length, 1);
     const carbon = parsed.conversations[0];
     assert.equal(carbon.metrics.contextTokens, 255_000);
+    assert.equal(carbon.boardQueue.status, 'unknown');
     assert.equal(carbon.decision.action, 'bank');
-    assert.equal(carbon.decision.reason, 'pre_reset_bank');
-    assert.equal(carbon.proposedConfigChanges.length, 2);
+    assert.equal(carbon.decision.reason, 'rebank_230k');
     assert.equal(carbon.buzzEvent.notify, true);
     assert.equal(carbon.buzzEvent.threshold, 'reset_250k');
 
@@ -483,18 +534,23 @@ test('CLI --dry-run: reads fixture files, proposes edits for shared wakers, writ
         '--config', cfgPath,
         '--reset-method', 'compact',
       ], { encoding: 'utf-8', stdio: 'pipe' }),
-      /unproven and disabled/i,
+      /disabled in Part 1/i,
     );
 
-    // Also exercise evaluateAgent directly with clean pre-banked state -> reset action
+    // Also exercise evaluateAgent directly with clean pre-banked state + empty queue + verified bank.md -> reset action
+    const bankFile = join(dir, 'bank.md');
+    writeFileSync(bankFile, '# Banked State\n');
     const cleanStatus = evaluateAgent({
       id: 'carbon',
       name: 'Carbon',
       conversationId: convId,
+      bankedStatePath: bankFile,
       wakers: [{ name: 'board-sidecar', path: staStatePath, field: 'conversationId' }],
     }, {
       antigravityRoot: dir,
       now: Date.parse('2026-12-13T12:00:00Z'),
+      boardQueue: { configured: true, status: 'empty', buildQueueEmpty: true, openCardCount: 0, openCardIds: [], error: null },
+      bankSentAt: Date.parse('2026-12-13T11:50:00Z'),
       previousState: {
         conversationId: convId,
         bankedTokens: 255_000,
@@ -502,10 +558,152 @@ test('CLI --dry-run: reads fixture files, proposes edits for shared wakers, writ
         lastNotifiedThreshold: 'rebank_230k',
       },
     });
+    assert.equal(cleanStatus.bankReadBack.verified, true);
     assert.equal(cleanStatus.decision.action, 'reset');
     assert.equal(cleanStatus.decision.reason, 'reset_250k');
     assert.equal(cleanStatus.resetPlan.method, 'new-conversation');
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('board API queue check & bank read-back: verifies empty/occupied/fail-closed via mock HTTP server', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ag-gauge-board-'));
+  let mode = 'occupied';
+  const server = createServer((req, res) => {
+    if (req.headers.authorization !== 'Bearer SECRET_TEST_TOKEN_DO_NOT_LEAK') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+    if (mode === 'error') {
+      res.writeHead(500);
+      res.end('boom');
+      return;
+    }
+    const issues = mode === 'occupied'
+      ? [
+          { id: '1', identifier: 'STA-10', status: 'in_progress', assigneeAgentId: 'agent-carbon' },
+          { id: '2', identifier: 'STA-11', status: 'done', assigneeAgentId: 'agent-carbon' },
+        ]
+      : [
+          { id: '2', identifier: 'STA-11', status: 'done', assigneeAgentId: 'agent-carbon' },
+          { id: '3', identifier: 'STA-12', status: 'todo', assigneeAgentId: 'other-agent' },
+        ];
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(issues));
+  });
+
+  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  try {
+    const port = server.address().port;
+    const tokenFile = join(dir, 'agent-token.json');
+    writeFileSync(tokenFile, JSON.stringify({ token: 'SECRET_TEST_TOKEN_DO_NOT_LEAK' }));
+
+    const boardCfg = {
+      apiUrl: `http://127.0.0.1:${port}/api`,
+      companyId: 'comp-1',
+      agentId: 'agent-carbon',
+      tokenFile,
+    };
+
+    const occupied = await fetchBoardQueueStatus(boardCfg);
+    assert.equal(occupied.status, 'occupied');
+    assert.equal(occupied.buildQueueEmpty, false);
+    assert.deepEqual(occupied.openCardIds, ['STA-10']);
+    assert.equal(JSON.stringify(occupied).includes('SECRET_TEST_TOKEN_DO_NOT_LEAK'), false);
+
+    mode = 'empty';
+    const empty = await fetchBoardQueueStatus(boardCfg);
+    assert.equal(empty.status, 'empty');
+    assert.equal(empty.buildQueueEmpty, true);
+    assert.equal(empty.openCardCount, 0);
+
+    mode = 'error';
+    const failed = await fetchBoardQueueStatus(boardCfg);
+    assert.equal(failed.status, 'unknown');
+    assert.equal(failed.buildQueueEmpty, null);
+    assert.equal(failed.error, 'board_http_500');
+
+    // Missing token fails closed
+    const missingTok = await fetchBoardQueueStatus({ ...boardCfg, tokenFile: join(dir, 'missing.json') });
+    assert.equal(missingTok.status, 'unknown');
+    assert.equal(missingTok.error, 'board_token_unavailable');
+
+    // Bank read-back check: missing -> stale -> verified
+    const bankPath = join(dir, 'bank.md');
+    assert.equal(checkBankReadBack(bankPath).verified, false);
+    writeFileSync(bankPath, '# banked');
+    const futureSentAt = Date.now() + 60_000;
+    assert.equal(checkBankReadBack(bankPath, { bankSentAt: futureSentAt }).reason, 'stale_bank_file');
+    assert.equal(checkBankReadBack(bankPath, { bankSentAt: Date.now() - 60_000 }).verified, true);
+
+    // End-to-end ordered 4-step reset flow via evaluateConversation:
+    // 1) >=250k + 2) empty board queue -> 3) pre_reset_bank + proposedConfigChanges
+    mode = 'empty';
+    const convId = '33333333-3333-3333-3333-333333333333';
+    const transcriptDir = join(dir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(transcriptDir, { recursive: true });
+    writeFileSync(join(transcriptDir, 'transcript_full.jsonl'), JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-13T11:55:00Z',
+      input_tokens: 5000,
+      cache_read_tokens: 250000,
+    }) + '\n');
+    const staPath = join(dir, 'state-STA.json');
+    const buzzPath = join(dir, 'config.json');
+    writeFileSync(staPath, JSON.stringify({ conversationId: convId }));
+    writeFileSync(buzzPath, JSON.stringify({ conversationId: convId }));
+
+    const preBankStep = await evaluateConversation({
+      id: 'carbon',
+      name: 'Carbon',
+      conversationId: convId,
+      bankedStatePath: bankPath,
+      board: boardCfg,
+      wakers: [
+        { name: 'board-sidecar', path: staPath, field: 'conversationId' },
+        { name: 'buzz-bridge', path: buzzPath, field: 'conversationId' },
+      ],
+    }, {
+      antigravityRoot: dir,
+      now: Date.parse('2026-12-13T12:00:00Z'),
+    });
+    assert.equal(preBankStep.boardQueue.buildQueueEmpty, true);
+    assert.equal(preBankStep.decision.action, 'bank');
+    assert.equal(preBankStep.decision.reason, 'pre_reset_bank');
+    assert.equal(preBankStep.proposedConfigChanges.length, 2);
+
+    // 4) after bank + verified bank.md read-back -> seeded new-conversation reset + proposals
+    const readyToReset = await evaluateConversation({
+      id: 'carbon',
+      name: 'Carbon',
+      conversationId: convId,
+      bankedStatePath: bankPath,
+      board: boardCfg,
+      wakers: [
+        { name: 'board-sidecar', path: staPath, field: 'conversationId' },
+        { name: 'buzz-bridge', path: buzzPath, field: 'conversationId' },
+      ],
+    }, {
+      antigravityRoot: dir,
+      now: Date.parse('2026-12-13T12:00:00Z'),
+      bankSentAt: Date.now() - 60_000,
+      previousState: {
+        conversationId: convId,
+        bankedTokens: 255_000,
+        lastBankTurnAt: Date.parse('2026-12-13T11:55:00Z'),
+      },
+    });
+    assert.equal(readyToReset.boardQueue.buildQueueEmpty, true);
+    assert.equal(readyToReset.bankReadBack.verified, true);
+    assert.equal(readyToReset.decision.action, 'reset');
+    assert.equal(readyToReset.decision.reason, 'reset_250k');
+    assert.equal(readyToReset.proposedConfigChanges.length, 2);
+  } finally {
+    await new Promise((resolveClose) => server.close(resolveClose));
     rmSync(dir, { recursive: true, force: true });
   }
 });

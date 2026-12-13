@@ -5,7 +5,7 @@
 //
 // Usage:
 //   node antigravity-gauge/gauge.mjs --dry-run [--config <path>] [--conversation <id>] [--json]
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -111,6 +111,110 @@ export function inspectWakers(wakers = []) {
   return { inspected, bridgeWakes, paused };
 }
 
+const TERMINAL_CARD_STATUSES = new Set(['done', 'cancelled', 'closed']);
+
+/**
+ * Read-only check of the agent's banked state file (e.g. bank.md) to verify
+ * read-back / write completion before any reset is allowed.
+ */
+export function checkBankReadBack(bankedStatePath, { bankSentAt = null, minBytes = 1 } = {}) {
+  if (!bankedStatePath) {
+    return { configured: false, verified: false, exists: false, size: 0, mtimeMs: null, mtimeIso: null, reason: 'no_bank_path' };
+  }
+  if (!existsSync(bankedStatePath)) {
+    return { configured: true, verified: false, exists: false, size: 0, mtimeMs: null, mtimeIso: null, reason: 'missing_bank_file' };
+  }
+  try {
+    const st = statSync(bankedStatePath);
+    const hasBytes = st.size >= minBytes;
+    const afterSent = bankSentAt == null || st.mtimeMs >= bankSentAt;
+    const verified = hasBytes && afterSent;
+    return {
+      configured: true,
+      verified,
+      exists: true,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      mtimeIso: new Date(st.mtimeMs).toISOString(),
+      reason: !hasBytes ? 'empty_bank_file' : !afterSent ? 'stale_bank_file' : 'verified',
+    };
+  } catch {
+    return { configured: true, verified: false, exists: false, size: 0, mtimeMs: null, mtimeIso: null, reason: 'stat_failed' };
+  }
+}
+
+/**
+ * Query the configured board API read-only for open cards assigned to the agent.
+ * Fails closed (`status: 'unknown'`, `buildQueueEmpty: null`) when board config,
+ * token, or HTTP response is unavailable. Never prints or retains tokens.
+ */
+export async function fetchBoardQueueStatus(board, { fetchImpl = globalThis.fetch, timeoutMs = 4000 } = {}) {
+  if (!board || !board.apiUrl) {
+    return { configured: false, status: 'unknown', buildQueueEmpty: null, openCardCount: null, openCardIds: [], error: null };
+  }
+
+  let token = null;
+  if (board.tokenFile) {
+    const tokRes = readAllowlistedJsonField(board.tokenFile, 'token');
+    if (typeof tokRes.value === 'string' && tokRes.value.trim()) token = tokRes.value.trim();
+  } else if (board.tokenEnv) {
+    const envVal = process.env[board.tokenEnv];
+    if (typeof envVal === 'string' && envVal.trim()) token = envVal.trim();
+  }
+
+  if ((board.tokenFile || board.tokenEnv) && !token) {
+    return { configured: true, status: 'unknown', buildQueueEmpty: null, openCardCount: null, openCardIds: [], error: 'board_token_unavailable' };
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { configured: true, status: 'unknown', buildQueueEmpty: null, openCardCount: null, openCardIds: [], error: 'fetch_unavailable' };
+  }
+
+  const base = String(board.apiUrl).replace(/\/+$/, '');
+  const endpoint = board.companyId
+    ? `${base}/companies/${encodeURIComponent(board.companyId)}/issues`
+    : `${base}/agents/me/inbox-lite`;
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(endpoint, { method: 'GET', headers, signal: controller.signal });
+    if (!res || !res.ok) {
+      return { configured: true, status: 'unknown', buildQueueEmpty: null, openCardCount: null, openCardIds: [], error: `board_http_${res?.status ?? 'err'}` };
+    }
+    const payload = await res.json();
+    const rawItems = Array.isArray(payload) ? payload : (payload?.items || payload?.issues || []);
+    if (!Array.isArray(rawItems)) {
+      return { configured: true, status: 'unknown', buildQueueEmpty: null, openCardCount: null, openCardIds: [], error: 'board_invalid_payload' };
+    }
+
+    const terminal = Array.isArray(board.terminalStatuses)
+      ? new Set(board.terminalStatuses.map((s) => String(s).toLowerCase()))
+      : TERMINAL_CARD_STATUSES;
+
+    const openCards = rawItems.filter((it) => {
+      if (!it || typeof it !== 'object') return false;
+      if (board.agentId && it.assigneeAgentId !== board.agentId) return false;
+      const st = String(it.status || '').toLowerCase();
+      return st ? !terminal.has(st) : true;
+    });
+
+    const openCardIds = openCards.map((it) => it.identifier || it.id).filter(Boolean);
+    return {
+      configured: true,
+      status: openCards.length === 0 ? 'empty' : 'occupied',
+      buildQueueEmpty: openCards.length === 0,
+      openCardCount: openCards.length,
+      openCardIds,
+      error: null,
+    };
+  } catch {
+    return { configured: true, status: 'unknown', buildQueueEmpty: null, openCardCount: null, openCardIds: [], error: 'board_fetch_failed' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Evaluate one agent end-to-end (read-only).
  */
@@ -119,12 +223,25 @@ export function evaluateAgent(agent, {
   now = Date.now(),
   previousState = null,
   resetMethod = 'new-conversation',
+  boardQueue = null,
+  bankSentAt = null,
   limits = {},
 } = {}) {
   const validResetMethod = validateResetMethod(resetMethod);
   const transcriptPath = resolveTranscriptPath(agent, antigravityRoot);
   const metrics = readTranscriptMetrics(transcriptPath);
   const { inspected, bridgeWakes, paused } = inspectWakers(agent.wakers || []);
+
+  const effectiveBoardQueue = boardQueue || {
+    configured: Boolean(agent.board?.apiUrl),
+    status: 'unknown',
+    buildQueueEmpty: null,
+    openCardCount: null,
+    openCardIds: [],
+    error: null,
+  };
+  const effectiveBankSentAt = bankSentAt ?? (previousState?.conversationId === agent.conversationId ? previousState?.bankSentAt ?? null : null);
+  const bankReadBack = checkBankReadBack(agent.bankedStatePath || null, { bankSentAt: effectiveBankSentAt });
 
   const bankedTokens = previousState?.conversationId === agent.conversationId
     ? (previousState.bankedTokens || 0)
@@ -147,6 +264,8 @@ export function evaluateAgent(agent, {
     hasBankFailed,
     bridgeWakes,
     paused,
+    buildQueueEmpty: effectiveBoardQueue.buildQueueEmpty,
+    bankReadBackVerified: bankReadBack.verified,
     resetMethod: validResetMethod,
   }, limits);
 
@@ -207,6 +326,8 @@ export function evaluateAgent(agent, {
       transcriptLines: metrics.transcriptLines,
     },
     wakeSafety: decision.safety,
+    boardQueue: effectiveBoardQueue,
+    bankReadBack,
     decision: {
       action: decision.action,
       reason: decision.reason,
@@ -224,6 +345,14 @@ export function evaluateAgent(agent, {
   };
 
   return status;
+}
+
+/**
+ * Async wrapper that queries the configured board queue read-only before calling evaluateAgent.
+ */
+export async function evaluateConversation(agent, opts = {}) {
+  const boardQueue = opts.boardQueue ?? await fetchBoardQueueStatus(agent.board, { fetchImpl: opts.fetchImpl });
+  return evaluateAgent(agent, { ...opts, boardQueue });
 }
 
 export function parseCliArgs(argv) {
@@ -330,6 +459,7 @@ function formatHumanReport(statuses, { dryRun }) {
     lines.push(`  status: ${s.summary}`);
     lines.push(`  transcript: ${s.transcriptPath || 'none'} (exists=${s.transcriptExists}, lines=${s.metrics.transcriptLines}, plannerTurns=${s.metrics.plannerTurns})`);
     lines.push(`  wakeSafety: safe=${s.wakeSafety.wakeSafe}, midTurn=${s.wakeSafety.midTurn}, settled=${s.wakeSafety.settled}, paused=${s.wakeSafety.paused}, wakes=${s.wakeSafety.wakesInWindow}/${s.wakeSafety.maxWakes} (10m) ${s.wakeSafety.wakesToday}/${s.wakeSafety.maxPerDay} (24h)`);
+    lines.push(`  resetGate: boardQueue=${s.boardQueue.status}${s.boardQueue.openCardCount != null ? ` (open=${s.boardQueue.openCardCount})` : ''}${s.boardQueue.error ? ` [${s.boardQueue.error}]` : ''}, bankReadBack=${s.bankReadBack.verified} (${s.bankReadBack.reason})`);
     if (s.buzzEvent?.notify) {
       lines.push(`  buzzEvent: [would post] ${s.buzzEvent.message}`);
     } else {
@@ -348,7 +478,7 @@ function formatHumanReport(statuses, { dryRun }) {
   return lines.join('\n');
 }
 
-export function runCli(argv = process.argv.slice(2)) {
+export async function runCli(argv = process.argv.slice(2), { fetchImpl = globalThis.fetch } = {}) {
   const opts = parseCliArgs(argv);
   if (opts.help) {
     console.log('Usage: node gauge.mjs --dry-run [--config <path>] [--conversation <id>] [--antigravity-root <dir>] [--transcript <path>] [--status-dir <dir>] [--write-status] [--json] [--now <iso|ms>]');
@@ -382,15 +512,17 @@ export function runCli(argv = process.argv.slice(2)) {
     }
   }
 
-  const statuses = targets.map((target) => {
+  const statuses = [];
+  for (const target of targets) {
     const prev = loadPreviousGaugeState(opts.statusDir, target.id || target.name || target.conversationId);
-    return evaluateAgent(target, {
+    statuses.push(await evaluateConversation(target, {
       antigravityRoot,
       now: opts.now,
       previousState: prev,
       resetMethod: opts.resetMethod,
-    });
-  });
+      fetchImpl,
+    }));
+  }
 
   if (opts.writeStatus && !opts.dryRun) {
     for (const s of statuses) writeStatusFile(opts.statusDir, s);
@@ -406,5 +538,5 @@ export function runCli(argv = process.argv.slice(2)) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exitCode = runCli();
+  process.exitCode = await runCli();
 }

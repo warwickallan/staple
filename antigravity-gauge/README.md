@@ -13,13 +13,21 @@ Zero npm dependencies, runs no model, never pings, and never modifies live confi
 - **Policy thresholds (`policy.mjs`):**
   - Bank at `200,000` (`bankAt`)
   - Bank again at `230,000` (`rebankAt`)
-  - Reset at `250,000` (`resetAt`, banking first if dirty)
-  - Cold-compact / reset at `150,000` (`coldCompactAt`) after `10 minutes` idle (`coldIdleMs`), banking first if dirty
+  - Reset at `250,000` (`resetAt`)
+  - Cold-compact / reset at `150,000` (`coldCompactAt`) after `10 minutes` idle (`coldIdleMs`)
   - **No keep-alive pings, ever** (`pings: false` enforced as an invariant)
-  - **`isDirty` default:** `isDirty` defaults to `true` until a bank is recorded for the current conversation turn, so cold-run or unbanked evaluations above a reset threshold recommend banking before resetting.
-- **Fresh conversation per job:** the only enabled reset path in Part 1 is a seeded `new-conversation` (`--model=gemini-4-neon-high`) from a short brief + banked state. `--reset-method compact` is unproven and explicitly disabled in Part 1.
-- **Wake safety:** never wakes when `midTurn` is true, while settling (`< 60s` since last transcript line), when `PAUSED` exists, or when bridge wake caps (`4` in `10m`, `30` in `24h`) are reached.
-- **Shared conversations:** when the target `conversationId` changes, the gauge only **proposes** edits to every configured waker file (such as `state-STA.json` and `carbon-buzz/config.json`). Mack applies them; the gauge never edits them.
+  - **`isDirty` default:** `isDirty` defaults to `true` until a bank is recorded for the current conversation turn, so cold-run or unbanked evaluations recommend banking before resetting.
+- **Ordered reset gate:**
+  1. Context reaches `>= 250k` (or `>= 150k` after `10m` idle).
+  2. Conversation is not mid-turn (`!midTurn`, settled `>= 60s`, not paused/wake-capped) **AND** the agent's build queue on its board is empty (`buildQueueEmpty === true`, no open card assigned to that agent). If board config/token/API is unavailable, queue status is `unknown` and reset fails closed (`build_queue_unknown`).
+  3. Bank state is sent and `bank.md` read-back is verified (`checkBankReadBack`: non-empty file with `mtime >= bankSentAt`).
+  4. Fresh seeded `new-conversation` (`--model=gemini-4-neon-high`) reset + read-only `proposedConfigChanges` naming every shared waker file (`state-STA.json`, `carbon-buzz/config.json`) for Mack to apply.
+- **Throwaway `/compact` test result (`PLAIN_TEXT`) — why `new-conversation` is the main reset path:**
+  - We ran a one-off test (`language_server.exe agentapi send-message <throwawayId> "/compact"`) on a disposable `gemini-3.5-flash-lite` conversation.
+  - The message arrived wrapped in `<SYSTEM_MESSAGE>` (`source: "SYSTEM", type: "SYSTEM_MESSAGE"`) as plain text rather than executing slash-command compaction, producing **no** `<CONTEXT_SUMMARY>` (the model simply replied `"ready"`). (`--as-user` was not tested because `agentapi send-message --help` restricts `--as-user` to sidecars and `bridge.mjs` deliberately omits it.)
+  - Therefore, **seeded `new-conversation` is the main reset path** and `--reset-method compact` remains explicitly disabled/rejected in Part 1.
+- **Board API queue check (`board` config):**
+  - Optional read-only `board` config (`apiUrl`, optional `companyId`, optional `agentId`, optional `tokenFile` or `tokenEnv`). Queries `GET /companies/<companyId>/issues` (or `GET /agents/me/inbox-lite`) and checks whether any non-terminal card (`status` not in `done`/`cancelled`/`closed`) is assigned to the agent. Never prints or stores tokens. When absent in offline `--dry-run`, queue status is reported as `unknown` (fail-closed against reset).
 - **Outputs:** per-conversation status JSON (`--write-status`) and Buzz threshold-crossing event payloads (`detectThresholdCrossing`). **Buzz posting is Part 1b** — Part 1 never posts to Buzz and leaves `lastNotifiedThreshold` unset in persisted gauge state unless an actual post occurred.
 
 ## Usage

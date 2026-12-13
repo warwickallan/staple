@@ -8,6 +8,12 @@
       "title": "Carbon (Staple)",
       "briefPath": "C:\\Users\\<user>\\.gemini\\config\\sidecars\\board\\brief.md",
       "bankedStatePath": "C:\\path\\to\\agent\\bank.md",
+      "board": {
+        "apiUrl": "http://127.0.0.1:3100/api",
+        "companyId": "00000000-0000-0000-0000-000000000001",
+        "agentId": "00000000-0000-0000-0000-000000000002",
+        "tokenEnv": "BOARD_API_TOKEN"
+      },
       "wakers": [
         {
           "name": "board-sidecar",

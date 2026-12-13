@@ -64,11 +64,12 @@ export function evaluateWakeSafety({
 
 /**
  * Validate resetMethod for Part 1. Only `new-conversation` is enabled;
- * `compact` via send-message is unproven and explicitly disabled.
+ * `compact` via send-message was tested on a throwaway conversation and arrived
+ * as plain text inside <SYSTEM_MESSAGE> (no compaction), so it is disabled.
  */
 export function validateResetMethod(resetMethod = 'new-conversation') {
   if (resetMethod === 'compact') {
-    throw new Error('resetMethod "compact" is unproven and disabled in Part 1; use "new-conversation"');
+    throw new Error('resetMethod "compact" is disabled in Part 1 (send-message /compact arrived as plain text with no compaction); use "new-conversation"');
   }
   if (resetMethod !== 'new-conversation') {
     throw new Error(`Unsupported resetMethod "${resetMethod}"; only "new-conversation" is enabled in Part 1`);
@@ -118,19 +119,45 @@ export function evaluateContextPolicy(facts, limitsInput = {}) {
   const isDirty = facts.isDirty ?? true;
   const bankedTokens = Number.isFinite(facts.bankedTokens) ? facts.bankedTokens : 0;
   const hasBankFailed = Boolean(facts.hasBankFailed);
+  const buildQueueEmpty = facts.buildQueueEmpty; // true = empty, false = occupied, null/undefined = unknown (fail-closed)
+  const bankReadBackVerified = facts.bankReadBackVerified === true;
 
   let candidate = { action: 'none', reason: 'below_threshold', level: null };
+
+  const evaluateResetGate = (targetReason, targetLevel, preBankReason) => {
+    if (buildQueueEmpty !== true) {
+      // Queue is occupied or unknown: fail closed on reset, but still safety-bank if below rebank threshold.
+      const queueReason = buildQueueEmpty === false ? 'build_queue_not_empty' : 'build_queue_unknown';
+      if (isDirty && bankedTokens < limits.rebankAt && targetLevel >= limits.rebankAt) {
+        return { action: 'bank', reason: 'rebank_230k', level: limits.rebankAt };
+      }
+      return {
+        action: 'none',
+        reason: queueReason,
+        level: targetLevel,
+        gateBlocked: { wouldTrigger: 'reset', wouldReason: targetReason },
+      };
+    }
+    if (isDirty) {
+      return { action: 'bank', reason: preBankReason, level: targetLevel };
+    }
+    if (!bankReadBackVerified) {
+      return {
+        action: 'none',
+        reason: 'bank_readback_unverified',
+        level: targetLevel,
+        gateBlocked: { wouldTrigger: 'reset', wouldReason: targetReason },
+      };
+    }
+    return { action: 'reset', reason: targetReason, level: targetLevel };
+  };
 
   if (hasBankFailed) {
     candidate = { action: 'none', reason: 'bank_failed', level: null };
   } else if (tokens >= limits.resetAt) {
-    candidate = isDirty
-      ? { action: 'bank', reason: 'pre_reset_bank', level: limits.resetAt }
-      : { action: 'reset', reason: 'reset_250k', level: limits.resetAt };
+    candidate = evaluateResetGate('reset_250k', limits.resetAt, 'pre_reset_bank');
   } else if (idleMs >= limits.coldIdleMs && tokens >= limits.coldCompactAt) {
-    candidate = isDirty
-      ? { action: 'bank', reason: 'pre_cold_compact_bank', level: limits.coldCompactAt }
-      : { action: 'reset', reason: 'cold_compact_150k', level: limits.coldCompactAt };
+    candidate = evaluateResetGate('cold_compact_150k', limits.coldCompactAt, 'pre_cold_compact_bank');
   } else {
     const level = tokens >= limits.rebankAt
       ? limits.rebankAt
@@ -150,6 +177,20 @@ export function evaluateContextPolicy(facts, limitsInput = {}) {
         level,
       };
     }
+  }
+
+  if (candidate.gateBlocked) {
+    return {
+      action: 'none',
+      reason: candidate.reason,
+      level: candidate.level,
+      wouldTrigger: candidate.gateBlocked.wouldTrigger,
+      wouldReason: candidate.gateBlocked.wouldReason,
+      resetMethod: resetMethod,
+      wakeSafe: safety.wakeSafe,
+      blockedReason: candidate.reason,
+      safety,
+    };
   }
 
   if (candidate.action !== 'none' && !safety.wakeSafe) {
