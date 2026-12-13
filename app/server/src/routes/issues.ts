@@ -5635,6 +5635,7 @@ export function issueRoutes(
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1] & {
       privacyRootIssueId: string | null;
+      visibility: "open" | "private";
       responsibleUserId: string | null;
       createdByUserId: string | null;
     },
