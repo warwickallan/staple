@@ -19,7 +19,10 @@ export function fromGrokUsage(doc, fetchedAt = new Date().toISOString()) {
   return reading({
     pool: 'grok', source: 'grok-usage', confidence: CONFIDENCE.cli, fetchedAt,
     windows: [windowFrom({ kind: kindFromWindowName(doc.period), usedPercent: doc.usedPercent, resetsAt: doc.resetsAt ?? null })],
-    extra: { plan: typeof doc.plan === 'string' ? doc.plan : 'unknown', payAsYouGo: payg, partialFailure: doc.partialFailure ?? null },
+    extra: {
+      plan: typeof doc.plan === 'string' ? doc.plan : 'unknown', payAsYouGo: payg, partialFailure: doc.partialFailure ?? null,
+      capacityScope: { kind: 'shared', model: 'unknown' }, meteredLimits: 'unknown',
+    },
   });
 }
 
