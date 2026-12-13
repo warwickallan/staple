@@ -230,7 +230,11 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
         permissions: {
           trustPreset: LOW_TRUST_REVIEW_PRESET,
           authorizationPolicy: {
-            trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: companyAId },
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId: companyAId,
+              issueIds: [ownOpenIssueId],
+            },
           },
         },
       },
@@ -542,6 +546,15 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     );
     expect(unassignedUpdate.status, unassignedUpdate.text).toBe(200);
 
+    // Self-comments (even with @mentions), own PATCHes, and unassigned writes
+    // produce zero wake requests of any kind.
+    expect(
+      await db
+        .select()
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.companyId, companyAId)),
+    ).toHaveLength(0);
+
     // 4. Comment on peer's todo card (wakeOnDemand: false) and on a done card.
     const peerComment = await requestJson(
       "POST",
@@ -594,17 +607,42 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
       responsibleUserId: boardUserId,
     });
 
-    // No auto-wake checks: zero wake requests and zero extra runs started.
+    // No auto-wake checks: zero runs started, zero non-skipped wake requests,
+    // and peer's wakeOnDemand:false comment is strictly recorded as skipped.
+    const waitForWakeRequests = async (minCount: number) => {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const rows = await db
+          .select()
+          .from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.companyId, companyAId));
+        if (rows.length >= minCount) return rows;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return db
+        .select()
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.companyId, companyAId));
+    };
+    const wakeRequests = await waitForWakeRequests(1);
     const extraRuns = await db
       .select()
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyAId), ne(heartbeatRuns.id, activeRunId)));
     expect(extraRuns).toHaveLength(0);
-    const wakeRequests = await db
-      .select()
-      .from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.companyId, companyAId));
-    expect(wakeRequests).toHaveLength(0);
+    expect(wakeRequests.filter((row) => row.status !== "skipped")).toHaveLength(0);
+    expect(wakeRequests).toHaveLength(1);
+    expect(wakeRequests[0]).toMatchObject({
+      agentId: peerId,
+      status: "skipped",
+      reason: "issue_commented",
+      payload: expect.objectContaining({
+        issueId: peerOpenIssueId,
+        heartbeatSkip: expect.objectContaining({
+          reason: "heartbeat.wakeOnDemand.disabled",
+        }),
+      }),
+    });
     expect(startedRuns).toHaveLength(0);
 
     // Live run checkout lock on in_progress card still protects active runs.
@@ -653,6 +691,18 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     );
     expect(spoofedHeader.status, spoofedHeader.text).toBe(403);
     expect(spoofedHeader.body?.details).toMatchObject({
+      code: "cross_issue_influence_run_context_required",
+    });
+
+    const spoofedInProgressPatch = await requestJson(
+      "PATCH",
+      `/issues/${ownUnlockedInProgressId}`,
+      writerToken,
+      { title: "Bogus run header patch" },
+      { "x-paperclip-run-id": "not-a-valid-run" },
+    );
+    expect(spoofedInProgressPatch.status, spoofedInProgressPatch.text).toBe(403);
+    expect(spoofedInProgressPatch.body?.details).toMatchObject({
       code: "cross_issue_influence_run_context_required",
     });
 
@@ -870,5 +920,16 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
       ));
     expect(runCapLogs).toHaveLength(1);
     expect(runCapLogs[0]?.details).toMatchObject({ count: 1, cap: 20, kind: "comment" });
+
+    // Let the background issue_commented wake check finish before afterAll closes Postgres.
+    const wakeSettleDeadline = Date.now() + 2_000;
+    while (Date.now() < wakeSettleDeadline) {
+      const wakeRows = await db
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.companyId, companyAId));
+      if (wakeRows.length >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
   }, 60_000);
 });

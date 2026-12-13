@@ -4185,7 +4185,12 @@ export function issueRoutes(
     companyId: string,
     actor: ReturnType<typeof getActorInfo>,
   ): Promise<string | null> {
-    if (actor.actorType !== "agent" || !actor.agentId || !actor.runId)
+    if (
+      actor.actorType !== "agent" ||
+      !actor.agentId ||
+      !actor.runId ||
+      !isUuidLike(actor.runId)
+    )
       return null;
     const run = await db
       .select({
@@ -7281,7 +7286,7 @@ export function issueRoutes(
   async function loadActorRunContext(req: Request, companyId: string) {
     if (req.actor.type !== "agent") return null;
     const runId = req.actor.runId?.trim();
-    if (!runId) return null;
+    if (!runId || !isUuidLike(runId)) return null;
     const run = await db
       .select({
         id: heartbeatRuns.id,

@@ -1775,7 +1775,13 @@ describeEmbeddedPostgres("authorization service", () => {
     await db.update(agents).set({
       permissions: {
         trustPreset: LOW_TRUST_REVIEW_PRESET,
-        authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: company.id } },
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: LOW_TRUST_REVIEW_PRESET,
+            companyId: company.id,
+            issueIds: [issue.id],
+          },
+        },
       },
     }).where(eq(agents.id, caller.id));
     await expect(decideWriteWithoutRun()).resolves.toMatchObject({
