@@ -1,0 +1,31 @@
+{
+  "antigravityRoot": "C:\\Users\\Buggly\\.gemini\\antigravity",
+  "conversations": [
+    {
+      "id": "carbon",
+      "name": "Carbon",
+      "conversationId": "da175b7c-0d96-41de-97e7-f764c1cbd121",
+      "model": "gemini-4-neon-high",
+      "title": "Gravity · Staple",
+      "briefPath": "C:\\Users\\Buggly\\.gemini\\config\\sidecars\\gravity-board\\brief-STA.md",
+      "bankedStatePath": "C:\\Paperclip\\Agents\\Carbon\\bank.md",
+      "wakers": [
+        {
+          "name": "gravity-board (STA)",
+          "kind": "board-state",
+          "path": "C:\\ClaudeStuff\\ClaudeHP\\logs\\gravity\\state-STA.json",
+          "field": "conversationId",
+          "pauseFile": "C:\\ClaudeStuff\\ClaudeHP\\logs\\gravity\\PAUSED"
+        },
+        {
+          "name": "carbon-buzz",
+          "kind": "buzz-bridge",
+          "path": "C:\\Staple\\carbon-buzz\\config.json",
+          "field": "conversationId",
+          "stateFile": "C:\\Staple\\carbon-buzz\\data\\state.json",
+          "pauseFile": "C:\\Staple\\carbon-buzz\\data\\PAUSED"
+        }
+      ]
+    }
+  ]
+}
