@@ -5256,11 +5256,13 @@ export function issueRoutes(
       res.status(403).json({ error: "Forbidden" });
       return false;
     }
-    if (
-      actorAgent.role === "ceo" ||
-      Boolean(actorAgent.permissions?.canCreateAgents)
-    )
-      return true;
+    if (actorAgent.role === "ceo") return true;
+    const hiring = await access.decide({
+      actor: req.actor,
+      action: "agents:create",
+      resource: { type: "company", companyId },
+    });
+    if (hiring.allowed) return true;
     res.status(403).json({ error: "Missing permission to link approvals" });
     return false;
   }

@@ -1463,6 +1463,33 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockIssueApprovalService.unlink).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["the agents:create grant with canCreateAgents false", false, true, 201],
+    ["canCreateAgents true without the agents:create grant", true, false, 403],
+  ])("decides issue approval links from the agents:create grant, not the flag: %s", async (_name, flag, granted, status) => {
+    mockAgentService.getById.mockImplementation(async (id: string) =>
+      id === ownerAgentId ? makeAgent(ownerAgentId, { permissions: { canCreateAgents: flag } }) : null);
+    const defaultDecide = mockAccessService.decide.getMockImplementation()!;
+    mockAccessService.decide.mockImplementation(async (input: { action: string }) =>
+      input.action === "agents:create"
+        ? { allowed: granted, action: input.action, reason: granted ? "allow_explicit_grant" : "deny_missing_grant", explanation: "test" }
+        : defaultDecide(input));
+    mockIssueApprovalService.link.mockResolvedValue(undefined);
+    const app = await createApp(ownerActor());
+
+    const res = await request(app).post(`/api/issues/${issueId}/approvals`).send({
+      approvalId: "88888888-8888-4888-8888-888888888888",
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(status);
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "agents:create",
+      resource: { type: "company", companyId },
+    }));
+    if (granted) expect(mockIssueApprovalService.link).toHaveBeenCalled();
+    else expect(mockIssueApprovalService.link).not.toHaveBeenCalled();
+  });
+
   it("defaults agent-created root follow-up issues to inherit the current run workspace", async () => {
     mockProjectService.getById.mockResolvedValue({
       id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", companyId, visibility: "open",
