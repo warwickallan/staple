@@ -73,7 +73,7 @@ export async function sync(config, { fetcher = fetch, env = process.env, log = c
     const group = byNumber.get(issue.number) ?? [];
     if (group.length > 1) { actions.push({ type: 'duplicate', number: issue.number, cards: group.map(card => card.id) }); continue; }
     if (!labelled.has(issue.number)) { if (group.length) actions.push({ type: 'unlabelled', number: issue.number, card: group[0].id }); continue; }
-    const desired = issue.state === 'closed' ? (issue.state_reason === 'not_planned' ? 'cancelled' : issue.state_reason === 'completed' ? 'done' : null) : null;
+    const desired = issue.state === 'closed' ? (issue.state_reason === 'not_planned' ? 'cancelled' : 'done') : null;
     if (!group.length) {
       // A cancelled parent only stops a closed issue getting a fresh terminal card every run.
       if (desired && cancelled.has(issue.number)) continue;
