@@ -7,7 +7,7 @@
 //   node antigravity-gauge/gauge.mjs --dry-run [--config <path>] [--conversation <id>] [--json]
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_LIMITS,
@@ -16,6 +16,7 @@ import {
   detectThresholdCrossing,
   evaluateContextPolicy,
   formatStatusSummary,
+  validateResetMethod,
 } from './policy.mjs';
 import { readTranscriptMetrics } from './transcript.mjs';
 
@@ -120,6 +121,7 @@ export function evaluateAgent(agent, {
   resetMethod = 'new-conversation',
   limits = {},
 } = {}) {
+  const validResetMethod = validateResetMethod(resetMethod);
   const transcriptPath = resolveTranscriptPath(agent, antigravityRoot);
   const metrics = readTranscriptMetrics(transcriptPath);
   const { inspected, bridgeWakes, paused } = inspectWakers(agent.wakers || []);
@@ -145,7 +147,7 @@ export function evaluateAgent(agent, {
     hasBankFailed,
     bridgeWakes,
     paused,
-    resetMethod,
+    resetMethod: validResetMethod,
   }, limits);
 
   const resetNeeded = decision.action === 'reset'
@@ -161,7 +163,7 @@ export function evaluateAgent(agent, {
     resetRecommended: resetNeeded,
   });
 
-  const resetPlan = resetNeeded && resetMethod === 'new-conversation'
+  const resetPlan = resetNeeded
     ? buildSeededResetPlan({
         agent: agent.name || agent.id,
         currentConversationId: agent.conversationId,
@@ -260,11 +262,33 @@ export function parseCliArgs(argv) {
       throw new Error(`Unknown or incomplete argument: ${a}`);
     }
   }
+  opts.resetMethod = validateResetMethod(opts.resetMethod);
   return opts;
 }
 
-function loadPreviousGaugeState(statusDir, agentId) {
-  const statePath = join(statusDir, `${agentId}.gauge-state.json`);
+/**
+ * Sanitize an agent/conversation identifier before using it in a state filename,
+ * preventing directory traversal via `../` or path separators.
+ */
+export function sanitizeStateId(rawId) {
+  const cleaned = String(rawId || 'unknown')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^\.+/, '');
+  return cleaned || 'unknown';
+}
+
+function resolveContainedStatePath(statusDir, rawId, suffix) {
+  const root = resolve(statusDir);
+  const safeId = sanitizeStateId(rawId);
+  const candidate = resolve(root, `${safeId}${suffix}`);
+  if (!candidate.startsWith(root + sep)) {
+    throw new Error(`Refusing state path outside statusDir: ${candidate}`);
+  }
+  return candidate;
+}
+
+export function loadPreviousGaugeState(statusDir, agentId) {
+  const statePath = resolveContainedStatePath(statusDir, agentId, '.gauge-state.json');
   if (!existsSync(statePath)) return null;
   try {
     return JSON.parse(readFileSync(statePath, 'utf-8'));
@@ -273,21 +297,24 @@ function loadPreviousGaugeState(statusDir, agentId) {
   }
 }
 
-function writeStatusFile(statusDir, status) {
+export function writeStatusFile(statusDir, status, { postedThreshold = null } = {}) {
   mkdirSync(statusDir, { recursive: true });
-  const safeId = String(status.agent).replace(/[^a-zA-Z0-9._-]/g, '_');
-  const statusFile = join(statusDir, `${safeId}.status.json`);
+  const statusFile = resolveContainedStatePath(statusDir, status.agent, '.status.json');
   writeFileSync(statusFile + '.tmp', JSON.stringify(status, null, 2) + '\n');
   renameSync(statusFile + '.tmp', statusFile);
 
-  const gaugeStateFile = join(statusDir, `${safeId}.gauge-state.json`);
-  const prev = loadPreviousGaugeState(statusDir, safeId) || {};
+  const gaugeStateFile = resolveContainedStatePath(statusDir, status.agent, '.gauge-state.json');
+  const prev = loadPreviousGaugeState(statusDir, status.agent) || {};
+  const preservedNotified = prev.conversationId === status.conversationId
+    ? (prev.lastNotifiedThreshold ?? null)
+    : null;
   const nextState = {
     conversationId: status.conversationId,
     bankedTokens: prev.conversationId === status.conversationId ? (prev.bankedTokens || 0) : 0,
     lastBankTurnAt: prev.conversationId === status.conversationId ? (prev.lastBankTurnAt ?? null) : null,
     hasBankFailed: prev.conversationId === status.conversationId ? Boolean(prev.hasBankFailed) : false,
-    lastNotifiedThreshold: status.buzzEvent?.threshold ?? (prev.conversationId === status.conversationId ? (prev.lastNotifiedThreshold ?? null) : null),
+    // Part 1 never posts to Buzz: preserve prior value unless an actual post (Part 1b) confirms postedThreshold.
+    lastNotifiedThreshold: postedThreshold ?? preservedNotified,
     updatedAt: status.updatedAt,
   };
   writeFileSync(gaugeStateFile + '.tmp', JSON.stringify(nextState, null, 2) + '\n');

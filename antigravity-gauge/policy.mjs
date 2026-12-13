@@ -63,6 +63,20 @@ export function evaluateWakeSafety({
 }
 
 /**
+ * Validate resetMethod for Part 1. Only `new-conversation` is enabled;
+ * `compact` via send-message is unproven and explicitly disabled.
+ */
+export function validateResetMethod(resetMethod = 'new-conversation') {
+  if (resetMethod === 'compact') {
+    throw new Error('resetMethod "compact" is unproven and disabled in Part 1; use "new-conversation"');
+  }
+  if (resetMethod !== 'new-conversation') {
+    throw new Error(`Unsupported resetMethod "${resetMethod}"; only "new-conversation" is enabled in Part 1`);
+  }
+  return 'new-conversation';
+}
+
+/**
  * Pure policy decision for an Antigravity conversation.
  * Thresholds:
  *   - bank at 200k, re-bank at 230k
@@ -73,7 +87,7 @@ export function evaluateWakeSafety({
 export function evaluateContextPolicy(facts, limitsInput = {}) {
   // Invariant: pings are always disabled regardless of caller input.
   const limits = { ...DEFAULT_LIMITS, ...limitsInput, pings: false };
-  const resetMethod = facts.resetMethod === 'compact' ? 'compact' : 'new-conversation';
+  const resetMethod = validateResetMethod(facts.resetMethod ?? 'new-conversation');
   const safety = evaluateWakeSafety({
     midTurn: Boolean(facts.midTurn),
     now: facts.now,

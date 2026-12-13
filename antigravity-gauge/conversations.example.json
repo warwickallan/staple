@@ -1,29 +1,28 @@
 {
-  "antigravityRoot": "C:\\Users\\Buggly\\.gemini\\antigravity",
   "conversations": [
     {
       "id": "carbon",
       "name": "Carbon",
-      "conversationId": "da175b7c-0d96-41de-97e7-f764c1cbd121",
+      "conversationId": "00000000-0000-0000-0000-000000000000",
       "model": "gemini-4-neon-high",
-      "title": "Gravity · Staple",
-      "briefPath": "C:\\Users\\Buggly\\.gemini\\config\\sidecars\\gravity-board\\brief-STA.md",
-      "bankedStatePath": "C:\\Paperclip\\Agents\\Carbon\\bank.md",
+      "title": "Carbon (Staple)",
+      "briefPath": "C:\\Users\\<user>\\.gemini\\config\\sidecars\\board\\brief.md",
+      "bankedStatePath": "C:\\path\\to\\agent\\bank.md",
       "wakers": [
         {
-          "name": "gravity-board (STA)",
+          "name": "board-sidecar",
           "kind": "board-state",
-          "path": "C:\\ClaudeStuff\\ClaudeHP\\logs\\gravity\\state-STA.json",
+          "path": "C:\\path\\to\\waker\\state-STA.json",
           "field": "conversationId",
-          "pauseFile": "C:\\ClaudeStuff\\ClaudeHP\\logs\\gravity\\PAUSED"
+          "pauseFile": "C:\\path\\to\\waker\\PAUSED"
         },
         {
-          "name": "carbon-buzz",
+          "name": "buzz-bridge",
           "kind": "buzz-bridge",
-          "path": "C:\\Staple\\carbon-buzz\\config.json",
+          "path": "C:\\path\\to\\staple\\carbon-buzz\\config.json",
           "field": "conversationId",
-          "stateFile": "C:\\Staple\\carbon-buzz\\data\\state.json",
-          "pauseFile": "C:\\Staple\\carbon-buzz\\data\\PAUSED"
+          "stateFile": "C:\\path\\to\\staple\\carbon-buzz\\data\\state.json",
+          "pauseFile": "C:\\path\\to\\staple\\carbon-buzz\\data\\PAUSED"
         }
       ]
     }

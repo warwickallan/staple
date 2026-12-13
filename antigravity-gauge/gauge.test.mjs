@@ -18,7 +18,13 @@ import {
   readTranscriptMetrics,
   summarizeTranscriptLines,
 } from './transcript.mjs';
-import { evaluateAgent, normalizeConversations } from './gauge.mjs';
+import {
+  evaluateAgent,
+  loadPreviousGaugeState,
+  normalizeConversations,
+  sanitizeStateId,
+  writeStatusFile,
+} from './gauge.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const M = 60_000;
@@ -242,33 +248,45 @@ test('transcript reader: handles tail window fallback on files larger than tailB
   }
 });
 
+test('policy: rejects unproven resetMethod compact in Part 1', () => {
+  assert.throws(
+    () => evaluateContextPolicy(baseFacts({ contextTokens: 260_000, isDirty: false, resetMethod: 'compact' })),
+    /unproven and disabled/i,
+  );
+  assert.throws(
+    () => evaluateContextPolicy(baseFacts({ contextTokens: 260_000, isDirty: false, resetMethod: 'magic' })),
+    /Unsupported resetMethod/i,
+  );
+});
+
 test('proposals & seeded reset: names all shared waker files without editing them and detects drift', () => {
+  const convId = '11111111-1111-1111-1111-111111111111';
   const report = buildConfigChangeProposals({
-    currentConversationId: 'da175b7c-0d96-41de-97e7-f764c1cbd121',
+    currentConversationId: convId,
     nextConversationId: 'new-conv-1234',
     resetRecommended: true,
     wakers: [
       {
-        name: 'gravity-board (STA)',
+        name: 'board-sidecar',
         kind: 'board-state',
-        path: 'C:\\ClaudeStuff\\ClaudeHP\\logs\\gravity\\state-STA.json',
+        path: 'C:\\path\\to\\waker\\state-STA.json',
         field: 'conversationId',
-        observedConversationId: 'da175b7c-0d96-41de-97e7-f764c1cbd121',
+        observedConversationId: convId,
         exists: true,
       },
       {
-        name: 'carbon-buzz',
+        name: 'buzz-bridge',
         kind: 'buzz-bridge',
-        path: 'C:\\Staple\\carbon-buzz\\config.json',
+        path: 'C:\\path\\to\\staple\\carbon-buzz\\config.json',
         field: 'conversationId',
-        observedConversationId: 'da175b7c-0d96-41de-97e7-f764c1cbd121',
+        observedConversationId: convId,
         exists: true,
       },
     ],
   });
   assert.equal(report.proposals.length, 2);
-  assert.equal(report.proposals[0].path, 'C:\\ClaudeStuff\\ClaudeHP\\logs\\gravity\\state-STA.json');
-  assert.equal(report.proposals[1].path, 'C:\\Staple\\carbon-buzz\\config.json');
+  assert.equal(report.proposals[0].path, 'C:\\path\\to\\waker\\state-STA.json');
+  assert.equal(report.proposals[1].path, 'C:\\path\\to\\staple\\carbon-buzz\\config.json');
   assert.equal(report.proposals[1].proposedValue, 'new-conv-1234');
 
   // Drift without reset: one waker still points at old ID
@@ -276,19 +294,19 @@ test('proposals & seeded reset: names all shared waker files without editing the
     currentConversationId: 'new-conv-9999',
     resetRecommended: false,
     wakers: [
-      { name: 'gravity-board (STA)', path: 'state-STA.json', field: 'conversationId', observedConversationId: 'new-conv-9999', exists: true },
-      { name: 'carbon-buzz', path: 'config.json', field: 'conversationId', observedConversationId: 'da175b7c-old', exists: true },
+      { name: 'board-sidecar', path: 'state-STA.json', field: 'conversationId', observedConversationId: 'new-conv-9999', exists: true },
+      { name: 'buzz-bridge', path: 'config.json', field: 'conversationId', observedConversationId: '11111111-old', exists: true },
     ],
   });
   assert.equal(drift.hasDrift, true);
   assert.equal(drift.proposals.length, 1);
-  assert.equal(drift.proposals[0].waker, 'carbon-buzz');
+  assert.equal(drift.proposals[0].waker, 'buzz-bridge');
   assert.equal(drift.proposals[0].proposedValue, 'new-conv-9999');
 
   const plan = buildSeededResetPlan({
     agent: 'Carbon',
-    currentConversationId: 'da175b7c-0d96-41de-97e7-f764c1cbd121',
-    briefPath: 'brief-STA.md',
+    currentConversationId: convId,
+    briefPath: 'brief.md',
     bankedStatePath: 'bank.md',
     jobLabel: 'STA-84',
   });
@@ -382,10 +400,10 @@ test('CLI --dry-run: reads fixture files, proposes edits for shared wakers, writ
         name: 'Carbon',
         conversationId: convId,
         model: 'gemini-4-neon-high',
-        title: 'Gravity · Staple',
+      title: 'Carbon (Staple)',
         wakers: [
-          { name: 'gravity-board (STA)', kind: 'board-state', path: staStatePath, field: 'conversationId' },
-          { name: 'carbon-buzz', kind: 'buzz-bridge', path: buzzCfgPath, field: 'conversationId', stateFile: buzzStatePath },
+          { name: 'board-sidecar', kind: 'board-state', path: staStatePath, field: 'conversationId' },
+          { name: 'buzz-bridge', kind: 'buzz-bridge', path: buzzCfgPath, field: 'conversationId', stateFile: buzzStatePath },
         ],
       }],
     }));
@@ -455,15 +473,25 @@ test('CLI --dry-run: reads fixture files, proposes edits for shared wakers, writ
     const exampleCfg = JSON.parse(readFileSync(join(HERE, 'conversations.example.json'), 'utf-8'));
     const exampleList = normalizeConversations(exampleCfg);
     assert.equal(exampleList.length, 1);
-    assert.equal(exampleList[0].conversationId, 'da175b7c-0d96-41de-97e7-f764c1cbd121');
-    assert.equal(JSON.stringify(exampleCfg).includes('d32617d9'), false);
+    assert.equal(exampleList[0].conversationId, '00000000-0000-0000-0000-000000000000');
+
+    // CLI --reset-method compact must fail closed in Part 1
+    assert.throws(
+      () => execFileSync(process.execPath, [
+        join(HERE, 'gauge.mjs'),
+        '--dry-run',
+        '--config', cfgPath,
+        '--reset-method', 'compact',
+      ], { encoding: 'utf-8', stdio: 'pipe' }),
+      /unproven and disabled/i,
+    );
 
     // Also exercise evaluateAgent directly with clean pre-banked state -> reset action
     const cleanStatus = evaluateAgent({
       id: 'carbon',
       name: 'Carbon',
       conversationId: convId,
-      wakers: [{ name: 'gravity-board (STA)', path: staStatePath, field: 'conversationId' }],
+      wakers: [{ name: 'board-sidecar', path: staStatePath, field: 'conversationId' }],
     }, {
       antigravityRoot: dir,
       now: Date.parse('2026-12-13T12:00:00Z'),
@@ -477,6 +505,48 @@ test('CLI --dry-run: reads fixture files, proposes edits for shared wakers, writ
     assert.equal(cleanStatus.decision.action, 'reset');
     assert.equal(cleanStatus.decision.reason, 'reset_250k');
     assert.equal(cleanStatus.resetPlan.method, 'new-conversation');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeStatusFile: leaves lastNotifiedThreshold unset without real Buzz post and blocks traversal IDs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ag-gauge-state-'));
+  try {
+    const statusDir = join(dir, 'nested', 'status');
+    mkdirSync(join(dir, 'nested'), { recursive: true });
+    const escapedFile = join(dir, 'nested', 'outside.gauge-state.json');
+    writeFileSync(escapedFile, JSON.stringify({ conversationId: 'evil', lastNotifiedThreshold: 'should-not-read' }));
+
+    // Traversal read must NOT read escapedFile
+    assert.equal(loadPreviousGaugeState(statusDir, '../outside'), null);
+    assert.equal(sanitizeStateId('../outside'), '_outside');
+    assert.equal(sanitizeStateId('..'), 'unknown');
+
+    // Part 1 writeStatusFile with a detected buzzEvent (but no actual Buzz post) must NOT set lastNotifiedThreshold
+    const convId = '22222222-2222-2222-2222-222222222222';
+    const status = {
+      updatedAt: '2026-12-13T12:00:00.000Z',
+      agent: '../outside',
+      conversationId: convId,
+      buzzEvent: { notify: true, threshold: 'bank_200k', message: 'crossed 200k' },
+    };
+    writeStatusFile(statusDir, status);
+    const savedState = loadPreviousGaugeState(statusDir, '../outside');
+    assert.equal(savedState.conversationId, convId);
+    assert.equal(savedState.lastNotifiedThreshold, null);
+    // Escaped file outside statusDir remained untouched
+    assert.equal(JSON.parse(readFileSync(escapedFile, 'utf-8')).lastNotifiedThreshold, 'should-not-read');
+
+    // Subsequent threshold check must still fire because Part 1 never posted to Buzz
+    const stillNotifies = detectThresholdCrossing({
+      agentName: 'Carbon',
+      conversationId: convId,
+      metrics: { contextTokens: 205_000, cacheHitRate: 0.95 },
+      decision: { action: 'bank', reason: 'bank_200k' },
+      previousState: savedState,
+    });
+    assert.equal(stillNotifies.notify, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
