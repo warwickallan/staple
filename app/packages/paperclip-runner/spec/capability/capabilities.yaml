@@ -1245,11 +1245,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:openclaw-invite-prompt-ceo:725",
+      "id": "skill:skills/paperclip/references/api-reference.md:openclaw-invite-prompt:725",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/api-reference.md:725",
-      "title": "OpenClaw Invite Prompt (CEO)",
-      "expectedSemantics": "Skill guidance headed “OpenClaw Invite Prompt (CEO)”.",
+      "title": "OpenClaw Invite Prompt",
+      "expectedSemantics": "Skill guidance headed “OpenClaw Invite Prompt”.",
       "primaryDisposition": "optional_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
@@ -2595,11 +2595,11 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/workflows.md:openclaw-invite-ceo:22",
+      "id": "skill:skills/paperclip/references/workflows.md:openclaw-invite:22",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/workflows.md:22",
-      "title": "OpenClaw Invite (CEO)",
-      "expectedSemantics": "Skill guidance headed “OpenClaw Invite (CEO)”.",
+      "title": "OpenClaw Invite",
+      "expectedSemantics": "Skill guidance headed “OpenClaw Invite”.",
       "primaryDisposition": "optional_agent_tool",
       "requiredGrants": [],
       "assertionClasses": [
