@@ -2378,6 +2378,60 @@ describe("agent permission routes", () => {
     expect(mockAccessService.setPrincipalPermission).not.toHaveBeenCalled();
   });
 
+  it("lets an agent manage permissions with the users:manage_permissions grant, and refuses a CEO who lacks it", async () => {
+    const managerId = "44444444-4444-4444-8444-444444444444";
+    const target = { ...baseAgent, permissions: { canCreateAgents: false, canCreateSkills: true } };
+    const manager = { ...baseAgent, id: managerId, role: "engineer", permissions: { canCreateAgents: false, canCreateSkills: true } };
+    mockAgentService.getById.mockImplementation(async (id: string) => (id === managerId ? manager : id === target.id ? target : null));
+    mockAgentService.updatePermissions.mockResolvedValue(target);
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action === "users:manage_permissions",
+      action: input.action,
+      reason: input.action === "users:manage_permissions" ? "allow_explicit_grant" : "deny_missing_grant",
+      explanation: input.action === "users:manage_permissions"
+        ? "Allowed by explicit grant users:manage_permissions."
+        : `Missing permission: ${input.action}.`,
+    }));
+
+    const granted = createApp({ type: "agent", agentId: managerId, companyId, runId: "run-1", source: "agent_key" });
+    const allowed = await requestApp(granted, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}/permissions`)
+      .send({ canCreateAgents: false, canAssignTasks: true }));
+
+    expect(allowed.status, JSON.stringify(allowed.body)).toBe(200);
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      actor: expect.objectContaining({ type: "agent", agentId: managerId }),
+      action: "users:manage_permissions",
+      resource: { type: "company", companyId },
+    }));
+    expect(mockAgentService.updatePermissions).toHaveBeenCalled();
+
+    const ceoId = "55555555-5555-4555-8555-555555555555";
+    const ceo = { ...baseAgent, id: ceoId, role: "ceo", permissions: { canCreateAgents: true, canCreateSkills: true } };
+    mockAgentService.getById.mockImplementation(async (id: string) => (id === ceoId ? ceo : id === target.id ? target : null));
+    mockAgentService.updatePermissions.mockClear();
+    mockAccessService.decide.mockClear();
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: false,
+      action: input.action,
+      reason: "deny_missing_grant",
+      explanation: `Missing permission: ${input.action}.`,
+    }));
+
+    const deniedApp = createApp({ type: "agent", agentId: ceoId, companyId, runId: "run-1", source: "agent_key" });
+    const denied = await requestApp(deniedApp, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}/permissions`)
+      .send({ canCreateAgents: false, canAssignTasks: false }));
+
+    expect(denied.status, JSON.stringify(denied.body)).toBe(403);
+    expect(denied.body.error).toContain("Missing permission: users:manage_permissions");
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "users:manage_permissions",
+      resource: { type: "company", companyId },
+    }));
+    expect(mockAgentService.updatePermissions).not.toHaveBeenCalled();
+  });
+
   it("records the board user who saves a CEO's hiring as off", async () => {
     const ceo = { ...baseAgent, role: "ceo", permissions: { canCreateAgents: true, canCreateSkills: true } };
     mockAgentService.getById.mockResolvedValue(ceo);

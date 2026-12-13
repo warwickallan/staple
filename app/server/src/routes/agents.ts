@@ -5192,9 +5192,14 @@ export function agentRoutes(
         res.status(403).json({ error: "Forbidden" });
         return;
       }
-      if (actorAgent.role !== "ceo") {
-        res.status(403).json({ error: "Only CEO can manage permissions" });
-        return;
+      // Managing these permissions requires the users:manage_permissions grant.
+      const decision = await access.decide({
+        actor: req.actor,
+        action: "users:manage_permissions",
+        resource: { type: "company", companyId: existing.companyId },
+      });
+      if (!decision.allowed) {
+        throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       }
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
