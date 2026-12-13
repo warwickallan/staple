@@ -126,9 +126,14 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
         adapterType,
         adapterConfig: { env },
         runtimeConfig: {},
-        permissions: { canCreateAgents: true },
       })
       .returning();
+    await db.insert(companyMemberships).values({
+      companyId: companyId, principalType: "agent", principalId: row!.id, status: "active", membershipRole: "member",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: companyId, principalType: "agent", principalId: row!.id, permissionKey: "agents:create",
+    });
     return row!;
   }
 

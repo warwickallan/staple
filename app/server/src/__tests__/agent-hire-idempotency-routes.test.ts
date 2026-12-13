@@ -33,10 +33,8 @@ if (!embeddedPostgresSupport.supported) {
 type Db = ReturnType<typeof createDb>;
 
 /**
- * Seed a company, a hiring agent that carries the standard-trust
- * `canCreateAgents` permission, and a running heartbeat run for that agent. The
- * hire route authorizes the agent through the legacy `agents:create` path, and
- * the run id is what the idempotency guard keys on.
+ * Seed a company, an agent with the `agents:create` grant, and a running
+ * heartbeat for that agent. The idempotency guard keys on the run ID.
  */
 async function seedHiringFixture(db: Db) {
   const nonce = randomUUID().slice(0, 8);
@@ -60,9 +58,14 @@ async function seedHiringFixture(db: Db) {
       adapterType: "process",
       adapterConfig: {},
       runtimeConfig: {},
-      permissions: { canCreateAgents: true },
     })
     .returning();
+  await db.insert(companyMemberships).values({
+    companyId: company!.id, principalType: "agent", principalId: hiringAgent!.id, status: "active", membershipRole: "member",
+  });
+  await db.insert(principalPermissionGrants).values({
+    companyId: company!.id, principalType: "agent", principalId: hiringAgent!.id, permissionKey: "agents:create",
+  });
   const [run] = await db
     .insert(heartbeatRuns)
     .values({

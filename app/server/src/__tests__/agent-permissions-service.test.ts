@@ -11,57 +11,18 @@ import {
 } from "../lib/agent-permissions.js";
 
 describe("agent permissions service", () => {
-  it("grants agent-creation authority to new agents by default", () => {
-    expect(defaultAgentPermissions({ context: "create" }).canCreateAgents).toBe(true);
-    expect(normalizeAgentPermissions(undefined, { context: "create" }).canCreateAgents).toBe(true);
-    expect(normalizeAgentPermissions({}, { context: "create" }).canCreateAgents).toBe(true);
-    expect(
-      normalizeAgentPermissions({ trustPreset: "standard" }, { context: "create" }).canCreateAgents,
-    ).toBe(true);
+  it("keeps missing or malformed legacy hiring flags false", () => {
+    for (const input of [undefined, {}, "malformed", []]) {
+      expect(normalizeAgentPermissions(input).canCreateAgents).toBe(false);
+    }
   });
 
-  it("keeps stored rows without an explicit value fail-closed", () => {
-    expect(defaultAgentPermissions().canCreateAgents).toBe(false);
-    expect(defaultAgentPermissions({ context: "stored" }).canCreateAgents).toBe(false);
-    expect(normalizeAgentPermissions(undefined).canCreateAgents).toBe(false);
-    expect(normalizeAgentPermissions({}).canCreateAgents).toBe(false);
-    expect(normalizeAgentPermissions("malformed").canCreateAgents).toBe(false);
-    expect(normalizeAgentPermissions([]).canCreateAgents).toBe(false);
-  });
-
-  it("reports a CEO's hiring authority unless the board recorded a denial", () => {
-    expect(normalizeAgentPermissions({}, { role: "ceo" }).canCreateAgents).toBe(true);
-    expect(normalizeAgentPermissions(undefined, { role: "ceo" }).canCreateAgents).toBe(true);
-    expect(normalizeAgentPermissions({ canCreateAgents: false }, { role: "ceo" }).canCreateAgents).toBe(true);
+  it("preserves a saved hiring denial while the legacy flag is off", () => {
     const denial = { actorType: "user", actorId: "board-user", at: "2026-11-08T00:00:00.000Z" };
-    expect(normalizeAgentPermissions({ canCreateAgents: false, ceoHiringDeniedBy: denial }, { role: "ceo" }))
+    expect(normalizeAgentPermissions({ canCreateAgents: false, ceoHiringDeniedBy: denial }))
       .toMatchObject({ canCreateAgents: false, ceoHiringDeniedBy: denial });
-    expect(normalizeAgentPermissions({ canCreateAgents: true, ceoHiringDeniedBy: denial }, { role: "ceo" })).not.toHaveProperty("ceoHiringDeniedBy");
-    expect(normalizeAgentPermissions({ canCreateAgents: false, ceoHiringDeniedBy: { actorType: "forged" } }, { role: "ceo" }).canCreateAgents).toBe(true);
-    expect(normalizeAgentPermissions({ trustPreset: LOW_TRUST_REVIEW_PRESET }, { role: "ceo" }).canCreateAgents).toBe(false);
-    expect(normalizeAgentPermissions({}, { role: "engineer" }).canCreateAgents).toBe(false);
-  });
-
-  it("withholds agent-creation authority from new low-trust agents", () => {
-    expect(defaultAgentPermissions({ lowTrust: true, context: "create" }).canCreateAgents).toBe(false);
-    expect(
-      normalizeAgentPermissions(
-        { trustPreset: LOW_TRUST_REVIEW_PRESET },
-        { context: "create" },
-      ).canCreateAgents,
-    ).toBe(false);
-    expect(
-      normalizeAgentPermissions(
-        { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } },
-        { context: "create" },
-      ).canCreateAgents,
-    ).toBe(false);
-    expect(
-      normalizeAgentPermissions(
-        { authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET } } },
-        { context: "create" },
-      ).canCreateAgents,
-    ).toBe(false);
+    expect(normalizeAgentPermissions({ canCreateAgents: true, ceoHiringDeniedBy: denial })).not.toHaveProperty("ceoHiringDeniedBy");
+    expect(normalizeAgentPermissions({ canCreateAgents: false, ceoHiringDeniedBy: { actorType: "forged" } })).not.toHaveProperty("ceoHiringDeniedBy");
   });
 
   it("detects low-trust markers wherever the trust policy stores them", () => {
@@ -87,11 +48,10 @@ describe("agent permissions service", () => {
 
   it("enables skill creation by default", () => {
     expect(defaultAgentPermissions().canCreateSkills).toBe(true);
-    expect(defaultAgentPermissions({ lowTrust: true, context: "create" }).canCreateSkills).toBe(true);
   });
 
-  it("preserves explicit canCreateAgents overrides in both contexts", () => {
-    expect(normalizeAgentPermissions({ canCreateAgents: false }, { context: "create" }).canCreateAgents).toBe(false);
+  it("preserves legacy flag values as stored configuration", () => {
+    expect(normalizeAgentPermissions({ canCreateAgents: false }).canCreateAgents).toBe(false);
     expect(normalizeAgentPermissions({ canCreateAgents: true }).canCreateAgents).toBe(true);
     expect(
       normalizeAgentPermissions({
