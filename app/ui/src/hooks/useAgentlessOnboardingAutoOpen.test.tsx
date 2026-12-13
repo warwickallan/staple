@@ -12,9 +12,16 @@ import { resetOnboardingOffers } from "@/lib/onboarding-auto-open";
 import { ONBOARDING_AGENT_STEP } from "@/lib/onboarding-route";
 import { useAgentlessOnboardingAutoOpen } from "./useAgentlessOnboardingAutoOpen";
 
-const fixture = vi.hoisted(() => ({ agents: vi.fn(), openOnboarding: vi.fn(), pathname: "/PAP/responsibilities" }));
+const fixture = vi.hoisted(() => ({
+  agents: vi.fn(),
+  openOnboarding: vi.fn(),
+  pathname: "/PAP/responsibilities",
+  selectedCompany: null as { onboardingCompletedAt: string | null } | null,
+}));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: fixture.agents } }));
-vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({ selectedCompanyId: "company-1", selectedCompany: fixture.selectedCompany }),
+}));
 vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openOnboarding: fixture.openOnboarding }) }));
 vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: fixture.pathname }) }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -42,6 +49,7 @@ let sentEvents: OnboardingTelemetryEventInput[] = [];
 
 beforeEach(() => {
   vi.clearAllMocks();
+  fixture.selectedCompany = null;
   resetOnboardingOffers();
   sentEvents = [];
   setOnboardingTelemetrySenderForTest((event) => sentEvents.push(event));
@@ -72,6 +80,23 @@ describe("useAgentlessOnboardingAutoOpen", () => {
     unmount = await mount();
     expect(fixture.openOnboarding).toHaveBeenCalledOnce();
     expect(sentEvents).toHaveLength(1);
+    await unmount();
+  });
+
+  it("stays closed for a human-led company that still has no agents", async () => {
+    fixture.agents.mockResolvedValue([]);
+    fixture.selectedCompany = { onboardingCompletedAt: "2026-12-13T20:00:00.000Z" };
+    const unmount = await mount();
+    expect(fixture.openOnboarding).not.toHaveBeenCalled();
+    expect(sentEvents).toEqual([
+      expect.objectContaining({
+        event: "onboarding_workspace_loaded",
+        hasCompany: true,
+        hasAgent: false,
+        willAutoOpen: false,
+        skipReason: "human_led",
+      }),
+    ]);
     await unmount();
   });
 
