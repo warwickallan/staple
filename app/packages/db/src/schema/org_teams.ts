@@ -4,6 +4,7 @@ import { channels } from "./channels.js";
 import { companies } from "./companies.js";
 import { goals } from "./goals.js";
 import { projects } from "./projects.js";
+import { responsibilities } from "./responsibilities.js";
 
 /** An organizational team. A chat channel is optional and is not the team. */
 export const orgTeams = pgTable(
@@ -64,5 +65,25 @@ export const orgTeamProjects = pgTable(
   },
   (table) => ({
     pk: uniqueIndex("org_team_projects_team_project_uq").on(table.teamId, table.projectId),
+  }),
+);
+
+/** Responsibilities linked to a team reuse existing rows and their bars/measures. */
+export const orgTeamResponsibilities = pgTable(
+  "org_team_responsibilities",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    teamId: uuid("team_id").notNull().references(() => orgTeams.id, { onDelete: "cascade" }),
+    responsibilityId: uuid("responsibility_id")
+      .notNull()
+      .references(() => responsibilities.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    teamResponsibilityUq: uniqueIndex("org_team_responsibilities_team_responsibility_uq").on(
+      table.teamId,
+      table.responsibilityId,
+    ),
+    companyIdx: index("org_team_responsibilities_company_idx").on(table.companyId),
   }),
 );

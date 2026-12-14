@@ -3627,6 +3627,13 @@
       "when": 1797225000000,
       "tag": "0519_mushy_penance",
       "breakpoints": true
+    },
+    {
+      "idx": 520,
+      "version": "7",
+      "when": 1797230000000,
+      "tag": "0520_org_team_responsibilities",
+      "breakpoints": true
     }
   ]
 }

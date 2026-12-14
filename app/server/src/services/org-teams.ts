@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, notInArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, notInArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -9,16 +9,65 @@ import {
   orgTeamMembers,
   orgTeamObjectives,
   orgTeamProjects,
+  orgTeamResponsibilities,
   orgTeams,
   projects,
+  responsibilities,
+  responsibilityLinks,
 } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { permissionsImplyLowTrust } from "../lib/agent-permissions.js";
+import {
+  canReadTeamLinkedResponsibilities,
+  evaluateTeamResponsibilityLink,
+  evaluateTeamResponsibilityLinkAttempt,
+  evaluateTeamResponsibilityUnlink,
+  evaluateTeamResponsibilityUnlinkAttempt,
+} from "./org-team-responsibility-policy.js";
+import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 
 const CLOSED_ISSUE_STATUSES = ["done", "cancelled"];
+const RESPONSIBILITY_AT_RISK_THRESHOLD = 0.75;
+const ANY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type OrgTeamResponsibilityHealth = "on_track" | "at_risk" | "behind" | "not_measured";
+
+export type OrgTeamResponsibilitySummary = {
+  id: string;
+  title: string;
+  status: string;
+  health: OrgTeamResponsibilityHealth;
+  healthOverride: string | null;
+  metricKind: string | null;
+  metricName: string | null;
+  metricUnit: string | null;
+  metricDirection: string | null;
+  metricTarget: number | null;
+  metricLow: number | null;
+  metricHigh: number | null;
+  metricCurrent: number | null;
+  linkedRoutineCount: number;
+};
 
 export type OrgTeamActor =
   | { kind: "board"; companyId: string; userId: string }
-  | { kind: "agent"; companyId: string; agentId: string };
+  | {
+      kind: "agent";
+      companyId: string;
+      agentId: string;
+      actingForUserId?: string | null;
+      hasCompanyScopeRead?: boolean;
+    };
+
+export type OrgTeamResponsibilityRef = {
+  id: string;
+  companyId: string;
+  ownerUserId: string;
+};
+
+export type OrgTeamServiceOptions = {
+  responsibilitiesEnabled?: () => boolean | Promise<boolean>;
+};
 
 export type OrgTeamRecord = {
   id: string;
@@ -40,13 +89,16 @@ export type OrgTeamWorkload = OrgTeamRecord & {
   memberAgentIds: string[];
   objectives: { goalId: string }[];
   projectIds: string[];
+  responsibilities: OrgTeamResponsibilitySummary[];
   items: WorkloadItem[];
 };
 
 export type OrgTeamRepository = {
   agentInCompany(companyId: string, agentId: string): Promise<boolean>;
+  isLowTrustAgent(companyId: string, agentId: string): Promise<boolean>;
   goalInCompany(companyId: string, goalId: string): Promise<boolean>;
   projectInCompany(companyId: string, projectId: string): Promise<boolean>;
+  findResponsibility(companyId: string, responsibilityId: string): Promise<OrgTeamResponsibilityRef | null>;
   channelInCompany(companyId: string, channelId: string): Promise<boolean>;
   createTeam(team: OrgTeamRecord): Promise<void>;
   getTeam(id: string): Promise<OrgTeamRecord | null>;
@@ -58,16 +110,47 @@ export type OrgTeamRepository = {
   objectiveIds(teamId: string): Promise<string[]>;
   linkProject(teamId: string, companyId: string, projectId: string): Promise<boolean>;
   projectIds(teamId: string): Promise<string[]>;
+  linkResponsibility(teamId: string, companyId: string, responsibilityId: string): Promise<boolean>;
+  unlinkResponsibility(teamId: string, responsibilityId: string): Promise<boolean>;
+  linkedResponsibilities(companyId: string, teamId: string): Promise<OrgTeamResponsibilitySummary[]>;
   openIssues(companyId: string, projectIds: string[]): Promise<WorkloadItem[]>;
   listTeams(companyId: string): Promise<OrgTeamRecord[]>;
   teamsForAgent(companyId: string, agentId: string): Promise<OrgTeamRecord[]>;
 };
 
+export type MemoryOrgTeamResponsibilitySeed = {
+  id: string;
+  companyId: string;
+  ownerUserId?: string;
+  title: string;
+  status: string;
+  metricKind?: string | null;
+  metricName?: string | null;
+  metricUnit?: string | null;
+  metricDirection?: string | null;
+  metricTarget?: number | null;
+  metricLow?: number | null;
+  metricHigh?: number | null;
+  metricCurrent?: number | null;
+  healthOverride?: string | null;
+};
+
+export type MemoryOrgTeamResponsibilityLinkSeed = {
+  companyId: string;
+  responsibilityId: string;
+  routineId?: string | null;
+  projectId?: string | null;
+  issueId?: string | null;
+  skillId?: string | null;
+};
+
 export type MemoryOrgTeamSeed = {
-  agents: { companyId: string; id: string }[];
+  agents: { companyId: string; id: string; permissions?: Record<string, unknown> }[];
   goals: { companyId: string; id: string }[];
   projects: { companyId: string; id: string }[];
   channels: { companyId: string; id: string }[];
+  responsibilities?: MemoryOrgTeamResponsibilitySeed[];
+  responsibilityLinks?: MemoryOrgTeamResponsibilityLinkSeed[];
   issues: {
     id: string;
     companyId: string;
@@ -79,6 +162,69 @@ export type MemoryOrgTeamSeed = {
   }[];
 };
 
+function numberOrNull(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function round4(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+function deriveResponsibilityHealth(row: {
+  metricKind: string | null;
+  metricName: string | null;
+  metricUnit: string | null;
+  metricDirection: string | null;
+  metricTarget: number | null;
+  metricLow: number | null;
+  metricHigh: number | null;
+  metricCurrent: number | null;
+  healthOverride: string | null;
+}): OrgTeamResponsibilityHealth {
+  if (row.healthOverride === "behind" || row.healthOverride === "at_risk" || row.healthOverride === "on_track") {
+    return row.healthOverride;
+  }
+  const current = row.metricCurrent;
+  if (!row.metricName?.trim() || current === null || !Number.isFinite(current)) {
+    return "not_measured";
+  }
+  const kind = row.metricKind === "volume" || row.metricKind === "percentage" || row.metricKind === "yes_no" || row.metricKind === "range"
+    ? row.metricKind
+    : row.metricUnit?.trim() === "%" ? "percentage" : "volume";
+
+  let attainment: number | null = null;
+  if (kind === "yes_no") {
+    attainment = current === 1 ? 1 : 0;
+  } else if (kind === "range") {
+    const low = row.metricLow;
+    const high = row.metricHigh;
+    if (low !== null && high !== null && high > low) {
+      if (current >= low && current <= high) {
+        attainment = 1;
+      } else {
+        const distance = current < low ? low - current : current - high;
+        attainment = round4(Math.max(0, 1 - distance / (high - low)));
+      }
+    }
+  } else {
+    const target = row.metricTarget;
+    if (target !== null && Number.isFinite(target)) {
+      if (row.metricDirection === "at_most") {
+        attainment = round4(target > 0 && current > 0 ? target / current : current <= target ? 1 : 0);
+      } else {
+        attainment = round4(target > 0 ? Math.max(0, current / target) : current >= target ? 1 : 0);
+      }
+    }
+  }
+
+  if (attainment === null) return "not_measured";
+  if (attainment >= 1) return "on_track";
+  if (attainment >= RESPONSIBILITY_AT_RISK_THRESHOLD) return "at_risk";
+  return "behind";
+}
+
 function has(rows: { companyId: string; id: string }[], companyId: string, id: string) {
   return rows.some((row) => row.companyId === companyId && row.id === id);
 }
@@ -88,11 +234,22 @@ export function createMemoryOrgTeamRepository(seed: MemoryOrgTeamSeed): OrgTeamR
   const members: { teamId: string; companyId: string; agentId: string }[] = [];
   const objectives: { teamId: string; companyId: string; goalId: string }[] = [];
   const links: { teamId: string; companyId: string; projectId: string }[] = [];
+  const teamResponsibilities: { teamId: string; companyId: string; responsibilityId: string }[] = [];
 
   return {
     agentInCompany: async (companyId, agentId) => has(seed.agents, companyId, agentId),
+    isLowTrustAgent: async (companyId, agentId) => {
+      const agent = seed.agents.find((row) => row.companyId === companyId && row.id === agentId);
+      return agent ? permissionsImplyLowTrust(agent.permissions) : false;
+    },
     goalInCompany: async (companyId, goalId) => has(seed.goals, companyId, goalId),
     projectInCompany: async (companyId, projectId) => has(seed.projects, companyId, projectId),
+    findResponsibility: async (companyId, responsibilityId) => {
+      const row = (seed.responsibilities ?? []).find(
+        (candidate) => candidate.companyId === companyId && candidate.id === responsibilityId,
+      );
+      return row ? { id: row.id, companyId: row.companyId, ownerUserId: row.ownerUserId ?? "" } : null;
+    },
     channelInCompany: async (companyId, channelId) => has(seed.channels, companyId, channelId),
     createTeam: async (team) => {
       teams.set(team.id, { ...team });
@@ -130,6 +287,72 @@ export function createMemoryOrgTeamRepository(seed: MemoryOrgTeamSeed): OrgTeamR
       return true;
     },
     projectIds: async (teamId) => links.filter((row) => row.teamId === teamId).map((row) => row.projectId),
+    linkResponsibility: async (teamId, companyId, responsibilityId) => {
+      if (teamResponsibilities.some((row) => row.teamId === teamId && row.responsibilityId === responsibilityId)) {
+        return false;
+      }
+      teamResponsibilities.push({ teamId, companyId, responsibilityId });
+      return true;
+    },
+    unlinkResponsibility: async (teamId, responsibilityId) => {
+      const index = teamResponsibilities.findIndex(
+        (row) => row.teamId === teamId && row.responsibilityId === responsibilityId,
+      );
+      if (index < 0) return false;
+      teamResponsibilities.splice(index, 1);
+      return true;
+    },
+    linkedResponsibilities: async (companyId, teamId) => {
+      const linkedIds = new Set(
+        teamResponsibilities
+          .filter((row) => row.companyId === companyId && row.teamId === teamId)
+          .map((row) => row.responsibilityId),
+      );
+      const routineLinks = seed.responsibilityLinks ?? [];
+      return (seed.responsibilities ?? [])
+        .filter((row) => row.companyId === companyId && linkedIds.has(row.id))
+        .sort((left, right) => left.title.localeCompare(right.title) || left.id.localeCompare(right.id))
+        .map((row) => {
+          const metricKind = row.metricKind ?? null;
+          const metricName = row.metricName ?? null;
+          const metricUnit = row.metricUnit ?? null;
+          const metricDirection = row.metricDirection ?? null;
+          const metricTarget = numberOrNull(row.metricTarget);
+          const metricLow = numberOrNull(row.metricLow);
+          const metricHigh = numberOrNull(row.metricHigh);
+          const metricCurrent = numberOrNull(row.metricCurrent);
+          const healthOverride = row.healthOverride ?? null;
+          const linkedRoutineCount = routineLinks.filter(
+            (link) => link.companyId === companyId && link.responsibilityId === row.id && Boolean(link.routineId),
+          ).length;
+          return {
+            id: row.id,
+            title: row.title,
+            status: row.status,
+            health: deriveResponsibilityHealth({
+              metricKind,
+              metricName,
+              metricUnit,
+              metricDirection,
+              metricTarget,
+              metricLow,
+              metricHigh,
+              metricCurrent,
+              healthOverride,
+            }),
+            healthOverride,
+            metricKind,
+            metricName,
+            metricUnit,
+            metricDirection,
+            metricTarget,
+            metricLow,
+            metricHigh,
+            metricCurrent,
+            linkedRoutineCount,
+          };
+        });
+    },
     openIssues: async (companyId, projectIds) => {
       const allowed = new Set(projectIds);
       return seed.issues
@@ -170,6 +393,11 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
         .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
       return Boolean(row);
     },
+    isLowTrustAgent: async (companyId, agentId) => {
+      const [row] = await db.select({ permissions: agents.permissions }).from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+      return row ? permissionsImplyLowTrust(row.permissions) : false;
+    },
     goalInCompany: async (companyId, goalId) => {
       const [row] = await db.select({ id: goals.id }).from(goals)
         .where(and(eq(goals.id, goalId), eq(goals.companyId, companyId)));
@@ -179,6 +407,16 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
       const [row] = await db.select({ id: projects.id }).from(projects)
         .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)));
       return Boolean(row);
+    },
+    findResponsibility: async (companyId, responsibilityId) => {
+      if (!ANY_UUID_RE.test(responsibilityId)) return null;
+      const [row] = await db.select({
+        id: responsibilities.id,
+        companyId: responsibilities.companyId,
+        ownerUserId: responsibilities.ownerUserId,
+      }).from(responsibilities)
+        .where(and(eq(responsibilities.id, responsibilityId), eq(responsibilities.companyId, companyId)));
+      return row ?? null;
     },
     channelInCompany: async (companyId, channelId) => {
       const [row] = await db.select({ id: channels.id }).from(channels)
@@ -241,6 +479,94 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
         .where(eq(orgTeamProjects.teamId, teamId));
       return rows.map((row) => row.projectId);
     },
+    linkResponsibility: async (teamId, companyId, responsibilityId) => {
+      const inserted = await db.insert(orgTeamResponsibilities).values({ companyId, teamId, responsibilityId })
+        .onConflictDoNothing({ target: [orgTeamResponsibilities.teamId, orgTeamResponsibilities.responsibilityId] })
+        .returning({ responsibilityId: orgTeamResponsibilities.responsibilityId });
+      return inserted.length > 0;
+    },
+    unlinkResponsibility: async (teamId, responsibilityId) => {
+      if (!ANY_UUID_RE.test(responsibilityId)) return false;
+      const removed = await db.delete(orgTeamResponsibilities)
+        .where(and(
+          eq(orgTeamResponsibilities.teamId, teamId),
+          eq(orgTeamResponsibilities.responsibilityId, responsibilityId),
+        ))
+        .returning({ responsibilityId: orgTeamResponsibilities.responsibilityId });
+      return removed.length > 0;
+    },
+    linkedResponsibilities: async (companyId, teamId) => {
+      const rows = await db.select({
+        id: responsibilities.id,
+        title: responsibilities.title,
+        status: responsibilities.status,
+        healthOverride: responsibilities.healthOverride,
+        metricKind: responsibilities.metricKind,
+        metricName: responsibilities.metricName,
+        metricUnit: responsibilities.metricUnit,
+        metricDirection: responsibilities.metricDirection,
+        metricTarget: responsibilities.metricTarget,
+        metricLow: responsibilities.metricLow,
+        metricHigh: responsibilities.metricHigh,
+        metricCurrent: responsibilities.metricCurrent,
+      })
+        .from(orgTeamResponsibilities)
+        .innerJoin(responsibilities, eq(responsibilities.id, orgTeamResponsibilities.responsibilityId))
+        .where(and(
+          eq(orgTeamResponsibilities.companyId, companyId),
+          eq(orgTeamResponsibilities.teamId, teamId),
+          eq(responsibilities.companyId, companyId),
+        ))
+        .orderBy(asc(responsibilities.title), asc(responsibilities.id));
+      if (rows.length === 0) return [];
+      const ids = rows.map((row) => row.id);
+      const routineRows = await db.select({
+        responsibilityId: responsibilityLinks.responsibilityId,
+      })
+        .from(responsibilityLinks)
+        .where(and(
+          eq(responsibilityLinks.companyId, companyId),
+          inArray(responsibilityLinks.responsibilityId, ids),
+          isNotNull(responsibilityLinks.routineId),
+        ));
+      const routineCounts = new Map<string, number>();
+      for (const link of routineRows) {
+        routineCounts.set(link.responsibilityId, (routineCounts.get(link.responsibilityId) ?? 0) + 1);
+      }
+      return rows.map((row) => {
+        const metricTarget = numberOrNull(row.metricTarget);
+        const metricLow = numberOrNull(row.metricLow);
+        const metricHigh = numberOrNull(row.metricHigh);
+        const metricCurrent = numberOrNull(row.metricCurrent);
+        const healthOverride = row.healthOverride ?? null;
+        return {
+          id: row.id,
+          title: row.title,
+          status: row.status,
+          health: deriveResponsibilityHealth({
+            metricKind: row.metricKind ?? null,
+            metricName: row.metricName ?? null,
+            metricUnit: row.metricUnit ?? null,
+            metricDirection: row.metricDirection ?? null,
+            metricTarget,
+            metricLow,
+            metricHigh,
+            metricCurrent,
+            healthOverride,
+          }),
+          healthOverride,
+          metricKind: row.metricKind ?? null,
+          metricName: row.metricName ?? null,
+          metricUnit: row.metricUnit ?? null,
+          metricDirection: row.metricDirection ?? null,
+          metricTarget,
+          metricLow,
+          metricHigh,
+          metricCurrent,
+          linkedRoutineCount: routineCounts.get(row.id) ?? 0,
+        };
+      });
+    },
     openIssues: async (companyId, projectIds) => {
       if (projectIds.length === 0) return [];
       const rows = await db.select({
@@ -291,11 +617,27 @@ async function assertLead(actor: OrgTeamActor, team: OrgTeamRecord) {
   if (actor.agentId !== team.leadAgentId) throw forbidden("Team lead access required");
 }
 
-async function workload(repo: OrgTeamRepository, team: OrgTeamRecord): Promise<OrgTeamWorkload> {
-  const [memberAgentIds, objectiveIds, projectIds] = await Promise.all([
+async function workload(
+  repo: OrgTeamRepository,
+  team: OrgTeamRecord,
+  actor: OrgTeamActor,
+  responsibilitiesEnabled: boolean,
+): Promise<OrgTeamWorkload> {
+  const agentImpliesLowTrust = actor.kind === "agent"
+    ? await repo.isLowTrustAgent(team.companyId, actor.agentId)
+    : false;
+  const includeResponsibilities = canReadTeamLinkedResponsibilities({
+    responsibilitiesEnabled,
+    actor,
+    agentImpliesLowTrust,
+  });
+  const [memberAgentIds, objectiveIds, projectIds, linkedResponsibilities] = await Promise.all([
     repo.memberIds(team.id),
     repo.objectiveIds(team.id),
     repo.projectIds(team.id),
+    includeResponsibilities
+      ? repo.linkedResponsibilities(team.companyId, team.id)
+      : Promise.resolve([]),
   ]);
   const items = await repo.openIssues(team.companyId, projectIds);
   return {
@@ -303,11 +645,18 @@ async function workload(repo: OrgTeamRepository, team: OrgTeamRecord): Promise<O
     memberAgentIds: [...memberAgentIds].sort(),
     objectives: [...objectiveIds].sort().map((goalId) => ({ goalId })),
     projectIds,
+    responsibilities: linkedResponsibilities,
     items,
   };
 }
 
-export function orgTeamService(repo: OrgTeamRepository) {
+export function orgTeamService(repo: OrgTeamRepository, opts: OrgTeamServiceOptions = {}) {
+  const isResponsibilitiesEnabled = async () => Boolean(await opts.responsibilitiesEnabled?.());
+
+  async function assertResponsibilitiesEnabled() {
+    if (!(await isResponsibilitiesEnabled())) throw responsibilitiesDisabledError();
+  }
+
   return {
     find: (teamId: string) => repo.getTeam(teamId),
 
@@ -376,6 +725,76 @@ export function orgTeamService(repo: OrgTeamRepository) {
       return { teamId: team.id, projectId };
     },
 
+    linkResponsibility: async (
+      actor: OrgTeamActor,
+      teamId: string,
+      responsibilityId: string,
+      linkOpts?: { canLinkForOwner?: (ownerUserId: string) => boolean | Promise<boolean> },
+    ) => {
+      await assertResponsibilitiesEnabled();
+      const team = await requireTeam(repo, actor, teamId);
+      const agentImpliesLowTrust = actor.kind === "agent"
+        ? await repo.isLowTrustAgent(team.companyId, actor.agentId)
+        : false;
+      const attempt = evaluateTeamResponsibilityLinkAttempt({ actor, agentImpliesLowTrust });
+      if (!attempt.allowed) throw forbidden(attempt.message);
+      const responsibility = await repo.findResponsibility(team.companyId, responsibilityId);
+      if (!responsibility) {
+        throw unprocessable("Responsibility is not in this company");
+      }
+      const canActForOwner = linkOpts?.canLinkForOwner
+        ? await linkOpts.canLinkForOwner(responsibility.ownerUserId)
+        : undefined;
+      const decision = evaluateTeamResponsibilityLink({
+        actor,
+        responsibilityOwnerUserId: responsibility.ownerUserId,
+        agentImpliesLowTrust,
+        canActForOwner,
+      });
+      if (!decision.allowed) throw forbidden(decision.message);
+      if (!(await repo.linkResponsibility(team.id, team.companyId, responsibilityId))) {
+        throw conflict("Responsibility is already on this team");
+      }
+      return { teamId: team.id, responsibilityId };
+    },
+
+    unlinkResponsibility: async (
+      actor: OrgTeamActor,
+      teamId: string,
+      responsibilityId: string,
+      unlinkOpts?: { canUnlinkForOwner?: (ownerUserId: string) => boolean | Promise<boolean> },
+    ) => {
+      await assertResponsibilitiesEnabled();
+      const team = await requireTeam(repo, actor, teamId);
+      const agentImpliesLowTrust = actor.kind === "agent"
+        ? await repo.isLowTrustAgent(team.companyId, actor.agentId)
+        : false;
+      const attempt = evaluateTeamResponsibilityUnlinkAttempt({
+        actor,
+        teamLeadAgentId: team.leadAgentId,
+        agentImpliesLowTrust,
+      });
+      if (!attempt.allowed) throw forbidden(attempt.message);
+      if (!attempt.isBoardOrLead) {
+        const responsibility = await repo.findResponsibility(team.companyId, responsibilityId);
+        const canActForOwner = responsibility && unlinkOpts?.canUnlinkForOwner
+          ? await unlinkOpts.canUnlinkForOwner(responsibility.ownerUserId)
+          : undefined;
+        const decision = evaluateTeamResponsibilityUnlink({
+          actor,
+          teamLeadAgentId: team.leadAgentId,
+          responsibilityOwnerUserId: responsibility?.ownerUserId ?? null,
+          agentImpliesLowTrust,
+          canActForOwner,
+        });
+        if (!decision.allowed) throw forbidden(decision.message);
+      }
+      if (!(await repo.unlinkResponsibility(team.id, responsibilityId))) {
+        throw notFound("Team responsibility link not found");
+      }
+      return { teamId: team.id, responsibilityId };
+    },
+
     addMember: async (actor: OrgTeamActor, teamId: string, agentId: string) => {
       const team = await requireTeam(repo, actor, teamId);
       await assertLead(actor, team);
@@ -401,7 +820,7 @@ export function orgTeamService(repo: OrgTeamRepository) {
     workload: async (actor: OrgTeamActor, teamId: string) => {
       const team = await requireTeam(repo, actor, teamId);
       await assertMember(repo, actor, team);
-      return workload(repo, team);
+      return workload(repo, team, actor, await isResponsibilitiesEnabled());
     },
   };
 }
