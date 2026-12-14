@@ -25,6 +25,7 @@ check_only=false
 plugin_dir=
 explicit=()
 moved=false
+health_timeout=300
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 
@@ -111,10 +112,18 @@ plugin_sdk_link() {   # plugin_sdk_link <install dir>: point the plugin at that 
   [[ $(readlink -f -- "$link") == "$sdk" ]] || { echo "Plugin SDK link did not resolve to $sdk." >&2; return 1; }
   echo "Plugin SDK linked: $link -> $sdk ($(node -p 'require(process.argv[1]).version' "$sdk/package.json"))"
 }
-# Preconditions (runbook steps 0 and 1). Nothing changes until all pass.
-for f in "$start_script" "$stop_script"; do [[ -x $f ]] || { echo "Missing executable $f" >&2; exit 2; }; done
-[[ -n ${STAPLE_TEST_LOGIN:-} && -f $STAPLE_TEST_LOGIN ]] || { echo 'Set STAPLE_TEST_LOGIN (or --login) to the board login file.' >&2; exit 2; }
+# Preconditions (runbook steps 0 and 1). Nothing changes until all pass, and --check-only stops after them.
+in_home() { local real; real=$(readlink -f -- "$1") || return 1; case "$real" in "$home"/*) return 0 ;; *) return 1 ;; esac; }
+case "$repo_root" in "$home"/*) ;; *) echo "Run the rollback from a checkout inside $home." >&2; exit 2 ;; esac
+for f in "$start_script" "$stop_script"; do
+  [[ -x $f ]] || { echo "Missing executable $f" >&2; exit 2; }
+  in_home "$f" || { echo "$f resolves outside $home; refusing." >&2; exit 2; }
+done
+[[ -n ${STAPLE_TEST_LOGIN:-} && -f $STAPLE_TEST_LOGIN ]] || { echo 'Set STAPLE_TEST_LOGIN (or --login / --key-file) to the board login or key file.' >&2; exit 2; }
+in_home "$STAPLE_TEST_LOGIN" || { echo "Board login or key file must be inside $home." >&2; exit 2; }
+node "$helper" login-check "$STAPLE_TEST_LOGIN" || { echo 'Board login or key file failed its check (mode 600, content); refusing before any stop.' >&2; exit 2; }
 case "$instance" in "$home"/*) ;; *) echo "--instance must be inside $home." >&2; exit 2 ;; esac
+in_home "$instance" || { echo "--instance resolves outside $home." >&2; exit 2; }
 [[ -d $instance && ! -L $instance ]] || { echo "Instance $instance is missing or a symlink." >&2; exit 2; }
 [[ -L $pc ]] || { echo "$pc is not a link; refusing." >&2; exit 2; }
 new=$(readlink -f -- "$pc")
@@ -135,6 +144,7 @@ grep -Eq '(^|/)PG_VERSION$' <<< "$listing" || { echo 'Archive has no database (P
 ! grep -q '^external-db/' <<< "$listing" || { echo 'Archive has external-db/: not the installer default layout; stop (runbook step 3).' >&2; exit 2; }
 if [[ -n $plugin_dir ]]; then
   case "$plugin_dir" in "$home"/*) ;; *) echo "--plugin-dir must be inside $home." >&2; exit 2 ;; esac
+  in_home "$plugin_dir" || { echo "--plugin-dir resolves outside $home." >&2; exit 2; }
   [[ -d $plugin_dir && ! -L $plugin_dir && -f $plugin_dir/package.json ]] || { echo '--plugin-dir is not an unpacked plugin package.' >&2; exit 2; }
   existing="$plugin_dir/node_modules/@paperclipai/plugin-sdk"
   [[ ! -e $existing || -L $existing ]] || { echo "$existing is a real directory (a bundled SDK); refusing to replace it." >&2; exit 2; }
@@ -147,16 +157,42 @@ flock -n 9 || { echo 'An install or rollback is running.' >&2; exit 2; }
 if $check_only; then echo "CHECK-ONLY PASS: would roll back $new ($new_version) -> $old ($old_version) with $archive; nothing changed."; exit 0; fi
 echo "Rolling back $new ($new_version) -> $old ($old_version) with $archive"
 
+wait_version() {   # wait_version <version>: health with that version, within health_timeout seconds
+  local deadline=$((SECONDS + health_timeout))
+  until node "$helper" health-version "$1" "$STAPLE_TEST_LOGIN" >/dev/null 2>&1; do
+    ((SECONDS < deadline)) || { node "$helper" health-version "$1" "$STAPLE_TEST_LOGIN"; return 1; }
+    sleep 2
+  done
+}
+
+# Runbook step 6, guarded (Gravity, PR 159): every step is checked, and $post is moved only as its own step, so the
+# post-RC instance can never be lost: if anything before that fails, it is left exactly where it is.
+recover_rc() {
+  echo 'Rollback failed after the instance moved; putting the RC back (runbook step 6).' >&2
+  "$stop_script" 9>&- || { echo "Recovery stop failed; nothing moved, $post untouched." >&2; return 1; }
+  if [[ -n $(find "$instance" "$post" -name postmaster.pid -print -quit 2>/dev/null) ]]; then
+    echo "postmaster.pid still present after stop; nothing moved, $post untouched." >&2; return 1
+  fi
+  [[ -d $post && ! -L $post ]] || { echo "$post is missing; nothing moved." >&2; return 1; }
+  if [[ -e $instance || -L $instance ]]; then
+    local failed="$instance.failed-rollback-$(date -u +%Y%m%dT%H%M%SZ)"
+    mv -- "$instance" "$failed" || { echo "Cannot move the failed instance aside; $post untouched." >&2; return 1; }
+    echo "Failed rollback instance kept at $failed" >&2
+  fi
+  mv -- "$post" "$instance" || { echo "Cannot move $post back to $instance; it is untouched." >&2; return 1; }
+  ln -sfn -- "$new" "$pc" || { echo "Cannot relink $pc to $new." >&2; return 1; }
+  if [[ -n $plugin_dir ]] && ! plugin_sdk_link "$new"; then echo "Plugin SDK not relinked to the RC: disable the plugin in $plugin_dir." >&2; fi
+  "$start_script" 9>&- || { echo 'Starting the RC failed.' >&2; return 1; }
+  wait_version "$new_version" || return 1
+  echo "Back on the RC: $new ($new_version)" >&2
+}
+
 on_exit() {
   local status=$?
   trap - EXIT
   set +e
   if ((status != 0)) && $moved; then
-    echo 'Rollback failed after the instance moved; putting the RC back (runbook step 6).' >&2
-    "$stop_script" 9>&-
-    mv -- "$instance" "$instance.failed-rollback-$(date -u +%Y%m%dT%H%M%SZ)" && mv -- "$post" "$instance" \
-      && ln -sfn -- "$new" "$pc" && { [[ -z $plugin_dir ]] || plugin_sdk_link "$new"; } && "$start_script" 9>&- && node "$helper" health-version "$new_version" "$STAPLE_TEST_LOGIN" \
-      && echo "Back on the RC: $new ($new_version)" >&2 || echo 'Putting the RC back failed; Mack must intervene.' >&2
+    recover_rc || echo 'Putting the RC back failed; Mack must intervene.' >&2
   fi
   exit "$status"
 }
@@ -172,11 +208,7 @@ tar -C "$instance" -xzpf "$archive" --no-same-owner
 ln -sfn -- "$old" "$pc"
 if [[ -n $plugin_dir ]]; then plugin_sdk_link "$old"; fi
 "$start_script" 9>&-
-deadline=$((SECONDS + 300))
-until node "$helper" health-version "$old_version" "$STAPLE_TEST_LOGIN" >/dev/null 2>&1; do
-  ((SECONDS < deadline)) || { node "$helper" health-version "$old_version" "$STAPLE_TEST_LOGIN"; exit 1; }
-  sleep 2
-done
+wait_version "$old_version" || exit 1
 node "$helper" no-login
 node "$helper" smoke "$STAPLE_TEST_LOGIN"
 [[ $(readlink -f -- "$pc") == "$old" && $(stat -c '%a' -- "$instance") == 700 && $(stat -c '%a' -- "$instance/.env") == 600 ]] \

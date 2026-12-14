@@ -169,16 +169,19 @@ export function verifyInstall(dir, packages, version) {
   }
 }
 
-export function dryRunPlan(sha, repro, artifactDir) {
+// GH-36 (Gravity, PR 159): the plan names the real target, from the installer's --user/--home.
+export function dryRunPlan(sha, repro, artifactDir, env = process.env) {
+  const user = env.STAPLE_INSTALL_USER || 'staple-test';
+  const home = env.STAPLE_INSTALL_HOME || '/home/staple-test';
   if (artifactDir) requireArtifactSha(sha);
   const target = sha || '<newest successful Staple package run on main>';
   return [
-    artifactDir ? `Use local artifact folder ${artifactDir} for main ${target} (WSL, staple-test; no gh)` : `Select successful main run for ${target} with gh (WSL, staple-test)`,
+    artifactDir ? `Use local artifact folder ${artifactDir} for main ${target} (WSL, ${user}; no gh)` : `Select successful main run for ${target} with gh (WSL, ${user})`,
     'Refuse a real pc directory; show its top-level contents for Mack to inspect and convert manually',
     'Validate STAPLE_BACKUP_KEEP (>= 1, default 5) and check free disk space (~2x backup payload) before downloading or stopping',
-    artifactDir ? 'Refuse symlinks, subfolders and non-regular files; copy the artifact into a separate tarball folder inside /home/staple-test/installs before verification' : 'Download its exact staple-package-<sha> artifact into a separate tarball folder inside /home/staple-test/installs',
+    artifactDir ? `Refuse symlinks, subfolders and non-regular files; copy the artifact into a separate tarball folder inside ${home}/installs before verification` : `Download its exact staple-package-<sha> artifact into a separate tarball folder inside ${home}/installs`,
     'Verify manifest headSha/stapleSha/main ref, every tarball, SHA256SUMS and file inventory',
-    'Install local tarballs in a new /home/staple-test/installs/<version> folder; third-party dependencies may use npm registry',
+    `Install local tarballs in a new ${home}/installs/<version> folder; third-party dependencies may use npm registry`,
     'Check installed Staple packages against verified tarball hashes and lockfile integrity where present; record current pc target',
     'Confirm free disk space (~2x backup payload) before stopping the old service',
     'Stop the old service; create and verify a private archive of .env, config.json, secrets, the configured embedded database, and optional local storage, and write its mode-600 .sha256 sidecar',
@@ -187,7 +190,7 @@ export function dryRunPlan(sha, repro, artifactDir) {
     'Refuse an unauthenticated GET /api/companies (401 or 403); roll back if that admin request is accepted',
     'Read /api/companies with the test board login',
     ...(repro ? [`Run GH-7 acceptance (self mode), then GH-9 reproduction against ${PORT}`] : []),
-    'On any post-stop failure, restore old pc target, start-test.sh, confirm old version and health, exit non-zero',
+    'On any post-stop failure, restore old pc target and the pre-install database from the verified archive, start the old service, confirm old version and health, exit non-zero',
     'Retain the old install and write a log beside the new install',
   ];
 }

@@ -28,12 +28,13 @@ make_home() {   # make_home <dir>: NEW and OLD installs, pc -> NEW, a post-RC in
   sed -e "s|^home=/home/staple-test\$|home=$h|" -e "s|^user=staple-test\$|user=$(id -un)|" \
       -e "s|^stop_script=\${stop_script:-\$home/stop-test.sh}\$|stop_script=\${stop_script:-\$home/stop.sh}|" \
       -e "s|^start_script=\${start_script:-\$home/start-test.sh}\$|start_script=\${start_script:-\$home/start.sh}|" \
-      -e 's|^deadline=$((SECONDS + 300))$|deadline=$((SECONDS + 2))|' \
+      -e 's|^health_timeout=300$|health_timeout=2|' \
       "$here/staple-rollback.sh" > "$h/repo/scripts/staple-rollback.sh"
   # Stub helper: health-version passes only for the version in $h/healthy (none = never healthy); the rest log and pass.
   cat > "$h/repo/scripts/staple-test-install.mjs" <<EOF
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 const [cmd, arg] = process.argv.slice(2);
+if (cmd === 'login-check') { const { statSync } = await import('node:fs'); process.exit(process.env.STAPLE_BOARD_AUTH === 'key' && (statSync(arg).mode & 0o777) !== 0o600 ? 1 : 0); }
 appendFileSync('$h/calls', cmd + (arg ? ' ' + arg : '') + '\n');
 if (cmd === 'health-version') { const ok = existsSync('$h/healthy') && readFileSync('$h/healthy', 'utf8').trim() === arg; process.exit(ok ? 0 : 1); }
 console.log('PASS ' + cmd);
@@ -106,6 +107,23 @@ echo 2026.1207.0-new > "$h/healthy"   # OLD never healthy: the RC and its SDK li
 out=$(run "$h" $(args "$h") --confirm-rollback --plugin-dir "$h/plugins/p/package" 2>&1) && rc=0 || rc=$?
 check 'plugin: a failed rollback links the plugin back to the RC'"'"'s SDK' '[[ $rc != 0 && "$(sdk_link "$h")" == "$h/installs/2026.1207.0-new/node_modules/@paperclipai/plugin-sdk" ]]'
 
+# ---- Gravity, PR 159 ------------------------------------------------------------------------------------------------
+h="$base/g1"; make_home "$h"; (umask 077; echo 'pcp_test_keyfile_0000000000000001' > "$h/key"); chmod 644 "$h/key"
+out=$(run "$h" $(args "$h") --key-file "$h/key" --check-only 2>&1) && rc=0 || rc=$?
+check 'a non-600 key file fails before any stop, even with --check-only' '[[ $rc == 2 && $out == *"failed its check"* && ! -e "$h/calls" ]]'
+echo 'pcp_test_keyfile_0000000000000001' > "$base/outside-key"; chmod 600 "$base/outside-key"; ln -s "$base/outside-key" "$h/key-link"
+out=$(run "$h" $(args "$h") --key-file "$h/key-link" --check-only 2>&1) && rc=0 || rc=$?
+check 'a key file that resolves outside the home fails before any stop' '[[ $rc == 2 && $out == *"must be inside"* && ! -e "$h/calls" ]]'
+
+h="$base/g2"; make_home "$h"; echo 2026.1207.0-new > "$h/healthy"   # OLD never healthy, AND the recovery's stop fails
+printf '#!/bin/sh\nn=$(grep -c stop %s/calls 2>/dev/null || true); n=${n:-0}; echo stop >> %s/calls; [ "$n" -lt 1 ]\n' "$h" "$h" > "$h/stop.sh"; chmod 700 "$h/stop.sh"
+out=$(run "$h" $(args "$h") --confirm-rollback 2>&1) && rc=0 || rc=$?
+check 'recovery stop fails: nothing is moved and the post-RC instance is untouched' '[[ $rc != 0 && $out == *"Recovery stop failed; nothing moved"* && "$(cat "$(inst "$h").post-$rc_sha/.env")" == NEW-ENV && "$(cat "$(inst "$h")/.env")" == OLD-ENV ]]'
+
+h="$base/g3"; make_home "$h"; echo 2026.1207.0-new > "$h/healthy"
+sed -i 's|^tar -C "$instance" -xzpf "$archive" --no-same-owner$|false|' "$h/repo/scripts/staple-rollback.sh"   # the restore itself fails
+out=$(run "$h" $(args "$h") --confirm-rollback 2>&1) && rc=0 || rc=$?
+check 'restore fails after the move: the RC instance and pc come back' '[[ $rc != 0 && $out == *"Back on the RC"* && "$(cat "$(inst "$h")/.env")" == NEW-ENV && ! -e "$(inst "$h").post-$rc_sha" && "$(readlink -f "$h/pc")" == "$h/installs/2026.1207.0-new" ]]'
 fn() { sed -n '/^plugin_sdk_of() {/,/^}/p;/^plugin_sdk_link() {/,/^}/p' "$1"; }
 check 'installer and rollback use the identical SDK link functions' '[[ -n "$(fn "$here/staple-rollback.sh")" && "$(fn "$here/staple-test-install.sh")" == "$(fn "$here/staple-rollback.sh")" ]]'
 

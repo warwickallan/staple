@@ -118,8 +118,10 @@ pc="$home/pc"
 start_script=${start_script:-$home/start-test.sh}
 stop_script=${stop_script:-$home/stop-test.sh}
 # Start and stop scripts may be given on either target (the target is user, home and port), but must live in that home.
+in_home() { local real; real=$(readlink -f -- "$1") || return 1; case "$real" in "$home"/*) return 0 ;; *) return 1 ;; esac; }
 for s in "$start_script" "$stop_script"; do case "$s" in "$home"/*) ;; *) echo "Start and stop scripts must be inside $home." >&2; exit 2 ;; esac; done
 export STAPLE_INSTALL_BASE="http://127.0.0.1:$port"
+export STAPLE_INSTALL_USER=$user STAPLE_INSTALL_HOME=$home
 if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_LOGIN; fi
 if $key_auth; then export STAPLE_BOARD_AUTH=key; else unset STAPLE_BOARD_AUTH; fi
 export STAPLE_INSTALL_TARGET=$target   # the helper refuses any password sign-in, and the test email default, on live   # --key-file: Bearer board key, no password
@@ -153,6 +155,7 @@ plugin_sdk_link() {   # plugin_sdk_link <install dir>: point the plugin at that 
 }
 if [[ -n $plugin_dir ]]; then
   case "$plugin_dir" in "$home"/*) ;; *) echo "--plugin-dir must be inside $home." >&2; exit 2 ;; esac
+  in_home "$plugin_dir" || { echo "--plugin-dir resolves outside $home." >&2; exit 2; }
   [[ -d $plugin_dir && ! -L $plugin_dir && -f $plugin_dir/package.json ]] || { echo "--plugin-dir is not an unpacked plugin package." >&2; exit 2; }
   existing="$plugin_dir/node_modules/@paperclipai/plugin-sdk"
   [[ ! -e $existing || -L $existing ]] || { echo "$existing is a real directory (a bundled SDK); refusing to replace it." >&2; exit 2; }
@@ -167,6 +170,7 @@ required_commands=(npm node readlink tar gzip sha256sum flock df du awk sort)
 if [[ -z "$artifact_dir" ]]; then required_commands+=(gh); fi
 for command in "${required_commands[@]}"; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
 for file in "$start_script" "$stop_script"; do
+  in_home "$file" || { echo "$file resolves outside $home; refusing." >&2; exit 2; }
   [[ -x "$file" ]] || { echo "Missing executable $file" >&2; exit 2; }
 done
 [[ -e "$pc" || -L "$pc" ]] || { echo 'Current pc install is missing.' >&2; exit 2; }
@@ -189,6 +193,7 @@ old_target=$(readlink -f -- "$pc")
 case "$old_target" in "$installs"/*) ;; *) echo "Current pc link must point into $installs/." >&2; exit 2 ;; esac
 instance=${instance_flag:-$home/.paperclip/instances/default}
 case "$instance" in "$home"/*) ;; *) echo "--instance must be inside $home." >&2; exit 2 ;; esac
+in_home "$instance" || { echo "--instance resolves outside $home." >&2; exit 2; }
 [[ ! -L "$instance" && -d "$instance" ]] || { echo 'Expected instance folder is missing or a symlink.' >&2; exit 2; }
 [[ ! -L "$instance/.env" && -f "$instance/.env" ]] || { echo 'Instance .env is missing or not a regular file; refusing to switch.' >&2; exit 2; }
 [[ ! -L "$instance/config.json" && -f "$instance/config.json" ]] || { echo 'Instance config.json is missing or not a regular file; refusing to switch.' >&2; exit 2; }
@@ -436,8 +441,14 @@ restore_old() {
     echo 'pc does not resolve to the rollback target; refusing to start.' >&2
     return 1
   fi
+  if [[ -n "$(find "$instance" -name postmaster.pid -print -quit 2>/dev/null)" ]]; then
+    echo 'postmaster.pid still present after stop; leaving the service stopped.' >&2
+    return 1
+  fi
+  # Gravity, PR 159: never start the old install with the plugin still on the new release's SDK.
   if [[ -n $plugin_dir ]] && ! plugin_sdk_link "$old_target"; then
-    echo "Old install has no matching plugin SDK: disable the plugin in $plugin_dir through the board API before relying on it." >&2
+    rm -f -- "$plugin_dir/node_modules/@paperclipai/plugin-sdk"
+    echo "Old install has no matching plugin SDK: removed the plugin's SDK link (it would have pointed at the new release); disable the plugin in $plugin_dir through the board API." >&2
   fi
   # GH-36 (Kimbal, PR 159): the new release may have migrated the database when it started, so the old binary must not
   # start on that data. The verified pre-install archive was taken while the service was stopped, before any start, so

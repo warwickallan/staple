@@ -92,6 +92,16 @@ test('installBase refuses anything but http://127.0.0.1:<port 1024-65535>', () =
   }
 });
 
+test('the dry-run plan names the target user and home, not staple-test (Gravity, PR 159)', async () => {
+  const { dryRunPlan } = await import('./staple-test-install.mjs');
+  const live = dryRunPlan('a'.repeat(40), false, '/home/paperclip/art', { STAPLE_INSTALL_USER: 'paperclip', STAPLE_INSTALL_HOME: '/home/paperclip' }).join('\n');
+  assert.match(live, /WSL, paperclip; no gh/);
+  assert.match(live, /\/home\/paperclip\/installs/);
+  assert.doesNotMatch(live, /staple-test/);
+  assert.match(live, /pre-install database/);
+  assert.match(dryRunPlan('a'.repeat(40), false, undefined, {}).join('\n'), /\/home\/staple-test\/installs/);
+});
+
 test('the dry-run plan names the configured port, and :3200 by default', () => {
   const plan = (env) => spawnSync(process.execPath, [helper.pathname.replace(/^\/([A-Za-z]:)/, '$1'), 'plan', '', 'no-repro', ''],
     { env: { ...process.env, ...env }, encoding: 'utf8' });

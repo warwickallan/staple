@@ -2,19 +2,20 @@
 
 How a tested release goes onto live :3100. Mack runs every step in WSL Ubuntu-24.04 as `paperclip` (HOME `/home/paperclip`), from a Staple checkout inside `/home/paperclip`. Going live needs Warwick's yes for that release; a rollback needs it again. Each step that stops or starts the service is its own step: check health and login before the next one.
 
-The same scripts run the :3200 test copy with no target flags. On live, every run names its target: `--target live` with `--user`, `--home` and `--port` (and, for the installer and rollback, `--login`, `--start-script` and `--stop-script`) typed out. Port 3200 is refused for live, and a target-changing flag without `--target live` is refused, so a live command can't fall back to test defaults and a test command can't reach live.
+The same scripts run the :3200 test copy with no target flags. On live, every run names its target: `--target live` with `--user`, `--home` and `--port` (and, for the installer and rollback, `--key-file`, `--start-script` and `--stop-script`) typed out. Port 3200 is refused for live, and a target-changing flag without `--target live` is refused, so a live command can't fall back to test defaults and a test command can't reach live.
 
 ```sh
 L="--target live --user paperclip --home /home/paperclip --port 3100"
 RC=<40-char main SHA of the release>           # RC1: ff634a738fdb98f469728ae07bd0db434fc36fef
-LOGIN=<live board login file inside /home/paperclip, mode 600>   # never a test login
+KEY=<deploy board API key file inside /home/paperclip, mode 600>   # minted for the deploy, revoked after; live never takes a password (--login is refused on live)
+H="env STAPLE_INSTALL_BASE=http://127.0.0.1:3100 STAPLE_BOARD_AUTH=key STAPLE_INSTALL_TARGET=live node scripts/staple-test-install.mjs"   # direct helper calls: key auth, live target
 ```
 
 ## 0. Read-only dry run (changes nothing)
 
 ```sh
 scripts/staple-legacy-to-pc.sh --dry-run $L
-scripts/staple-test-install.sh --dry-run $L --login "$LOGIN" \
+scripts/staple-test-install.sh --dry-run $L --key-file "$KEY" \
   --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh "$RC"
 ```
 
@@ -29,12 +30,12 @@ Back up first, as for any change. Then `scripts/staple-legacy-to-pc.sh $L`. Its 
 
 ## 2. Restart onto ~/pc (its own step)
 
-`~/staple-stop.sh && ~/staple-start.sh`, then health and login: `STAPLE_INSTALL_BASE=http://127.0.0.1:3100 node scripts/staple-test-install.mjs health-version 2026.1207.0 "$LOGIN"`, `... no-login`, `... smoke "$LOGIN"`. The program is the same 2026.1207.0, now started from `~/pc`.
+`~/staple-stop.sh && ~/staple-start.sh`, then health and login with the key: `$H health-version 2026.1207.0 "$KEY"`, `$H no-login`, `$H smoke "$KEY"`. (`STAPLE_BOARD_AUTH=key` sends the key as a Bearer header; `STAPLE_INSTALL_TARGET=live` makes the helper refuse any password sign-in.) The program is the same 2026.1207.0, now started from `~/pc`.
 
 ## 3. Install the release
 
 ```sh
-scripts/staple-test-install.sh $L --login "$LOGIN" \
+scripts/staple-test-install.sh $L --key-file "$KEY" \
   --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh "$RC"
 ```
 
@@ -46,4 +47,4 @@ Install the plugin package through the board API, then link its SDK to this rele
 
 ## 5. Roll back (needs Warwick's yes again)
 
-`docs/staple-rollback-runbook.md` steps 1-3, with `scripts/staple-rollback.sh $L --login "$LOGIN" --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh --rc "$RC" --archive <staple-pre-$RC-*.tgz> --old /home/paperclip/installs/legacy-2026.1207.0 --confirm-rollback [--plugin-dir <plugin>]`.
+First a rollback dry run that changes nothing: the same command with `--check-only` in place of `--confirm-rollback` must print `CHECK-ONLY PASS: ... nothing changed.` Then `docs/staple-rollback-runbook.md` steps 1-3, with `scripts/staple-rollback.sh $L --key-file "$KEY" --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh --rc "$RC" --archive <staple-pre-$RC-*.tgz> --old /home/paperclip/installs/legacy-2026.1207.0 --confirm-rollback [--plugin-dir <plugin>]`.
