@@ -17,6 +17,7 @@ Durable Markdown lives here in git; live status and coordination stay in records
 - [`memory-routine.md`](memory-routine.md): per-machine memory check that posts count-only lines to home cards (`node scripts/memory-routine.mjs`).
 - [`staple-test-install.md`](staple-test-install.md): installer backup contents, validation, and restore layout.
 - [`staple-restore-drill.md`](staple-restore-drill.md): scripted restore drill into scratch (touches nothing live); live rollback stays manual.
+- [`staple-rollback-runbook.md`](staple-rollback-runbook.md): hand-run checklist for the test copy: prove the archive, roll back, roll forward (#23 steps 7-8, needs Warwick's yes).
 - `../work/` (git-ignored): local working notes and staged drafts, never committed.
 
 ## Dated background (9–10 Dec 2026 — historical, not live plan)
