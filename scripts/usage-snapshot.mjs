@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Read-only fuel gauge. Local JSON only: no model calls and no network.
 // Writes snapshot.json beside its sources, appends one line to usage-history.jsonl, and prints one summary line.
+// snapshot.json also carries trend and trendSummary: each pool's use over the last 24h from usage-history.jsonl and
+// where that pace leaves it at reset (scripts/usage-trend.mjs). They're informational; the use-first order is unchanged.
 //
 // anthropic.json is the cache-gauge file: windows[].usedPercent, remainingPercent, resetsAt.
 // manual.json is what Warwick types from his apps:
@@ -28,6 +30,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { trendWithCurrent } from './usage-trend.mjs';
 
 export const DEFAULT_USAGE_DIR = 'C:\\ClaudeStuff\\Shared\\usage';
 export const USAGE_HISTORY_FILENAME = 'usage-history.jsonl';
@@ -524,8 +527,9 @@ export function writeSnapshot({
 export function runSnapshot(argv, { now = new Date(), log = console.log } = {}) {
   const { dir, historyPath, dryRun, appendHistory } = parseSnapshotArgs(argv);
   const snapshot = buildSnapshot({ dir, now });
+  Object.assign(snapshot, trendWithCurrent(historyPath, buildHistoryEntry(snapshot), now));
   const writeResult = writeSnapshot({ dir, snapshot, historyPath, appendHistory, dryRun });
-  log(snapshot.summary);
+  log(snapshot.summary);   // still one line: the trend is in snapshot.json (trend, trendSummary), and read-all prints it
   return { snapshot, ...writeResult };
 }
 

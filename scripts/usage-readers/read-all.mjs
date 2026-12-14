@@ -7,7 +7,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { buildSnapshot, STALE_AFTER_MS, writeSnapshot } from '../usage-snapshot.mjs';
+import { buildHistoryEntry, buildSnapshot, STALE_AFTER_MS, USAGE_HISTORY_FILENAME, writeSnapshot } from '../usage-snapshot.mjs';
+import { trendWithCurrent } from '../usage-trend.mjs';
 import { readAntigravity } from './antigravity.mjs';
 import { readOpenAI } from './codex.mjs';
 import { readGrok } from './grok.mjs';
@@ -85,14 +86,17 @@ export async function runReadAll(argv, {
   const results = await readAll(dir, [...readers, ...extra], { fallbacks, now: () => now, write: !dryRun });
   for (const r of results) log(r.skipped ? `skip ${r.name}: main reading is fresh` : r.ok ? `ok   ${r.pool}` : `FAIL ${r.name}: ${r.error}`);
   const snapshot = buildSnapshot({ dir, now });
+  const historyPath = a['usage-history'] ?? join(dir, USAGE_HISTORY_FILENAME);
+  Object.assign(snapshot, trendWithCurrent(historyPath, buildHistoryEntry(snapshot), now));
   const writeResult = writeSnapshot({
     dir,
     snapshot,
-    historyPath: a['usage-history'],
+    historyPath,
     appendHistory,
     dryRun,
   });
   log(snapshot.summary);
+  log(`trend: ${snapshot.trendSummary}`);
   return { results, snapshot, ...writeResult, exitCode: exitCodeFor(results) };
 }
 
