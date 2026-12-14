@@ -78,6 +78,8 @@ export const orgTeamResponsibilities = pgTable(
       .notNull()
       .references(() => responsibilities.id, { onDelete: "cascade" }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    /** The owner who consented to the link; a link only shows while this is still the responsibility's owner. */
+    linkedByUserId: text("linked_by_user_id"),
   },
   (table) => ({
     teamResponsibilityUq: uniqueIndex("org_team_responsibilities_team_responsibility_uq").on(

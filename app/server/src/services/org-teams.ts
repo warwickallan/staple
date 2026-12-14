@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNotNull, notInArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -110,7 +110,17 @@ export type OrgTeamRepository = {
   objectiveIds(teamId: string): Promise<string[]>;
   linkProject(teamId: string, companyId: string, projectId: string): Promise<boolean>;
   projectIds(teamId: string): Promise<string[]>;
-  linkResponsibility(teamId: string, companyId: string, responsibilityId: string): Promise<boolean>;
+  /**
+   * Links with the consenting owner recorded. Existing links are backfilled from the responsibility's current owner;
+   * links whose owner later changes are hidden until the new owner re-links. A re-link by a different owner
+   * refreshes the recorded linker (true); the same owner again is a duplicate (false).
+   */
+  linkResponsibility(
+    teamId: string,
+    companyId: string,
+    responsibilityId: string,
+    linkedByUserId: string,
+  ): Promise<boolean>;
   unlinkResponsibility(teamId: string, responsibilityId: string): Promise<boolean>;
   linkedResponsibilities(companyId: string, teamId: string): Promise<OrgTeamResponsibilitySummary[]>;
   openIssues(companyId: string, projectIds: string[]): Promise<WorkloadItem[]>;
@@ -234,7 +244,12 @@ export function createMemoryOrgTeamRepository(seed: MemoryOrgTeamSeed): OrgTeamR
   const members: { teamId: string; companyId: string; agentId: string }[] = [];
   const objectives: { teamId: string; companyId: string; goalId: string }[] = [];
   const links: { teamId: string; companyId: string; projectId: string }[] = [];
-  const teamResponsibilities: { teamId: string; companyId: string; responsibilityId: string }[] = [];
+  const teamResponsibilities: {
+    teamId: string;
+    companyId: string;
+    responsibilityId: string;
+    linkedByUserId: string | null;
+  }[] = [];
 
   return {
     agentInCompany: async (companyId, agentId) => has(seed.agents, companyId, agentId),
@@ -287,11 +302,16 @@ export function createMemoryOrgTeamRepository(seed: MemoryOrgTeamSeed): OrgTeamR
       return true;
     },
     projectIds: async (teamId) => links.filter((row) => row.teamId === teamId).map((row) => row.projectId),
-    linkResponsibility: async (teamId, companyId, responsibilityId) => {
-      if (teamResponsibilities.some((row) => row.teamId === teamId && row.responsibilityId === responsibilityId)) {
-        return false;
+    linkResponsibility: async (teamId, companyId, responsibilityId, linkedByUserId) => {
+      const existing = teamResponsibilities.find(
+        (row) => row.teamId === teamId && row.responsibilityId === responsibilityId,
+      );
+      if (existing) {
+        if (existing.linkedByUserId === linkedByUserId) return false;
+        existing.linkedByUserId = linkedByUserId;
+        return true;
       }
-      teamResponsibilities.push({ teamId, companyId, responsibilityId });
+      teamResponsibilities.push({ teamId, companyId, responsibilityId, linkedByUserId });
       return true;
     },
     unlinkResponsibility: async (teamId, responsibilityId) => {
@@ -303,9 +323,16 @@ export function createMemoryOrgTeamRepository(seed: MemoryOrgTeamSeed): OrgTeamR
       return true;
     },
     linkedResponsibilities: async (companyId, teamId) => {
+      // Only links the current owner consented to are shown; a null or stale linker is hidden, not deleted.
       const linkedIds = new Set(
         teamResponsibilities
-          .filter((row) => row.companyId === companyId && row.teamId === teamId)
+          .filter((row) => {
+            if (row.companyId !== companyId || row.teamId !== teamId || row.linkedByUserId === null) return false;
+            const owner = (seed.responsibilities ?? []).find(
+              (candidate) => candidate.companyId === companyId && candidate.id === row.responsibilityId,
+            )?.ownerUserId;
+            return owner !== undefined && owner === row.linkedByUserId;
+          })
           .map((row) => row.responsibilityId),
       );
       const routineLinks = seed.responsibilityLinks ?? [];
@@ -479,9 +506,14 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
         .where(eq(orgTeamProjects.teamId, teamId));
       return rows.map((row) => row.projectId);
     },
-    linkResponsibility: async (teamId, companyId, responsibilityId) => {
-      const inserted = await db.insert(orgTeamResponsibilities).values({ companyId, teamId, responsibilityId })
-        .onConflictDoNothing({ target: [orgTeamResponsibilities.teamId, orgTeamResponsibilities.responsibilityId] })
+    linkResponsibility: async (teamId, companyId, responsibilityId, linkedByUserId) => {
+      const inserted = await db.insert(orgTeamResponsibilities)
+        .values({ companyId, teamId, responsibilityId, linkedByUserId })
+        .onConflictDoUpdate({
+          target: [orgTeamResponsibilities.teamId, orgTeamResponsibilities.responsibilityId],
+          set: { linkedByUserId },
+          setWhere: sql`${orgTeamResponsibilities.linkedByUserId} is distinct from ${linkedByUserId}`,
+        })
         .returning({ responsibilityId: orgTeamResponsibilities.responsibilityId });
       return inserted.length > 0;
     },
@@ -516,6 +548,8 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
           eq(orgTeamResponsibilities.companyId, companyId),
           eq(orgTeamResponsibilities.teamId, teamId),
           eq(responsibilities.companyId, companyId),
+          // Hide links whose owner changed (or that have no recorded linker); unlink still removes them.
+          eq(responsibilities.ownerUserId, orgTeamResponsibilities.linkedByUserId),
         ))
         .orderBy(asc(responsibilities.title), asc(responsibilities.id));
       if (rows.length === 0) return [];
@@ -752,7 +786,8 @@ export function orgTeamService(repo: OrgTeamRepository, opts: OrgTeamServiceOpti
         canActForOwner,
       });
       if (!decision.allowed) throw forbidden(decision.message);
-      if (!(await repo.linkResponsibility(team.id, team.companyId, responsibilityId))) {
+      // Consent is the owner's: a board owner, or an agent acting for the owner, so the linker is always the owner.
+      if (!(await repo.linkResponsibility(team.id, team.companyId, responsibilityId, responsibility.ownerUserId))) {
         throw conflict("Responsibility is already on this team");
       }
       return { teamId: team.id, responsibilityId };
