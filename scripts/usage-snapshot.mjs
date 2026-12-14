@@ -15,7 +15,8 @@
 // two hours, or whose reset time has passed, is stale and stays out of the use-first order.
 // Nothing read is "unknown". Numbers are never estimated.
 // <pool>.json, for any of the six pools, is a reader file in the same shape as anthropic.json, written by
-// scripts/usage-readers/ (GH-52, part of #10). Like anthropic.json, it always beats manual.json, even when stale.
+// scripts/usage-readers/ (GH-52, part of #10). It can also carry capacityScope and opaque meteredLimits; a model is
+// named only when the provider explicitly reports one. Like anthropic.json, it always beats manual.json, even when stale.
 // A confidence containing "untrusted" is shown but kept out of the use-first order, as a stale reading is.
 // valueLeftGBP = monthly price / 4.33 * remainingPercent / 100, and only for a weekly window.
 // A shorter window keeps its percent and leaves the weekly value unknown.
@@ -75,6 +76,10 @@ function instant(value) {
   if (typeof value !== 'string' || !ISO_INSTANT.test(value)) return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
+}
+
+function staleAt(fetchedMs, resetMs, now) {
+  return fetchedMs === null || now.getTime() - fetchedMs > STALE_AFTER_MS || (resetMs !== null && resetMs <= now.getTime());
 }
 
 function token(value, pattern, fallback) {
@@ -137,7 +142,6 @@ function weeklyValue(kind, pricePerMonth, remainingPercent) {
 function readingFrom(input, now) {
   const fetchedMs = instant(input.fetchedAt);
   const resetMs = typeof input.resetsAt === 'number' ? input.resetsAt : instant(input.resetsAt);
-  const expired = resetMs !== null && resetMs <= now.getTime();
   const hoursToReset = resetMs === null ? 'unknown' : Math.round(((resetMs - now.getTime()) / 3600000) * 100) / 100;
   // A five_hour window already past its reset has rolled over, so it is not shown and cannot bite.
   const five = input.fiveHour;
@@ -156,7 +160,9 @@ function readingFrom(input, now) {
     source: input.source,
     fetchedAt: fetchedMs === null ? 'unknown' : new Date(fetchedMs).toISOString(),
     confidence: input.confidence,
-    stale: fetchedMs === null || now.getTime() - fetchedMs > STALE_AFTER_MS || expired,
+    capacityScope: input.capacityScope ?? 'unknown',
+    meteredLimits: input.meteredLimits ?? 'unknown',
+    stale: staleAt(fetchedMs, resetMs, now),
     window: input.window,
     priceGBPPerMonth: PRICES_GBP_PER_MONTH[input.pool],
     valueLeftGBP: weeklyValue(input.window, PRICES_GBP_PER_MONTH[input.pool], input.remainingPercent),
@@ -178,15 +184,72 @@ function poolFileReading(doc, pool, now) {
   if (doc.pool !== undefined && doc.pool !== pool) return null;
   if (!Array.isArray(doc.windows)) throw new Error(`${name} has no windows`);
   const window = pickWindow(doc.windows);
-  if (!window) return null;
   const defaults = FILE_DEFAULTS[pool] ?? { source: 'reader', confidence: 'unknown' };
+  const source = token(doc.source, /^[a-z0-9][a-z0-9._-]{0,80}$/i, defaults.source);
+  const confidence = token(doc.confidence, /^[a-z0-9-]{1,80}$/i, defaults.confidence);
+  const poolFetchedMs = instant(doc.fetchedAt);
+  const capacityScope = isObject(doc.capacityScope) && doc.capacityScope.kind === 'shared'
+    ? {
+      kind: 'shared',
+      id: token(doc.capacityScope.id, /^[a-z0-9_-]{1,80}$/i, 'unknown'),
+      group: token(doc.capacityScope.group, /^[a-z0-9][a-z0-9 -]{0,80}$/i, 'unknown'),
+      model: token(doc.capacityScope.model, /^[a-z0-9._-]{1,80}$/i, 'unknown'),
+      bucketIds: Array.isArray(doc.capacityScope.bucketIds)
+        ? doc.capacityScope.bucketIds.filter(id => typeof id === 'string' && /^[a-z0-9._-]{1,100}$/i.test(id))
+        : [],
+    }
+    : 'unknown';
+  const meteredLimits = Array.isArray(doc.meteredLimits)
+    ? doc.meteredLimits.flatMap((limit) => {
+      if (!isObject(limit) || !token(limit.id, /^[a-z0-9._-]{1,100}$/i, '')) return [];
+      const windows = Array.isArray(limit.windows) ? limit.windows.flatMap((item) => {
+        if (!isObject(item)) return [];
+        const remainingPercent = remainingOf(item);
+        if (remainingPercent === null) return [];
+        return [{
+          kind: token(item.kind, /^[a-z0-9_-]{1,40}$/i, 'unknown'),
+          remainingPercent,
+          resetsAt: instant(item.resetsAt) === null ? 'unknown' : new Date(instant(item.resetsAt)).toISOString(),
+        }];
+      }) : [];
+      const limitSource = token(limit.source, /^[a-z0-9][a-z0-9._-]{0,80}$/i, source);
+      const limitConfidence = token(limit.confidence, /^[a-z0-9-]{1,80}$/i, confidence);
+      const fetchedMs = instant(limit.fetchedAt) ?? poolFetchedMs;
+      const limitFetchedAt = fetchedMs === null ? 'unknown' : new Date(fetchedMs).toISOString();
+      const liveWindow = windows.some(item => instant(item.resetsAt) === null || instant(item.resetsAt) > now.getTime());
+      return windows.length ? [{
+        id: limit.id,
+        model: token(limit.model, /^[a-z0-9._-]{1,100}$/i, 'unknown'),
+        windows,
+        source: limitSource,
+        confidence: limitConfidence,
+        fetchedAt: limitFetchedAt,
+        stale: staleAt(fetchedMs, null, now) || !liveWindow,
+      }] : [];
+    })
+    : 'unknown';
+  if (!window) {
+    if (meteredLimits === 'unknown' || !meteredLimits.length) return null;
+    const fetchedMs = poolFetchedMs;
+    return {
+      ...unknownPool(pool),
+      source,
+      fetchedAt: fetchedMs === null ? 'unknown' : new Date(fetchedMs).toISOString(),
+      confidence,
+      stale: staleAt(fetchedMs, null, now),
+      capacityScope,
+      meteredLimits,
+    };
+  }
   return readingFrom({
     pool,
     remainingPercent: window.remainingPercent,
     resetsAt: window.resetsAt,
-    source: token(doc.source, /^[a-z0-9][a-z0-9._-]{0,80}$/i, defaults.source),
+    source,
     fetchedAt: doc.fetchedAt,
-    confidence: token(doc.confidence, /^[a-z0-9-]{1,80}$/i, defaults.confidence),
+    confidence,
+    capacityScope,
+    meteredLimits,
     window: window.kind,
     fiveHour: window.fiveHour,
   }, now);
@@ -194,7 +257,12 @@ function poolFileReading(doc, pool, now) {
 
 // A reader file always wins over manual.json, even when stale: a hand-typed figure never replaces a read one
 // (the same rule anthropic.json has always had).
+// The one exception: a reader file with metered buckets but no shared window reads 'unknown'; a manual reading
+// for that pool wins, and the file's metered limits ride along on it.
 function chooseReading(fromFile, fromManual) {
+  if (fromFile && fromManual && fromFile.remainingPercent === 'unknown') {
+    return { ...fromManual, capacityScope: fromFile.capacityScope, meteredLimits: fromFile.meteredLimits };
+  }
   return fromFile ?? fromManual ?? null;
 }
 
@@ -235,6 +303,8 @@ function unknownPool(pool) {
     source: 'unknown',
     fetchedAt: 'unknown',
     confidence: 'unknown',
+    capacityScope: 'unknown',
+    meteredLimits: 'unknown',
     stale: false,
     window: 'unknown',
     priceGBPPerMonth: PRICES_GBP_PER_MONTH[pool],

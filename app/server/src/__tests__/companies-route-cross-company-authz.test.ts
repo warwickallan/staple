@@ -520,4 +520,64 @@ describe("company route cross-company authorization", () => {
     expect(adminWrite.body.error).toContain("access to this company");
     assertNoTargetMutationSideEffects();
   });
+
+  it("records the founding human as responsible, decision, and budget owner", async () => {
+    mockCompanyService.create.mockImplementation(async (data: Record<string, unknown>) => ({
+      ...createCompany(companyAId),
+      ...data,
+    }));
+    const app = await createApp(boardActor({
+      userId: "founder",
+      isInstanceAdmin: true,
+    }));
+
+    const res = await request(app).post("/api/companies").send({ name: "Human led" });
+
+    expect(res.status).toBe(201);
+    expect(mockCompanyService.create).toHaveBeenCalledWith(expect.objectContaining({
+      name: "Human led",
+      defaultResponsibleUserId: "founder",
+      defaultDecisionOwnerUserId: "founder",
+      budgetOwnerUserId: "founder",
+    }));
+  });
+
+  it("lets a board member finish onboarding with no agent", async () => {
+    const app = await createApp(boardActor({
+      userId: "founder",
+      companyIds: [companyAId],
+      memberships: [{ companyId: companyAId, membershipRole: "owner", status: "active" }],
+    }));
+    const completedAt = "2026-12-13T20:00:00.000Z";
+
+    await request(app)
+      .patch(`/api/companies/${companyAId}`)
+      .send({ onboardingCompletedAt: completedAt })
+      .expect(200);
+
+    expect(mockCompanyService.update).toHaveBeenCalledWith(
+      companyAId,
+      expect.objectContaining({ onboardingCompletedAt: new Date(completedAt) }),
+      expect.anything(),
+    );
+  });
+
+  it("denies a peer agent company settings", async () => {
+    mockAgentService.getById.mockImplementation(async (id: string) => {
+      if (id === "peer-agent") return { id, companyId: companyAId, role: "general" };
+      return null;
+    });
+    const app = await createApp({
+      type: "agent",
+      agentId: "peer-agent",
+      companyId: companyAId,
+      source: "agent_key",
+      runId: "run-1",
+    });
+
+    const res = await request(app).patch(`/api/companies/${companyAId}`).send({ description: "Nope" });
+
+    expect(res.status).toBe(403);
+    expect(mockCompanyService.update).not.toHaveBeenCalled();
+  });
 });
