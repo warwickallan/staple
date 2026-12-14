@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { goals } from "@paperclipai/db";
 import { updateGoalSchema, type UpdateGoal } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { assertCompanyAgentReference } from "./agent-assignability.js";
 
 type GoalReader = Pick<Db, "select">;
 
@@ -71,6 +72,11 @@ export function goalService(db: Db) {
     create: (companyId: string, data: Omit<typeof goals.$inferInsert, "companyId">) =>
       db.transaction(async (tx) => {
         await assertParentCompany(tx, companyId, data.parentId);
+        await assertCompanyAgentReference(tx, {
+          companyId,
+          agentId: data.ownerAgentId,
+          label: "Goal owner agent",
+        });
         return tx
           .insert(goals)
           .values({ ...data, companyId })
@@ -80,8 +86,11 @@ export function goalService(db: Db) {
 
     update: (id: string, data: UpdateGoal) =>
       db.transaction(async (tx) => {
-        const [existing] = await tx.select({ companyId: goals.companyId }).from(goals)
-          .where(eq(goals.id, id)).for("no key update");
+        const [existing] = await tx
+          .select({ companyId: goals.companyId, ownerAgentId: goals.ownerAgentId })
+          .from(goals)
+          .where(eq(goals.id, id))
+          .for("no key update");
         if (!existing) return null;
         const parsed = updateGoalSchema.safeParse(data);
         if (!parsed.success) {
@@ -92,7 +101,16 @@ export function goalService(db: Db) {
           throw unprocessable("Goal company cannot be changed");
         }
         const patch = parsed.data;
+        if (patch.parentId === id) {
+          throw unprocessable("A goal cannot be its own parent");
+        }
         await assertParentCompany(tx, existing.companyId, patch.parentId);
+        await assertCompanyAgentReference(tx, {
+          companyId: existing.companyId,
+          agentId: patch.ownerAgentId,
+          currentAgentId: existing.ownerAgentId ?? null,
+          label: "Goal owner agent",
+        });
         return tx
           .update(goals)
           .set({ ...patch, updatedAt: new Date() })

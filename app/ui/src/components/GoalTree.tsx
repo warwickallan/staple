@@ -11,16 +11,51 @@ interface GoalTreeProps {
   onSelect?: (goal: Goal) => void;
 }
 
-interface GoalNodeProps {
+interface GoalTreeItem {
   goal: Goal;
-  children: Goal[];
-  allGoals: Goal[];
+  children: GoalTreeItem[];
+}
+
+function buildGoalTreeNodes(goals: Goal[]): GoalTreeItem[] {
+  const goalIds = new Set(goals.map((g) => g.id));
+  const childrenByParent = new Map<string, Goal[]>();
+  for (const goal of goals) {
+    if (!goal.parentId || !goalIds.has(goal.parentId)) continue;
+    const list = childrenByParent.get(goal.parentId);
+    if (list) list.push(goal);
+    else childrenByParent.set(goal.parentId, [goal]);
+  }
+
+  const visited = new Set<string>();
+  const buildNode = (goal: Goal): GoalTreeItem => {
+    visited.add(goal.id);
+    const children: GoalTreeItem[] = [];
+    for (const child of childrenByParent.get(goal.id) ?? []) {
+      if (visited.has(child.id)) continue;
+      children.push(buildNode(child));
+    }
+    return { goal, children };
+  };
+
+  const roots = goals.filter((g) => !g.parentId || !goalIds.has(g.parentId));
+  const tree: GoalTreeItem[] = roots.map((goal) => buildNode(goal));
+  for (const goal of goals) {
+    if (!visited.has(goal.id)) {
+      tree.push(buildNode(goal));
+    }
+  }
+  return tree;
+}
+
+interface GoalNodeProps {
+  node: GoalTreeItem;
   depth: number;
   goalLink?: (goal: Goal) => string;
   onSelect?: (goal: Goal) => void;
 }
 
-function GoalNode({ goal, children, allGoals, depth, goalLink, onSelect }: GoalNodeProps) {
+function GoalNode({ node, depth, goalLink, onSelect }: GoalNodeProps) {
+  const { goal, children } = node;
   const [expanded, setExpanded] = useState(true);
   const hasChildren = children.length > 0;
   const link = goalLink?.(goal);
@@ -78,10 +113,8 @@ function GoalNode({ goal, children, allGoals, depth, goalLink, onSelect }: GoalN
         <div>
           {children.map((child) => (
             <GoalNode
-              key={child.id}
-              goal={child}
-              children={allGoals.filter((g) => g.parentId === child.id)}
-              allGoals={allGoals}
+              key={child.goal.id}
+              node={child}
               depth={depth + 1}
               goalLink={goalLink}
               onSelect={onSelect}
@@ -94,21 +127,18 @@ function GoalNode({ goal, children, allGoals, depth, goalLink, onSelect }: GoalN
 }
 
 export function GoalTree({ goals, goalLink, onSelect }: GoalTreeProps) {
-  const goalIds = new Set(goals.map((g) => g.id));
-  const roots = goals.filter((g) => !g.parentId || !goalIds.has(g.parentId));
-
   if (goals.length === 0) {
     return <p className="text-sm text-muted-foreground">No goals.</p>;
   }
 
+  const tree = buildGoalTreeNodes(goals);
+
   return (
     <div className="border border-border py-1">
-      {roots.map((goal) => (
+      {tree.map((node) => (
         <GoalNode
-          key={goal.id}
-          goal={goal}
-          children={goals.filter((g) => g.parentId === goal.id)}
-          allGoals={goals}
+          key={node.goal.id}
+          node={node}
           depth={0}
           goalLink={goalLink}
           onSelect={onSelect}

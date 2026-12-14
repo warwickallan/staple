@@ -66,3 +66,20 @@ export function canManageProjectPrivacy(project: Pick<Project, "companyId" | "pr
   return canManageIssuePrivacy({ companyId: project.companyId, responsibleUserId: project.privacyOwnerUserId ?? null,
     createdByUserId: project.personalOwnerUserId ?? null, assigneeUserId: null }, userId, access);
 }
+
+/**
+ * Mirrors server `assertCompanyAccess` write checks: viewers and inactive
+ * company members are read-only unless local-implicit or instance admin.
+ * Returns true while `access` is undefined to avoid locking controls while the
+ * access query is loading (server still enforces the boundary on write).
+ */
+export function canEditCompanyResources(
+  companyId: string | null | undefined,
+  access: CurrentBoardAccess | undefined,
+): boolean {
+  if (!access || !companyId) return true;
+  if (access.source === "local_implicit" || access.isInstanceAdmin) return true;
+  const membership = access.memberships?.find((member) => member.companyId === companyId);
+  if (!membership || membership.status !== "active") return false;
+  return membership.membershipRole !== "viewer";
+}
