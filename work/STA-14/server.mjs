@@ -103,6 +103,8 @@ export function createStapleServer(options = {}) {
       if (buildMatch) {
         const now = nowFn();
         try {
+          let identifier = '';
+          try { identifier = decodeURIComponent(buildMatch[1]); } catch { /* not a build */ }
           const snapshot = await loadSnapshot({
             apiBase,
             keyFile,
@@ -111,9 +113,16 @@ export function createStapleServer(options = {}) {
             now,
             fetchImpl: options.fetchImpl,
             readFile: options.readFile,
+            buildIdentifier: identifier,
           });
-          let identifier = '';
-          try { identifier = decodeURIComponent(buildMatch[1]); } catch { /* not a build */ }
+          // 404 is only for a successfully loaded board; a failed /issues load is an outage.
+          if (snapshot?.availability && snapshot.availability.issues === false) {
+            return sendJson(res, 503, {
+              ok: false,
+              status: 'offline',
+              error: redactSecret((snapshot.warnings || []).join(' ') || 'Paperclip cards could not be loaded.'),
+            }, headOnly);
+          }
           const view = buildBuildView(snapshot, identifier, { boardUiBaseUrl });
           if (!view) return sendJson(res, 404, { ok: false, error: 'Not a build.' }, headOnly);
           return sendJson(res, 200, view, headOnly);

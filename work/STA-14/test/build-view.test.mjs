@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { buildBuildView, listBuilds } from '../lib/build-view.mjs';
 import { createStapleServer } from '../server.mjs';
+import { STAPLE_COMPANY_ID } from '../lib/paperclip-client.mjs';
 
 const GH = 'https://github.com/warwickallan/staple/issues/52';
 const NOW = '2026-12-14T10:00:00.000Z';
@@ -97,5 +98,80 @@ test('server: /api/build/:id serves the view, 404 for a non-build, /build/:id se
     assert.match(await page.text(), /<html/i);
   } finally {
     await new Promise((r) => server.close(r));
+  }
+});
+
+// ---- real loader behind the server, fake Paperclip fetch ----
+const PR = (n) => `https://github.com/warwickallan/staple/pull/${n}`;
+
+async function serveWithFetch(fetchImpl) {
+  const { server } = createStapleServer({
+    fetchImpl,
+    readFile: () => JSON.stringify({ token: 'pcp_test_token_0001' }),
+    keyFile: 'mem',
+    nowFn: () => new Date(NOW),
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return { base: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => server.close(r)) };
+}
+
+test('server: /api/build finds comment-only PR links even when >50 newer done cards fill the global comment cap', async () => {
+  // 60 unrelated done cards, all newer than the build, would take every global comment slot
+  const filler = Array.from({ length: 60 }, (_, i) =>
+    card(`f${i}`, `STA-${200 + i}`, { status: 'done', updatedAt: '2026-12-14T09:59:00.000Z' }));
+  const issues = [
+    ...filler,
+    card('p52', 'STA-52', { description: GH, status: 'in_progress', updatedAt: '2026-12-01T00:00:00.000Z' }),
+    card('s1', 'STA-60', { parentId: 'p52', status: 'in_progress', updatedAt: '2026-12-01T00:00:00.000Z' }),
+    card('s2', 'STA-61', { parentId: 'p52', status: 'todo', updatedAt: '2026-12-01T00:00:00.000Z' }),
+  ];
+  const commentFetches = [];
+  const fetchImpl = async (u) => {
+    const p = new URL(u).pathname.replace(/^\/api/, '');
+    if (p === '/agents/me') return new Response(JSON.stringify({ companyId: STAPLE_COMPANY_ID }));
+    if (p.endsWith('/issues')) return new Response(JSON.stringify(issues));
+    const m = p.match(/^\/issues\/([^/]+)\/comments$/);
+    if (m) {
+      commentFetches.push(m[1]);
+      if (m[1] === 's1') return new Response(JSON.stringify([{ id: 'c1', createdAt: '2026-12-02T00:00:00Z', body: `PR ${PR(301)}` }]));
+      if (m[1] === 's2') return new Response(JSON.stringify([{ id: 'c2', createdAt: '2026-12-02T00:00:00Z', body: `PR ${PR(302)}` }]));
+      return new Response('[]');
+    }
+    return new Response('[]');
+  };
+  const app = await serveWithFetch(fetchImpl);
+  try {
+    const res = await fetch(`${app.base}/api/build/STA-52`);
+    assert.equal(res.status, 200);
+    const view = await res.json();
+    const steps = Object.fromEntries(view.steps.map((s) => [s.identifier, s]));
+    assert.equal(steps['STA-60'].evidenceUrl, PR(301));
+    assert.equal(steps['STA-61'].evidenceUrl, PR(302));
+    // comments fetched for this build only, never for the unrelated cards
+    assert.deepEqual([...commentFetches].sort(), ['p52', 's1', 's2']);
+  } finally {
+    await app.close();
+  }
+});
+
+test('server: /api/build is 503 when /issues fails but /agents works; 404 only for a loaded non-build', async () => {
+  let issuesOk = false;
+  const fetchImpl = async (u) => {
+    const p = new URL(u).pathname.replace(/^\/api/, '');
+    if (p === '/agents/me') return new Response(JSON.stringify({ companyId: STAPLE_COMPANY_ID }));
+    if (p.endsWith('/issues')) {
+      return issuesOk ? new Response(JSON.stringify([card('p70', 'STA-70', { description: 'ops' })])) : new Response('boom', { status: 500 });
+    }
+    return new Response('[]');
+  };
+  const app = await serveWithFetch(fetchImpl);
+  try {
+    const down = await fetch(`${app.base}/api/build/STA-52`);
+    assert.equal(down.status, 503);
+    assert.equal((await down.json()).ok, false);
+    issuesOk = true;
+    assert.equal((await fetch(`${app.base}/api/build/STA-52`)).status, 404);
+  } finally {
+    await app.close();
   }
 });
