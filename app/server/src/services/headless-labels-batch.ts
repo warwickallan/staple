@@ -424,7 +424,7 @@ export async function createBatchIssuesPlan(
           ? "private"
           : "open";
       const taskIssueId = randomUUID();
-      const privacyRootIssueId = taskVisibility === "private" ? taskIssueId : null;
+      const privacyRootIssueId = channel?.visibility === "private" ? taskIssueId : null;
 
       const [inserted] = await tx
         .insert(issues)

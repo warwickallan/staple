@@ -15,14 +15,39 @@
 //
 // promises.json is one promise or a list: { owner, action, dueAt, workRef }.
 // Defaults, all overridable via --config or flags: assigned 15 min, promise
-// grace 5 min, in progress 2 h (sooner when that card's own due time is sooner
-// and no promise already covers it), then the deputy, then Warwick, 30 min apart.
+// grace 5 min, in progress 2 h (sooner when that card's own due time —
+// nextActionDueAt, dueAt, or Paperclip monitorNextCheckAt — is sooner and no
+// promise already covers it), in_review with an overdue monitor/due time,
+// then the deputy, then Warwick, 30 min apart.
 // The same would-wake is not written twice inside the cooldown, and each level
 // is written once per stall. Nothing is sent.
+//
+// Optional delivery files stay in shadow mode too. They add no would-wake line
+// and send nothing:
+//   --bridge-log log.jsonl     carbon-buzz lines whose ev is UNANSWERED
+//   --gateway-log gateway.log  NOT-TAKEN and TAKEN lines, key=value or one JSON object
+//   --delivery-status delivery-status.json
+// A later TAKEN for the same id clears it. A posted reply clears that UNANSWERED.
+// The printed line then adds "delivery: N UNANSWERED, M NOT-TAKEN, 0 wakes".
+//
+// Optional Buzz notice (GH-21, off unless asked): --notify-buzz
+//   --crumpet-pubkey HEX|npub1...   (env STAPLE_CRUMPET_PUBKEY)   who gets the DM
+//   --buzz-identity FILE            (env STAPLE_BUZZ_IDENTITY)    the sender's identity file
+//   --buzz-dir DIR                  (env STAPLE_BUZZ_DIR)         where buzz-bell's lib.mjs lives
+//   --board-url URL                 (env STAPLE_BOARD_URL)        optional, e.g. https://host:3100/STA/issues
+// Each alert that would wake Warwick (level 1 or 2 with Warwick as the target, so owner and deputy alerts never
+// send) sends ONE Buzz DM to Crumpet: workRef, title, condition, owner, last progress and age, plus
+// "Card: <board-url>/<identifier>" when both are known. No card description and no keys are ever sent.
+// Once per workRef + episode, tracked in <out>.notified.json (separate from the log dedupe). notifiedAt is set,
+// and the log line says sent:true, only when the relay answers OK. A failed send logs sent:false and an error
+// code (relay-rejected, timeout, send-threw) and the next run retries while the same stall is still open.
+// If any of the three required settings is missing the run stops at once with a non-zero exit.
+// Without --notify-buzz nothing is sent and the output and log are unchanged.
 
-import { readFileSync, appendFileSync, existsSync } from 'node:fs';
+import { readFileSync, appendFileSync, existsSync, writeFileSync, renameSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { sendBuzzDm } from '../lib/buzz-dm.mjs';
 
 export const DEFAULTS = Object.freeze({
   assignedMinutes: 15,
@@ -209,10 +234,10 @@ function consider(alerts, emitted, alert, nowMs, cooldownMs, warwick, refs) {
   alerts.push(alert);
 }
 
-export function summarise(alerts) {
-  if (!alerts.length) return 'shadow: 0 would-wake, 0 sent';
+export function summarise(alerts, sent = 0) {
+  if (!alerts.length) return `shadow: 0 would-wake, ${sent} sent`;
   const who = alerts.map(alert => `${alert.wouldWake}: ${alert.why}`).join('; ');
-  return `shadow: ${alerts.length} would-wake, 0 sent — ${who}`;
+  return `shadow: ${alerts.length} would-wake, ${sent} sent — ${who}`;
 }
 
 export function evaluate({ cards = [], promises = [], now, config = DEFAULTS, prior = [] }) {
@@ -285,7 +310,7 @@ export function evaluate({ cards = [], promises = [], now, config = DEFAULTS, pr
       if (progress == null) continue;
       let opensAt = progress + progressWindow;
       let sooner = false;
-      const dueRaw = card.nextActionDueAt ?? card.dueAt;
+      const dueRaw = card.nextActionDueAt ?? card.dueAt ?? card.monitorNextCheckAt;
       const dueMs = parseTime(dueRaw);
       if (!covered && dueMs != null && dueMs + graceMs < opensAt) {
         opensAt = dueMs + graceMs;
@@ -293,16 +318,41 @@ export function evaluate({ cards = [], promises = [], now, config = DEFAULTS, pr
       }
       const resolved = resolvedLevel(nowMs, opensAt, escalateMs, owner, deputy, config.warwick);
       if (!resolved) continue;
+      const note = sooner ? (person(card.monitorNotes) ?? person(card.nextAction)) : null;
+      const dueLabel = note ? `"${note}" due ${dueRaw}` : `due ${dueRaw}`;
       const base = sooner
-        ? `in progress, due sooner than ${config.inProgressHours} h: due ${dueRaw}`
+        ? `in progress, due sooner than ${config.inProgressHours} h: ${dueLabel}`
         : `in progress with no change for ${config.inProgressHours} h`;
       const why = resolved.level <= 0
         ? base
         : `${base}; escalate to ${resolved.target === config.warwick ? config.warwick : `deputy ${resolved.target}`}`;
       consider(alerts, emitted, line({
         now, target: resolved.target, why, condition: 'in-progress-stale', level: resolved.level,
-        workRef, owner, dueAt: sooner ? dueRaw : null, progressAt: iso(progress), episode: `progress:${iso(progress)}`,
+        workRef, owner, action: note, dueAt: sooner ? dueRaw : null, progressAt: iso(progress), episode: `progress:${iso(progress)}`,
       }), nowMs, cooldownMs, config.warwick, refs);
+    }
+
+    if (status === 'in_review') {
+      const dueRaw = card.nextActionDueAt ?? card.dueAt ?? card.monitorNextCheckAt;
+      const dueMs = parseTime(dueRaw);
+      if (!covered && dueMs != null) {
+        const opensAt = dueMs + graceMs;
+        if (nowMs >= opensAt && !((progress != null && progress >= dueMs) || ackedSince(card, nowMs, dueMs))) {
+          const resolved = resolvedLevel(nowMs, opensAt, escalateMs, owner, deputy, config.warwick);
+          if (resolved) {
+            const note = person(card.monitorNotes) ?? person(card.nextAction);
+            const dueLabel = note ? `"${note}" due ${dueRaw}` : `due ${dueRaw}`;
+            const base = `in review, wake more than ${config.promiseGraceMinutes} min overdue: ${dueLabel}`;
+            const why = resolved.level <= 0
+              ? base
+              : `${base}; escalate to ${resolved.target === config.warwick ? config.warwick : `deputy ${resolved.target}`}`;
+            consider(alerts, emitted, line({
+              now, target: resolved.target, why, condition: 'monitor-overdue', level: resolved.level,
+              workRef, owner, action: note, dueAt: dueRaw, progressAt: iso(progress), episode: `monitor:${dueRaw}`,
+            }), nowMs, cooldownMs, config.warwick, refs);
+          }
+        }
+      }
     }
   }
 
@@ -400,9 +450,20 @@ export function options(argv) {
     '--escalate-minutes': 'escalateMinutes',
     '--cooldown-minutes': 'cooldownMinutes',
     '--warwick': 'warwick',
+    '--bridge-log': 'bridgeLog',
+    '--gateway-log': 'gatewayLog',
+    '--delivery-status': 'deliveryStatus',
+    '--crumpet-pubkey': 'crumpetPubkey',
+    '--buzz-identity': 'buzzIdentity',
+    '--buzz-dir': 'buzzDir',
+    '--board-url': 'boardUrl',
   };
   const result = { paperclip: 'http://127.0.0.1:3100', out: 'shadow-log.jsonl' };
   for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--notify-buzz') {
+      result.notifyBuzz = true;
+      continue;
+    }
     const name = flags[argv[i]];
     if (!name) throw new Error('Invalid command-line arguments');
     const value = argv[++i];
@@ -461,8 +522,273 @@ export function appendLog(file, alerts) {
   appendFileSync(file, `${alerts.map(alert => JSON.stringify(alert)).join('\n')}\n`);
 }
 
-export async function run(argv, { fetcher = fetch, log = console.log, cwd = process.cwd() } = {}) {
+const NOT_TAKEN = /(?:^|[^A-Za-z0-9-])NOT-TAKEN(?:$|[^A-Za-z0-9-])/;
+const TAKEN = /(?:^|[^A-Za-z0-9-])TAKEN(?:$|[^A-Za-z0-9-])/;
+
+function jsonlEvents(text) {
+  const events = [];
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    if (!raw.trim()) continue;
+    try {
+      const event = JSON.parse(raw);
+      if (event && typeof event === 'object' && !Array.isArray(event)) events.push(event);
+    } catch { /* a gateway or bridge log can contain plain text too */ }
+  }
+  return events;
+}
+
+function signalName(record) {
+  const value = record?.status ?? record?.ev ?? record?.state ?? record?.signal;
+  if (value === 'NOT-TAKEN' || value === 'TAKEN' || value === 'UNANSWERED') return value;
+  return null;
+}
+
+function fieldsFromLine(line) {
+  const trimmed = line.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const body = JSON.parse(trimmed);
+      if (body && typeof body === 'object' && !Array.isArray(body)) return body;
+    } catch { /* key=value on the same line */ }
+  }
+  const fields = {};
+  const stamp = trimmed.match(/^(\d{4}-\d{2}-\d{2}T\S+)/);
+  if (stamp) fields.at = stamp[1];
+  for (const match of trimmed.matchAll(/(?:^|\s)([A-Za-z][\w-]*)=(\S+)/g)) fields[match[1]] = match[2];
+  return fields;
+}
+
+function lineSignal(line, fields) {
+  const named = signalName(fields);
+  if (named) return named;
+  if (NOT_TAKEN.test(line)) return 'NOT-TAKEN';
+  if (TAKEN.test(line)) return 'TAKEN';
+  return null;
+}
+
+function deliveryItems(body) {
+  if (body == null) return [];
+  if (Array.isArray(body)) return body;
+  if (typeof body !== 'object') return [];
+  for (const key of ['items', 'deliveries', 'queue', 'events']) {
+    if (Array.isArray(body[key])) return body[key];
+  }
+  if (signalName(body)) return [body];
+  return [];
+}
+
+function textField(value) {
+  return typeof value === 'string' ? value : null;
+}
+
+export function collectDelivery({ bridgeLog = '', gatewayLog = '', deliveryStatus = null } = {}) {
+  const unanswered = [];
+  const answered = new Set();
+  const seenUnanswered = new Set();
+  for (const event of jsonlEvents(bridgeLog)) {
+    if (event.ev === 'posted' && typeof event.replyTo === 'string') answered.add(event.replyTo);
+    if (event.ev === 'UNANSWERED' && typeof event.id === 'string' && !seenUnanswered.has(event.id)) {
+      seenUnanswered.add(event.id);
+      unanswered.push({
+        source: 'bridge-log',
+        id: event.id,
+        at: textField(event.at),
+        minutes: typeof event.minutes === 'number' ? event.minutes : null,
+      });
+    }
+  }
+
+  const open = new Map();
+  for (const raw of String(gatewayLog ?? '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const fields = fieldsFromLine(line);
+    const signal = lineSignal(line, fields);
+    const id = textField(fields.id);
+    if (signal === 'TAKEN') {
+      if (id) open.delete(id);
+      continue;
+    }
+    if (signal !== 'NOT-TAKEN') continue;
+    const key = id ?? `line:${line}`;
+    if (open.has(key)) continue;
+    open.set(key, { source: 'gateway-log', id, at: textField(fields.at), agent: textField(fields.agent) });
+  }
+
+  for (const item of deliveryItems(deliveryStatus)) {
+    if (!item || typeof item !== 'object') continue;
+    const signal = signalName(item);
+    const id = textField(item.id);
+    if (signal === 'TAKEN') {
+      if (id) open.delete(id);
+      continue;
+    }
+    if (signal !== 'NOT-TAKEN') continue;
+    const key = id ?? `status:${JSON.stringify(item)}`;
+    const existing = open.get(key);
+    if (existing) {
+      if (existing.source === 'gateway-log') existing.source = 'gateway-log+delivery-status';
+      continue;
+    }
+    open.set(key, { source: 'delivery-status', id, at: textField(item.at), agent: textField(item.agent) });
+  }
+
+  return {
+    unanswered: unanswered.filter(item => !answered.has(item.id)),
+    notTaken: [...open.values()],
+    sent: false,
+    wakes: 0,
+  };
+}
+
+export function summariseDelivery(delivery) {
+  const unanswered = delivery?.unanswered?.length ?? 0;
+  const notTaken = delivery?.notTaken?.length ?? 0;
+  return `delivery: ${unanswered} UNANSWERED, ${notTaken} NOT-TAKEN, 0 wakes`;
+}
+
+function readText(file, label) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    throw new Error(`Cannot read ${label}`);
+  }
+  if (text.length > MAX_JSON_CHARS) throw new Error(`Refusing to read ${file}: file is too large`);
+  return text;
+}
+
+function deliveryFromOpts(opts) {
+  if (!opts.bridgeLog && !opts.gatewayLog && !opts.deliveryStatus) return null;
+  return collectDelivery({
+    bridgeLog: opts.bridgeLog ? readText(opts.bridgeLog, 'the bridge log') : '',
+    gatewayLog: opts.gatewayLog ? readText(opts.gatewayLog, 'the gateway log') : '',
+    deliveryStatus: opts.deliveryStatus ? readJson(opts.deliveryStatus) : null,
+  });
+}
+
+// --- Buzz notice for Warwick-level stalls (GH-21) ---------------------------------------------------------------
+
+const NOTIFY_SETTINGS = [
+  ['crumpetPubkey', '--crumpet-pubkey', 'STAPLE_CRUMPET_PUBKEY'],
+  ['buzzIdentity', '--buzz-identity', 'STAPLE_BUZZ_IDENTITY'],
+  ['buzzDir', '--buzz-dir', 'STAPLE_BUZZ_DIR'],
+];
+
+export function notifyConfig(opts, env = process.env) {
+  const pick = (key, envName) => {
+    const value = opts[key] ?? env?.[envName];
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+  };
+  const missing = NOTIFY_SETTINGS.filter(([key, , envName]) => !pick(key, envName)).map(([, flag, envName]) => `${flag} (or ${envName})`);
+  if (missing.length) throw new Error(`--notify-buzz needs: ${missing.join(', ')}`);
+  const recipientPubkey = pick('crumpetPubkey', 'STAPLE_CRUMPET_PUBKEY');
+  if (!/^[0-9a-f]{64}$/i.test(recipientPubkey) && !/^npub1[0-9a-z]+$/.test(recipientPubkey)) {
+    throw new Error('The Crumpet pubkey must be 64 hex characters or an npub1... key');
+  }
+  return {
+    recipientPubkey,
+    identityFile: pick('buzzIdentity', 'STAPLE_BUZZ_IDENTITY'),
+    buzzDir: pick('buzzDir', 'STAPLE_BUZZ_DIR'),
+    boardUrl: pick('boardUrl', 'STAPLE_BOARD_URL'),
+  };
+}
+
+const defaultSender = ({ buzzDir, identityFile, recipientPubkey, text }) => sendBuzzDm({ buzzDir, identityFile, recipientPubkey, text });
+
+function isWarwickAlert(alert, config) {
+  return alert.wouldWake === config.warwick && alert.level >= 1;
+}
+
+function notifyKey(alert) {
+  return `${alert.workRef}|${alert.condition}|${alert.episode}`;
+}
+
+function readNotified(file) {
+  if (!existsSync(file)) return {};
+  const body = readJson(file);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error(`Invalid notified state: ${file}`);
+  return body;
+}
+
+function writeNotified(file, state) {
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
+  renameSync(tmp, file);
+}
+
+function ageOf(fromIso, nowMs) {
+  const from = parseTime(fromIso);
+  if (from == null || from > nowMs) return null;
+  const minutes = Math.floor((nowMs - from) / MINUTE);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+export function dmText(alert, card, now, config, boardUrl) {
+  const title = typeof card?.title === 'string' ? card.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+  const age = ageOf(alert.lastProgressAt, now.getTime());
+  const since = alert.lastProgressAt ?? 'unknown';
+  const identifier = typeof card?.identifier === 'string' && card.identifier.trim() ? card.identifier.trim() : null;
+  const link = boardUrl && identifier ? ` Card: ${boardUrl.replace(/\/+$/, '')}/${encodeURIComponent(identifier)}.` : '';
+  const head = `Staple stall for ${config.warwick}: ${alert.workRef}${title ? ` ${title}` : ''}`;
+  return `${head}, ${alert.condition}, owner ${alert.owner}, no progress since ${since}${age ? ` (${age})` : ''}.${link}`;
+}
+
+async function attempt(sender, notify, text) {
+  try {
+    const res = await sender({ buzzDir: notify.buzzDir, identityFile: notify.identityFile, recipientPubkey: notify.recipientPubkey, text });
+    if (res?.ok === true) return { ok: true };
+    return { ok: false, error: res?.msg === 'timeout' ? 'timeout' : 'relay-rejected' };
+  } catch {
+    return { ok: false, error: 'send-threw' };
+  }
+}
+
+// Sends one DM per new Warwick-level alert, and retries earlier failures while the same stall is still open.
+// New alerts are decorated in place (sent / notifiedAt / error) before they are logged; a retry that succeeds
+// returns an extra log line. Notified state is saved after every attempt.
+async function notifyWarwick({ alerts, cards, promises, now, config, notify, sender, statePath }) {
+  const state = readNotified(statePath);
+  const nowIso = now.toISOString();
+  const fresh = alerts.filter(alert => isWarwickAlert(alert, config));
+  const freshKeys = new Set(fresh.map(notifyKey));
+  const retries = evaluate({ cards, promises, now, config, prior: [] })
+    .filter(alert => isWarwickAlert(alert, config) && !freshKeys.has(notifyKey(alert)))
+    .filter(alert => state[notifyKey(alert)] && !state[notifyKey(alert)].notifiedAt);
+  const extraLines = [];
+  let sent = 0;
+  for (const [alert, isRetry] of [...fresh.map(a => [a, false]), ...retries.map(a => [a, true])]) {
+    const key = notifyKey(alert);
+    if (state[key]?.notifiedAt) {
+      if (!isRetry) { alert.sent = true; alert.notifiedAt = state[key].notifiedAt; }
+      continue;
+    }
+    const text = dmText(alert, cardFor(cards, alert.workRef), now, config, notify.boardUrl);
+    const result = await attempt(sender, notify, text);
+    if (result.ok) {
+      sent++;
+      state[key] = { notifiedAt: nowIso };
+    } else {
+      state[key] = { failedAt: nowIso, error: result.error, attempts: (state[key]?.attempts ?? 0) + 1 };
+    }
+    writeNotified(statePath, state);
+    if (!isRetry) {
+      alert.sent = result.ok;
+      if (result.ok) alert.notifiedAt = nowIso;
+      else alert.error = result.error;
+    } else if (result.ok) {
+      extraLines.push({ ...alert, at: nowIso, sent: true, notifiedAt: nowIso });
+    }
+  }
+  return { sent, extraLines };
+}
+
+export async function run(argv, { fetcher = fetch, log = console.log, cwd = process.cwd(), sender = defaultSender, env = process.env } = {}) {
   const opts = options(argv);
+  const notify = opts.notifyBuzz ? notifyConfig(opts, env) : null;
   const config = configFrom(opts, opts.config ? readConfig(opts.config) : {});
   const now = opts.now ? new Date(opts.now) : new Date();
   if (Number.isNaN(now.getTime())) throw new Error('--now must be an ISO time');
@@ -472,10 +798,14 @@ export async function run(argv, { fetcher = fetch, log = console.log, cwd = proc
   const promises = opts.promises ? readPromises(opts.promises) : [];
   const out = isAbsolute(opts.out) ? opts.out : join(cwd, opts.out);
   const alerts = evaluate({ cards, promises, now, config, prior: readLog(out) });
-  appendLog(out, alerts);
-  const summary = summarise(alerts);
+  let notified = null;
+  if (notify) notified = await notifyWarwick({ alerts, cards, promises, now, config, notify, sender, statePath: `${out}.notified.json` });
+  appendLog(out, notified ? [...alerts, ...notified.extraLines] : alerts);
+  const delivery = deliveryFromOpts(opts);
+  const base = notified ? summarise(alerts, notified.sent) : summarise(alerts);
+  const summary = delivery ? `${base}; ${summariseDelivery(delivery)}` : base;
   log(summary);
-  return { alerts, summary };
+  return notified ? { alerts, summary, delivery, notified: notified.sent } : { alerts, summary, delivery };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

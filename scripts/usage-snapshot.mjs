@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Read-only fuel gauge. Local JSON only: no model calls and no network.
-// Writes snapshot.json beside its sources and prints one summary line.
+// Writes snapshot.json beside its sources, appends one line to usage-history.jsonl, and prints one summary line.
 //
 // anthropic.json is the cache-gauge file: windows[].usedPercent, remainingPercent, resetsAt.
 // manual.json is what Warwick types from his apps:
@@ -15,18 +15,23 @@
 // two hours, or whose reset time has passed, is stale and stays out of the use-first order.
 // Nothing read is "unknown". Numbers are never estimated.
 // <pool>.json, for any of the six pools, is a reader file in the same shape as anthropic.json, written by
-// scripts/usage-readers/ (GH-52, part of #10). Like anthropic.json, it always beats manual.json, even when stale.
+// scripts/usage-readers/ (GH-52, part of #10). It can also carry capacityScope and opaque meteredLimits; a model is
+// named only when the provider explicitly reports one. Like anthropic.json, it always beats manual.json, even when stale.
 // A confidence containing "untrusted" is shown but kept out of the use-first order, as a stale reading is.
 // valueLeftGBP = monthly price / 4.33 * remainingPercent / 100, and only for a weekly window.
 // A shorter window keeps its percent and leaves the weekly value unknown.
 // Summary order: soonest reset first, then the most money left.
 // A free pool keeps its percent and a £0 value, and never ranks above a paid pool that is about to expire.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_USAGE_DIR = 'C:\\ClaudeStuff\\Shared\\usage';
+export const USAGE_HISTORY_FILENAME = 'usage-history.jsonl';
+export const DEFAULT_USAGE_HISTORY = join(DEFAULT_USAGE_DIR, USAGE_HISTORY_FILENAME);
 export const POOLS = Object.freeze([
   'anthropic', 'openai', 'grok', 'google-gemini', 'google-thirdparty', 'meta-muse',
 ]);
@@ -63,6 +68,44 @@ export function usageDir(argv, fallback = DEFAULT_USAGE_DIR) {
   return dir ?? fallback;
 }
 
+export function parseSnapshotArgs(argv, fallbackDir = DEFAULT_USAGE_DIR) {
+  let dir = null;
+  let historyPath = null;
+  let dryRun = false;
+  let appendHistory = true;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (arg === '--no-history') {
+      appendHistory = false;
+      continue;
+    }
+    if (arg === '--dir' || arg === '--usage-history') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error(`${arg} needs a path`);
+      if (arg === '--dir') {
+        if (dir) throw new Error('--dir was given twice');
+        dir = value;
+      } else {
+        if (historyPath) throw new Error('--usage-history was given twice');
+        historyPath = value;
+      }
+      continue;
+    }
+    throw new Error('Invalid command-line arguments');
+  }
+  const resolvedDir = dir ?? fallbackDir;
+  return {
+    dir: resolvedDir,
+    historyPath: historyPath ?? join(resolvedDir, USAGE_HISTORY_FILENAME),
+    dryRun,
+    appendHistory,
+  };
+}
+
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -75,6 +118,10 @@ function instant(value) {
   if (typeof value !== 'string' || !ISO_INSTANT.test(value)) return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
+}
+
+function staleAt(fetchedMs, resetMs, now) {
+  return fetchedMs === null || now.getTime() - fetchedMs > STALE_AFTER_MS || (resetMs !== null && resetMs <= now.getTime());
 }
 
 function token(value, pattern, fallback) {
@@ -137,7 +184,6 @@ function weeklyValue(kind, pricePerMonth, remainingPercent) {
 function readingFrom(input, now) {
   const fetchedMs = instant(input.fetchedAt);
   const resetMs = typeof input.resetsAt === 'number' ? input.resetsAt : instant(input.resetsAt);
-  const expired = resetMs !== null && resetMs <= now.getTime();
   const hoursToReset = resetMs === null ? 'unknown' : Math.round(((resetMs - now.getTime()) / 3600000) * 100) / 100;
   // A five_hour window already past its reset has rolled over, so it is not shown and cannot bite.
   const five = input.fiveHour;
@@ -156,7 +202,9 @@ function readingFrom(input, now) {
     source: input.source,
     fetchedAt: fetchedMs === null ? 'unknown' : new Date(fetchedMs).toISOString(),
     confidence: input.confidence,
-    stale: fetchedMs === null || now.getTime() - fetchedMs > STALE_AFTER_MS || expired,
+    capacityScope: input.capacityScope ?? 'unknown',
+    meteredLimits: input.meteredLimits ?? 'unknown',
+    stale: staleAt(fetchedMs, resetMs, now),
     window: input.window,
     priceGBPPerMonth: PRICES_GBP_PER_MONTH[input.pool],
     valueLeftGBP: weeklyValue(input.window, PRICES_GBP_PER_MONTH[input.pool], input.remainingPercent),
@@ -178,15 +226,72 @@ function poolFileReading(doc, pool, now) {
   if (doc.pool !== undefined && doc.pool !== pool) return null;
   if (!Array.isArray(doc.windows)) throw new Error(`${name} has no windows`);
   const window = pickWindow(doc.windows);
-  if (!window) return null;
   const defaults = FILE_DEFAULTS[pool] ?? { source: 'reader', confidence: 'unknown' };
+  const source = token(doc.source, /^[a-z0-9][a-z0-9._-]{0,80}$/i, defaults.source);
+  const confidence = token(doc.confidence, /^[a-z0-9-]{1,80}$/i, defaults.confidence);
+  const poolFetchedMs = instant(doc.fetchedAt);
+  const capacityScope = isObject(doc.capacityScope) && doc.capacityScope.kind === 'shared'
+    ? {
+      kind: 'shared',
+      id: token(doc.capacityScope.id, /^[a-z0-9_-]{1,80}$/i, 'unknown'),
+      group: token(doc.capacityScope.group, /^[a-z0-9][a-z0-9 -]{0,80}$/i, 'unknown'),
+      model: token(doc.capacityScope.model, /^[a-z0-9._-]{1,80}$/i, 'unknown'),
+      bucketIds: Array.isArray(doc.capacityScope.bucketIds)
+        ? doc.capacityScope.bucketIds.filter(id => typeof id === 'string' && /^[a-z0-9._-]{1,100}$/i.test(id))
+        : [],
+    }
+    : 'unknown';
+  const meteredLimits = Array.isArray(doc.meteredLimits)
+    ? doc.meteredLimits.flatMap((limit) => {
+      if (!isObject(limit) || !token(limit.id, /^[a-z0-9._-]{1,100}$/i, '')) return [];
+      const windows = Array.isArray(limit.windows) ? limit.windows.flatMap((item) => {
+        if (!isObject(item)) return [];
+        const remainingPercent = remainingOf(item);
+        if (remainingPercent === null) return [];
+        return [{
+          kind: token(item.kind, /^[a-z0-9_-]{1,40}$/i, 'unknown'),
+          remainingPercent,
+          resetsAt: instant(item.resetsAt) === null ? 'unknown' : new Date(instant(item.resetsAt)).toISOString(),
+        }];
+      }) : [];
+      const limitSource = token(limit.source, /^[a-z0-9][a-z0-9._-]{0,80}$/i, source);
+      const limitConfidence = token(limit.confidence, /^[a-z0-9-]{1,80}$/i, confidence);
+      const fetchedMs = instant(limit.fetchedAt) ?? poolFetchedMs;
+      const limitFetchedAt = fetchedMs === null ? 'unknown' : new Date(fetchedMs).toISOString();
+      const liveWindow = windows.some(item => instant(item.resetsAt) === null || instant(item.resetsAt) > now.getTime());
+      return windows.length ? [{
+        id: limit.id,
+        model: token(limit.model, /^[a-z0-9._-]{1,100}$/i, 'unknown'),
+        windows,
+        source: limitSource,
+        confidence: limitConfidence,
+        fetchedAt: limitFetchedAt,
+        stale: staleAt(fetchedMs, null, now) || !liveWindow,
+      }] : [];
+    })
+    : 'unknown';
+  if (!window) {
+    if (meteredLimits === 'unknown' || !meteredLimits.length) return null;
+    const fetchedMs = poolFetchedMs;
+    return {
+      ...unknownPool(pool),
+      source,
+      fetchedAt: fetchedMs === null ? 'unknown' : new Date(fetchedMs).toISOString(),
+      confidence,
+      stale: staleAt(fetchedMs, null, now),
+      capacityScope,
+      meteredLimits,
+    };
+  }
   return readingFrom({
     pool,
     remainingPercent: window.remainingPercent,
     resetsAt: window.resetsAt,
-    source: token(doc.source, /^[a-z0-9][a-z0-9._-]{0,80}$/i, defaults.source),
+    source,
     fetchedAt: doc.fetchedAt,
-    confidence: token(doc.confidence, /^[a-z0-9-]{1,80}$/i, defaults.confidence),
+    confidence,
+    capacityScope,
+    meteredLimits,
     window: window.kind,
     fiveHour: window.fiveHour,
   }, now);
@@ -194,7 +299,12 @@ function poolFileReading(doc, pool, now) {
 
 // A reader file always wins over manual.json, even when stale: a hand-typed figure never replaces a read one
 // (the same rule anthropic.json has always had).
+// The one exception: a reader file with metered buckets but no shared window reads 'unknown'; a manual reading
+// for that pool wins, and the file's metered limits ride along on it.
 function chooseReading(fromFile, fromManual) {
+  if (fromFile && fromManual && fromFile.remainingPercent === 'unknown') {
+    return { ...fromManual, capacityScope: fromFile.capacityScope, meteredLimits: fromFile.meteredLimits };
+  }
   return fromFile ?? fromManual ?? null;
 }
 
@@ -235,6 +345,8 @@ function unknownPool(pool) {
     source: 'unknown',
     fetchedAt: 'unknown',
     confidence: 'unknown',
+    capacityScope: 'unknown',
+    meteredLimits: 'unknown',
     stale: false,
     window: 'unknown',
     priceGBPPerMonth: PRICES_GBP_PER_MONTH[pool],
@@ -306,13 +418,120 @@ export function buildSnapshot({ dir, now }) {
   return snapshot;
 }
 
+function roundPercent(value) {
+  return Math.round(value * 10000) / 10000;
+}
+
+export function buildHistoryEntry(snapshot) {
+  if (!isObject(snapshot)) throw new Error('snapshot must be an object');
+  const rawTs = typeof snapshot.generatedAt === 'string' && snapshot.generatedAt
+    ? snapshot.generatedAt
+    : (typeof snapshot.timestamp === 'string' && snapshot.timestamp ? snapshot.timestamp : null);
+  const tsMs = instant(rawTs);
+  if (tsMs === null) throw new Error('snapshot must have a valid timestamp');
+  const timestamp = new Date(tsMs).toISOString();
+  const sourcePools = Array.isArray(snapshot.pools) ? snapshot.pools : [];
+  const pools = [];
+  for (const item of sourcePools) {
+    if (!isObject(item) || typeof item.pool !== 'string' || !POOLS.includes(item.pool)) continue;
+    const remaining = finite(item.remainingPercent);
+    const used = finite(item.usedPercent);
+    let remainingPercent = null;
+    let usedPercent = null;
+    if (remaining !== null && remaining >= 0 && remaining <= 100) {
+      remainingPercent = roundPercent(remaining);
+      usedPercent = used !== null && used >= 0 && used <= 100 && Math.abs(used + remaining - 100) <= 0.05
+        ? roundPercent(used)
+        : roundPercent(100 - remainingPercent);
+    } else if (used !== null && used >= 0 && used <= 100) {
+      usedPercent = roundPercent(used);
+      remainingPercent = roundPercent(100 - usedPercent);
+    }
+    if (usedPercent === null) continue;
+    const window = typeof item.window === 'string' && item.window !== '' ? item.window : 'unknown';
+    const resetMs = typeof item.resetsAt === 'number' ? item.resetsAt : instant(item.resetsAt);
+    pools.push({
+      pool: item.pool,
+      usedPercent,
+      remainingPercent,
+      window,
+      resetsAt: resetMs === null ? null : new Date(resetMs).toISOString(),
+    });
+  }
+  return { timestamp, pools };
+}
+
+function needsLeadingNewline(filePath) {
+  let fd;
+  try {
+    const st = statSync(filePath);
+    if (st.isDirectory()) throw new Error(`Cannot append usage history: ${filePath} is a directory`);
+    if (st.size === 0) return false;
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(1);
+    readSync(fd, buf, 0, 1, st.size - 1);
+    return buf[0] !== 0x0a;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function appendUsageHistory(historyPath, snapshot) {
+  if (typeof historyPath !== 'string' || historyPath.trim() === '') {
+    throw new Error('historyPath is required');
+  }
+  const entry = buildHistoryEntry(snapshot);
+  const line = JSON.stringify(entry);
+  mkdirSync(dirname(historyPath), { recursive: true });
+  const prefix = needsLeadingNewline(historyPath) ? '\n' : '';
+  appendFileSync(historyPath, `${prefix}${line}\n`, { encoding: 'utf8', flag: 'a' });
+  return entry;
+}
+
+export function writeSnapshot({
+  dir,
+  snapshot,
+  historyPath = join(dir, USAGE_HISTORY_FILENAME),
+  appendHistory = true,
+  dryRun = false,
+}) {
+  if (typeof dir !== 'string' || dir === '') throw new Error('dir is required');
+  const resolvedHistory = appendHistory ? historyPath : null;
+  const entry = appendHistory ? buildHistoryEntry(snapshot) : null;
+  if (dryRun) {
+    return {
+      snapshotPath: join(dir, 'snapshot.json'),
+      historyPath: resolvedHistory,
+      entry,
+      written: false,
+    };
+  }
+  mkdirSync(dir, { recursive: true });
+  const snapshotPath = join(dir, 'snapshot.json');
+  writeFileSync(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`);
+  if (appendHistory) appendUsageHistory(resolvedHistory, snapshot);
+  return {
+    snapshotPath,
+    historyPath: resolvedHistory,
+    entry,
+    written: true,
+  };
+}
+
+export function runSnapshot(argv, { now = new Date(), log = console.log } = {}) {
+  const { dir, historyPath, dryRun, appendHistory } = parseSnapshotArgs(argv);
+  const snapshot = buildSnapshot({ dir, now });
+  const writeResult = writeSnapshot({ dir, snapshot, historyPath, appendHistory, dryRun });
+  log(snapshot.summary);
+  return { snapshot, ...writeResult };
+}
+
 function main() {
   try {
-    const dir = usageDir(process.argv.slice(2));
-    const snapshot = buildSnapshot({ dir, now: new Date() });
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'snapshot.json'), `${JSON.stringify(snapshot, null, 2)}\n`);
-    console.log(snapshot.summary);
+    runSnapshot(process.argv.slice(2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Usage snapshot failed');
     process.exitCode = 1;

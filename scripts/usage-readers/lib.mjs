@@ -1,6 +1,8 @@
 // Shared helpers for the usage readers (GH-52, part of #10).
 // Every reader writes <pool>.json in the same shape as anthropic.json:
 //   { pool, source, confidence, fetchedAt, windows: [ { kind, usedPercent, remainingPercent, resetsAt } ] }
+// Optional capacityScope and meteredLimits identify shared entitlements and separately reported buckets; a limit ID
+// is not treated as a model name unless its provider supplies that model explicitly.
 // A reader that can't read writes nothing. A number is never estimated.
 import { execFile } from 'node:child_process';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
@@ -49,9 +51,9 @@ export function windowFrom({ kind, usedPercent = null, remainingPercent = null, 
   return { kind, usedPercent: u, remainingPercent: r, resetsAt: isoFrom(resetsAt) };
 }
 
-export function reading({ pool, source, confidence, fetchedAt, windows, extra = {} }) {
+export function reading({ pool, source, confidence, fetchedAt, windows, extra = {}, allowEmptyWindows = false }) {
   const usable = windows.filter(Boolean);
-  if (!usable.length) throw new Error(`${pool}: no usable window`);
+  if (!usable.length && !allowEmptyWindows) throw new Error(`${pool}: no usable window`);
   return { pool, source, confidence, fetchedAt: isoFrom(fetchedAt) ?? new Date().toISOString(), ...extra, windows: usable };
 }
 
@@ -72,11 +74,17 @@ export function runJson(exe, args, { timeoutMs = 30000, execFileFn = execFile } 
   });
 }
 
-export function parseArgs(argv, known) {
+export function parseArgs(argv, known, booleanFlags = []) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
     const name = argv[i].replace(/^--/, '');
-    if (!argv[i].startsWith('--') || !known.includes(name)) throw new Error(`unknown argument ${argv[i]}`);
+    const isKnown = known.includes(name);
+    const isBool = booleanFlags.includes(name);
+    if (!argv[i].startsWith('--') || (!isKnown && !isBool)) throw new Error(`unknown argument ${argv[i]}`);
+    if (isBool) {
+      out[name] = true;
+      continue;
+    }
     const value = argv[++i];
     if (!value || value.startsWith('--')) throw new Error(`--${name} needs a value`);
     out[name] = value;

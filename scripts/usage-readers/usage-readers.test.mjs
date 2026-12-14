@@ -6,13 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { buildSnapshot } from '../usage-snapshot.mjs';
+import { buildSnapshot, USAGE_HISTORY_FILENAME } from '../usage-snapshot.mjs';
 import { CONFIDENCE_AGY, fromAgyUsage, readAntigravity } from './antigravity.mjs';
 import { ALLOWED_METHODS, fromAppServer, fromSessionEvent, newestSessionEvent, readAppServer, readOpenAI } from './codex.mjs';
 import { fromGrokUsage, readGrok } from './grok.mjs';
 import { extraUsageFrom, fromHermesUsage, hermesCommand, readHermes } from './hermes.mjs';
 import { reading, windowFrom, writeReading } from './lib.mjs';
-import { exitCodeFor, FALLBACK_READERS, mainAnthropicUsable, OPTIONAL_READERS, READERS, readAll } from './read-all.mjs';
+import { exitCodeFor, FALLBACK_READERS, mainAnthropicUsable, OPTIONAL_READERS, READERS, readAll, runReadAll } from './read-all.mjs';
 
 // ---- sample outputs, captured on the HP on 12 Dec 2026 (shapes unchanged; no account data) ----------------------------
 const APP_SERVER_RESULT = {
@@ -65,7 +65,7 @@ test('codex session-log event -> openai.json dated at the event, not now', () =>
   assert.equal(doc.windows.find(w => w.kind === 'five_hour').usedPercent, 19);
 });
 
-function fakeAppServer({ answer = true } = {}) {
+function fakeAppServer({ answer = true, result = APP_SERVER_RESULT } = {}) {
   const sent = [];
   const child = new EventEmitter();
   child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.kill = () => {};
@@ -76,7 +76,7 @@ function fakeAppServer({ answer = true } = {}) {
       const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); sent.push(m.method);
       if (!answer) continue;
       if (m.method === 'initialize') child.stdout.write(`${JSON.stringify({ id: m.id, result: {} })}\n`);
-      if (m.method === 'account/rateLimits/read') child.stdout.write(`${JSON.stringify({ id: m.id, result: APP_SERVER_RESULT })}\n`);
+      if (m.method === 'account/rateLimits/read') child.stdout.write(`${JSON.stringify({ id: m.id, result })}\n`);
     }
   });
   return { spawnFn: () => child, sent };
@@ -104,8 +104,41 @@ test('codex falls back to the newest session log when the app-server does not an
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('codex uses the session shared window but retains app-server metered provenance', async () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, 'rollout.jsonl'), `${JSON.stringify(SESSION_EVENT)}\n`);
+    const appResult = { rateLimitsByLimitId: {
+      'meter-bucket-1': { limitId: 'meter-bucket-1', primary: { usedPercent: 25, windowDurationMins: 300 } },
+    } };
+    const doc = await readOpenAI({
+      codexExe: 'codex.exe', sessionsDir: dir, spawnFn: fakeAppServer({ result: appResult }).spawnFn,
+    });
+    assert.equal(doc.source, 'codex-session-log');
+    assert.equal(weekly(doc).remainingPercent, 95);
+    assert.equal(doc.meteredLimits[0].id, 'meter-bucket-1');
+    assert.equal(doc.meteredLimits[0].source, 'codex-app-server');
+    assert.equal(doc.meteredLimits[0].confidence, 'provider-reported');
+    assert.notEqual(doc.meteredLimits[0].fetchedAt, doc.fetchedAt);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('codex keeps session fallback when app-server has neither a shared window nor metered windows', async () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, 'rollout.jsonl'), `${JSON.stringify(SESSION_EVENT)}\n`);
+    const doc = await readOpenAI({
+      codexExe: 'codex.exe', sessionsDir: dir,
+      spawnFn: fakeAppServer({ result: { rateLimitsByLimitId: { codex: {} } } }).spawnFn,
+    });
+    assert.equal(doc.source, 'codex-session-log');
+    assert.equal(weekly(doc).remainingPercent, 95);
+    assert.equal(doc.meteredLimits, 'unknown');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 // PR 65 review, finding 2 (guard and test ported from Rook's aa8880ae)
-test('codex uses only the general codex bucket, never a model-specific one', () => {
+test('codex uses only the general codex bucket for the shared pool', () => {
   const general = APP_SERVER_RESULT.rateLimitsByLimitId.codex;
   const preferred = fromAppServer({ rateLimits: { limitId: 'codex_other', primary: { usedPercent: 0, windowDurationMins: 10080 } },
     rateLimitsByLimitId: { codex: general } }, '2026-12-12T21:40:00.000Z');
@@ -114,6 +147,40 @@ test('codex uses only the general codex bucket, never a model-specific one', () 
   assert.equal(weekly(fromAppServer({ rateLimits: { ...general, limitId: undefined } }, '2026-12-12T21:40:00.000Z')).remainingPercent, 95);
   const other = structuredClone(SESSION_EVENT); other.payload.rate_limits.limit_id = 'gpt_model_x';
   assert.throws(() => fromSessionEvent(other), /not the general codex bucket/);
+});
+
+test('codex keeps opaque metered limit IDs separate and uses only an explicit model slug', () => {
+  const modelResult = structuredClone(APP_SERVER_RESULT);
+  modelResult.rateLimitsByLimitId['gpt-5.1'] = {
+    limitId: 'gpt-5.1', normalModelSlug: 'gpt-5.1',
+    primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1797130213 },
+    secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1797654043 },
+  };
+  modelResult.rateLimitsByLimitId['gpt-5.2'] = {
+    limitId: 'gpt-5.2', primary: { usedPercent: 35, windowDurationMins: 300, resetsAt: 1797130213 },
+  };
+  modelResult.rateLimitsByLimitId.codex_other = {
+    limitId: 'codex', primary: { usedPercent: 99, windowDurationMins: 300 },
+  };
+  const doc = fromAppServer(modelResult, '2026-12-12T21:40:00.000Z');
+  assert.deepEqual(doc.capacityScope, { kind: 'shared', id: 'codex', model: 'unknown' });
+  assert.deepEqual(doc.meteredLimits, [{ id: 'gpt-5.1', model: 'gpt-5.1', windows: [
+    { kind: 'five_hour', usedPercent: 25, remainingPercent: 75, resetsAt: '2026-12-13T02:50:13.000Z' },
+    { kind: 'seven_day', usedPercent: 40, remainingPercent: 60, resetsAt: '2026-12-19T04:20:43.000Z' },
+  ], source: 'codex-app-server', confidence: 'provider-reported', fetchedAt: '2026-12-12T21:40:00.000Z' }, { id: 'gpt-5.2', model: 'unknown', windows: [
+    { kind: 'five_hour', usedPercent: 35, remainingPercent: 65, resetsAt: '2026-12-13T02:50:13.000Z' },
+  ], source: 'codex-app-server', confidence: 'provider-reported', fetchedAt: '2026-12-12T21:40:00.000Z' }]);
+  assert.equal(fromSessionEvent(SESSION_EVENT).meteredLimits, 'unknown');
+});
+
+test('codex app-server preserves metered limits when the shared quota is missing', () => {
+  const doc = fromAppServer({ rateLimitsByLimitId: {
+    'gpt-5.1': { limitId: 'gpt-5.1', primary: { usedPercent: 25, windowDurationMins: 300 } },
+  } }, '2026-12-12T21:40:00.000Z');
+  assert.deepEqual(doc.windows, []);
+  assert.equal(doc.capacityScope, 'unknown');
+  assert.equal(doc.meteredLimits[0].id, 'gpt-5.1');
+  assert.throws(() => fromAppServer({ rateLimitsByLimitId: { codex: {} } }, '2026-12-12T21:40:00.000Z'), /no general codex bucket/);
 });
 
 // PR 65 review, finding 3: newest valid event by its own timestamp, guard applied to the fallback too
@@ -143,6 +210,11 @@ test('agy usage -> google-gemini and google-thirdparty, untrusted, disabled buck
   assert.ok(docs.every(d => d.confidence === CONFIDENCE_AGY && CONFIDENCE_AGY === 'cli-reported-untrusted'));
   const [gemini, third] = docs;
   assert.deepEqual(gemini.windows, [{ kind: 'seven_day', usedPercent: 100, remainingPercent: 0, resetsAt: '2026-12-13T22:15:01.000Z' }]);
+  assert.deepEqual(gemini.capacityScope, {
+    kind: 'shared', id: 'gemini-models', group: 'Gemini Models', model: 'unknown',
+    bucketIds: ['gemini-weekly'],
+  });
+  assert.equal(gemini.meteredLimits, 'unknown');
   assert.equal(weekly(third).remainingPercent, 1.3276);
   assert.equal(third.windows.find(w => w.kind === 'five_hour').remainingPercent, 100);
 });
@@ -358,11 +430,35 @@ test('snapshot: an empty pool is not ranked first just because it resets soonest
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('snapshot keeps metered limits visible while a missing shared quota stays unknown', () => {
+  const dir = tmp();
+  try {
+    const doc = fromAppServer({ rateLimitsByLimitId: {
+      'limit-bucket-7': { limitId: 'limit-bucket-7', primary: { usedPercent: 35, windowDurationMins: 300 } },
+    } }, '2026-12-12T21:40:00.000Z');
+    writeReading(dir, doc);
+    const snap = buildSnapshot({ dir, now: new Date('2026-12-12T22:00:00.000Z') });
+    const openai = snap.pools.find((row) => row.pool === 'openai');
+    assert.equal(openai.remainingPercent, 'unknown');
+    assert.equal(openai.capacityScope, 'unknown');
+    assert.equal(openai.confidence, 'provider-reported');
+    assert.deepEqual(openai.meteredLimits, [{
+      id: 'limit-bucket-7', model: 'unknown',
+      windows: [{ kind: 'five_hour', remainingPercent: 65, resetsAt: 'unknown' }],
+      source: 'codex-app-server', confidence: 'provider-reported', fetchedAt: '2026-12-12T21:40:00.000Z', stale: false,
+    }]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('snapshot: a reader file beats manual.json, and untrusted pools stay out of the use-first order', () => {
   const dir = tmp();
   try {
     const at = '2026-12-12T21:40:00.000Z';
-    writeReading(dir, fromAppServer(APP_SERVER_RESULT, at));
+    const modelResult = structuredClone(APP_SERVER_RESULT);
+    modelResult.rateLimitsByLimitId['gpt-5.1'] = {
+      limitId: 'gpt-5.1', primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1797130213 },
+    };
+    writeReading(dir, fromAppServer(modelResult, at));
     for (const d of fromAgyUsage(AGY_USAGE, at)) writeReading(dir, d);
     writeFileSync(join(dir, 'manual.json'), JSON.stringify({ pools: [
       { pool: 'openai', kind: 'seven_day', remainingPercent: 98, resetsAt: null, fetchedAt: '2026-12-12T11:57:00.000Z' },
@@ -371,9 +467,107 @@ test('snapshot: a reader file beats manual.json, and untrusted pools stay out of
     const row = (p) => snap.pools.find(r => r.pool === p);
     assert.equal(row('openai').remainingPercent, 95);
     assert.equal(row('openai').source, 'codex-app-server');
+    assert.deepEqual(row('openai').capacityScope, {
+      kind: 'shared', id: 'codex', group: 'unknown', model: 'unknown', bucketIds: [],
+    });
+    assert.deepEqual(row('openai').meteredLimits, [{
+      id: 'gpt-5.1',
+      model: 'unknown',
+      windows: [{ kind: 'five_hour', remainingPercent: 75, resetsAt: '2026-12-13T02:50:13.000Z' }],
+      source: 'codex-app-server', confidence: 'provider-reported', fetchedAt: at, stale: false,
+    }]);
     assert.equal(row('google-thirdparty').confidence, 'cli-reported-untrusted');
+    assert.deepEqual(row('google-thirdparty').capacityScope, {
+      kind: 'shared', id: 'claude-and-gpt-models', group: 'Claude and GPT models', model: 'unknown',
+      bucketIds: ['3p-weekly', '3p-5h'],
+    });
     const order = snap.pools.map(r => r.pool);
     assert.ok(order.indexOf('openai') < order.indexOf('google-thirdparty'), 'untrusted pool ranks after a trusted one');
     assert.match(snap.summary, /google-thirdparty .*fresh, untrusted/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('runReadAll writes snapshot.json, appends usage-history.jsonl per run, and honors --no-history / --dry-run', async () => {
+  const dir = tmp();
+  try {
+    const t1 = new Date('2026-12-12T22:00:00.000Z');
+    const t2 = new Date('2026-12-12T23:00:00.000Z');
+    let grokUsed = 40;
+    const readers = [
+      ['openai', async () => fromAppServer(APP_SERVER_RESULT, t1.toISOString())],
+      ['grok', async () => fromGrokUsage({ ...GROK_USAGE, usedPercent: grokUsed }, t1.toISOString())],
+    ];
+    const r1 = await runReadAll(['--dir', dir], { readers, fallbacks: [], now: t1, log: () => {} });
+    assert.equal(r1.exitCode, 0);
+    assert.equal(r1.written, true);
+    grokUsed = 55;
+    const r2 = await runReadAll(['--dir', dir], { readers, fallbacks: [], now: t2, log: () => {} });
+    assert.equal(r2.exitCode, 0);
+    const historyFile = join(dir, USAGE_HISTORY_FILENAME);
+    const rows = readFileSync(historyFile, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].pools.find(p => p.pool === 'grok').usedPercent, 40);
+    assert.equal(rows[1].pools.find(p => p.pool === 'grok').usedPercent, 55);
+
+    const beforeNoHist = readFileSync(historyFile, 'utf8');
+    await runReadAll(['--dir', dir, '--no-history'], { readers, fallbacks: [], now: t2, log: () => {} });
+    assert.equal(readFileSync(historyFile, 'utf8'), beforeNoHist);
+
+    const dryDir = tmp();
+    try {
+      const dryRes = await runReadAll(['--dir', dryDir, '--dry-run'], { readers, fallbacks: [], now: t1, log: () => {} });
+      assert.equal(dryRes.written, false);
+      assert.throws(() => readFileSync(join(dryDir, 'openai.json')));
+      assert.throws(() => readFileSync(join(dryDir, 'snapshot.json')));
+      assert.throws(() => readFileSync(join(dryDir, USAGE_HISTORY_FILENAME)));
+    } finally { rmSync(dryDir, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 93 merged with PR 129: the Hermes fallback, the usable-window check and the skipped-reader exit all hold in runReadAll,
+// and the fallback's reading lands in the per-run history row.
+test('runReadAll: the Hermes fallback stands in, is recorded in history, and a skipped fallback is not a success', async () => {
+  const dir = tmp();
+  try {
+    const now = new Date('2026-12-13T17:00:00.000Z');
+    let hermesCalls = 0;
+    const fallbacks = [['hermes', async () => { hermesCalls++; return fromHermesUsage(HERMES_USAGE, now.toISOString()); }, FALLBACK_READERS[0][2]]];
+    const failing = [['openai', async () => { throw new Error('codex missing'); }]];
+
+    // No main anthropic.json: Hermes stands in, writes anthropic.json, and the history row has the anthropic pool.
+    const r1 = await runReadAll(['--dir', dir], { readers: failing, fallbacks, now, log: () => {} });
+    assert.equal(hermesCalls, 1);
+    assert.equal(r1.exitCode, 0, 'the fallback really ran and succeeded');
+    assert.equal(JSON.parse(readFileSync(join(dir, 'anthropic.json'), 'utf8')).source, 'hermes-cli');
+    const rows = readFileSync(join(dir, USAGE_HISTORY_FILENAME), 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+    assert.equal(rows.length, 1);
+    assert.ok(rows[0].pools.some(p => p.pool === 'anthropic'), 'history row has the Hermes-supplied anthropic pool');
+
+    // A fresh, valid main reading: the fallback is skipped, and with every real reader failing the exit is 1.
+    writeFileSync(join(dir, 'anthropic.json'), JSON.stringify({
+      pool: 'anthropic', source: 'claude-code-rate-limits', confidence: 'provider-reported', fetchedAt: '2026-12-13T16:30:00.000Z',
+      windows: [{ kind: 'seven_day', usedPercent: 40, remainingPercent: 60, resetsAt: '2026-12-20T16:00:00.000Z' }] }));
+    const lines = [];
+    const r2 = await runReadAll(['--dir', dir], { readers: failing, fallbacks, now, log: (l) => lines.push(l) });
+    assert.equal(hermesCalls, 1, 'not run again');
+    assert.equal(r2.exitCode, 1);
+    assert.ok(lines.includes('skip hermes: main reading is fresh'));
+
+    // Fresh fetchedAt but a malformed window: not usable, so Hermes stands in again.
+    writeFileSync(join(dir, 'anthropic.json'), JSON.stringify({
+      pool: 'anthropic', source: 'claude-code-rate-limits', confidence: 'provider-reported', fetchedAt: '2026-12-13T16:30:00.000Z',
+      windows: [{ kind: 'seven_day', usedPercent: 'lots' }] }));
+    const r3 = await runReadAll(['--dir', dir], { readers: failing, fallbacks, now, log: () => {} });
+    assert.equal(hermesCalls, 2);
+    assert.equal(r3.exitCode, 0);
+
+    // --dry-run: the fallback may read, but nothing is written.
+    const dryDir = tmp();
+    try {
+      const dry = await runReadAll(['--dir', dryDir, '--dry-run'], { readers: failing, fallbacks, now, log: () => {} });
+      assert.equal(dry.written, false);
+      assert.throws(() => readFileSync(join(dryDir, 'anthropic.json')));
+      assert.throws(() => readFileSync(join(dryDir, USAGE_HISTORY_FILENAME)));
+    } finally { rmSync(dryDir, { recursive: true, force: true }); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

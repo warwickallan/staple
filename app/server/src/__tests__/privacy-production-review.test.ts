@@ -179,6 +179,93 @@ describe("private task production review", () => {
     });
   });
 
+  it("restores tasks created with project-only privacy when the project reopens", async () => {
+    const f = await fixture();
+    const { issueService } = await import("../services/issues.js");
+    const { projectService } = await import("../services/projects.js");
+    const svc = issueService(db);
+    const [project] = await db.insert(projects).values({
+      companyId: f.company.id, name: "Already private", visibility: "private",
+    }).returning();
+    const shared = await svc.create(f.company.id, {
+      title: "Shared when reopened", projectId: project.id, createdByUserId: f.owner,
+    });
+    const child = await svc.create(f.company.id, {
+      title: "Child outside the project", parentId: shared.id, createdByUserId: f.owner,
+    });
+    const intentional = await svc.create(f.company.id, {
+      title: "Always private", projectId: project.id, visibility: "private", createdByUserId: f.owner,
+    });
+    const privateChild = await svc.create(f.company.id, {
+      title: "Private by ancestry", parentId: intentional.id, createdByUserId: f.owner,
+    });
+    const privateUnderShared = await svc.create(f.company.id, {
+      title: "Private by choice", parentId: shared.id, visibility: "private", createdByUserId: f.owner,
+    });
+    const legacyId = randomUUID();
+    const [legacy] = await db.insert(issues).values({
+      id: legacyId, companyId: f.company.id, title: "Historical root with unknown intent",
+      projectId: project.id, visibility: "private", privacyRootIssueId: legacyId, createdByUserId: f.owner,
+    }).returning();
+    for (const task of [shared, child, intentional, privateChild, privateUnderShared, legacy]) {
+      expect(task.visibility).toBe("private");
+      expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), task)).toBe(false);
+    }
+
+    const { issueRoutes } = await import("../routes/issues.js");
+    const { errorHandler } = await import("../middleware/index.js");
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = f.actor(f.owner) as Express.Request["actor"]; next(); });
+    app.use("/api", issueRoutes(db, {} as any)); app.use(errorHandler);
+    const projectTaskGrant = await request(app).post(`/api/issues/${shared.id}/access-grants`)
+      .send({ subjectType: "agent", subjectId: f.agent.id }).expect(201);
+    const agent: AuthorizationActor = { type: "agent", companyId: f.company.id, agentId: f.agent.id };
+    expect(await canActorReadIssuePrivacy(db, agent, shared)).toBe(true);
+    expect(projectTaskGrant.body).toMatchObject({ issueId: shared.id, subjectId: f.agent.id });
+
+    await projectService(db).update(project.id, { visibility: "open" });
+
+    for (const task of [shared, child]) {
+      const reopened = await svc.getById(task.id);
+      expect(reopened).toMatchObject({ visibility: "open", privacyRootIssueId: null });
+      expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), reopened!)).toBe(true);
+    }
+    for (const [task, rootId] of [
+      [intentional, intentional.id], [privateChild, intentional.id],
+      [privateUnderShared, privateUnderShared.id], [legacy, legacy.id],
+    ] as const) {
+      const reopened = await svc.getById(task.id);
+      expect(reopened).toMatchObject({ visibility: "private", privacyRootIssueId: rootId });
+      expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), reopened!)).toBe(false);
+    }
+  });
+
+  it("keeps overlapping private project boundaries until both projects reopen", async () => {
+    const f = await fixture();
+    const { issueService } = await import("../services/issues.js");
+    const { projectService } = await import("../services/projects.js");
+    const svc = issueService(db);
+    const [upstream, downstream] = await db.insert(projects).values([
+      { companyId: f.company.id, name: "Upstream private project", visibility: "private" },
+      { companyId: f.company.id, name: "Downstream private project", visibility: "private" },
+    ]).returning();
+    const parent = await svc.create(f.company.id, {
+      title: "Upstream task", projectId: upstream.id, createdByUserId: f.owner,
+    });
+    const child = await svc.create(f.company.id, {
+      title: "Downstream task", projectId: downstream.id, parentId: parent.id, createdByUserId: f.owner,
+    });
+    const outside = await svc.create(f.company.id, {
+      title: "Outside task", parentId: child.id, createdByUserId: f.owner,
+    });
+
+    await projectService(db).update(downstream.id, { visibility: "open" });
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), outside)).toBe(false);
+
+    await projectService(db).update(upstream.id, { visibility: "open" });
+    expect(await canActorReadIssuePrivacy(db, f.actor(f.outsider), outside)).toBe(true);
+  });
+
   it("publishing a personal task leaves its private project while keeping its children private", async () => {
     const f = await fixture();
     const { issueService } = await import("../services/issues.js");

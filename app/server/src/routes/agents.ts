@@ -5192,9 +5192,14 @@ export function agentRoutes(
         res.status(403).json({ error: "Forbidden" });
         return;
       }
-      if (actorAgent.role !== "ceo") {
-        res.status(403).json({ error: "Only CEO can manage permissions" });
-        return;
+      // Managing these permissions requires the users:manage_permissions grant.
+      const decision = await access.decide({
+        actor: req.actor,
+        action: "users:manage_permissions",
+        resource: { type: "company", companyId: existing.companyId },
+      });
+      if (!decision.allowed) {
+        throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       }
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
@@ -5226,13 +5231,21 @@ export function agentRoutes(
       return;
     }
 
+    // Membership first: agentHiringEnabled asks access.decide, which needs an active membership.
+    await access.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
     // Hiring is the agents:create grant (updatePermissions has just synced it), not the legacy flag.
     const hiringEnabled = await agentHiringEnabled(
       agent,
       await access.listPrincipalGrants(agent.companyId, "agent", agent.id),
     );
     const effectiveCanAssignTasks = agent.role === "ceo" || hiringEnabled || req.body.canAssignTasks;
-    await access.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
+    const canAssignTasksSource = agent.role === "ceo"
+      ? "ceo"
+      : hiringEnabled
+        ? "agents_create_grant"
+        : req.body.canAssignTasks
+          ? "request"
+          : "none";
     await access.setPrincipalPermission(
       agent.companyId,
       "agent",
@@ -5254,9 +5267,10 @@ export function agentRoutes(
       entityType: "agent",
       entityId: agent.id,
       details: {
-        canCreateAgents: agent.permissions?.canCreateAgents ?? false,
+        canCreateAgents: hiringEnabled,
         canCreateSkills: agent.permissions?.canCreateSkills ?? true,
         canAssignTasks: effectiveCanAssignTasks,
+        canAssignTasksSource,
         trustPreset: agent.permissions?.trustPreset ?? "standard",
       },
     });

@@ -469,6 +469,76 @@ describe("agent permission routes", () => {
     );
     expect(res.body.permissions.canCreateAgents).toBe(granted);
   }, 15_000);
+
+  async function patchAsBoard(body: Record<string, unknown>) {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+    return requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}/permissions`)
+      .send(body));
+  }
+
+  it.each([
+    ["grant held, request says no", true, false, true, "agents_create_grant", true],
+    ["no grant, request says yes", false, true, true, "request", false],
+    ["no grant, request says no", false, false, false, "none", false],
+  ])("audit-logs the derived tasks:assign and its source: %s", async (_name, granted, requested, expected, source, hiring) => {
+    mockAgentService.updatePermissions.mockResolvedValue({ ...baseAgent, permissions: { canCreateAgents: hiring } });
+    mockAccessService.listPrincipalGrants.mockResolvedValue(granted ? [hiringGrant] : []);
+
+    const res = await patchAsBoard({ canCreateAgents: hiring, canAssignTasks: requested });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "agent.permissions_updated",
+        details: expect.objectContaining({
+          canAssignTasks: expected,
+          canAssignTasksSource: source,
+          canCreateAgents: granted,
+        }),
+      }),
+    );
+  }, 15_000);
+
+  it("audit-logs the grant-derived hiring state, not the legacy flag", async () => {
+    // The flag on the agent says true but there is no agents:create grant.
+    mockAgentService.updatePermissions.mockResolvedValue({ ...baseAgent, permissions: { canCreateAgents: true } });
+    mockAccessService.listPrincipalGrants.mockResolvedValue([]);
+
+    const res = await patchAsBoard({ canCreateAgents: true, canAssignTasks: false });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "agent.permissions_updated",
+        details: expect.objectContaining({ canCreateAgents: false, canAssignTasks: false }),
+      }),
+    );
+  }, 15_000);
+
+  it("ensures membership after the permissions are synced and before the hiring grants are read", async () => {
+    mockAgentService.updatePermissions.mockResolvedValue({ ...baseAgent, permissions: { canCreateAgents: true } });
+    mockAccessService.listPrincipalGrants.mockResolvedValue([hiringGrant]);
+
+    const res = await patchAsBoard({ canCreateAgents: true, canAssignTasks: false });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const syncedAt = mockAgentService.updatePermissions.mock.invocationCallOrder[0];
+    const membershipAt = mockAccessService.ensureMembership.mock.invocationCallOrder[0];
+    const grantsReadAfterSync = mockAccessService.listPrincipalGrants.mock.invocationCallOrder
+      .filter((order) => order > syncedAt);
+    expect(membershipAt).toBeGreaterThan(syncedAt);
+    expect(grantsReadAfterSync.length).toBeGreaterThan(0);
+    expect(membershipAt).toBeLessThan(grantsReadAfterSync[0]);
+  }, 15_000);
 });
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {

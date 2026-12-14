@@ -4449,6 +4449,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         queryKey: queryKeys.issues.interactions(ref),
         refetchType: "inactive",
       });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.issues.buzzThread(ref),
+        refetchType: "inactive",
+      });
     }
   }, [issueCacheRefs, queryClient]);
 

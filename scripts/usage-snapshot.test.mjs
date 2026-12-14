@@ -2,14 +2,17 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  DEFAULT_USAGE_DIR, POOLS, STALE_AFTER_MS, buildSnapshot, usageDir, valueLeftGBP,
+  DEFAULT_USAGE_DIR, DEFAULT_USAGE_HISTORY, POOLS, STALE_AFTER_MS, USAGE_HISTORY_FILENAME,
+  appendUsageHistory, buildHistoryEntry, buildSnapshot, parseSnapshotArgs, runSnapshot,
+  usageDir, valueLeftGBP, writeSnapshot,
 } from './usage-snapshot.mjs';
 
 const script = fileURLToPath(new URL('./usage-snapshot.mjs', import.meta.url));
+const repoRoot = dirname(dirname(script));
 const NOW = new Date('2026-12-12T15:00:00.000Z');
 
 function tempDir() {
@@ -307,6 +310,18 @@ test('the command writes snapshot.json only inside --dir', () => {
     assert.equal(written.summary.includes('\n'), false);
     assert.equal(written.pools[0].remainingPercent, 9);
     assert.equal(written.pools.filter(entry => entry.pool !== 'anthropic').every(entry => entry.remainingPercent === 'unknown'), true);
+    const historyRaw = readFileSync(join(dir, USAGE_HISTORY_FILENAME), 'utf8');
+    assert.equal(historyRaw.endsWith('\n'), true);
+    const lines = historyRaw.trimEnd().split('\n').map(line => JSON.parse(line));
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].timestamp, written.generatedAt);
+    assert.deepEqual(lines[0].pools, [{
+      pool: 'anthropic',
+      usedPercent: 91,
+      remainingPercent: 9,
+      window: 'seven_day',
+      resetsAt: '2026-12-13T16:00:00.000Z',
+    }]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -318,6 +333,7 @@ test('invalid source JSON fails and does not write a snapshot', () => {
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /anthropic\.json is not valid JSON/);
     assert.equal(existsSync(join(dir, 'snapshot.json')), false);
+    assert.equal(existsSync(join(dir, USAGE_HISTORY_FILENAME)), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -395,4 +411,177 @@ test('a five_hour window already past its reset is ignored, and an empty one tak
     assert.equal(snapshot.pools[0].pool, 'grok');
     assert.ok(snapshot.pools.findIndex(entry => entry.pool === 'openai') > 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('usage-history default path and parseSnapshotArgs handle overrides and flags cleanly', () => {
+  assert.equal(USAGE_HISTORY_FILENAME, 'usage-history.jsonl');
+  assert.equal(DEFAULT_USAGE_HISTORY, join(DEFAULT_USAGE_DIR, 'usage-history.jsonl'));
+  assert.deepEqual(parseSnapshotArgs([]), {
+    dir: DEFAULT_USAGE_DIR,
+    historyPath: DEFAULT_USAGE_HISTORY,
+    dryRun: false,
+    appendHistory: true,
+  });
+  const dir = tempDir();
+  try {
+    const customHistory = join(dir, 'nested', 'history.jsonl');
+    assert.deepEqual(parseSnapshotArgs(['--dir', dir, '--usage-history', customHistory, '--dry-run', '--no-history']), {
+      dir,
+      historyPath: customHistory,
+      dryRun: true,
+      appendHistory: false,
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.throws(() => parseSnapshotArgs(['--usage-history']), /--usage-history needs a path/);
+  assert.throws(() => parseSnapshotArgs(['--usage-history', 'a', '--usage-history', 'b']), /--usage-history was given twice/);
+  assert.throws(() => parseSnapshotArgs(['--unknown']), /Invalid command-line arguments/);
+});
+
+test('buildHistoryEntry handles empty, partial, unavailable, fractional, and missing-reset pools', () => {
+  const emptyDir = tempDir();
+  try {
+    const emptySnap = buildSnapshot({ dir: emptyDir, now: NOW });
+    assert.deepEqual(buildHistoryEntry(emptySnap), {
+      timestamp: NOW.toISOString(),
+      pools: [],
+    });
+
+    writeJson(emptyDir, 'manual.json', {
+      pools: [
+        { pool: 'openai', kind: 'seven_day', remainingPercent: 98.6724, fetchedAt: NOW.toISOString() },
+        { pool: 'grok', kind: 'five_hour', usedPercent: 35, resetsAt: '2026-12-12T18:00:00.000Z', fetchedAt: NOW.toISOString() },
+      ],
+    });
+    const partialSnap = buildSnapshot({ dir: emptyDir, now: NOW });
+    const entry = buildHistoryEntry(partialSnap);
+    assert.equal(entry.timestamp, NOW.toISOString());
+    assert.equal(entry.pools.length, 2);
+    assert.deepEqual(entry.pools.find(p => p.pool === 'grok'), {
+      pool: 'grok',
+      usedPercent: 35,
+      remainingPercent: 65,
+      window: 'five_hour',
+      resetsAt: '2026-12-12T18:00:00.000Z',
+    });
+    assert.deepEqual(entry.pools.find(p => p.pool === 'openai'), {
+      pool: 'openai',
+      usedPercent: 1.3276,
+      remainingPercent: 98.6724,
+      window: 'seven_day',
+      resetsAt: null,
+    });
+    assert.throws(() => buildHistoryEntry(null), /snapshot must be an object/);
+    assert.throws(() => buildHistoryEntry({ pools: [] }), /valid timestamp/);
+    assert.deepEqual(buildHistoryEntry({
+      generatedAt: NOW.toISOString(),
+      pools: [
+        { pool: 'unknown-pool', remainingPercent: 50, window: 'seven_day' },
+        { pool: 'anthropic', remainingPercent: 'unknown', window: 'unknown' },
+        { pool: 'openai', remainingPercent: 120, window: 'seven_day' },
+      ],
+    }), { timestamp: NOW.toISOString(), pools: [] });
+  } finally { rmSync(emptyDir, { recursive: true, force: true }); }
+});
+
+test('usage-history.jsonl appends one line per run, creates parent dirs, and preserves existing bytes', () => {
+  const dir = tempDir();
+  try {
+    const historyPath = join(dir, 'nested', 'logs', 'usage-history.jsonl');
+    const t1 = new Date('2026-12-12T15:00:00.000Z');
+    const t2 = new Date('2026-12-12T17:00:00.000Z');
+    const t3 = new Date('2026-12-12T18:00:00.000Z');
+
+    writeJson(dir, 'anthropic.json', anthropic({ fetchedAt: t1.toISOString() }, {
+      usedPercent: 10, remainingPercent: 90, resetsAt: '2026-12-19T00:00:00.000Z',
+    }));
+    const cliRun = spawnSync(process.execPath, [script, '--dir', dir, '--usage-history', historyPath], { encoding: 'utf8' });
+    assert.equal(cliRun.status, 0, cliRun.stderr);
+    const afterRun1 = readFileSync(historyPath, 'utf8');
+    assert.equal(afterRun1.endsWith('\n'), true);
+    assert.equal(afterRun1.trimEnd().split('\n').length, 1);
+
+    writeJson(dir, 'anthropic.json', anthropic({ fetchedAt: t2.toISOString() }, {
+      usedPercent: 24, remainingPercent: 76, resetsAt: '2026-12-19T00:00:00.000Z',
+    }));
+    writeJson(dir, 'openai.json', readerDoc('openai', [
+      { kind: 'seven_day', usedPercent: 5, remainingPercent: 95, resetsAt: '2026-12-18T00:00:00.000Z' },
+    ]));
+    runSnapshot(['--dir', dir, '--usage-history', historyPath], { now: t2, log: () => {} });
+    const afterRun2 = readFileSync(historyPath, 'utf8');
+    assert.equal(afterRun2.startsWith(afterRun1), true, 'run 1 bytes must remain untouched');
+    const lines2 = afterRun2.trimEnd().split('\n').map(l => JSON.parse(l));
+    assert.equal(lines2.length, 2);
+    assert.equal(lines2[1].timestamp, t2.toISOString());
+    assert.equal(lines2[1].pools.find(p => p.pool === 'anthropic').usedPercent, 24);
+    assert.equal(lines2[1].pools.find(p => p.pool === 'openai').usedPercent, 5);
+
+    // Run 3 with all pools unavailable -> appends line with empty pools array, preserving lines 1-2.
+    rmSync(join(dir, 'anthropic.json'));
+    rmSync(join(dir, 'openai.json'));
+    runSnapshot(['--dir', dir, '--usage-history', historyPath], { now: t3, log: () => {} });
+    const afterRun3 = readFileSync(historyPath, 'utf8');
+    assert.equal(afterRun3.startsWith(afterRun2), true, 'runs 1-2 bytes must remain untouched');
+    const lines3 = afterRun3.trimEnd().split('\n').map(l => JSON.parse(l));
+    assert.equal(lines3.length, 3);
+    assert.deepEqual(lines3[2], { timestamp: t3.toISOString(), pools: [] });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('appendUsageHistory handles empty files, CRLF, invalid lines, and missing trailing newlines safely', () => {
+  const dir = tempDir();
+  try {
+    const emptyHistory = join(dir, 'empty.jsonl');
+    writeFileSync(emptyHistory, '');
+    const snap = buildSnapshot({ dir, now: NOW });
+    appendUsageHistory(emptyHistory, snap);
+    assert.equal(readFileSync(emptyHistory, 'utf8'), `${JSON.stringify({ timestamp: NOW.toISOString(), pools: [] })}\n`);
+
+    const messyHistory = join(dir, 'messy.jsonl');
+    const preexisting = `${JSON.stringify({ timestamp: '2026-12-12T12:00:00.000Z', pools: [] })}\r\n{not-valid-json`;
+    writeFileSync(messyHistory, preexisting);
+    appendUsageHistory(messyHistory, snap);
+    const updated = readFileSync(messyHistory, 'utf8');
+    assert.equal(updated.startsWith(preexisting), true);
+    assert.equal(updated, `${preexisting}\n${JSON.stringify({ timestamp: NOW.toISOString(), pools: [] })}\n`);
+
+    assert.throws(() => appendUsageHistory(dir, snap), /is a directory/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('dry-run and --no-history skip writes cleanly while buildSnapshot remains pure', () => {
+  const dir = tempDir();
+  try {
+    writeJson(dir, 'anthropic.json', anthropic());
+    const historyPath = join(dir, USAGE_HISTORY_FILENAME);
+    buildSnapshot({ dir, now: NOW });
+    assert.equal(existsSync(join(dir, 'snapshot.json')), false);
+    assert.equal(existsSync(historyPath), false);
+
+    const dry = spawnSync(process.execPath, [script, '--dir', dir, '--dry-run'], { encoding: 'utf8' });
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(dry.stdout, /^anthropic £4\.16 left, .* \(9%, .*\); openai unknown/);
+    assert.equal(existsSync(join(dir, 'snapshot.json')), false);
+    assert.equal(existsSync(historyPath), false);
+
+    const noHist = spawnSync(process.execPath, [script, '--dir', dir, '--no-history'], { encoding: 'utf8' });
+    assert.equal(noHist.status, 0, noHist.stderr);
+    assert.equal(existsSync(join(dir, 'snapshot.json')), true);
+    assert.equal(existsSync(historyPath), false);
+
+    // Dry-run also never modifies a pre-existing history file.
+    writeFileSync(historyPath, '{"keep":true}\n');
+    const dryWithExisting = writeSnapshot({ dir, snapshot: buildSnapshot({ dir, now: NOW }), dryRun: true });
+    assert.equal(dryWithExisting.written, false);
+    assert.equal(readFileSync(historyPath, 'utf8'), '{"keep":true}\n');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('.gitignore explicitly ignores usage-history.jsonl', () => {
+  const gitignore = readFileSync(join(repoRoot, '.gitignore'), 'utf8');
+  assert.match(gitignore, /^usage-history\.jsonl$/m);
+  for (const candidate of ['usage-history.jsonl', join('scripts', 'usage-history.jsonl')]) {
+    const check = spawnSync('git', ['-C', repoRoot, 'check-ignore', '-v', candidate], { encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stderr);
+    assert.match(check.stdout, /usage-history\.jsonl/);
+  }
 });

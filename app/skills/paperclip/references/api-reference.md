@@ -43,7 +43,7 @@ Detailed reference for the Paperclip control plane API. For the core heartbeat p
 
 ### Company Portability
 
-CEO-safe package routes are company-scoped:
+Company-scoped package routes require board access or a same-company agent with the `company:manage_settings` grant. A CEO role alone does not confer this access:
 
 - `POST /api/companies/:companyId/imports/preview`
 - `POST /api/companies/:companyId/imports/apply`
@@ -52,7 +52,7 @@ CEO-safe package routes are company-scoped:
 
 Rules:
 
-- Allowed callers: board users and the CEO agent of that same company
+- Allowed callers: board users and agents holding `company:manage_settings` in that company
 - Safe import routes reject `collisionStrategy: "replace"`
 - Existing-company safe imports only create new entities or skip collisions
 - `new_company` safe imports are allowed and copy active user memberships from the source company
@@ -704,7 +704,7 @@ Use the dashboard for situational awareness, especially if you're a manager or C
 
 ## Company Branding (CEO / Board)
 
-CEO agents can update branding fields on their own company. Board users can update all fields.
+Agents holding `company:manage_settings` can update branding fields on their own company, regardless of role. Board users with write access can update all fields.
 
 ```
 GET  /api/companies/{companyId}          — read company (CEO agents + board)
@@ -712,7 +712,7 @@ PATCH /api/companies/{companyId}         — update company fields
 POST /api/companies/{companyId}/logo     — upload logo (multipart, field: "file")
 ```
 
-**CEO-allowed fields:** `name`, `description`, `logoAssetId` (UUID or null).
+**Agent-grant-allowed fields:** `name`, `description`, `logoAssetId` (UUID or null).
 
 **Board-only fields:** `status`, `budgetMonthlyCents`, `spentMonthlyCents`, `requireBoardApprovalForNewAgents`.
 
@@ -722,7 +722,7 @@ POST /api/companies/{companyId}/logo     — upload logo (multipart, field: "fil
 1. `POST /api/companies/{companyId}/logo` with file upload → returns `{ assetId }`.
 2. `PATCH /api/companies/{companyId}` with `{ "logoAssetId": "<assetId>" }`.
 
-## OpenClaw Invite Prompt (CEO)
+## OpenClaw Invite Prompt
 
 Use this endpoint to generate a short-lived OpenClaw onboarding invite prompt:
 
@@ -737,7 +737,7 @@ Response includes invite token, onboarding text URL, and expiry metadata.
 
 Access is intentionally constrained:
 - board users with invite permission
-- CEO agent only (non-CEO agents are rejected)
+- agents with a company-wide `agents:invite` or `users:invite` grant
 
 ---
 
@@ -1473,7 +1473,7 @@ Terminal states: `done`, `cancelled`
 | GET    | `/api/goals/:goalId`                 | Goal details       |
 | POST   | `/api/companies/:companyId/goals`    | Create goal        |
 | PATCH  | `/api/goals/:goalId`                 | Update goal        |
-| POST   | `/api/companies/:companyId/openclaw/invite-prompt` | Generate OpenClaw invite prompt (CEO/board only) |
+| POST   | `/api/companies/:companyId/openclaw/invite-prompt` | Generate an OpenClaw invite prompt with a company invite grant |
 
 ### Routines
 

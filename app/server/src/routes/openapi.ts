@@ -2383,6 +2383,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}",
   tags: ["companies"],
   summary: "Update a company",
+  description: "Board users with write access or same-company agents with the company:manage_settings grant may update company settings. An agent's CEO role alone does not grant access.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(updateCompanySchema.partial()),
@@ -2400,6 +2401,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/branding",
   tags: ["companies"],
   summary: "Update company branding",
+  description: "Board users with write access or same-company agents with the company:manage_settings grant may update company branding. An agent's CEO role alone does not grant access.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(updateCompanyBrandingSchema),
@@ -2439,7 +2441,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/exports",
   tags: ["companies"],
   summary: "Export company data",
-  description: "Omitting include exports only the company and agents (projects, skills and issues default to false); set include.projects and include.skills for a reusable company setup.",
+  description: "Requires board write access or a same-company agent with company:manage_settings. Omitting include exports only the company and agents (projects, skills and issues default to false); set include.projects and include.skills for a reusable company setup.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(companyPortabilityExportSchema),
@@ -2452,7 +2454,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/exports/preview",
   tags: ["companies"],
   summary: "Preview company export",
-  description: "Omitting include exports only the company and agents (projects, skills and issues default to false); set include.projects and include.skills for a reusable company setup.",
+  description: "Requires board write access or a same-company agent with company:manage_settings. Omitting include exports only the company and agents (projects, skills and issues default to false); set include.projects and include.skills for a reusable company setup.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(companyPortabilityExportSchema),
@@ -2465,7 +2467,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/imports/preview",
   tags: ["companies"],
   summary: "Preview company import",
-  description: "Safe import into this company only: target must be { mode: \"existing_company\", companyId } for the route company or a new company, and collisionStrategy may be \"rename\" or \"skip\" (\"replace\" is rejected, so an existing agent is never overwritten). nameOverrides maps an incoming agent, project or issue slug to the name it should get. Preview never changes the company; apply creates or reuses resources and returns them.",
+  description: "Requires board write access or a same-company agent with company:manage_settings. Safe import into this company only: target must be { mode: \"existing_company\", companyId } for the route company or a new company, and collisionStrategy may be \"rename\" or \"skip\" (\"replace\" is rejected, so an existing agent is never overwritten). nameOverrides maps an incoming agent, project or issue slug to the name it should get. Preview never changes the company; apply creates or reuses resources and returns them.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(companyPortabilityPreviewSchema),
@@ -2478,7 +2480,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/imports/apply",
   tags: ["companies"],
   summary: "Apply company import",
-  description: "Safe import into this company only: target must be { mode: \"existing_company\", companyId } for the route company or a new company, and collisionStrategy may be \"rename\" or \"skip\" (\"replace\" is rejected, so an existing agent is never overwritten). nameOverrides maps an incoming agent, project or issue slug to the name it should get. Preview never changes the company; apply creates or reuses resources and returns them.",
+  description: "Requires board write access or a same-company agent with company:manage_settings. Safe import into this company only: target must be { mode: \"existing_company\", companyId } for the route company or a new company, and collisionStrategy may be \"rename\" or \"skip\" (\"replace\" is rejected, so an existing agent is never overwritten). nameOverrides maps an incoming agent, project or issue slug to the name it should get. Preview never changes the company; apply creates or reuses resources and returns them.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(companyPortabilityImportSchema),
@@ -4109,6 +4111,7 @@ registry.registerPath({
   path: "/api/agents/{id}/permissions",
   tags: ["agents"],
   summary: "Update agent permissions",
+  description: "Board users with write access, or same-company agents with the users:manage_permissions grant, may update an agent's permissions. An agent's CEO role alone does not grant access. Granting agents:create through this route also requires the caller to be allowed to create agents.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateAgentPermissionsSchema),
@@ -5102,6 +5105,60 @@ registry.registerPath({
   description: "Lists discussion comments, not complete status or assignment history. For progress walkthroughs and handoff attribution, use GET /api/companies/{companyId}/timeline for the requested interval and GET /api/issues/{id}/activity for saved transitions and their recorded actors. Do not infer prior ownership from the current assignee or from successful runs.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+const buzzThreadLinkSchema = z.object({
+  link: z.string(),
+  channel: z.string(),
+  threadRoot: z.string(),
+  linkedMessageId: z.string(),
+}).strict();
+
+const buzzThreadMessageSchema = z.object({
+  id: z.string(),
+  pubkey: z.string(),
+  shortPubkey: z.string(),
+  authorName: z.string().nullable(),
+  isRoot: z.boolean(),
+  replyToId: z.string().nullable(),
+  createdAt: z.string(),
+  createdAtUnix: z.number(),
+  text: z.string(),
+}).strict();
+
+const buzzThreadViewSchema = z.object({
+  link: z.string(),
+  channel: z.string(),
+  threadRoot: z.string(),
+  linkedMessageId: z.string(),
+  status: z.enum(["ok", "empty"]),
+  messages: z.array(buzzThreadMessageSchema),
+}).strict();
+
+const issueBuzzThreadResponseSchema = z.object({
+  issueId: z.string(),
+  configured: z.boolean(),
+  status: z.enum(["ok", "no_thread", "unconfigured", "error"]),
+  readOnly: z.literal(true),
+  links: z.array(buzzThreadLinkSchema),
+  threads: z.array(buzzThreadViewSchema),
+  message: z.string().nullable(),
+  fetchedAt: z.string(),
+}).strict();
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/buzz-thread",
+  tags: ["issues"],
+  summary: "Read live Buzz thread linked in issue comments",
+  description: "Extracts buzz://message links from issue comments and queries Buzz live over read-only WebSocket without storing thread messages in Staple.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: r.ok(issueBuzzThreadResponseSchema),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
 });
 
 registry.registerPath({
@@ -8049,11 +8106,12 @@ registry.registerPath({
   path: "/api/companies/{companyId}/openclaw/invite-prompt",
   tags: ["access"],
   summary: "Create an OpenClaw invite prompt bundle",
+  description: "Creates an agent-only invite. Board users need users:invite. Agents need a company-wide agents:invite or users:invite grant.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(createOpenClawInvitePromptSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 registry.registerPath({
@@ -10959,6 +11017,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/export",
   tags: ["companies"],
   summary: "Export a company (legacy singular form)",
+  description: "Requires board write access or a same-company agent with company:manage_settings.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(companyPortabilityExportSchema),
@@ -10971,6 +11030,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/export/fidelity",
   tags: ["companies"],
   summary: "Report company data that an export bundle does not include",
+  description: "Requires board write access or a same-company agent with company:manage_settings.",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });

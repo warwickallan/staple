@@ -19,11 +19,13 @@ This document describes the server defaults for an ordinary, standard trust agen
 
 ## Not granted by default
 
-These permission keys have no blanket grant for new standard agents: `agents:create`, `agents:wake`, `environments:manage`, `tools:admin`, `users:invite`, `users:manage_permissions`, `tasks:retry`, and `joins:approve`. Existing agents keep their current permissions. The defaults above apply when a new standard agent is created or a pending new hire is activated. Some actions have separate bounded paths; the absence of a grant row does not describe every route decision.
+These permission keys have no blanket grant for new standard agents: `agents:create`, `agents:wake`, `environments:manage`, `tools:admin`, `users:invite`, `users:manage_permissions`, `tasks:retry`, `tasks:write_without_run`, and `joins:approve`. Existing agents keep their current permissions. The defaults above apply when a new standard agent is created or a pending new hire is activated. Some actions have separate bounded paths; the absence of a grant row does not describe every route decision.
 
 `agents:wake` lets one agent start a run for another seat with `POST /api/agents/{id}/wakeup`. A saved grant with no scope covers every seat in that company. A grant whose scope lists `agentIds` covers those seats. `tasks:assign` does not grant this. The seat's heartbeat settings stay unchanged, including wake-on-assignment. The activity log records `heartbeat.invoked` for the agent that started the run. Low-trust, skill-test, and task-bridge credentials cannot use this grant.
 
 `tasks:retry` lets one agent press a task's Retry (`POST /api/issues/{id}/retry`) for the board user who granted it. Only a grant saved by a board user without a scope counts. The agent's own key scope, trust boundary and company policy still apply. The Retry runs with that person's authority and gates, so the agent can press it only where the person could. Chat tasks stay with their conversation owner. Each agent can request at most 3 Retries per task in a rolling day, and each request is logged as `issue.retry_requested_by_agent` with the agent and the granting user.
+
+`tasks:write_without_run` lets an explicitly board-granted active agent seat post comments (`POST /api/issues/{id}/comments`) and updates (`PATCH /api/issues/{id}`) to ordinary same-company cards (`conversationAgentId` is `null`) using an `agent_key` without a heartbeat run. Paused, terminated, or pending-approval seats, suspended memberships, viewer responsible users, low-trust presets/policies, skill-test keys, task-bridge keys, and DM conversation threads remain denied, and sending an invalid or spoofed `X-Paperclip-Run-Id` header still fails closed. Each runless write is audited as that agent with `runId: null` and counts toward a separate per-agent rolling 24-hour cap of 20 writes (fail-closed at 21). Run-scoped writes continue using the per-run cap.
 
 The new direct grants do not grant company administration, user permission management, blanket tool administration, or cross-company access. The responsible user's permissions, route checks, and the normal approval gates still apply.
 
@@ -115,8 +117,10 @@ may wake the target assignee, including an explicit `resume: true` comment on a
 `done` or `cancelled` issue, but the wake remains agent-class and is subject to
 the normal agent rewake throttle; comment presentation cannot give it human
 wake privileges. Agent issue comments and updates require a persisted heartbeat
-run bound to the authenticated agent and company; missing, invalid, or mismatched
-run context fails closed before mutation. A run may attempt at most 20 cross-issue comments, issue
+run bound to the authenticated agent and company unless the active agent seat holds an
+explicit `tasks:write_without_run` grant for an `agent_key` request without a run
+header (capped at 20 runless writes per agent per rolling 24 hours); missing,
+invalid, or mismatched run context fails closed before mutation. A run may attempt at most 20 cross-issue comments, issue
 updates, or issue-thread interaction resolutions across one shared counter. The
 server records each attempt with its source issue, target issue, run, count, and
 rollout mode, and fails closed with the cap in the error once enforcement is

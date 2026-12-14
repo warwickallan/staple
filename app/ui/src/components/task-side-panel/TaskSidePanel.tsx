@@ -34,12 +34,14 @@ import {
   Lightbulb,
   ListChecks,
   ListTree,
+  MessageSquare,
   Plus,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import { fileResourcesApi } from "@/api/file-resources";
 import { IssueProperties } from "@/components/IssueProperties";
+import { BuzzThreadPanel, useIssueBuzzThread } from "@/components/BuzzThreadPanel";
 import { PROPERTIES_PANE_HEADER_SLOT_ID } from "@/components/PropertiesPanel";
 import { WorkspaceFileBrowser } from "@/components/WorkspaceFileBrowser";
 import { AgentArtifactsPanel, AgentTasksPanel } from "@/components/chat/AgentWorkPanels";
@@ -87,6 +89,7 @@ import {
   taskPanelAgentTasksTab,
   taskPanelArtifactsTab,
   taskPanelAttachmentTab,
+  taskPanelBuzzThreadTab,
   taskPanelDocumentTab,
   taskPanelFilesTab,
   taskPanelPropertiesTab,
@@ -153,6 +156,7 @@ function tabIcon(tab: SidePanelTabRecord<TaskSidePanelTabPayload>): ReactNode {
     case "plugin-panel": return <AppWindow />;
     case "properties": return <SlidersHorizontal />;
     case "subtasks": return <ListTree />;
+    case "buzz-thread": return <MessageSquare />;
     case "artifacts": return <Box />;
     case "agent-tasks": return <ListChecks />;
     case "attachment": return <FileText />;
@@ -169,6 +173,18 @@ function insertSubtasksAfterProperties(
   const propertiesIndex = tabs.findIndex((tab) => tab.id === "properties");
   const next = [...tabs];
   next.splice(propertiesIndex < 0 ? 0 : propertiesIndex + 1, 0, taskPanelSubtasksTab());
+  return next;
+}
+
+function insertBuzzThreadTab(
+  tabs: SidePanelTabRecord<TaskSidePanelTabPayload>[],
+) {
+  if (tabs.some((tab) => tab.id === "buzz-thread")) return tabs;
+  const subtasksIndex = tabs.findIndex((tab) => tab.id === "subtasks");
+  const propertiesIndex = tabs.findIndex((tab) => tab.id === "properties");
+  const insertAfter = subtasksIndex >= 0 ? subtasksIndex : propertiesIndex;
+  const next = [...tabs];
+  next.splice(insertAfter < 0 ? 0 : insertAfter + 1, 0, taskPanelBuzzThreadTab());
   return next;
 }
 
@@ -326,6 +342,11 @@ function TaskSidePanelForScope({
     restoredRef.current?.userInteracted === true
       && restoredRef.current.state.tabs.length === 0,
   );
+  const buzzDismissedRef = useRef(
+    restoredRef.current?.userInteracted === true
+      && restoredRef.current.state.tabs.length === 0,
+  );
+  const userOpenedBuzzRef = useRef(false);
   const [launcherOpen, setLauncherOpen] = useState(restoredRef.current?.launcherOpen ?? false);
   const [paneHeaderSlot, setPaneHeaderSlot] = useState<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -429,6 +450,11 @@ function TaskSidePanelForScope({
   const canUploadArtifacts = hasArtifactUploadSlot && activeTab?.payload.kind === "artifacts";
   const subtasksAvailable = showRelatedTasks && (taskCount > 0 || tasksTab?.hasError === true);
   const hasSubtasksTab = controller.tabs.some((tab) => tab.id === "subtasks");
+  const buzzQueryEnabled = !conversationAgentId && !issue.id.startsWith("chat:");
+  const { data: buzzData, hasLinks: buzzHasLinks, threadCount: buzzThreadCount } = useIssueBuzzThread(issue.id, {
+    enabled: buzzQueryEnabled,
+  });
+  const hasBuzzTab = controller.tabs.some((tab) => tab.id === "buzz-thread");
 
   useEffect(() => {
     if (!openSkillId) return;
@@ -458,6 +484,35 @@ function TaskSidePanelForScope({
     hasSubtasksTab,
     subtasksAvailable,
     coordinatorWorkspaceEnabled,
+  ]);
+
+  useEffect(() => {
+    if (!buzzQueryEnabled) {
+      buzzDismissedRef.current = false;
+      if (hasBuzzTab) controller.closeTab("buzz-thread");
+      return;
+    }
+    if (buzzData && !buzzHasLinks) {
+      buzzDismissedRef.current = false;
+      if (hasBuzzTab && !userOpenedBuzzRef.current) controller.closeTab("buzz-thread");
+      return;
+    }
+    if (buzzHasLinks && !coordinatorWorkspaceEnabled && !hasBuzzTab && !buzzDismissedRef.current) {
+      controller.resetTabs({
+        tabs: insertBuzzThreadTab(controller.tabs),
+        activeTabId: controller.activeTabId,
+      });
+    }
+  }, [
+    buzzData,
+    buzzHasLinks,
+    buzzQueryEnabled,
+    controller.activeTabId,
+    controller.closeTab,
+    controller.resetTabs,
+    controller.tabs,
+    coordinatorWorkspaceEnabled,
+    hasBuzzTab,
   ]);
 
   useEffect(() => {
@@ -611,6 +666,10 @@ function TaskSidePanelForScope({
   function closeTab(tabId: string) {
     markInteracted();
     if (tabId === "subtasks") subtasksDismissedRef.current = true;
+    if (tabId === "buzz-thread") {
+      buzzDismissedRef.current = true;
+      userOpenedBuzzRef.current = false;
+    }
     const tab = controller.tabs.find((candidate) => candidate.id === tabId);
     if (tab?.payload.kind === "plugin-panel") {
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === tabId);
@@ -671,6 +730,7 @@ function TaskSidePanelForScope({
     ] : [
       { id: "properties", label: "Properties", icon: <SlidersHorizontal />, alreadyOpen: controller.tabs.some((tab) => tab.id === "properties") },
       ...(subtasksAvailable ? [{ id: "subtasks", label: taskLabel, description: tasksTab?.hasError ? "Could not load all tasks" : `${taskCount} total`, icon: <ListTree />, alreadyOpen: controller.tabs.some((tab) => tab.id === "subtasks") }] : []),
+      ...(!issue.id.startsWith("chat:") ? [{ id: "buzz-thread", label: "Buzz", ...(buzzHasLinks ? { description: `${buzzThreadCount} linked` } : {}), icon: <MessageSquare />, alreadyOpen: controller.tabs.some((tab) => tab.id === "buzz-thread") }] : []),
       { id: "artifacts", label: "Artifacts", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
     ];
     for (const [index, browser] of (browsersQuery.data ?? []).entries()) {
@@ -724,7 +784,7 @@ function TaskSidePanelForScope({
       });
     }
     return sections;
-  }, [pluginPanels, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab?.hasError, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
+  }, [pluginPanels, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab?.hasError, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable, buzzHasLinks, buzzThreadCount, issue.id]);
 
   function selectLauncherItem(item: SidePanelLauncherItem) {
     markInteracted();
@@ -742,6 +802,14 @@ function TaskSidePanelForScope({
       controller.resetTabs({
         tabs: insertSubtasksAfterProperties(controller.tabs),
         activeTabId: "subtasks",
+      });
+    }
+    else if (item.id === "buzz-thread") {
+      buzzDismissedRef.current = false;
+      userOpenedBuzzRef.current = true;
+      controller.resetTabs({
+        tabs: insertBuzzThreadTab(controller.tabs),
+        activeTabId: "buzz-thread",
       });
     }
     else if (item.id === "artifacts") controller.openTab(taskPanelArtifactsTab());
@@ -854,6 +922,8 @@ function TaskSidePanelForScope({
         issueLinkState={issueLinkState}
       />
     );
+  } else if (activeTab.payload.kind === "buzz-thread") {
+    content = <BuzzThreadPanel issueId={issue.id} />;
   } else if (activeTab.payload.kind === "agent-tasks") {
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled

@@ -21,21 +21,63 @@ function windowOf(w, minutesKey, usedKey, resetKey) {
   return windowFrom({ kind: kindFromMinutes(w[minutesKey]), usedPercent: w[usedKey], resetsAt: w[resetKey] });
 }
 
-// Only the general "codex" bucket stands for the whole OpenAI pool. A model-specific bucket (any other limit id) must never
-// be reported as the pool. Ported from Rook's aa8880ae (PR 65 review, finding 2).
+function meteredLimitsOf(rateLimitsByLimitId) {
+  if (!rateLimitsByLimitId || typeof rateLimitsByLimitId !== 'object' || Array.isArray(rateLimitsByLimitId)) return 'unknown';
+  return Object.entries(rateLimitsByLimitId).flatMap(([key, limit]) => {
+    // `codex` is the shared account bucket. Other entries are metered buckets;
+    // their IDs are not model names unless the provider supplies normalModelSlug.
+    if (key === 'codex' || !limit || typeof limit !== 'object' || Array.isArray(limit)) return [];
+    const id = typeof limit.limitId === 'string' ? limit.limitId : key;
+    if (id !== key) return [];
+    const windows = [windowOf(limit.primary, 'windowDurationMins', 'usedPercent', 'resetsAt'),
+      windowOf(limit.secondary, 'windowDurationMins', 'usedPercent', 'resetsAt')].filter(Boolean);
+    return windows.length ? [{
+      id,
+      model: typeof limit.normalModelSlug === 'string' ? limit.normalModelSlug : 'unknown',
+      windows,
+    }] : [];
+  });
+}
+
+function withMeteredProvenance(doc) {
+  if (!Array.isArray(doc.meteredLimits)) return doc;
+  return {
+    ...doc,
+    meteredLimits: doc.meteredLimits.map(limit => ({
+      ...limit, source: doc.source, confidence: doc.confidence, fetchedAt: doc.fetchedAt,
+    })),
+  };
+}
+
+// Only the general "codex" bucket stands for the shared OpenAI pool. Other metered IDs are not aliases for that pool.
+// Ported from Rook's aa8880ae (PR 65 review, finding 2).
 const isGeneral = (id) => id === null || id === undefined || id === 'codex';
 
 // result of account/rateLimits/read (camelCase)
 export function fromAppServer(result, fetchedAt) {
   const legacy = result?.rateLimits;
-  const rl = result?.rateLimitsByLimitId?.codex ?? (legacy && isGeneral(legacy.limitId) ? legacy : null);
-  if (!rl) throw new Error('openai: app-server returned no general codex bucket');
-  return reading({
+  const byId = result?.rateLimitsByLimitId?.codex;
+  const rl = (byId && isGeneral(byId.limitId) ? byId : null) ?? (legacy && isGeneral(legacy.limitId) ? legacy : null);
+  const meteredLimits = meteredLimitsOf(result?.rateLimitsByLimitId);
+  const windows = rl ? [windowOf(rl.primary, 'windowDurationMins', 'usedPercent', 'resetsAt'),
+    windowOf(rl.secondary, 'windowDurationMins', 'usedPercent', 'resetsAt')] : [];
+  if (!windows.some(Boolean)) {
+    if (!Array.isArray(meteredLimits) || !meteredLimits.length) throw new Error('openai: app-server returned no general codex bucket');
+    return withMeteredProvenance(reading({
+      pool: 'openai', source: 'codex-app-server', confidence: CONFIDENCE.provider, fetchedAt,
+      windows: [], allowEmptyWindows: true,
+      extra: { plan: typeof rl?.planType === 'string' ? rl.planType : 'unknown', capacityScope: 'unknown', meteredLimits },
+    }));
+  }
+  return withMeteredProvenance(reading({
     pool: 'openai', source: 'codex-app-server', confidence: CONFIDENCE.provider, fetchedAt,
-    windows: [windowOf(rl.primary, 'windowDurationMins', 'usedPercent', 'resetsAt'),
-      windowOf(rl.secondary, 'windowDurationMins', 'usedPercent', 'resetsAt')],
-    extra: { plan: typeof rl.planType === 'string' ? rl.planType : 'unknown' },
-  });
+    windows,
+    extra: {
+      plan: typeof rl.planType === 'string' ? rl.planType : 'unknown',
+      capacityScope: { kind: 'shared', id: 'codex', model: 'unknown' },
+      meteredLimits,
+    },
+  }));
 }
 
 // one token_count event line from a session log (snake_case)
@@ -47,7 +89,11 @@ export function fromSessionEvent(event) {
     pool: 'openai', source: 'codex-session-log', confidence: CONFIDENCE.provider, fetchedAt: event.timestamp,
     windows: [windowOf(rl.primary, 'window_minutes', 'used_percent', 'resets_at'),
       windowOf(rl.secondary, 'window_minutes', 'used_percent', 'resets_at')],
-    extra: { plan: typeof rl.plan_type === 'string' ? rl.plan_type : 'unknown' },
+    extra: {
+      plan: typeof rl.plan_type === 'string' ? rl.plan_type : 'unknown',
+      capacityScope: { kind: 'shared', id: 'codex', model: 'unknown' },
+      meteredLimits: 'unknown',
+    },
   });
 }
 
@@ -120,14 +166,21 @@ export function defaultCodexExe() {
 }
 
 export async function readOpenAI({ codexExe = defaultCodexExe(), sessionsDir = join(homedir(), '.codex', 'sessions'), spawnFn, timeoutMs } = {}) {
+  let appServerDoc;
   try {
     const { result, fetchedAt } = await readAppServer(codexExe, { spawnFn, timeoutMs });
-    return fromAppServer(result, fetchedAt);
+    appServerDoc = fromAppServer(result, fetchedAt);
   } catch (first) {
     const ev = newestSessionEvent(sessionsDir);
     if (!ev) throw first;
     return fromSessionEvent(ev);
   }
+  if (appServerDoc.windows.length) return appServerDoc;
+  let ev;
+  try { ev = newestSessionEvent(sessionsDir); } catch { /* Keep the successful app-server measurements. */ }
+  if (!ev) return appServerDoc;
+  const sessionDoc = fromSessionEvent(ev);
+  return { ...sessionDoc, meteredLimits: appServerDoc.meteredLimits };
 }
 
 async function main() {

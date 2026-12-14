@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Build progress</title>
+<style>body{font:16px system-ui,sans-serif;max-width:44rem;margin:1rem auto;padding:0 1rem;line-height:1.45}
+h2{margin-top:1.5rem}li{margin:.45rem 0}
+.s{font-size:.8rem;border:1px solid #999;border-radius:4px;padding:0 .35rem;display:inline-block}
+.stale{border-color:#b45309;color:#92400e;background:#fef3c7;font-weight:600}
+.missing{border-color:#991b1b;color:#991b1b;background:#fee2e2}
+.ci-pass{border-color:#166534;color:#166534;background:#dcfce7}
+.ci-fail{border-color:#991b1b;color:#991b1b;background:#fee2e2}
+.ci-pending{border-color:#92400e;color:#92400e;background:#fef3c7}
+.trace-pr{border:1px solid #ddd;border-radius:6px;padding:.5rem .7rem;list-style:none;margin:.6rem 0}
+.trace-prs{padding-left:0}.trace-line{margin:.2rem 0;font-size:.93rem}.muted{color:#555;font-size:.9rem}</style></head>
+<body><p><a href="/">&larr; Status screen</a></p><div id="app">Loading&hellip;</div>
+<script>
+const id = decodeURIComponent(location.pathname.split('/').pop());
+const el = (t, x, cls) => { const e = document.createElement(t); if (x !== undefined && x !== null) e.textContent = x; if (cls) e.className = cls; return e; };
+const safeUrl = (u) => {
+  if (typeof u !== 'string') return null;
+  try { const p = new URL(u, location.origin); return (p.protocol === 'https:' || p.protocol === 'http:') ? p.href : null; }
+  catch { return null; }
+};
+const link = (href, text) => {
+  const safe = safeUrl(href);
+  if (!safe) return el('span', text);
+  const a = el('a', text); a.href = safe; a.rel = 'noopener noreferrer'; return a;
+};
+function section(app, title, steps) {
+  app.append(el('h2', title));
+  if (!steps.length) { app.append(el('p', 'None.')); return; }
+  const ul = el('ul');
+  for (const s of steps) {
+    const li = el('li'); li.append(link(s.url, s.identifier), ' ' + s.title + ' ', el('span', s.status, 's'));
+    if (s.waitingOn.length) li.append(' waiting on ' + s.waitingOn.map(w => (w.identifier || '?') + ' ' + w.title).join(', '));
+    li.append(' ', link(s.evidenceUrl, 'evidence'));
+    ul.append(li);
+  }
+  app.append(ul);
+}
+function renderTraceField(label, value) {
+  const d = el('div', '', 'trace-line');
+  if (!value || value === 'MISSING') {
+    d.append(el('strong', label + ': '), el('span', 'MISSING', 's missing'));
+  } else {
+    d.append(value);
+  }
+  return d;
+}
+function renderTraceSection(host, t) {
+  host.textContent = '';
+  host.append(el('h2', 'Trace'));
+  if (!t || t.status === 'unlinked') {
+    host.append(el('p', 'No GitHub issue linked to this build.', 'muted'));
+    return;
+  }
+  if (!t.ok) {
+    const p = el('p', 'Trace unavailable: ' + (t.error || 'Unknown error'), 'muted');
+    host.append(p);
+    return;
+  }
+  const issue = t.issue || {};
+  const issueP = el('p');
+  issueP.append(link(issue.url, '#' + issue.number), ' ' + (issue.title || '') + ' ', el('span', issue.state || '', 's'));
+  host.append(issueP);
+  if (Array.isArray(issue.decisions) && issue.decisions.length) {
+    const dl = el('ul');
+    for (const d of issue.decisions) {
+      const li = el('li'); li.append(link(d.url, d.line)); dl.append(li);
+    }
+    host.append(dl);
+  }
+  const prs = Array.isArray(t.prs) ? t.prs : [];
+  if (!prs.length) {
+    host.append(el('p', 'No PRs found for this issue.', 'muted'));
+    return;
+  }
+  const ul = el('ul', '', 'trace-prs');
+  for (const pr of prs) {
+    const li = el('li', '', 'trace-pr');
+    const head = el('div');
+    head.append(link(pr.url, 'PR #' + pr.number), ' ' + (pr.title || '') + ' ', el('span', pr.state || '', 's'));
+    li.append(head);
+    li.append(renderTraceField('Decision', pr.trace && pr.trace.decision));
+    li.append(renderTraceField('Built by', pr.trace && pr.trace.builtBy));
+    const vDiv = el('div', '', 'trace-line');
+    vDiv.append(el('strong', 'Verdicts: '));
+    const verdicts = Array.isArray(pr.verdicts) ? pr.verdicts : [];
+    if (!verdicts.length) {
+      vDiv.append(el('span', 'NONE', 's'));
+    } else {
+      const vul = el('ul');
+      for (const v of verdicts) {
+        const vli = el('li');
+        const label = v.verdict + (v.recheck ? ' (re-check)' : '');
+        vli.append(link(v.url, label));
+        if (v.sha) vli.append(' at ' + v.sha);
+        if (v.stale === true) vli.append(' ', el('span', 'STALE', 's stale'));
+        else if (v.stale === false) vli.append(' ', el('span', 'current', 's'));
+        else vli.append(' ', el('span', 'SHA unknown', 's'));
+        if (v.date) vli.append(' ' + v.date);
+        vul.append(vli);
+      }
+      vDiv.append(vul);
+    }
+    li.append(vDiv);
+    const ci = pr.ci || { status: 'no CI', runs: [] };
+    const ciDiv = el('div', '', 'trace-line');
+    ciDiv.append(el('strong', 'CI: '));
+    const ciCls = ci.status === 'PASS' ? 's ci-pass' : ci.status === 'FAIL' ? 's ci-fail' : ci.status === 'PENDING' ? 's ci-pending' : 's';
+    const ciText = ci.name ? (ci.status + ' (' + ci.name + ')') : ci.status;
+    const ciBadge = el('span', '', ciCls);
+    ciBadge.append(link(ci.url, ciText));
+    ciDiv.append(ciBadge);
+    li.append(ciDiv);
+    if (!ci.name && Array.isArray(ci.runs) && ci.runs.length) {
+      const rul = el('ul');
+      for (const r of ci.runs) {
+        const rli = el('li'); rli.append(el('span', r.status, 's'), ' ', link(r.url, r.name)); rul.append(rli);
+      }
+      li.append(rul);
+    }
+    ul.append(li);
+  }
+  host.append(ul);
+}
+fetch('/api/build/' + encodeURIComponent(id)).then(r => r.json().then(b => ({ r, b }))).then(({ r, b }) => {
+  const app = document.getElementById('app'); app.textContent = '';
+  if (!r.ok) { app.append(el('p', 'Not a build, or the board did not answer.')); return; }
+  app.append(el('h1', b.identifier + ' ' + b.title));
+  app.append(el('p', b.progress.label));
+  const p = el('p'); p.append(link(b.githubIssueUrl, 'GitHub issue'), ' · ', link(b.url, 'Card'), ' · ', link(b.evidenceUrl, 'Evidence'));
+  app.append(p);
+  section(app, 'Happening now', b.current);
+  section(app, 'Stuck', b.blocked);
+  section(app, 'All steps', b.steps);
+  const traceHost = el('section');
+  traceHost.append(el('h2', 'Trace'), el('p', 'Loading trace\u2026', 'muted'));
+  app.append(traceHost);
+  fetch('/api/build/' + encodeURIComponent(id) + '/trace')
+    .then(tr => tr.json())
+    .then(t => renderTraceSection(traceHost, t))
+    .catch(() => renderTraceSection(traceHost, { ok: false, error: 'Could not load trace.' }));
+}).catch(() => { document.getElementById('app').textContent = 'Could not load.'; });
+</script></body></html>

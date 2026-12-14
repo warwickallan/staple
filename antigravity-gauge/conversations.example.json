@@ -1,0 +1,92 @@
+{
+  "conversations": [
+    {
+      "id": "carbon",
+      "name": "Carbon",
+      "conversationId": "00000000-0000-0000-0000-000000000000",
+      "bankedStatePath": "~/agents/carbon/bank.md",
+      "thresholds": {
+        "bankAt": 200000,
+        "rebankAt": 230000,
+        "alertAt": 250000,
+        "coldBankAt": 150000,
+        "coldIdleMs": 600000,
+        "settleMs": 60000,
+        "pings": false
+      },
+      "alert": {
+        "buzzDir": "~/buzz-bell",
+        "identityFile": "~/agents/carbon/buzz-identity.txt",
+        "recipientPubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+        "jsonlPath": "~/antigravity-gauge/alerts.jsonl"
+      },
+      "board": {
+        "apiUrl": "http://127.0.0.1:3100/api",
+        "companyId": "00000000-0000-0000-0000-000000000001",
+        "agentId": "00000000-0000-0000-0000-000000000002",
+        "tokenEnv": "BOARD_API_TOKEN"
+      },
+      "wakers": [
+        {
+          "name": "board-sidecar",
+          "kind": "board-state",
+          "path": "~/logs/board/state-STA.json",
+          "field": "conversationId",
+          "pauseFile": "~/logs/board/PAUSED"
+        },
+        {
+          "name": "buzz-bridge",
+          "kind": "buzz-bridge",
+          "path": "~/staple/carbon-buzz/config.json",
+          "field": "conversationId",
+          "stateFile": "~/staple/carbon-buzz/data/state.json",
+          "pauseFile": "~/staple/carbon-buzz/data/PAUSED"
+        }
+      ]
+    },
+    {
+      "id": "gravity",
+      "name": "Gravity",
+      "conversationId": "11111111-1111-1111-1111-111111111111",
+      "bankedStatePath": "~/agents/gravity/bank.md",
+      "thresholds": {
+        "bankAt": 200000,
+        "rebankAt": 230000,
+        "alertAt": 250000,
+        "coldBankAt": 150000,
+        "coldIdleMs": 600000,
+        "settleMs": 60000,
+        "pings": false
+      },
+      "alert": {
+        "buzzDir": "~/buzz-bell",
+        "identityFile": "~/agents/gravity/buzz-identity.txt",
+        "recipientPubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+        "jsonlPath": "~/antigravity-gauge/alerts.jsonl"
+      },
+      "board": {
+        "apiUrl": "http://127.0.0.1:3100/api",
+        "companyId": "00000000-0000-0000-0000-000000000001",
+        "agentId": "00000000-0000-0000-0000-000000000003",
+        "tokenEnv": "BOARD_API_TOKEN"
+      },
+      "wakers": [
+        {
+          "name": "board-sidecar",
+          "kind": "board-state",
+          "path": "~/logs/board/state-GRA.json",
+          "field": "conversationId",
+          "pauseFile": "~/logs/board/PAUSED"
+        },
+        {
+          "name": "buzz-bridge",
+          "kind": "buzz-bridge",
+          "path": "~/staple/carbon-buzz/config.gravity.json",
+          "field": "conversationId",
+          "stateFile": "~/staple/carbon-buzz/data-gravity/state.json",
+          "pauseFile": "~/staple/carbon-buzz/data-gravity/PAUSED"
+        }
+      ]
+    }
+  ]
+}

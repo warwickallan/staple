@@ -78,6 +78,7 @@ export const ONBOARDING_WORKSPACE_SKIP_REASONS = [
   "not_home_route",
   "already_offered",
   "no_company",
+  "human_led",
 ] as const;
 export type OnboardingWorkspaceSkipReason = (typeof ONBOARDING_WORKSPACE_SKIP_REASONS)[number];
 
