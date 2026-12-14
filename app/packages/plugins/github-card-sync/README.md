@@ -12,7 +12,7 @@ The host's scheduled job runs once a minute. The handler contacts GitHub only at
 
 ## Build and install on a test copy
 
-Install workspace dependencies and run `pnpm --filter @paperclipai/plugin-github-card-sync build` in the test copy's checkout. Point the **test copy's** Paperclip CLI at that instance, confirm the CLI's pre-install target probe, then run `paperclipai plugin install <absolute path to this package>`. Set the company settings above, inspect a manual `sync` job with `dryRun: true`, and only then change `dryRun` to false. Do not install this package on the live instance as part of this change.
+Install workspace dependencies and run `pnpm --filter @paperclipai/plugin-github-card-sync build` in the test copy's checkout. The build uses `esbuild` via `@paperclipai/plugin-sdk/bundlers` to bundle `@paperclipai/plugin-sdk` into `dist/worker.js` and compile `dist/manifest.js` with zero runtime dependencies, so `pnpm --filter @paperclipai/plugin-github-card-sync pack` produces a standalone tarball that installs cleanly without workspace links. Point the **test copy's** Paperclip CLI at that instance, confirm the CLI's pre-install target probe, then run `paperclipai plugin install <absolute path to this package>`. Set the company settings above, inspect a manual `sync` job with `dryRun: true`, and only then change `dryRun` to false. Do not install this package on the live instance as part of this change.
 
 Run `pnpm --filter @paperclipai/plugin-github-card-sync test` and `pnpm --filter @paperclipai/plugin-github-card-sync typecheck` after dependencies are available.
 
