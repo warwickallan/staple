@@ -1972,13 +1972,14 @@ describe("company portability", () => {
     expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:suggest-changes", true, "user-1", null);
   });
 
-  it("keeps or grants permissions on update import when permissions explicitly state true", async () => {
+  it("treats legacy true flags as no-ops on update import and applies only explicit permissionGrants", async () => {
     const [fixture] = await agentSvc.list();
-    const standard = { ...fixture, id: "agent-1", name: "ClaudeCoder", role: "engineer", permissions: { canCreateAgents: false, canCreateSkills: true } };
+    const ungranted = { ...fixture, id: "agent-1", name: "ClaudeCoder", role: "engineer", permissions: { canCreateAgents: false, canCreateSkills: true } };
     const scoped = { ...fixture, id: "agent-2", name: "CMO", role: "cmo", permissions: { canCreateAgents: false, canCreateSkills: true } };
-    agentSvc.list.mockResolvedValue([standard, scoped]);
+    const lowTrust = { ...fixture, id: "agent-3", name: "LowTrust", role: "engineer", permissions: { trustPreset: "low_trust_review", canCreateAgents: false, canCreateSkills: true } };
+    agentSvc.list.mockResolvedValue([ungranted, scoped, lowTrust]);
     agentSvc.update.mockImplementation(async (id: string, patch: Record<string, unknown>) => ({
-      ...(id === "agent-1" ? standard : scoped),
+      ...(id === "agent-1" ? ungranted : id === "agent-2" ? scoped : lowTrust),
       ...patch,
       id,
     }));
@@ -1989,9 +1990,10 @@ describe("company portability", () => {
       source: {
         type: "inline",
         files: {
-          "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/claudecoder/AGENTS.md\n  - agents/cmo/AGENTS.md\n---\n",
+          "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/claudecoder/AGENTS.md\n  - agents/cmo/AGENTS.md\n  - agents/lowtrust/AGENTS.md\n---\n",
           "agents/claudecoder/AGENTS.md": "---\nname: ClaudeCoder\nslug: claudecoder\nkind: agent\n---\n\n# ClaudeCoder\n",
           "agents/cmo/AGENTS.md": "---\nname: CMO\nslug: cmo\nkind: agent\n---\n\n# CMO\n",
+          "agents/lowtrust/AGENTS.md": "---\nname: LowTrust\nslug: lowtrust\nkind: agent\n---\n\n# LowTrust\n",
           ".paperclip.yaml": [
             "schema: paperclip/v1",
             "agents:",
@@ -2010,10 +2012,20 @@ describe("company portability", () => {
             "      config: {}",
             "    permissions:",
             "      canCreateAgents: true",
+            "      canAssignTasks: true",
             "    permissionGrants:",
             "      - permissionKey: agents:create",
             "        scope:",
             "          subtreeRootAgentId: agent-2",
+            "  lowtrust:",
+            "    role: engineer",
+            "    adapter:",
+            "      type: process",
+            "      config: {}",
+            "    permissions:",
+            "      trustPreset: low_trust_review",
+            "      canCreateAgents: true",
+            "      canAssignTasks: true",
             "",
           ].join("\n"),
         },
@@ -2024,10 +2036,9 @@ describe("company portability", () => {
       collisionStrategy: "replace",
     }, "user-1");
 
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:create", true, "user-1", null);
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "tasks:assign", true, "user-1", null);
+    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledTimes(1);
     expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-2", "agents:create", true, "user-1", { subtreeRootAgentId: "agent-2" });
-    expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith("company-1", "agent", "agent-2", "agents:create", true, "user-1", null);
+    expect(accessSvc.setPrincipalPermission.mock.calls.filter(([, , id]) => id === "agent-1" || id === "agent-3")).toEqual([]);
   });
 
   it("preserves create import behavior when permissions state boolean flags without permissionGrants", async () => {

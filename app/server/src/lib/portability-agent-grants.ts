@@ -31,9 +31,11 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Resolves explicit grant additions and revocations for an UPDATE agent import.
  *
- * Only permissions explicitly stated by the imported package (`permissions` boolean
- * flags or `permissionGrants` entries) produce changes; omitted permissions are
- * left untouched so older packages do not wipe existing grants.
+ * Legacy boolean flags (`canCreateAgents`, `canAssignTasks`) may only revoke
+ * when explicitly `false`; `true` and omitted flags are no-ops so legacy flags
+ * never create grants or widen existing scopes. Positive grants come solely
+ * from explicit `permissionGrants` entries (which carry `{ permissionKey, scope }`,
+ * with any `enabled: false` entries dropped during normalization).
  */
 export function resolveUpdatedAgentGrants(
   input: ResolveUpdatedAgentGrantsInput,
@@ -42,23 +44,20 @@ export function resolveUpdatedAgentGrants(
   const ceoHiringDenied = input.role === "ceo" && Boolean(input.ceoHiringDenied);
   const lowTrust = Boolean(input.lowTrust);
 
-  const explicitFlagState = new Map<PermissionKey, boolean>();
+  const revokedKeys = new Set<PermissionKey>();
   for (const { flag, permissionKey } of PERMISSION_FLAG_TO_GRANT_KEY) {
-    const rawValue = permissions?.[flag];
-    if (typeof rawValue !== "boolean") continue;
-    const effective = permissionKey === "agents:create" && (ceoHiringDenied || lowTrust)
-      ? false
-      : rawValue;
-    explicitFlagState.set(permissionKey, effective);
+    if (permissions?.[flag] === false) {
+      revokedKeys.add(permissionKey);
+    }
   }
   if (ceoHiringDenied) {
-    explicitFlagState.set("agents:create", false);
+    revokedKeys.add("agents:create");
   }
 
   const changesByKey = new Map<PermissionKey, ResolvedUpdatedAgentGrantChange>();
   for (const grant of input.permissionGrants ?? []) {
-    if (grant.permissionKey === "agents:create" && (ceoHiringDenied || lowTrust)) continue;
-    if (explicitFlagState.get(grant.permissionKey) === false) continue;
+    if (revokedKeys.has(grant.permissionKey)) continue;
+    if (grant.permissionKey === "agents:create" && lowTrust) continue;
     changesByKey.set(grant.permissionKey, {
       permissionKey: grant.permissionKey,
       enabled: true,
@@ -66,22 +65,12 @@ export function resolveUpdatedAgentGrants(
     });
   }
 
-  for (const [permissionKey, enabled] of explicitFlagState) {
-    if (!enabled) {
-      changesByKey.set(permissionKey, {
-        permissionKey,
-        enabled: false,
-        scope: null,
-      });
-      continue;
-    }
-    if (!changesByKey.has(permissionKey)) {
-      changesByKey.set(permissionKey, {
-        permissionKey,
-        enabled: true,
-        scope: null,
-      });
-    }
+  for (const permissionKey of revokedKeys) {
+    changesByKey.set(permissionKey, {
+      permissionKey,
+      enabled: false,
+      scope: null,
+    });
   }
 
   return Array.from(changesByKey.values());
