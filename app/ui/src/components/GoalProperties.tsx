@@ -94,16 +94,59 @@ export function GoalProperties({ goal, onUpdate }: GoalPropertiesProps) {
     enabled: Boolean(companyId) && Boolean(canMutate || goal.ownerAgentId),
   });
 
+  const { data: userDirectory } = useQuery({
+    queryKey: queryKeys.access.companyUserDirectory(companyId),
+    queryFn: () => accessApi.listUserDirectory(companyId),
+    enabled: Boolean(companyId) && Boolean(canMutate || goal.ownerUserId),
+  });
+
   const { data: allGoals } = useQuery({
     queryKey: queryKeys.goals.list(companyId),
     queryFn: () => goalsApi.list(companyId),
     enabled: Boolean(companyId) && Boolean(canMutate || goal.parentId),
   });
 
+  const ownerUserOptions = (userDirectory?.users ?? []).filter((entry) =>
+    Boolean(entry.user?.id ?? entry.principalId),
+  );
+  const ownerUser = goal.ownerUserId
+    ? ownerUserOptions.find((entry) => (entry.user?.id ?? entry.principalId) === goal.ownerUserId) ?? null
+    : null;
+  const ownerUserLabel = ownerUser
+    ? ownerUser.user?.name?.trim() || ownerUser.user?.email?.trim() || ownerUser.principalId
+    : null;
+  const hasUnlistedOwnerUser = Boolean(goal.ownerUserId && !ownerUser);
+
   const ownerAgent = goal.ownerAgentId
     ? agents?.find((a) => a.id === goal.ownerAgentId)
     : null;
   const ownerAgentOptions = eligibleCompanyAgents(agents, goal.ownerAgentId);
+  const hasUnlistedOwnerAgent = Boolean(
+    goal.ownerAgentId && !ownerAgentOptions.some((agent) => agent.id === goal.ownerAgentId),
+  );
+  const selectedOwnerValue = goal.ownerUserId
+    ? `user:${goal.ownerUserId}`
+    : goal.ownerAgentId ?? "";
+
+  function handleOwnerChange(value: string) {
+    if (value === "") {
+      onUpdate?.({ ownerAgentId: null, ownerUserId: null });
+      return;
+    }
+    if (value.startsWith("user:")) {
+      const ownerUserId = value.slice("user:".length);
+      onUpdate?.({
+        ownerUserId,
+        ...(goal.ownerAgentId ? { ownerAgentId: null } : {}),
+      });
+      return;
+    }
+    const ownerAgentId = value.startsWith("agent:") ? value.slice("agent:".length) : value;
+    onUpdate?.({
+      ownerAgentId,
+      ...(goal.ownerUserId ? { ownerUserId: null } : {}),
+    });
+  }
 
   const excludedParentIds = collectGoalDescendantIds(allGoals, goal.id);
   const parentGoalOptions = (allGoals ?? []).filter((g) => !excludedParentIds.has(g.id));
@@ -149,23 +192,40 @@ export function GoalProperties({ goal, onUpdate }: GoalPropertiesProps) {
               <NativeSelect
                 aria-label="Goal owner"
                 data-testid="goal-owner-agent"
-                value={goal.ownerAgentId ?? ""}
-                onChange={(event) =>
-                  onUpdate?.({
-                    ownerAgentId: event.target.value === "" ? null : event.target.value,
-                  })
-                }
+                value={selectedOwnerValue}
+                onChange={(event) => handleOwnerChange(event.target.value)}
               >
                 <option value="">No owner</option>
-                {ownerAgentOptions.map((agent) => (
-                  <option key={agent.id} value={agent.id}>
-                    {formatAgentOptionLabel(agent)}
-                  </option>
-                ))}
-                {goal.ownerAgentId && !ownerAgentOptions.some((agent) => agent.id === goal.ownerAgentId) ? (
-                  <option value={goal.ownerAgentId}>
-                    Assigned agent ({goal.ownerAgentId.slice(0, 8)})
-                  </option>
+                {(ownerUserOptions.length > 0 || hasUnlistedOwnerUser) ? (
+                  <optgroup label="People">
+                    {ownerUserOptions.map((entry) => {
+                      const userId = entry.user?.id ?? entry.principalId;
+                      return (
+                        <option key={`user:${userId}`} value={`user:${userId}`}>
+                          {entry.user?.name?.trim() || entry.user?.email?.trim() || userId}
+                        </option>
+                      );
+                    })}
+                    {hasUnlistedOwnerUser && goal.ownerUserId ? (
+                      <option value={`user:${goal.ownerUserId}`}>
+                        Selected user ({goal.ownerUserId.slice(0, 8)})
+                      </option>
+                    ) : null}
+                  </optgroup>
+                ) : null}
+                {(ownerAgentOptions.length > 0 || hasUnlistedOwnerAgent) ? (
+                  <optgroup label="Agents">
+                    {ownerAgentOptions.map((agent) => (
+                      <option key={agent.id} value={agent.id}>
+                        {formatAgentOptionLabel(agent)}
+                      </option>
+                    ))}
+                    {hasUnlistedOwnerAgent && goal.ownerAgentId ? (
+                      <option value={goal.ownerAgentId}>
+                        Assigned agent ({goal.ownerAgentId.slice(0, 8)})
+                      </option>
+                    ) : null}
+                  </optgroup>
                 ) : null}
               </NativeSelect>
               {ownerAgent ? (
@@ -186,6 +246,12 @@ export function GoalProperties({ goal, onUpdate }: GoalPropertiesProps) {
             </Link>
           ) : goal.ownerAgentId ? (
             <span className="text-sm text-muted-foreground">{goal.ownerAgentId.slice(0, 8)}</span>
+          ) : ownerUserLabel ? (
+            <span className="text-sm">{ownerUserLabel}</span>
+          ) : goal.ownerUserId ? (
+            <span className="text-sm text-muted-foreground">
+              Selected user ({goal.ownerUserId.slice(0, 8)})
+            </span>
           ) : (
             <span className="text-sm text-muted-foreground">None</span>
           )}

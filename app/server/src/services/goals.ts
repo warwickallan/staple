@@ -1,11 +1,17 @@
 import { and, asc, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { goals } from "@paperclipai/db";
+import { companyMemberships, goals } from "@paperclipai/db";
 import { updateGoalSchema, type UpdateGoal } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { forbidden, unprocessable } from "../errors.js";
 import { assertCompanyAgentReference } from "./agent-assignability.js";
 
 type GoalReader = Pick<Db, "select">;
+
+export type GoalMutationActorType = "board" | "agent" | "plugin" | "system";
+
+export type GoalMutationOptions = {
+  actorType?: GoalMutationActorType;
+};
 
 async function assertParentCompany(
   db: GoalReader,
@@ -16,6 +22,31 @@ async function assertParentCompany(
   const [parent] = await db.select({ id: goals.id }).from(goals)
     .where(and(eq(goals.id, parentId), eq(goals.companyId, companyId))).for("key share");
   if (!parent) throw unprocessable("Parent goal not found in this company");
+}
+
+async function assertCompanyMemberUserReference(
+  db: GoalReader,
+  input: {
+    companyId: string;
+    userId: string | null | undefined;
+    currentUserId?: string | null;
+  },
+) {
+  if (!input.userId || input.userId === input.currentUserId) return;
+  const membership = await db
+    .select({ status: companyMemberships.status })
+    .from(companyMemberships)
+    .where(
+      and(
+        eq(companyMemberships.companyId, input.companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, input.userId),
+      ),
+    )
+    .then((rows) => rows[0] ?? null);
+  if (membership?.status !== "active") {
+    throw unprocessable("Goal owner user must be an active member of this company");
+  }
 }
 
 export async function getDefaultCompanyGoal(db: GoalReader, companyId: string) {
@@ -69,38 +100,96 @@ export function goalService(db: Db) {
 
     getDefaultCompanyGoal: (companyId: string) => getDefaultCompanyGoal(db, companyId),
 
-    create: (companyId: string, data: Omit<typeof goals.$inferInsert, "companyId">) =>
+    create: (
+      companyId: string,
+      data: Omit<typeof goals.$inferInsert, "companyId">,
+      options?: GoalMutationOptions,
+    ) =>
       db.transaction(async (tx) => {
+        const actorType = options?.actorType ?? "system";
+        if ((actorType === "agent" || actorType === "plugin") && data.ownerUserId !== undefined) {
+          throw forbidden("Only board users can set or clear a goal's human owner");
+        }
+        if (data.ownerUserId !== undefined && data.ownerUserId !== null && typeof data.ownerUserId !== "string") {
+          throw unprocessable("Goal owner user id must be a string or null");
+        }
+        const ownerUserId =
+          typeof data.ownerUserId === "string"
+            ? data.ownerUserId.trim() || null
+            : (data.ownerUserId ?? null);
+        if (typeof data.ownerUserId === "string" && ownerUserId === null) {
+          throw unprocessable("Goal owner user id cannot be empty");
+        }
+        if (data.ownerAgentId != null && ownerUserId != null) {
+          throw unprocessable("Goal can only have one accountable owner");
+        }
+        const ownerAgentId = ownerUserId !== null ? null : (data.ownerAgentId ?? null);
         await assertParentCompany(tx, companyId, data.parentId);
         await assertCompanyAgentReference(tx, {
           companyId,
-          agentId: data.ownerAgentId,
+          agentId: ownerAgentId,
           label: "Goal owner agent",
+        });
+        await assertCompanyMemberUserReference(tx, {
+          companyId,
+          userId: ownerUserId,
         });
         return tx
           .insert(goals)
-          .values({ ...data, companyId })
+          .values({
+            ...data,
+            companyId,
+            ownerAgentId,
+            ownerUserId,
+          })
           .returning()
           .then((rows) => rows[0]);
       }),
 
-    update: (id: string, data: UpdateGoal) =>
+    update: (id: string, data: UpdateGoal, options?: GoalMutationOptions) =>
       db.transaction(async (tx) => {
+        const actorType = options?.actorType ?? "system";
         const [existing] = await tx
-          .select({ companyId: goals.companyId, ownerAgentId: goals.ownerAgentId })
+          .select({
+            companyId: goals.companyId,
+            ownerAgentId: goals.ownerAgentId,
+            ownerUserId: goals.ownerUserId,
+          })
           .from(goals)
           .where(eq(goals.id, id))
           .for("no key update");
         if (!existing) return null;
+        const rawData =
+          data !== null && typeof data === "object" && !Array.isArray(data)
+            ? (data as Record<string, unknown>)
+            : null;
+        if (actorType === "agent" || actorType === "plugin") {
+          if (rawData && rawData.ownerUserId !== undefined) {
+            throw forbidden("Only board users can set or clear a goal's human owner");
+          }
+          if (
+            existing.ownerUserId !== null &&
+            rawData &&
+            rawData.ownerAgentId !== undefined &&
+            rawData.ownerAgentId !== null
+          ) {
+            throw forbidden("Only board users can replace a goal's human owner");
+          }
+        }
         const parsed = updateGoalSchema.safeParse(data);
         if (!parsed.success) {
           throw unprocessable("Invalid goal update", parsed.error.issues);
         }
-        const requestedCompanyId = (data as Record<string, unknown>).companyId;
+        const requestedCompanyId = rawData?.companyId;
         if (requestedCompanyId !== undefined && requestedCompanyId !== existing.companyId) {
           throw unprocessable("Goal company cannot be changed");
         }
-        const patch = parsed.data;
+        const patch: UpdateGoal = { ...parsed.data };
+        if (patch.ownerUserId !== undefined && patch.ownerUserId !== null) {
+          patch.ownerAgentId = null;
+        } else if (patch.ownerAgentId !== undefined && patch.ownerAgentId !== null) {
+          patch.ownerUserId = null;
+        }
         if (patch.parentId === id) {
           throw unprocessable("A goal cannot be its own parent");
         }
@@ -110,6 +199,11 @@ export function goalService(db: Db) {
           agentId: patch.ownerAgentId,
           currentAgentId: existing.ownerAgentId ?? null,
           label: "Goal owner agent",
+        });
+        await assertCompanyMemberUserReference(tx, {
+          companyId: existing.companyId,
+          userId: patch.ownerUserId,
+          currentUserId: existing.ownerUserId ?? null,
         });
         return tx
           .update(goals)

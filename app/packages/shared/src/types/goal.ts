@@ -9,6 +9,7 @@ export interface Goal {
   status: GoalStatus;
   parentId: string | null;
   ownerAgentId: string | null;
+  ownerUserId?: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
