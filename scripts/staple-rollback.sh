@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# GH-36: roll a Staple install back to an older install and its pre-install archive. It is docs/staple-rollback-runbook.md
+# step 3 as a script, with the installer's target flags. It needs Warwick's yes first (runbook step 3), so it refuses
+# without --confirm-rollback. Run step 2's restore drill on the archive before this.
+#   staple-rollback.sh --rc <40-char sha> --archive <staple-pre-<rc>-*.tgz> --old <installs/<version>> --confirm-rollback
+#     [--target live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]]
+# With no target flags it is the :3200 test copy as staple-test. On a failure after the instance is moved aside, it puts
+# the post-RC instance and the RC install back (runbook step 6) and exits non-zero.
+set -Eeuo pipefail
+
+home=/home/staple-test
+user=staple-test
+port=3200
+target=test
+login_flag=
+start_script=
+stop_script=
+instance_flag=
+rc=
+archive=
+old=
+confirmed=false
+explicit=()
+moved=false
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+helper="$repo_root/scripts/staple-test-install.mjs"
+
+usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback [--target test|live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]]' >&2; }
+flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
+while (($#)); do
+  case "$1" in
+    --target) flag_value "$@"; shift; target=$1; explicit+=(target) ;;
+    --user) flag_value "$@"; shift; user=$1; explicit+=(user) ;;
+    --home) flag_value "$@"; shift; home=$1; explicit+=(home) ;;
+    --port) flag_value "$@"; shift; port=$1; explicit+=(port) ;;
+    --login) flag_value "$@"; shift; login_flag=$1; explicit+=(login) ;;
+    --start-script) flag_value "$@"; shift; start_script=$1; explicit+=(start-script) ;;
+    --stop-script) flag_value "$@"; shift; stop_script=$1; explicit+=(stop-script) ;;
+    --instance) flag_value "$@"; shift; instance_flag=$1; explicit+=(instance) ;;
+    --rc) flag_value "$@"; shift; rc=$1 ;;
+    --archive) flag_value "$@"; shift; archive=$1 ;;
+    --old) flag_value "$@"; shift; old=$1 ;;
+    --confirm-rollback) confirmed=true ;;
+    *) usage; exit 2 ;;
+  esac
+  shift
+done
+
+# The same explicit-target rule as staple-test-install.sh.
+has_flag() { local f; for f in "${explicit[@]}"; do [[ $f == "$1" ]] && return 0; done; return 1; }
+case "$target" in
+  test)
+    for f in user home port start-script stop-script instance; do
+      if has_flag "$f"; then echo "--$f changes the target; name it explicitly with --target live." >&2; exit 2; fi
+    done ;;
+  live)
+    for f in user home port login start-script stop-script; do
+      has_flag "$f" || { echo "--target live needs --$f typed out; refusing." >&2; exit 2; }
+    done
+    [[ $port != 3200 ]] || { echo '--target live cannot use the test port 3200.' >&2; exit 2; } ;;
+  *) echo "Unknown --target '$target'; use test or live." >&2; exit 2 ;;
+esac
+[[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid --user '$user'." >&2; exit 2; }
+if has_flag home; then
+  [[ $home == /home/* && $home != */ && $home != *..* && $home != *//* ]] || { echo "--home must be an absolute /home/<dir> path." >&2; exit 2; }
+fi
+[[ $port =~ ^[1-9][0-9]{3,4}$ ]] && ((port <= 65535)) || { echo "Invalid --port '$port'." >&2; exit 2; }
+[[ $rc =~ ^[a-f0-9]{40}$ ]] || { echo '--rc must be the full lowercase 40-character SHA of the release being rolled back.' >&2; exit 2; }
+[[ -n $archive && -n $old ]] || { usage; exit 2; }
+$confirmed || { echo 'A rollback needs Warwick'"'"'s yes first (runbook step 3); add --confirm-rollback once you have it.' >&2; exit 2; }
+
+installs="$home/installs"
+pc="$home/pc"
+start_script=${start_script:-$home/start-test.sh}
+stop_script=${stop_script:-$home/stop-test.sh}
+instance=${instance_flag:-$home/.paperclip/instances/default}
+export STAPLE_INSTALL_BASE="http://127.0.0.1:$port"
+if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_LOGIN; fi
+if [[ $(id -un) != "$user" || $HOME != "$home" ]]; then echo "Run as $user with HOME=$home." >&2; exit 2; fi
+echo "Target: $target ($user, $home, :$port)"
+
+# Preconditions (runbook steps 0 and 1). Nothing changes until all pass.
+for f in "$start_script" "$stop_script"; do [[ -x $f ]] || { echo "Missing executable $f" >&2; exit 2; }; done
+[[ -n ${STAPLE_TEST_LOGIN:-} && -f $STAPLE_TEST_LOGIN ]] || { echo 'Set STAPLE_TEST_LOGIN (or --login) to the board login file.' >&2; exit 2; }
+case "$instance" in "$home"/*) ;; *) echo "--instance must be inside $home." >&2; exit 2 ;; esac
+[[ -d $instance && ! -L $instance ]] || { echo "Instance $instance is missing or a symlink." >&2; exit 2; }
+[[ -L $pc ]] || { echo "$pc is not a link; refusing." >&2; exit 2; }
+new=$(readlink -f -- "$pc")
+old=$(readlink -f -- "$old") || { echo 'Cannot resolve --old.' >&2; exit 2; }
+case "$old" in "$installs"/*) ;; *) echo "--old must be an install under $installs/." >&2; exit 2 ;; esac
+[[ -d $old && $old != "$new" ]] || { echo '--old is missing or is the running install.' >&2; exit 2; }
+version_of() { node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$1/node_modules/paperclipai/package.json"; }
+new_version=$(version_of "$new"); old_version=$(version_of "$old")
+[[ -n $old_version && $old_version != "$new_version" ]] || { echo 'OLD and NEW versions must differ.' >&2; exit 2; }
+case "$(basename -- "$archive")" in "staple-pre-$rc-"*.tgz) ;; *) echo "--archive must be a staple-pre-$rc-*.tgz backup." >&2; exit 2 ;; esac
+[[ -f $archive && ! -L $archive && -f $archive.sha256 ]] || { echo 'Archive or its .sha256 sidecar is missing.' >&2; exit 2; }
+[[ $(stat -c '%a' -- "$archive") == 600 ]] || { echo 'Archive mode is not 600; refusing.' >&2; exit 2; }
+(cd -- "$(dirname -- "$archive")" && sha256sum -c --quiet -- "$(basename -- "$archive").sha256") || { echo 'Archive checksum failed.' >&2; exit 2; }
+listing=$(tar -tzf "$archive")
+for entry in .env config.json; do grep -Fxq -- "$entry" <<< "$listing" || { echo "Archive has no $entry." >&2; exit 2; }; done
+! grep -q '^external-db/' <<< "$listing" || { echo 'Archive has external-db/: not the installer default layout; stop (runbook step 3).' >&2; exit 2; }
+post="$instance.post-$rc"
+[[ ! -e $post && ! -L $post ]] || { echo "$post already exists; refusing." >&2; exit 2; }
+exec 9>"$home/.staple-test-install.lock"
+flock -n 9 || { echo 'An install or rollback is running.' >&2; exit 2; }
+echo "Rolling back $new ($new_version) -> $old ($old_version) with $archive"
+
+on_exit() {
+  local status=$?
+  trap - EXIT
+  set +e
+  if ((status != 0)) && $moved; then
+    echo 'Rollback failed after the instance moved; putting the RC back (runbook step 6).' >&2
+    "$stop_script" 9>&-
+    mv -- "$instance" "$instance.failed-rollback-$(date -u +%Y%m%dT%H%M%SZ)" && mv -- "$post" "$instance" \
+      && ln -sfn -- "$new" "$pc" && "$start_script" 9>&- && node "$helper" health-version "$new_version" "$STAPLE_TEST_LOGIN" \
+      && echo "Back on the RC: $new ($new_version)" >&2 || echo 'Putting the RC back failed; Mack must intervene.' >&2
+  fi
+  exit "$status"
+}
+trap on_exit EXIT
+
+# Runbook step 3.
+"$stop_script" 9>&-
+[[ -z $(find "$instance" -name postmaster.pid -print -quit) ]] || { echo 'postmaster.pid still present after stop; refusing.' >&2; "$start_script" 9>&-; exit 1; }
+mv -- "$instance" "$post"
+moved=true
+(umask 077; mkdir -m 700 -- "$instance")
+tar -C "$instance" -xzpf "$archive" --no-same-owner
+ln -sfn -- "$old" "$pc"
+"$start_script" 9>&-
+deadline=$((SECONDS + 300))
+until node "$helper" health-version "$old_version" "$STAPLE_TEST_LOGIN" >/dev/null 2>&1; do
+  ((SECONDS < deadline)) || { node "$helper" health-version "$old_version" "$STAPLE_TEST_LOGIN"; exit 1; }
+  sleep 2
+done
+node "$helper" no-login
+node "$helper" smoke "$STAPLE_TEST_LOGIN"
+[[ $(readlink -f -- "$pc") == "$old" && $(stat -c '%a' -- "$instance") == 700 && $(stat -c '%a' -- "$instance/.env") == 600 ]] \
+  || { echo 'pc, instance or .env is not as expected after rollback.' >&2; exit 1; }
+moved=false
+echo "PASS rolled back to $old_version on :$port; post-RC instance kept at $post"

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# GH-36: staple-rollback.sh on a synthetic install in a scratch home. A stub helper stands in for health, smoke and
+# no-login; stub start/stop scripts log calls. Nothing real starts or stops.   bash scripts/staple-rollback.test.sh
+set -Eeuo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+base=$(mktemp -d "${TMPDIR:-/tmp}/staple-rollback-XXXXXX")
+trap 'rm -rf -- "$base"' EXIT
+rc_sha=ff634a738fdb98f469728ae07bd0db434fc36fef
+fails=0
+check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
+
+make_home() {   # make_home <dir>: NEW and OLD installs, pc -> NEW, a post-RC instance, and the pre-RC archive
+  local h=$1 v
+  for v in 2026.1207.0-old 2026.1207.0-new; do
+    mkdir -p "$h/installs/$v/node_modules/paperclipai"; printf '{"version":"%s"}\n' "$v" > "$h/installs/$v/node_modules/paperclipai/package.json"
+  done
+  ln -s "$h/installs/2026.1207.0-new" "$h/pc"
+  local i="$h/.paperclip/instances/default"
+  mkdir -p "$base/arc-$$" "$i/db"; (umask 077; echo OLD-ENV > "$base/arc-$$/.env"; echo '{}' > "$base/arc-$$/config.json"; mkdir -p "$base/arc-$$/db"; echo OLD-DB > "$base/arc-$$/db/PG_VERSION")
+  mkdir -p -m 700 "$h/backups"
+  tar -czf "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz" -C "$base/arc-$$" .env config.json db
+  rm -rf "$base/arc-$$"; chmod 600 "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz"
+  (cd "$h/backups" && sha256sum "staple-pre-$rc_sha-20261214T000000Z-1.tgz" > "staple-pre-$rc_sha-20261214T000000Z-1.tgz.sha256")
+  chmod 700 "$i"; (umask 077; echo NEW-ENV > "$i/.env"; echo NEW-DB > "$i/db/PG_VERSION")
+  printf '#!/bin/sh\necho start >> %s/calls\n' "$h" > "$h/start.sh"; printf '#!/bin/sh\necho stop >> %s/calls\n' "$h" > "$h/stop.sh"
+  chmod 700 "$h/start.sh" "$h/stop.sh"; : > "$h/login"
+  mkdir -p "$h/repo/scripts"
+  sed -e "s|^home=/home/staple-test\$|home=$h|" -e "s|^user=staple-test\$|user=$(id -un)|" \
+      -e "s|^stop_script=\${stop_script:-\$home/stop-test.sh}\$|stop_script=\${stop_script:-\$home/stop.sh}|" \
+      -e "s|^start_script=\${start_script:-\$home/start-test.sh}\$|start_script=\${start_script:-\$home/start.sh}|" \
+      -e 's|^deadline=$((SECONDS + 300))$|deadline=$((SECONDS + 2))|' \
+      "$here/staple-rollback.sh" > "$h/repo/scripts/staple-rollback.sh"
+  # Stub helper: health-version passes only for the version in $h/healthy (none = never healthy); the rest log and pass.
+  cat > "$h/repo/scripts/staple-test-install.mjs" <<EOF
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const [cmd, arg] = process.argv.slice(2);
+appendFileSync('$h/calls', cmd + (arg ? ' ' + arg : '') + '\n');
+if (cmd === 'health-version') { const ok = existsSync('$h/healthy') && readFileSync('$h/healthy', 'utf8').trim() === arg; process.exit(ok ? 0 : 1); }
+console.log('PASS ' + cmd);
+EOF
+}
+run() { local h=$1; shift; HOME=$h STAPLE_TEST_LOGIN="$h/login" bash "$h/repo/scripts/staple-rollback.sh" "$@"; }
+args() { echo --rc "$rc_sha" --archive "$1/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz" --old "$1/installs/2026.1207.0-old"; }
+inst() { echo "$1/.paperclip/instances/default"; }
+
+h="$base/h1"; make_home "$h"
+out=$(run "$h" $(args "$h") 2>&1) && rc=0 || rc=$?
+check 'refuses without --confirm-rollback, before any stop' '[[ $rc == 2 && $out == *"needs Warwick"* && ! -e "$h/calls" ]]'
+out=$(run "$h" $(args "$h") --confirm-rollback --port 3100 2>&1) && rc=0 || rc=$?
+check 'a target-changing flag without --target live refuses' '[[ $rc == 2 && $out == *"--port changes the target"* ]]'
+out=$(run "$h" --rc "$rc_sha" --archive "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz" --old "$h/installs/2026.1207.0-new" --confirm-rollback 2>&1) && rc=0 || rc=$?
+check '--old equal to the running install refuses' '[[ $rc == 2 && $out == *"running install"* && ! -e "$h/calls" ]]'
+cp -p "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz.sha256" "$base/sha.keep"; echo "0000  x" > "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz.sha256"
+out=$(run "$h" $(args "$h") --confirm-rollback 2>&1) && rc=0 || rc=$?
+check 'a bad archive checksum refuses before any stop' '[[ $rc == 2 && ! -e "$h/calls" ]]'
+cp -p "$base/sha.keep" "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz.sha256"
+
+echo 2026.1207.0-old > "$h/healthy"
+out=$(run "$h" $(args "$h") --confirm-rollback 2>&1) && rc=0 || rc=$?
+check 'rolls back: exit 0 and PASS line' '[[ $rc == 0 && $out == *"PASS rolled back to 2026.1207.0-old on :3200"* ]]'
+check 'pc links to OLD' '[[ "$(readlink -f "$h/pc")" == "$h/installs/2026.1207.0-old" ]]'
+check 'instance restored from the archive, modes 700/600' '[[ "$(cat "$(inst "$h")/.env")" == OLD-ENV && "$(cat "$(inst "$h")/db/PG_VERSION")" == OLD-DB && $(stat -c %a "$(inst "$h")") == 700 && $(stat -c %a "$(inst "$h")/.env") == 600 ]]'
+check 'post-RC instance kept beside it' '[[ "$(cat "$(inst "$h").post-$rc_sha/.env")" == NEW-ENV ]]'
+check 'order: stop, start, health OLD, no-login, smoke' '[[ "$(grep -vx "health-version 2026.1207.0-old" "$h/calls" | tr "\n" " ")" == "stop start no-login smoke "* ]] && grep -qx "health-version 2026.1207.0-old" "$h/calls"'
+out=$(run "$h" $(args "$h") --confirm-rollback 2>&1) && rc=0 || rc=$?
+check 'a second rollback for the same RC refuses (post dir exists or OLD is running)' '[[ $rc == 2 ]]'
+
+h="$base/h2"; make_home "$h"; echo 2026.1207.0-new > "$h/healthy"   # OLD never gets healthy: must put the RC back
+out=$(run "$h" $(args "$h") --confirm-rollback 2>&1) && rc=0 || rc=$?
+check 'unhealthy OLD: exits non-zero and says it put the RC back' '[[ $rc != 0 && $out == *"putting the RC back"* && $out == *"Back on the RC"* ]]'
+check 'unhealthy OLD: pc links to NEW again and the post-RC data is live again' '[[ "$(readlink -f "$h/pc")" == "$h/installs/2026.1207.0-new" && "$(cat "$(inst "$h")/.env")" == NEW-ENV && ! -e "$(inst "$h").post-$rc_sha" ]]'
+check 'unhealthy OLD: the failed rollback instance is kept, not deleted' 'ls -d "$(inst "$h")".failed-rollback-* >/dev/null 2>&1'
+
+((fails == 0)) && echo 'PASS all' || { echo "FAIL $fails case(s)"; exit 1; }
