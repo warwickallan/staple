@@ -14,6 +14,7 @@ import { readOpenAI } from './codex.mjs';
 import { readGrok } from './grok.mjs';
 import { HERMES_SOURCE, readHermes } from './hermes.mjs';
 import { DEFAULT_USAGE_DIR, parseArgs, windowFrom, writeReading } from './lib.mjs';
+import { checkUsageDir } from '../usage-dir.mjs';
 
 // Antigravity is NOT in the default set (PR 65 review, finding 1). The reader's "no model turn" check runs on agy's output,
 // after `agy usage` has already run, so it can't stop a billable call. It stays out until someone proves that the
@@ -76,7 +77,8 @@ export async function runReadAll(argv, {
   log = console.log,
 } = {}) {
   const a = parseArgs(argv, ['dir', 'with', 'usage-history'], ['dry-run', 'no-history']);
-  const dir = a.dir ?? DEFAULT_USAGE_DIR;
+  const dir = checkUsageDir(a.dir ?? DEFAULT_USAGE_DIR);
+  if (a['usage-history']) checkUsageDir(a['usage-history']);
   const extra = a.with ? a.with.split(',').map((n) => {
     if (!optionalReaders[n]) throw new Error(`--with knows only: ${Object.keys(optionalReaders).join(', ')}`);
     return [n, optionalReaders[n]];
@@ -101,7 +103,8 @@ export async function runReadAll(argv, {
 }
 
 async function main() {
-  const res = await runReadAll(process.argv.slice(2));
+  let res;
+  try { res = await runReadAll(process.argv.slice(2)); } catch (e) { console.error(e.message); process.exitCode = 2; return; }
   process.exitCode = res.exitCode;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

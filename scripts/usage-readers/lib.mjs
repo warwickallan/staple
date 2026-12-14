@@ -7,8 +7,9 @@
 import { execFile } from 'node:child_process';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkUsageDir, DEFAULT_USAGE_DIR } from '../usage-dir.mjs';
 
-export const DEFAULT_USAGE_DIR = 'C:\\ClaudeStuff\\Shared\\usage';
+export { DEFAULT_USAGE_DIR };
 export const CONFIDENCE = Object.freeze({
   provider: 'provider-reported',       // the provider's own rate-limit data, passed through unchanged
   cli: 'cli-reported',                 // the provider's CLI, not yet checked against the provider's app
@@ -58,6 +59,7 @@ export function reading({ pool, source, confidence, fetchedAt, windows, extra = 
 }
 
 export function writeReading(dir, doc) {
+  checkUsageDir(dir);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${doc.pool}.json`);
   writeFileSync(`${file}.tmp`, `${JSON.stringify(doc, null, 2)}\n`);

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { defaultUsageDir } from './usage-dir.mjs';
 import {
   DEFAULT_USAGE_DIR, DEFAULT_USAGE_HISTORY, POOLS, STALE_AFTER_MS, USAGE_HISTORY_FILENAME,
   appendUsageHistory, buildHistoryEntry, buildSnapshot, parseSnapshotArgs, runSnapshot,
@@ -283,7 +284,7 @@ test('a date that is not an instant is not turned into a reset time', () => {
 
 test('the default directory is the shared usage folder and bad arguments are refused', () => {
   assert.equal(usageDir([]), DEFAULT_USAGE_DIR);
-  assert.equal(DEFAULT_USAGE_DIR, 'C:\\ClaudeStuff\\Shared\\usage');
+  assert.equal(DEFAULT_USAGE_DIR, defaultUsageDir());
   const dir = tempDir();
   try {
     assert.equal(usageDir(['--dir', dir]), dir);
