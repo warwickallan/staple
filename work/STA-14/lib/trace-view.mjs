@@ -8,20 +8,21 @@ export const DEFAULT_TRACE_TIMEOUT_MS = 8000;
 // A failed trace (error, non-2xx, rate limit) is remembered this long so a broken issue cannot hammer GitHub.
 export const TRACE_FAILURE_TTL_MS = 30_000;
 
-const GH_ISSUE_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/(\d+)(?!\d)/;
+const GH_ISSUE_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/([1-9]\d*)(?!\d)/g;
 
 export function parseGithubIssueUrl(url) {
-  const m = String(url ?? '').match(GH_ISSUE_URL_RE);
-  if (!m) return null;
-  if (!isGithubOwnerRepo(m[1], m[2])) return null;
-  const repo = `${m[1]}/${m[2]}`;
-  const issue = Number(m[3]);
-  if (!Number.isInteger(issue) || issue <= 0) return null;
-  return {
-    repo,
-    issue,
-    url: `https://github.com/${repo}/issues/${issue}`,
-  };
+  for (const m of String(url ?? '').matchAll(GH_ISSUE_URL_RE)) {
+    if (!isGithubOwnerRepo(m[1], m[2])) continue;
+    const issue = Number(m[3]);
+    if (!Number.isSafeInteger(issue) || issue <= 0) continue;
+    const repo = `${m[1]}/${m[2]}`;
+    return {
+      repo,
+      issue,
+      url: `https://github.com/${repo}/issues/${issue}`,
+    };
+  }
+  return null;
 }
 
 export function safeExternalUrl(url) {

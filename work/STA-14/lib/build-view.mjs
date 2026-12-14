@@ -3,13 +3,26 @@ import { DEFAULT_BOARD_UI_BASE, effectiveIssueStatus, sanitizeUiBase, truncateTe
 
 // A "build" is a parent card (no parentId) whose description links a GitHub issue,
 // the same rule scripts/github-card-sync.mjs uses. Sub-cards act as the steps/milestones.
-const GH_ISSUE_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/\d+(?!\d)/;
-const GH_PR_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/\d+(?!\d)/g;
+const GH_ISSUE_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/([1-9]\d*)(?!\d)/g;
+const GH_PR_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/([1-9]\d*)(?!\d)/g;
 
-// First PR URL in the text whose owner/repo pass the same strict check as issue links.
+function isSafePositiveInt(digits) {
+  const n = Number(digits);
+  return Number.isSafeInteger(n) && n > 0;
+}
+
+// First PR URL in the text whose owner/repo and number pass strict checks.
 function matchPrUrl(text) {
   for (const m of String(text ?? '').matchAll(GH_PR_RE)) {
-    if (isGithubOwnerRepo(m[1], m[2])) return m[0];
+    if (isGithubOwnerRepo(m[1], m[2]) && isSafePositiveInt(m[3])) return m[0];
+  }
+  return null;
+}
+
+// First issue URL in the text whose owner/repo and number pass strict checks.
+function matchIssueUrl(text) {
+  for (const m of String(text ?? '').matchAll(GH_ISSUE_RE)) {
+    if (isGithubOwnerRepo(m[1], m[2]) && isSafePositiveInt(m[3])) return m[0];
   }
   return null;
 }
@@ -17,8 +30,7 @@ function matchPrUrl(text) {
 const isClosed = (s) => s === 'done' || s === 'cancelled';
 
 function githubIssueUrl(card) {
-  const m = String(card?.description ?? '').match(GH_ISSUE_RE);
-  return m && isGithubOwnerRepo(m[1], m[2]) ? m[0] : null;
+  return matchIssueUrl(card?.description);
 }
 
 function isBuild(card) {
