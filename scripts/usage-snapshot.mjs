@@ -257,7 +257,12 @@ function poolFileReading(doc, pool, now) {
 
 // A reader file always wins over manual.json, even when stale: a hand-typed figure never replaces a read one
 // (the same rule anthropic.json has always had).
+// The one exception: a reader file with metered buckets but no shared window reads 'unknown'; a manual reading
+// for that pool wins, and the file's metered limits ride along on it.
 function chooseReading(fromFile, fromManual) {
+  if (fromFile && fromManual && fromFile.remainingPercent === 'unknown') {
+    return { ...fromManual, capacityScope: fromFile.capacityScope, meteredLimits: fromFile.meteredLimits };
+  }
   return fromFile ?? fromManual ?? null;
 }
 
