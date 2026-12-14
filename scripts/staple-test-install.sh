@@ -15,6 +15,7 @@ artifact_dir=
 switch_started=false
 backup_stopped=false
 backup_file=
+backup_sha_partial=
 backup_stage_dir=
 archive_listing=
 
@@ -24,6 +25,7 @@ on_exit() {
   trap '' INT TERM HUP PIPE
   set +e
   if [[ -n "$archive_listing" && -f "$archive_listing" && ! -L "$archive_listing" ]]; then rm -f -- "$archive_listing"; fi
+  if [[ -n "$backup_sha_partial" && -f "$backup_sha_partial" && ! -L "$backup_sha_partial" ]]; then rm -f -- "$backup_sha_partial"; fi
   if [[ -n "$backup_stage_dir" && -d "$backup_stage_dir" && ! -L "$backup_stage_dir" ]]; then rm -rf -- "$backup_stage_dir"; fi
   if ((status != 0)) && $switch_started; then restore_old || true
   elif ((status != 0)) && $backup_stopped; then restart_old || true
@@ -78,7 +80,7 @@ if $dry_run; then
   exit 0
 fi
 
-required_commands=(npm node readlink tar gzip flock df du awk sort)
+required_commands=(npm node readlink tar gzip sha256sum flock df du awk sort)
 if [[ -z "$artifact_dir" ]]; then required_commands+=(gh); fi
 for command in "${required_commands[@]}"; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
 for file in "$home/start-test.sh" "$home/stop-test.sh"; do
@@ -249,7 +251,7 @@ prune_old_backups() {
       continue
     fi
     candidate="$dir/$name"
-    rm -- "$candidate"
+    rm -f -- "$candidate" "${candidate}.sha256"
     echo "Pruned old pre-install backup: $candidate"
   done
 }
@@ -381,6 +383,9 @@ backup_file="$backup_dir/staple-pre-$sha-$(date -u +%Y%m%dT%H%M%SZ)-$$.tgz"
 [[ ! -e "$backup_file" && ! -L "$backup_file" ]] || { echo 'Backup archive path already exists; refusing to overwrite it.' >&2; exit 1; }
 backup_partial="$backup_file.partial"
 [[ ! -e "$backup_partial" && ! -L "$backup_partial" ]] || { echo 'Partial backup path already exists; refusing to overwrite it.' >&2; exit 1; }
+backup_sha_file="$backup_file.sha256"
+[[ ! -e "$backup_sha_file" && ! -L "$backup_sha_file" ]] || { echo 'Backup checksum path already exists; refusing to overwrite it.' >&2; exit 1; }
+[[ ! -e "$backup_sha_file.partial" && ! -L "$backup_sha_file.partial" ]] || { echo 'Partial backup checksum path already exists; refusing to overwrite it.' >&2; exit 1; }
 umask 077
 unset TAR_OPTIONS
 backup_stopped=true
@@ -431,6 +436,19 @@ archive_listing=
 rm -rf -- "$backup_stage_dir"
 backup_stage_dir=
 mv -- "$backup_partial" "$backup_file"
+backup_base=$(basename -- "$backup_file")
+backup_sha_partial="$backup_sha_file.partial"
+(CDPATH= cd -- "$backup_dir" && LC_ALL=C sha256sum -- "$backup_base") > "$backup_sha_partial"
+chmod 600 -- "$backup_sha_partial"
+sha_line=
+IFS= read -r sha_line < "$backup_sha_partial" || true
+[[ $(wc -l < "$backup_sha_partial") -eq 1 && "$sha_line" =~ ^[a-f0-9]{64}\ \  && "${sha_line#*  }" == "$backup_base" ]] || {
+  echo 'Backup checksum output did not match expected sha256sum format.' >&2
+  exit 1
+}
+(CDPATH= cd -- "$backup_dir" && LC_ALL=C sha256sum -c -- "$(basename -- "$backup_sha_partial")") >/dev/null
+mv -- "$backup_sha_partial" "$backup_sha_file"
+backup_sha_partial=
 echo "Verified private pre-install backup: $backup_file"
 prune_old_backups "$backup_dir" "$backup_file" "$backup_keep"
 

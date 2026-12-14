@@ -282,17 +282,22 @@ test('the installer verifies a private backup before changing pc, and restarts o
   assert.match(script, /--backup-done\) usage; exit 2/);
 });
 
-test('the installer validates retention and free disk space before stopping, and prunes only after backup verification', () => {
+test('the installer validates retention and free disk space before stopping, writes .sha256, and prunes only after backup verification', () => {
   const script = readFileSync(new URL('./staple-test-install.sh', import.meta.url), 'utf8');
   const keepCheck = script.indexOf('STAPLE_BACKUP_KEEP');
   const preflightSpace = script.indexOf('check_backup_space false');
   const preStopSpace = script.indexOf('check_backup_space true');
   const stop = script.indexOf('backup_stopped=true');
   const finalMove = script.indexOf('mv -- "$backup_partial" "$backup_file"');
+  const shaWrite = script.indexOf('sha256sum -- "$backup_base"');
+  const shaChmod = script.indexOf('chmod 600 -- "$backup_sha_partial"');
+  const shaMove = script.indexOf('mv -- "$backup_sha_partial" "$backup_sha_file"');
   const pruneCall = script.indexOf('prune_old_backups "$backup_dir" "$backup_file" "$backup_keep"');
   const switchStart = script.lastIndexOf('switch_started=true');
   assert.ok(keepCheck >= 0 && preflightSpace > keepCheck && preStopSpace > preflightSpace && stop > preStopSpace);
-  assert.ok(finalMove > stop && pruneCall > finalMove && switchStart > pruneCall);
+  assert.ok(finalMove > stop && shaWrite > finalMove && shaChmod > shaWrite && shaMove > shaChmod && pruneCall > shaMove && switchStart > pruneCall);
   assert.match(script, /-name 'staple-pre-\*\.tgz'/);
-  assert.match(dryRunPlan(sha, false).join('\n'), /STAPLE_BACKUP_KEEP.*free disk space.*prune older pre-install archives/s);
+  assert.match(script, /rm -f -- "\$candidate" "\$\{candidate\}\.sha256"/);
+  assert.match(script, /if \[\[ -n "\$backup_sha_partial" .*rm -f -- "\$backup_sha_partial"/);
+  assert.match(dryRunPlan(sha, false).join('\n'), /STAPLE_BACKUP_KEEP.*free disk space.*mode-600 \.sha256.*prune older pre-install archives and their \.sha256 sidecars/s);
 });
