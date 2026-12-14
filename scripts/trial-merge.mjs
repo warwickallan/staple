@@ -47,12 +47,12 @@ export function validateTrial(value) {
   return { result: value.result, conflicts: value.conflicts, failedTests: value.failedTests };
 }
 
-export function makeComment({ release, stapleCommit, runUrl, trial }) {
+export function makeComment({ release, stapleCommit, runUrl, trial, security = false }) {
   if (!tagPattern.test(release) || !/^[0-9a-f]{40}$/.test(stapleCommit) ||
       !/^https:\/\/github\.com\/warwickallan\/staple\/actions\/runs\/[0-9]+$/.test(runUrl)) throw new Error('Invalid trusted metadata');
   const data = validateTrial(trial);
   const line = { safe: 'Trial passed.', 'needs-work': 'Trial has merge conflicts.', breaks: 'Trial merged but checks failed.', error: 'Trial could not establish a result.' }[data.result];
-  return `${line}\n\n\`\`\`json\n${JSON.stringify({ release, stapleCommit, ...data, runUrl }, null, 2)}\n\`\`\``;
+  return `${security ? 'SECURITY - ' : ''}${line}\n\n\`\`\`json\n${JSON.stringify({ release, stapleCommit, ...data, runUrl }, null, 2)}\n\`\`\``;
 }
 
 function git(cwd, args, timeout = 120000) {
@@ -62,7 +62,7 @@ function git(cwd, args, timeout = 120000) {
 }
 
 export function trialMerge({ cwd = process.cwd(), tag, upstream, output }) {
-  if (!tagPattern.test(tag) || !upstream || !output) throw new Error('Missing or invalid arguments');
+  if (!tagPattern.test(tag) || !upstream) throw new Error('Missing or invalid arguments');
   const result = { merge: 'error', conflicts: [] };
   try {
     const branch = `trial-${randomUUID()}`;
@@ -80,16 +80,17 @@ export function trialMerge({ cwd = process.cwd(), tag, upstream, output }) {
       else throw new Error(merged.stderr || merged.stdout || 'Subtree merge failed');
     }
   } catch (error) {
-    writeFileSync(output, JSON.stringify(result));
+    if (output) writeFileSync(output, JSON.stringify(result));
     throw error;
   }
-  writeFileSync(output, JSON.stringify(result));
+  if (output) writeFileSync(output, JSON.stringify(result));
   return result;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const [tag, upstream, output] = process.argv.slice(2);
+    if (!output) throw new Error('Missing output path');
     const result = trialMerge({ tag, upstream, output });
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } catch (error) {

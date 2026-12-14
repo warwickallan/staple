@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { compareTags, decideResult, makeComment, newestRelease, tagPattern, trialMerge, validateTrial } from './trial-merge.mjs';
 
@@ -43,6 +43,8 @@ export function currentVersion(log, refs) {
   return matching.sort((a, b) => compareTags(b, a))[0];
 }
 
+const writeOutput = data => appendFileSync(process.env.GITHUB_OUTPUT, data);
+
 export function alreadyReported(comments, release, commit, purpose = 'prepare') {
   return comments.some(c => c.user?.login === 'github-actions[bot]' &&
     typeof c.body === 'string' && c.body.length < 30000 && (() => {
@@ -52,12 +54,12 @@ export function alreadyReported(comments, release, commit, purpose = 'prepare') 
         const data = JSON.parse(match[1]);
         return data.release === release && data.stapleCommit === commit &&
           (purpose === 'post' || data.result !== 'error') &&
-          makeComment({ release, stapleCommit: commit, runUrl: data.runUrl, trial: data }) === c.body;
+          makeComment({ release, stapleCommit: commit, runUrl: data.runUrl, trial: data, security: c.body.startsWith('SECURITY - ') }) === c.body;
       } catch { return false; }
     })());
 }
 
-export async function prepare({ getPages = pages, runCommand = command, env = process.env, writeOutput = s => appendFileSync(process.env.GITHUB_OUTPUT, s) } = {}) {
+export async function prepare({ getPages = pages, runCommand = command, env = process.env, writeOutput: emit = writeOutput } = {}) {
   const log = runCommand('git', ['log', '--format=%B%x00'], '.', 20000);
   if (log.kind !== 'pass') throw new Error('Cannot read version history');
   const refs = runCommand('git', ['ls-remote', '--tags', 'https://github.com/paperclipai/paperclip.git'], '.', 20000);
@@ -75,7 +77,9 @@ export async function prepare({ getPages = pages, runCommand = command, env = pr
   if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('Invalid commit');
   const comments = await getPages('/issues/32/comments', stapleApi);
   if (alreadyReported(comments, tag, commit)) return;
-  writeOutput(`tag=${tag}\n`);
+  const notes = releases.find(r => r?.tag_name === tag && r.draft === false && r.prerelease === false)?.body;
+  const security = typeof notes === 'string' && /\b(?:security|advisor(?:y|ies)|CVE)\b/i.test(notes);
+  emit(`tag=${tag}\nsecurity=${security}\n`);
 }
 
 function command(program, args, cwd, timeout) {
@@ -85,71 +89,123 @@ function command(program, args, cwd, timeout) {
   return { kind: r.status === 0 ? 'pass' : 'fail', output };
 }
 
-export function runTrial(tag, upstream, outputPath, { readTests = () => readFileSync('app/staple-tests.txt', 'utf8'), mergeTrial = trialMerge, runCommand = command, writeResult = writeFileSync } = {}) {
-  let merge = 'error', install = 'unknown', typecheck = 'unknown', tests = 'unknown';
-  let unexpectedError;
-  const conflicts = [], failedTests = [];
-  try {
-    // Capture Staple's required tests before untrusted upstream code reaches app/.
-    const listed = readTests().split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#'));
-    if (!listed.length) throw new Error('No Staple tests listed');
-    const merged = mergeTrial({ tag, upstream, output: 'merge-result.json' });
-    merge = merged.merge;
-    // Odd characters become '?' and the list is capped, so a real clash still posts.
-    conflicts.push(...merged.conflicts.slice(0, 100).map(p => p.replace(/[^A-Za-z0-9_./+ -]|\.\./g, '?').slice(0, 240)));
-    if (merge === 'clean') {
-      install = runCommand('pnpm', ['install', '--frozen-lockfile'], 'app', 600000).kind;
-      if (install === 'pass') {
-        const preflight = runCommand('node', ['scripts/ensure-workspace-package-links.mjs'], 'app', 120000);
-        const deps = preflight.kind === 'pass' ? runCommand('node', ['scripts/ensure-plugin-build-deps.mjs'], 'app', 120000) : preflight;
-        if (deps.kind !== 'pass') install = 'error';
-        else {
-          typecheck = runCommand('pnpm', ['--filter', '@paperclipai/server', 'typecheck'], 'app', 600000).kind;
-          if (typecheck === 'fail') failedTests.push('server-typecheck');
-          if (typecheck !== 'error') {
-            tests = 'pass';
-            for (const file of listed) {
-              const check = runCommand('pnpm', ['exec', 'vitest', 'run', file], 'app', 180000);
-              if (check.kind === 'error') { tests = 'error'; break; }
-              if (check.kind === 'fail') { tests = 'fail'; failedTests.push(file); }
-            }
-          }
-        }
-      }
-    }
-  } catch (error) { merge = 'error'; unexpectedError = error; }
-  const trial = { result: decideResult({ merge, install, typecheck, tests }), conflicts, failedTests };
-  writeResult(outputPath, JSON.stringify(trial));
-  if (unexpectedError) throw unexpectedError;
-  return trial;
+export function prepareTrial(tag, upstream, { readTests = () => readFileSync('app/staple-tests.txt', 'utf8'), mergeTrial = trialMerge } = {}) {
+  // Capture the required tests before merging upstream into app/.
+  const tests = readTests().split(/\r?\n/).map(path => path.trim()).filter(path => path && !path.startsWith('#'));
+  if (!tests.length) throw new Error('No Staple tests listed');
+  const { conflicts } = mergeTrial({ tag, upstream });
+  return {
+    tests,
+    conflicts: conflicts.slice(0, 100).map(path => path.replace(/[^A-Za-z0-9_./+ -]|\.\./g, '?').slice(0, 240)),
+  };
 }
 
-export async function post({ env = process.env, trialPath = 'trial-artifact/trial-result.json', getPages = pages, send = request } = {}) {
+function install() {
+  const steps = [
+    ['pnpm', ['install', '--frozen-lockfile'], 600000],
+    ['node', ['scripts/ensure-workspace-package-links.mjs'], 120000],
+    ['node', ['scripts/ensure-plugin-build-deps.mjs'], 120000],
+  ];
+  for (const [program, args, timeout] of steps) {
+    if (command(program, args, 'app', timeout).kind !== 'pass') throw new Error(`${args.join(' ')} did not complete successfully`);
+  }
+}
+
+export function runTrialChecks(tests, runCommand = command) {
+  if (!Array.isArray(tests) || !tests.length) throw new Error('No Staple tests listed');
+  validateTrial({ result: 'error', conflicts: [], failedTests: tests });
+  if (tests.some(path => path.startsWith('-'))) throw new Error('Invalid Staple test path');
+  const failedTests = [];
+  for (const file of tests) {
+    const check = runCommand('pnpm', ['exec', 'vitest', 'run', file], 'app', 180000);
+    if (check.kind === 'error') return { kind: 'error', failedTests };
+    if (check.kind === 'fail') failedTests.push(file);
+  }
+  return { kind: failedTests.length ? 'fail' : 'pass', failedTests };
+}
+
+function checkStatus(outcome) {
+  if (outcome === 'success') return 'pass';
+  return outcome === 'failure' ? 'fail' : 'error';
+}
+
+function trialFromOutcomes(env) {
+  const error = { result: 'error', conflicts: [], failedTests: [] };
+  if (env.TRIAL_MERGE_OUTCOME !== 'success' || env.TRIAL_JOB_RESULT !== 'success') return error;
+  try {
+    const conflicts = JSON.parse(env.TRIAL_CONFLICTS);
+    validateTrial({ ...error, conflicts });
+    const typecheck = checkStatus(env.TRIAL_TYPECHECK_OUTCOME);
+    const tests = checkStatus(env.TRIAL_TESTS_OUTCOME);
+    const result = decideResult({
+      merge: conflicts.length ? 'conflicts' : 'clean',
+      install: env.TRIAL_INSTALL_OUTCOME === 'success' ? 'pass' : 'error',
+      typecheck, tests,
+    });
+    const failedTests = typecheck === 'fail' ? ['server-typecheck'] : [];
+    if (tests === 'fail') {
+      // Diagnostic detail cannot change the outcome of a check.
+      try {
+        const detail = validateTrial({ ...error, failedTests: JSON.parse(env.TRIAL_FAILED_TESTS) });
+        failedTests.push(...detail.failedTests);
+      } catch {
+        // Keep the verdict even if diagnostic detail is unavailable.
+      }
+    }
+    return validateTrial({ result, conflicts, failedTests: failedTests.slice(0, 100) });
+  } catch {
+    return error;
+  }
+}
+
+export async function post({
+  env = process.env, writeResult = data => writeFileSync('trial-result.json', data), getPages = pages, send = request,
+} = {}) {
   const release = env.TRIAL_TAG;
   if (!release) return;
   const stapleCommit = env.GITHUB_SHA;
   const runUrl = `https://github.com/warwickallan/staple/actions/runs/${env.GITHUB_RUN_ID}`;
+  const trial = trialFromOutcomes(env);
+  writeResult(JSON.stringify(trial));
   const comments = await getPages('/issues/32/comments', stapleApi);
   if (alreadyReported(comments, release, stapleCommit)) return;
-  let trial = { result: 'error', conflicts: [], failedTests: [] };
-  if (env.TRIAL_JOB_RESULT === 'success' && existsSync(trialPath)) {
-    try { trial = JSON.parse(readFileSync(trialPath, 'utf8')); }
-    catch { /* Missing or malformed evidence is error. */ }
-  }
-  // Anything invalid becomes an error; a repeat error is not posted twice, but a real result after one is.
-  try { trial = validateTrial(trial); }
-  catch { trial = { result: 'error', conflicts: [], failedTests: [] }; }
   if (trial.result === 'error' && alreadyReported(comments, release, stapleCommit, 'post')) return;
-  const body = makeComment({ release, stapleCommit, runUrl, trial });
+  const body = makeComment({ release, stapleCommit, runUrl, trial, security: env.TRIAL_SECURITY === 'true' });
   await send('/issues/32/comments', { method: 'POST', body: JSON.stringify({ body }), headers: { 'Content-Type': 'application/json' } });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    if (process.argv[2] === 'prepare') await prepare();
-    else if (process.argv[2] === 'run') runTrial(process.argv[3], process.argv[4], 'trial-result.json');
-    else if (process.argv[2] === 'post') await post();
-    else throw new Error('Unknown command');
+    const [stage, ...args] = process.argv.slice(2);
+    switch (stage) {
+      case 'prepare':
+        await prepare();
+        break;
+      case 'merge': {
+        const { conflicts, tests } = prepareTrial(...args);
+        writeOutput(`conflicts=${JSON.stringify(conflicts)}\ntests=${JSON.stringify(tests)}\n`);
+        break;
+      }
+      case 'install':
+        install();
+        break;
+      case 'typecheck': {
+        const { kind } = command('pnpm', ['--filter', '@paperclipai/server', 'typecheck'], 'app', 600000);
+        if (kind !== 'pass') throw new Error('Server typecheck did not pass');
+        break;
+      }
+      case 'tests': {
+        const { kind, failedTests } = runTrialChecks(JSON.parse(process.env.TRIAL_TEST_FILES));
+        writeOutput(`failed_tests=${JSON.stringify(failedTests)}\n`);
+        if (kind !== 'pass') throw new Error('Staple tests did not pass');
+        break;
+      }
+      case 'post':
+        await post();
+        break;
+      default:
+        throw new Error('Unknown command');
+    }
   } catch (error) {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = 1;
