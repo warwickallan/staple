@@ -2,6 +2,24 @@
 
 One line each, newest first: what went wrong or nearly did, and what to do instead. A PR that teaches something adds its
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
+`node scripts/lessons-gap.mjs` lists merged PRs whose lesson isn't here yet; `--write` adds them.
+
+## 14 December 2026: added by scripts/lessons-gap.mjs
+
+- **An ownership field needs both an authz rule (who may set it) and a protection rule (who may not take it away).** *([PR #151](https://github.com/warwickallan/staple/pull/151), GH-14.)*
+- **Privacy has to be checked on every count path, not just lists; aggregates that query issues directly bypass issueReadSqlCondition.** *([PR #150](https://github.com/warwickallan/staple/pull/150), GH-13.)*
+- **Reproduce the acceptance end to end before changing code; the gaps then come with evidence.** *([PR #149](https://github.com/warwickallan/staple/pull/149), GH-16.)*
+- **A health measure is only outcome-based if its timestamps are; updatedAt is activity.** *([PR #148](https://github.com/warwickallan/staple/pull/148), GH-19.)*
+- **Dedupe keys must not include labels that can change for the same event.** *([PR #146](https://github.com/warwickallan/staple/pull/146), GH-21.)*
+- **Moving inline JS into a module means checking the CSP; 'unsafe-inline' alone blocks same-origin modules.** *([PR #144](https://github.com/warwickallan/staple/pull/144), GH-19.)*
+- **Write runbooks from the real scripts, not from earlier notes.** *([PR #142](https://github.com/warwickallan/staple/pull/142), GH-23.)*
+- **Escalate delivery failures to their owner first; reach Warwick only when the owner hasn't cleared it.** *([PR #141](https://github.com/warwickallan/staple/pull/141), GH-21.)*
+- **Consent-based sharing must store who consented and re-check it at read time.** *([PR #139](https://github.com/warwickallan/staple/pull/139), GH-15.)*
+- **Audit what changed, not what was requested; read the before-state to know the difference.** *([PR #138](https://github.com/warwickallan/staple/pull/138), GH-8.)*
+- **A comment on a done card reopens it, so automated posters must check the card's status first.** *([PR #134](https://github.com/warwickallan/staple/pull/134), GH-71.)*
+- **Keep health derivation inside the org-teams service so it stays testable on its own.** *([PR #133](https://github.com/warwickallan/staple/pull/133), GH-15.)*
+- **Validate raw path encodings and reserved top-level GitHub paths before URL() normalises them, and loop over all matches.** *([PR #130](https://github.com/warwickallan/staple/pull/130), GH-18.)*
+- **Run the scratch copy with --no-repair; repair mode would silently fix the very gaps a restore drill exists to catch.** *([PR #127](https://github.com/warwickallan/staple/pull/127), GH-23.)*
 
 ## 14 December 2026: backfilled from merged PRs #92–#128
 
@@ -34,11 +52,11 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## 14 December 2026
 
-- **A capped mention is already marked seen.** Keep the newest one and send it when the wake window frees, or it is gone for good. *(GH-22.)*
+- **A capped mention is already marked seen.** Keep the newest one and send it when the wake window frees, or it is gone for good. *([PR #107](https://github.com/warwickallan/staple/pull/107), GH-22.)*
 
 ## 13 December 2026: project ownership, permissions and schema verification
 
-- **Human member pickers in normal workspaces must use `user-directory`, not `members`.** `ProjectProperties` called `accessApi.listMembers` (gated by `users:manage_permissions`, returning 403 for ordinary operators/members and exposing pending/suspended seats) while active workspaces use `accessApi.listUserDirectory`. *(PR #14, Carbon.)*
+- **Human member pickers in normal workspaces must use `user-directory`, not `members`.** `ProjectProperties` called `accessApi.listMembers` (gated by `users:manage_permissions`, returning 403 for ordinary operators/members and exposing pending/suspended seats) while active workspaces use `accessApi.listUserDirectory`. *([PR #97](https://github.com/warwickallan/staple/pull/97), GH-14, Carbon.)*
 
 
 
