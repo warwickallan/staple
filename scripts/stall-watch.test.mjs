@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  DEFAULTS, evaluate, isLivenessKind, isProgressEvent, readKey, run, summarise,
+  DEFAULTS, collectDelivery, evaluate, isLivenessKind, isProgressEvent, readKey, run, summarise, summariseDelivery,
 } from './stall-watch.mjs';
 
 const script = fileURLToPath(new URL('./stall-watch.mjs', import.meta.url));
@@ -484,4 +484,112 @@ test('Paperclip monitorNextCheckAt + monitorNotes trigger sooner on in_progress 
     evaluate({ cards: [progressedAfterDue], promises: [], now: at(FLAG_AT), config: DEFAULTS, prior: [] }),
     [],
   );
+});
+
+function jsonl(events) {
+  return `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
+}
+
+test('delivery signals: UNANSWERED from the bridge log, NOT-TAKEN from the gateway log and delivery-status.json', () => {
+  const bridgeLog = jsonl([
+    { at: '2026-12-13T12:00:00.000Z', ev: 'woke', id: 'w1' },
+    { at: '2026-12-13T12:10:00.000Z', ev: 'UNANSWERED', id: 'w1', minutes: 10 },
+    { at: '2026-12-13T12:11:00.000Z', ev: 'UNANSWERED', id: 'w-late', minutes: 10 },
+    { at: '2026-12-13T12:12:00.000Z', ev: 'posted', id: 'p-late', replyTo: 'w-late' },
+    { at: '2026-12-13T12:00:00.000Z', ev: 'woke', id: 'w2' },
+    { at: '2026-12-13T12:01:00.000Z', ev: 'posted', id: 'p2', replyTo: 'w2' },
+  ]);
+  const gatewayLog = [
+    '2026-12-13T16:42:00.000Z NOT-TAKEN id=q1 agent=rook',
+    '2026-12-13T16:50:00.000Z TAKEN id=q1 agent=rook',
+    '{"at":"2026-12-13T17:00:00.000Z","ev":"NOT-TAKEN","id":"q2","agent":"rook"}',
+    'heartbeat ok',
+    'NOT-TAKENNESS is not a signal',
+  ].join('\n');
+  const deliveryStatus = {
+    items: [
+      { id: 'q2', status: 'NOT-TAKEN', agent: 'rook', at: '2026-12-13T17:00:00.000Z' },
+      { id: 'q3', status: 'NOT-TAKEN', agent: 'elon', at: '2026-12-13T18:00:00.000Z' },
+      { id: 'q4', status: 'TAKEN', agent: 'obi', at: '2026-12-13T18:05:00.000Z' },
+      { id: 'q1', status: 'TAKEN', agent: 'rook' },
+    ],
+  };
+  const report = collectDelivery({ bridgeLog, gatewayLog, deliveryStatus });
+  assert.equal(report.sent, false);
+  assert.equal(report.wakes, 0);
+  assert.deepEqual(report.unanswered, [
+    { source: 'bridge-log', id: 'w1', at: '2026-12-13T12:10:00.000Z', minutes: 10 },
+  ]);
+  assert.deepEqual(report.notTaken, [
+    { source: 'gateway-log+delivery-status', id: 'q2', at: '2026-12-13T17:00:00.000Z', agent: 'rook' },
+    { source: 'delivery-status', id: 'q3', at: '2026-12-13T18:00:00.000Z', agent: 'elon' },
+  ]);
+  assert.equal(summariseDelivery(report), 'delivery: 1 UNANSWERED, 2 NOT-TAKEN, 0 wakes');
+});
+
+test('a later TAKEN in delivery-status clears a gateway NOT-TAKEN, and a bare array is accepted', () => {
+  const report = collectDelivery({
+    gatewayLog: 'NOT-TAKEN id=q9 agent=gravity\n',
+    deliveryStatus: [{ id: 'q9', state: 'TAKEN', agent: 'gravity' }, { id: 'q8', ev: 'NOT-TAKEN', agent: 'obi', at: '2026-12-13T19:00:00.000Z' }],
+  });
+  assert.deepEqual(report.notTaken, [
+    { source: 'delivery-status', id: 'q8', at: '2026-12-13T19:00:00.000Z', agent: 'obi' },
+  ]);
+  assert.deepEqual(report.unanswered, []);
+  assert.equal(report.wakes, 0);
+});
+
+test('an empty delivery read reports both counts at zero and still sends nothing', () => {
+  const report = collectDelivery({ bridgeLog: '', gatewayLog: '', deliveryStatus: { items: [] } });
+  assert.deepEqual(report, { unanswered: [], notTaken: [], sent: false, wakes: 0 });
+  assert.equal(summariseDelivery(report), 'delivery: 0 UNANSWERED, 0 NOT-TAKEN, 0 wakes');
+});
+
+test('the command reports UNANSWERED and NOT-TAKEN in shadow mode and writes no wake', async () => {
+  const dir = tempDir();
+  try {
+    const cards = writeJson(dir, 'cards.json', [{ id: 'quiet', status: 'done', assignee: 'marley', updatedAt: '2026-12-12T05:00:00.000Z' }]);
+    const bridge = join(dir, 'bridge.jsonl');
+    writeFileSync(bridge, jsonl([
+      { at: '2026-12-13T12:10:00.000Z', ev: 'UNANSWERED', id: 'w1', minutes: 10 },
+    ]));
+    const gateway = join(dir, 'gateway.log');
+    writeFileSync(gateway, '2026-12-13T16:42:00.000Z NOT-TAKEN id=q1 agent=rook\n2026-12-13T16:50:00.000Z TAKEN id=q1 agent=rook\n');
+    const status = writeJson(dir, 'delivery-status.json', {
+      items: [{ id: 'q3', status: 'NOT-TAKEN', agent: 'elon', at: '2026-12-13T18:00:00.000Z' }],
+    });
+    const out = join(dir, 'shadow-log.jsonl');
+    let fetches = 0;
+    const result = await run([
+      '--cards', cards, '--bridge-log', bridge, '--gateway-log', gateway, '--delivery-status', status,
+      '--now', '2026-12-13T19:00:00.000Z', '--out', out,
+    ], { fetcher: async () => { fetches += 1; throw new Error('delivery read must not fetch'); }, log() {} });
+    assert.equal(fetches, 0);
+    assert.deepEqual(result.alerts, []);
+    assert.equal(result.delivery.sent, false);
+    assert.equal(result.delivery.wakes, 0);
+    assert.deepEqual(result.delivery.unanswered.map((item) => item.id), ['w1']);
+    assert.deepEqual(result.delivery.notTaken.map((item) => item.id), ['q3']);
+    assert.equal(result.summary, 'shadow: 0 would-wake, 0 sent; delivery: 1 UNANSWERED, 1 NOT-TAKEN, 0 wakes');
+    assert.equal(existsSync(out), false);
+
+    const stalled = writeJson(dir, 'stalled.json', [verdictCard(Date.parse(FLAG_AT), morningEvents())]);
+    const promises = writeJson(dir, 'promises.json', promise());
+    const stalledOut = join(dir, 'stalled-log.jsonl');
+    const stalledResult = await run([
+      '--cards', stalled, '--promises', promises, '--bridge-log', bridge, '--gateway-log', gateway, '--delivery-status', status,
+      '--now', FLAG_AT, '--out', stalledOut,
+    ], { fetcher: async () => { fetches += 1; throw new Error('delivery read must not fetch'); }, log() {} });
+    assert.equal(fetches, 0);
+    assert.equal(stalledResult.alerts.length, 1);
+    assert.equal(stalledResult.alerts[0].wouldWake, 'marley');
+    assert.equal(stalledResult.alerts[0].sent, false);
+    assert.equal(stalledResult.delivery.wakes, 0);
+    assert.match(stalledResult.summary, /^shadow: 1 would-wake, 0 sent — marley: /);
+    assert.match(stalledResult.summary, /delivery: 1 UNANSWERED, 1 NOT-TAKEN, 0 wakes$/);
+    const logged = readFileSync(stalledOut, 'utf8').trim().split(/\r?\n/);
+    assert.equal(logged.length, 1);
+    assert.equal(JSON.parse(logged[0]).sent, false);
+    assert.equal(JSON.parse(logged[0]).wouldWake, 'marley');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

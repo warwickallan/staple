@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { minutesFromConfig, recordUnanswered } from './unanswered.mjs';
 
 const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, retryMs: 5000, maxRetryMs: 300000,
   reconnectMs: 5000, tickMs: 1000, quietMs: 0, agentArgs: [], agentExe: process.env.ANTIGRAVITY_AGENTAPI_EXE,
@@ -182,4 +183,15 @@ async function listen() {
 
 save();
 setInterval(() => { if (existsSync(join(cfg.dataDir, 'PAUSED'))) return; pump(); post(); }, cfg.tickMs);
+// GH-21 gap 2. Own timer and own function: a delivered wake with no posted reply
+// inside unansweredMinutes. Kept out of pump and post.
+function logUnanswered() {
+  const minutes = minutesFromConfig(cfg);
+  if (minutes == null) return;
+  const file = join(cfg.dataDir, 'log.jsonl');
+  let text = '';
+  try { text = readFileSync(file, 'utf8'); } catch { return; }
+  recordUnanswered({ text, nowMs: now(), minutes, append: (item) => log(item) });
+}
+setInterval(() => { if (existsSync(join(cfg.dataDir, 'PAUSED'))) return; logUnanswered(); }, cfg.tickMs);
 listen();

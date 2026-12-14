@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { trialMerge, newestRelease, decideResult, makeComment, validateTrial } from './trial-merge.mjs';
-import { alreadyReported, currentVersion, prepare, post, runTrial } from './release-trial.mjs';
+import { alreadyReported, currentVersion, prepare, post, prepareTrial, runTrialChecks } from './release-trial.mjs';
 
 function git(cwd, ...args) {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
@@ -126,7 +126,7 @@ test('prepare reads upstream releases and errors on empty or unusable lists', as
   const outputs = [];
   await prepare({ getPages, runCommand, env, writeOutput: s => outputs.push(s) });
   assert.deepEqual(calls, [['/releases', 'https://api.github.com/repos/paperclipai/paperclip'], ['/issues/32/comments', 'https://api.github.com/repos/warwickallan/staple']]);
-  assert.deepEqual(outputs, ['tag=v2026.1208.0\n']);
+  assert.deepEqual(outputs, ['tag=v2026.1208.0\nsecurity=false\n']);
   for (const releases of [[], [{ tag_name: 'bad' }], [{ tag_name: 'v2026.1208.0', draft: true, prerelease: false }], [{ tag_name: 'v2026.1208.0' }]]) {
     await assert.rejects(prepare({ getPages: async () => releases, runCommand, env, writeOutput: () => {} }));
   }
@@ -142,76 +142,104 @@ test('an earlier error is retried but a conclusive result is not posted twice', 
   assert.equal(alreadyReported([comment(safe)], meta.release, meta.stapleCommit), true);
 });
 
-test('runTrial classifies each failing stage with injected commands', () => {
-  const cases = [
-    { stage: 'merge', status: 'conflicts', expected: 'needs-work', conflicts: ['app/clash.txt'] },
-    { stage: 'install', status: 'fail', expected: 'error' },
-    { stage: 'typecheck', status: 'fail', expected: 'breaks', failed: ['server-typecheck'] },
-    { stage: 'test', status: 'fail', expected: 'breaks', failed: ['server/src/__tests__/one.test.ts'] },
-    { stage: 'test', status: 'error', expected: 'error', cause: 'timeout' },
+test('prepare flags only the selected release and emits a boolean for matching notes', async () => {
+  const split = '2'.repeat(40);
+  const runCommand = (_program, args) => ({ kind: 'pass', output: args[0] === 'log'
+    ? `Merge\ngit-subtree-dir: app\ngit-subtree-split: ${split}\0`
+    : `${split}\trefs/tags/v2026.1207.0\n` });
+  const env = { GITHUB_SHA: 'a'.repeat(40) };
+  const releases = [
+    { tag_name: 'v2026.1208.0', draft: false, prerelease: false, body: 'CVE-2026-1234' },
+    { tag_name: 'v2026.1209.0', draft: false, prerelease: false, body: null },
+    { tag_name: 'v2026.1210.0', draft: true, prerelease: false, body: 'Security advisory' },
   ];
-  for (const item of cases) {
-    const written = [];
-    const result = runTrial('v2026.1208.0', 'upstream', 'result.json', {
-      readTests: () => 'server/src/__tests__/one.test.ts\n',
-      mergeTrial: () => ({ merge: item.stage === 'merge' ? item.status : 'clean', conflicts: item.conflicts || [] }),
-      runCommand: (program, args) => {
-        const stage = program === 'pnpm' && args[0] === 'install' ? 'install'
-          : program === 'pnpm' && args.includes('typecheck') ? 'typecheck'
-          : program === 'pnpm' && args.includes('vitest') ? 'test' : 'preflight';
-        return { kind: stage === item.stage ? item.status : 'pass' };
-      },
-      writeResult: (_path, body) => written.push(JSON.parse(body)),
+  const run = async (requested, listed = releases) => {
+    const outputs = [];
+    await prepare({
+      getPages: async path => path === '/releases' ? listed : [],
+      runCommand, env: { ...env, REQUESTED_TAG: requested }, writeOutput: output => outputs.push(output),
     });
-    assert.equal(result.result, item.expected, item.stage);
-    assert.deepEqual(result.conflicts, item.conflicts || [], item.stage);
-    assert.deepEqual(result.failedTests, item.failed || [], item.stage);
-    assert.deepEqual(written, [result]);
+    return outputs;
+  };
+  assert.deepEqual(await run(), ['tag=v2026.1209.0\nsecurity=false\n']);
+  assert.deepEqual(await run('v2026.1208.0'), ['tag=v2026.1208.0\nsecurity=true\n']);
+  for (const body of ['Security updates', 'an ADVISORY', 'CVE-2026-1234\nother=value', 'advisories']) {
+    assert.deepEqual(await run(undefined, [{ ...releases[1], body }]), ['tag=v2026.1209.0\nsecurity=true\n']);
+  }
+  assert.deepEqual(await run(undefined, [{ ...releases[1], body: 'Insecurity and CVExample' }]), ['tag=v2026.1209.0\nsecurity=false\n']);
+  assert.deepEqual(await run(undefined, [{ ...releases[1], tag_name: 'v2026.1207.0' }]), []);
+});
+
+const postEnv = {
+  TRIAL_TAG: 'v2026.1208.0', GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '123', TRIAL_JOB_RESULT: 'success',
+  TRIAL_MERGE_OUTCOME: 'success', TRIAL_CONFLICTS: '[]', TRIAL_INSTALL_OUTCOME: 'success',
+  TRIAL_TYPECHECK_OUTCOME: 'success', TRIAL_TESTS_OUTCOME: 'success',
+};
+const testPath = 'server/src/__tests__/one.test.ts';
+
+test('post writes the official result from step outcomes', async () => {
+  const cases = [
+    [{}, { result: 'safe', conflicts: [], failedTests: [] }],
+    [{ TRIAL_CONFLICTS: '["app/clash.txt"]', TRIAL_INSTALL_OUTCOME: 'skipped' }, { result: 'needs-work', conflicts: ['app/clash.txt'], failedTests: [] }],
+    [{ TRIAL_TYPECHECK_OUTCOME: 'failure' }, { result: 'breaks', conflicts: [], failedTests: ['server-typecheck'] }],
+    [{ TRIAL_TESTS_OUTCOME: 'failure', TRIAL_FAILED_TESTS: JSON.stringify([testPath]) }, { result: 'breaks', conflicts: [], failedTests: [testPath] }],
+    [{ TRIAL_INSTALL_OUTCOME: 'failure' }, { result: 'error', conflicts: [], failedTests: [] }],
+    [{ TRIAL_TESTS_OUTCOME: 'failure', TRIAL_FAILED_TESTS: 'invalid' }, { result: 'breaks', conflicts: [], failedTests: [] }],
+    [{ TRIAL_TESTS_OUTCOME: 'cancelled' }, { result: 'error', conflicts: [], failedTests: [] }],
+    [{ TRIAL_TESTS_OUTCOME: '', TRIAL_RESULT: '{"result":"safe"}' }, { result: 'error', conflicts: [], failedTests: [] }],
+    [{ TRIAL_CONFLICTS: 'invalid' }, { result: 'error', conflicts: [], failedTests: [] }],
+    [{ TRIAL_JOB_RESULT: 'failure' }, { result: 'error', conflicts: [], failedTests: [] }],
+  ];
+  for (const [changes, expected] of cases) {
+    const written = [], posted = [];
+    await post({
+      env: { ...postEnv, ...changes }, writeResult: data => written.push(JSON.parse(data)), getPages: async () => [],
+      send: async (_path, options) => posted.push(JSON.parse(options.body).body),
+    });
+    assert.deepEqual(written, [expected], JSON.stringify(changes));
+    assert.match(posted[0], new RegExp('"result": "' + expected.result + '"'));
   }
 });
 
-test('post treats missing and tampered evidence as error and deduplicates error', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'trial-post-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const trialPath = join(root, 'trial.json');
-  const env = { TRIAL_TAG: 'v2026.1208.0', GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '123', TRIAL_JOB_RESULT: 'success' };
+test('repeat errors are deduplicated and a later conclusive SECURITY result is posted once', async () => {
   const posted = [];
-  const send = async (_path, options) => posted.push(JSON.parse(options.body).body);
-  const getPages = async () => [];
-  await post({ env, trialPath, getPages, send });
-  assert.match(posted[0], /"result": "error"/);
-  writeFileSync(trialPath, JSON.stringify({ result: 'safe', conflicts: [], failedTests: ['tampered'] }));
-  await post({ env, trialPath, getPages, send });
-  assert.match(posted[1], /"result": "error"/);
-  await post({ env, trialPath, getPages: async () => [{ user: { login: 'github-actions[bot]' }, body: posted[1] }], send });
-  assert.equal(posted.length, 2);
-});
-
-test('a real result is posted after an earlier error, but only once', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'trial-retry-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const trialPath = join(root, 'trial.json');
-  const env = { TRIAL_TAG: 'v2026.1208.0', GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '123', TRIAL_JOB_RESULT: 'success' };
-  const posted = [];
-  const send = async (_path, options) => posted.push({ user: { login: 'github-actions[bot]' }, body: JSON.parse(options.body).body });
-  const run = () => post({ env, trialPath, getPages: async () => [...posted], send });
-  await run();
-  await run();
-  assert.equal(posted.length, 1);
-  writeFileSync(trialPath, JSON.stringify({ result: 'safe', conflicts: [], failedTests: [] }));
-  await run();
-  await run();
-  assert.equal(posted.length, 2);
-  assert.match(posted[1].body, /"result": "safe"/);
-});
-
-test('no listed tests is an error, and odd or many clashing paths still report', () => {
-  const run = (tests, merged) => runTrial('v2026.1208.0', 'upstream', 'x', {
-    readTests: () => tests, mergeTrial: () => merged, runCommand: () => ({ kind: 'pass' }), writeResult: () => {},
+  const run = changes => post({
+    env: { ...postEnv, TRIAL_SECURITY: 'true', ...changes }, writeResult: () => {},
+    getPages: async () => [...posted],
+    send: async (_path, options) => posted.push({ user: { login: 'github-actions[bot]' }, body: JSON.parse(options.body).body }),
   });
-  assert.throws(() => run('# none\n', { merge: 'clean', conflicts: [] }), /No Staple tests/);
-  const odd = run('a.test.ts\n', { merge: 'conflicts', conflicts: ['app/logo@2x.png', 'app/../x`y', ...Array(200).fill('app/a.ts')] });
-  assert.equal(odd.result, 'needs-work');
-  assert.equal(odd.conflicts.length, 100);
-  assert.doesNotThrow(() => validateTrial(odd));
+  await run({ TRIAL_MERGE_OUTCOME: '' });
+  await run({ TRIAL_MERGE_OUTCOME: '' });
+  assert.equal(posted.length, 1);
+  assert.match(posted[0].body, /^SECURITY - Trial could not establish a result\./);
+  await run({});
+  await run({});
+  assert.equal(posted.length, 2);
+  assert.match(posted[1].body, /^SECURITY - Trial passed\./);
+  assert.ok(alreadyReported(posted, postEnv.TRIAL_TAG, postEnv.GITHUB_SHA));
+});
+
+test('merge captures required tests first and bounds the conflict report', () => {
+  const steps = [];
+  const merged = { merge: 'conflicts', conflicts: ['app/logo@2x.png', 'app/../x`y', ...Array(200).fill('app/a.ts')] };
+  const trial = prepareTrial('v2026.1208.0', 'upstream', {
+    readTests: () => { steps.push('read'); return testPath + '\n'; },
+    mergeTrial: () => { steps.push('merge'); return merged; },
+  });
+  assert.deepEqual(steps, ['read', 'merge']);
+  assert.deepEqual(trial.tests, [testPath]);
+  assert.equal(trial.conflicts.length, 100);
+  assert.doesNotThrow(() => validateTrial({ result: 'needs-work', conflicts: trial.conflicts, failedTests: [] }));
+  assert.throws(() => prepareTrial('v2026.1208.0', 'upstream', { readTests: () => '# none\n' }), /No Staple tests/);
+});
+
+test('Staple checks run every captured test until a command error', () => {
+  const seen = [];
+  const exec = (_program, args) => {
+    seen.push(args);
+    return { kind: seen.length === 1 ? 'fail' : 'error' };
+  };
+  const tests = [testPath, 'server/src/__tests__/two.test.ts', 'server/src/__tests__/three.test.ts'];
+  assert.deepEqual(runTrialChecks(tests, exec), { kind: 'error', failedTests: [testPath] });
+  assert.deepEqual(seen, tests.slice(0, 2).map(file => ['exec', 'vitest', 'run', file]));
 });

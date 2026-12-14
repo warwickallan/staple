@@ -11,6 +11,15 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 - **An empty agent list is not an unfinished company.** Remember when the founder starts human-led, and file a new hire as a peer. A chief executive stays optional. *(#16)*
 
+## 13 December 2026
+
+- **Append an UNANSWERED line; don't rewrite the bridge log.** The wake path appends `log.jsonl` while the check reads it, and a full rewrite can drop a `woke` line. *(PR #103, GH-21.)*
+- **Valid JSON can't vouch for a verdict across the tested-code boundary.** Only the runner's own step outcomes can. *([PR #105](https://github.com/warwickallan/staple/pull/105), GH-32.)*
+- **Agents' harnesses may protect AGENTS.md.** Put new working rules in `docs/README.md` unless Warwick approves an AGENTS.md change. *([PR #101](https://github.com/warwickallan/staple/pull/101), GH-4.)*
+- **Check the Paperclip API's real limits before you build on it.** `executionPolicy.monitor.kind` accepts only `"external_service"`. `PATCH /api/issues/:id` with `expectedExecutionPolicy` rejects a `comment` in the same request, so a requested `--comment` needs a separate comment POST. `POST /api/companies/:companyId/schedules` accepts unassigned cards without error unless the caller checks `assigneeAgentId` first. *([PR #96](https://github.com/warwickallan/staple/pull/96), GH-52.)*
+- **Log dedup and live-DM dedup need separate state fields.** Use `lastLoggedAlertThreshold` and `lastNotifiedThreshold` whenever status writing can run independently of DM delivery, or retry after relay failures. *([PR #85](https://github.com/warwickallan/staple/pull/85), GH-84.)*
+- **Clear the sidecar metadata before `agentapi send-message` from `run_command`.** Clear `ANTIGRAVITY_SOURCE_METADATA`, `ANTIGRAVITY_TRAJECTORY_ID` and `ANTIGRAVITY_AGENT`, and pass the sender's `ANTIGRAVITY_CONVERSATION_ID`. Otherwise `principal "run_command"` is rejected. *([PR #88](https://github.com/warwickallan/staple/pull/88), GH-84.)*
+
 ## 12 December 2026: caught by cross-family checks and real runs
 
 - **A check that reads a command's output can't prevent what the command already did.** Prove a command is free before making it a default. *(PR #65, Rook: the `agy usage` "no model turn" check ran after agy.)*

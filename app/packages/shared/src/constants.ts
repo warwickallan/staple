@@ -1224,10 +1224,12 @@ export const PERMISSION_KEYS = [
   "inbox:manage",
   "users:invite",
   "users:manage_permissions",
+  "company:manage_settings",
   "tasks:assign",
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
   "tasks:retry",
+  "tasks:write_without_run",
   "joins:approve",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];

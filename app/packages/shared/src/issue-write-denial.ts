@@ -73,8 +73,10 @@ export interface IssueWriteDenialContext {
   issueIdentifier?: string | null;
   /** Board path of the target issue, e.g. `/TASK/issues/TASK-482`. */
   issuePath?: string | null;
-  /** Per-run cross-issue influence cap. */
+  /** Per-run cross-issue influence cap, or per-day runless chat-write cap. */
   cap?: number | null;
+  /** Cap scope (`"run"` default or `"daily"` for runless chat writes). */
+  scope?: "run" | "daily" | null;
   /** Attempt count that tripped the cap. */
   count?: number | null;
   /** ISO timestamp at which log-only rollout becomes enforcement. */
@@ -245,6 +247,25 @@ export function describeIssueWriteDenial(
     case "cross_issue_influence_cap_exceeded": {
       const cap = context.cap ?? 20;
       const attempt = context.count ?? null;
+      if (context.scope === "daily") {
+        return {
+          code,
+          status: 429,
+          tone: "cap",
+          // No parentheses: surfaces render the boundary inside their own parens.
+          boundary: `Daily runless write cap of ${cap} writes`,
+          title: "This agent has spent its daily runless write budget",
+          description:
+            `An agent granted tasks:write_without_run may make at most ${cap} comments or task ` +
+            `updates per 24-hour window without a heartbeat run${attempt !== null ? `; this was attempt ${attempt}` : ""}. ` +
+            `The cap bounds runaway chat writes and loops — it is a rate backstop, not a ` +
+            `permission decision, so ${actor} is still allowed to write to ${issue}.`,
+          whoCanAct:
+            `${actor} once its 24-hour window resets or from a heartbeat run, or ${assignee} on ${issue} directly.`,
+          sanctionedPath:
+            `Wait for the 24-hour rolling window to reset, or run ${actor} in a heartbeat run where the per-run budget applies.`,
+        };
+      }
       return {
         code,
         status: 429,
