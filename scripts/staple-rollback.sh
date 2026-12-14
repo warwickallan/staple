@@ -52,7 +52,7 @@ done
 has_flag() { local f; for f in "${explicit[@]}"; do [[ $f == "$1" ]] && return 0; done; return 1; }
 case "$target" in
   test)
-    for f in user home port start-script stop-script instance; do
+    for f in user home port instance; do
       if has_flag "$f"; then echo "--$f changes the target; name it explicitly with --target live." >&2; exit 2; fi
     done ;;
   live)
@@ -75,6 +75,8 @@ installs="$home/installs"
 pc="$home/pc"
 start_script=${start_script:-$home/start-test.sh}
 stop_script=${stop_script:-$home/stop-test.sh}
+# Start and stop scripts may be given on either target (the target is user, home and port), but must live in that home.
+for s in "$start_script" "$stop_script"; do case "$s" in "$home"/*) ;; *) echo "Start and stop scripts must be inside $home." >&2; exit 2 ;; esac; done
 instance=${instance_flag:-$home/.paperclip/instances/default}
 export STAPLE_INSTALL_BASE="http://127.0.0.1:$port"
 if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_LOGIN; fi
