@@ -5,7 +5,6 @@ import { lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseEnv } from 'node:util';
 
 const DEFAULT_LIVE_URL = 'http://127.0.0.1:3200';
 const ALWAYS_EXCLUDED = [3200, 3100, 5432, 54329];
@@ -73,18 +72,55 @@ export function checkScratchConfig(config) {
   return true;
 }
 
+// The scratch .env is loaded by dotenv (app/cli/src/config/env.ts:61, app/server/src/config.ts:40), not by
+// node:util.parseEnv. Rather than mimic dotenv's quirks, accept only a strict grammar that both parse
+// identically and refuse everything else (fail closed). Errors name a key or a line number, never a value.
+const ENV_LINE = /^(?:export )?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+const PATH_KEY = /_(?:DIR|PATH|FILE|HOME|ROOT)$/;
+
+function parseEnvStrict(raw) {
+  const text = raw.replace(/^\uFEFF/, '');
+  const entries = [];
+  text.split(/\r\n|\r|\n/).forEach((line, index) => {
+    if (line === '' || line.startsWith('#')) return;
+    const bad = () => new Error(`Archive .env line ${index + 1} not understood; refusing`);
+    const m = ENV_LINE.exec(line);
+    if (!m) throw bad();
+    let rest = m[2];
+    let value;
+    const quote = rest[0];
+    if (quote === '"' || quote === "'" || quote === '`') {
+      let end = -1;
+      for (let i = 1; i < rest.length; i++) {
+        if (rest[i] === '\\' && quote !== "'") { i++; continue; }
+        if (rest[i] === quote) { end = i; break; }
+      }
+      if (end < 0) throw bad();
+      value = rest.slice(1, end);
+      if (!/^\s*(?:#.*)?$/.test(rest.slice(end + 1))) throw bad();
+    } else {
+      value = rest.split('#')[0].trim();
+    }
+    entries.push([m[1], value]);
+  });
+  return entries;
+}
+
 // Names keys only, never values.
-export function checkScratchEnv(raw, { liveInstance, home }) {
-  const keyPattern = FORBIDDEN_ENV_KEYS.join('|');
-  const odd = raw.match(new RegExp(`^\\s*(?:export\\s+)?(${keyPattern})\\s*:`, 'm'));
-  if (odd) throw new Error(`Archive .env uses unsupported override syntax for ${odd[1]}; refusing`);
-  let values;
-  try { values = parseEnv(raw); } catch { throw new Error('Archive .env is invalid; refusing'); }
-  for (const key of FORBIDDEN_ENV_KEYS) if (key in values) throw new Error(`Archive .env sets ${key}; refusing`);
+export function checkScratchEnv(raw, { liveInstance, home, scratch }) {
+  const entries = parseEnvStrict(raw);
+  for (const [key] of entries) if (FORBIDDEN_ENV_KEYS.includes(key)) throw new Error(`Archive .env sets ${key}; refusing`);
   const live = [liveInstance, `${home}/.paperclip`, '~/.paperclip'];
-  for (const [key, value] of Object.entries(values)) {
-    const text = String(value);
-    if (live.some(path => text.includes(path)) || posix.normalize(expandHome(text, home)).includes(liveInstance)) throw new Error(`Archive .env value for ${key} references the live instance; refusing`);
+  for (const [key, value] of entries) {
+    if (live.some(path => value.includes(path)) || posix.normalize(expandHome(value, home)).includes(liveInstance)) throw new Error(`Archive .env value for ${key} references the live instance; refusing`);
+    if (value !== '' && (PATH_KEY.test(key) || /[\\/]/.test(value) || value.startsWith('~') || value.startsWith('.'))) {
+      const outside = () => new Error(`Archive .env value for ${key} is a path outside the scratch instance; refusing`);
+      if (!scratch) throw outside();
+      const expanded = expandHome(value.replace(/\\/g, '/'), home);
+      const full = posix.normalize(expanded.startsWith('/') ? expanded : `${scratch}/${expanded}`);
+      const rel = posix.relative(posix.normalize(scratch), full);
+      if (rel === '..' || rel.startsWith('../') || rel.startsWith('/')) throw outside();
+    }
   }
   return true;
 }
@@ -252,7 +288,7 @@ async function commandPrepare(args) {
   let archived;
   try { archived = JSON.parse(readFileSync(join(scratch, 'config.json'), 'utf8')); } catch { throw new Error('Archive config.json is not valid JSON; refusing'); }
   checkScratchConfig(archived);
-  checkScratchEnv(readFileSync(join(scratch, '.env'), 'utf8'), { liveInstance, home });
+  checkScratchEnv(readFileSync(join(scratch, '.env'), 'utf8'), { liveInstance, home, scratch });
   const excluded = excludedPorts(liveConfig, loopback(liveUrl));
   for (const value of [archived?.server?.port, archived?.database?.embeddedPostgresPort]) { const n = Number(value); if (Number.isInteger(n) && n > 0) excluded.add(n); }
   let ports;

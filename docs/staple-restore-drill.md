@@ -22,6 +22,12 @@ Other flags: `--live-url URL` (loopback only, default `http://127.0.0.1:3200`), 
 
 The script prints no secrets: it never prints `.env`, config values or log text, only fixed messages, ids and counts.
 
+## Scratch .env rules
+
+Paperclip loads the instance `.env` with `dotenv` (`app/cli/src/config/env.ts:61`, `app/server/src/config.ts:40`), not Node's `util.parseEnv`, so the drill does not rely on `parseEnv`. It strips a leading BOM, splits lines on CRLF, CR or LF, and accepts only blank lines, `#` comments and `[export ]KEY=value` (one space after `export`, no whitespace before the key or around `=`). Any other line, or an unterminated quote, refuses the whole file as "line N not understood" (never the content). Then it refuses the denied keys, any value naming the live instance, and any path value outside scratch: a key ending `_DIR`, `_PATH`, `_FILE`, `_HOME` or `_ROOT`, or any value containing `/` or `\`, or starting with `~` or `.`, is resolved (`~` to the drill home, relative against the scratch dir) and must lie inside scratch. Errors name the key only.
+
+Paperclip itself writes two keys into the instance `.env`: `PAPERCLIP_AGENT_JWT_SECRET` and `PAPERCLIP_TOOL_ACTION_SIGNING_SECRET` (`app/cli/src/config/env.ts:79-117`). There is deliberately no key allowlist: the instance `.env` can hold any `PAPERCLIP_*` key (`env.ts:10, 36-42`, and the worktree path at `worktree.ts:2516`), so unknown keys with plain (non-path) values are allowed.
+
 ## Not covered
 
 The live rollback and roll-forward (#23 checklist steps 7-8) stay manual and Warwick-gated. This drill does not replace them.
@@ -31,6 +37,7 @@ The live rollback and roll-forward (#23 checklist steps 7-8) stay manual and War
 ```sh
 bash scripts/staple-restore-drill.test.sh          # WSL or Linux (needs flock and /proc); /tmp fixtures only
 node --test scripts/staple-restore-drill.test.mjs  # config rewrite, port picking, comparison
+node --test scripts/staple-restore-drill-env.test.mjs  # strict .env grammar, paths inside scratch
 bash scripts/staple-restore-drill-safety.test.sh   # refusals: external DB, risky .env, archive links
 node --test scripts/staple-restore-drill-safety.test.mjs
 ```
