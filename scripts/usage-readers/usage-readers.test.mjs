@@ -264,12 +264,22 @@ test('no window is ever guessed: bad percents are dropped, and a reading with no
 });
 
 // Gravity, PR 93: the login shell runs the command from its positional args, so spaces and quotes stay literal.
-test('the WSL login-shell wrapper execs its positional args unchanged', () => {
+const wrapperArgs = () => {
   const { args } = hermesCommand({ distro: 'hermes', hermes: 'printf' });
-  const shellArgs = args.slice(args.indexOf('--') + 1);
-  assert.deepEqual(shellArgs.slice(0, 4), ['sh', '-lc', 'exec "$@"', 'sh']);
-  const [sh, ...rest] = [...shellArgs.slice(0, 5), '%s|', 'a b', '"q"; echo pwned'];
+  return args.slice(args.indexOf('--') + 1);
+};
+
+test('the WSL command runs hermes through a login shell, with the command as positional args', () => {
+  assert.deepEqual(wrapperArgs(), ['sh', '-lc', 'exec "$@"', 'sh', 'printf', 'usage', '--json']);
+});
+
+// The live run needs a POSIX sh on the host. Windows has none (the real call runs sh inside WSL), so skip it there.
+test('the login-shell wrapper execs its positional args unchanged', {
+  skip: process.platform === 'win32' ? 'no sh on Windows; the structure test above still runs' : false,
+}, (t) => {
+  const [sh, ...rest] = [...wrapperArgs().slice(0, 5), '%s|', 'a b', '"q"; echo pwned'];
   const r = spawnSync(sh, rest, { encoding: 'utf8' });
+  if (r.error?.code === 'ENOENT') { t.skip('no sh on this host'); return; }
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, 'a b|"q"; echo pwned|');
 });
