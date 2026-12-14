@@ -20,6 +20,8 @@ export const projects = pgTable(
     personalOwnerUserId: text("personal_owner_user_id"),
     status: text("status").notNull().default("backlog"),
     leadAgentId: uuid("lead_agent_id").references(() => agents.id),
+    /** A human project lead (GH-14), an auth user id like goals.owner_user_id; at most one of this and leadAgentId. */
+    leadUserId: text("lead_user_id"),
     legacyEnvironmentId: uuid("environment_id").references(() => environments.id, { onDelete: "set null" }),
     // PAP-749 task 1d: the project's decision owner. A card on this project's
     // work that names no person goes to this user's "For you" list before the

@@ -171,9 +171,11 @@ export const linkResponsibilitySchema = z.object({
   routineId: z.string().uuid().optional(),
   /** A company skill in the same company. */
   skillId: z.string().uuid().optional(),
+  /** GH-14: a goal in the same company. */
+  goalId: z.string().uuid().optional(),
 }).strict().refine(
-  (value) => [value.projectId, value.issueId, value.routineId, value.skillId].filter((id) => id !== undefined).length === 1,
-  { message: "Provide exactly one of projectId, issueId, routineId or skillId" },
+  (value) => [value.projectId, value.issueId, value.routineId, value.skillId, value.goalId].filter((id) => id !== undefined).length === 1,
+  { message: "Provide exactly one of projectId, issueId, routineId, skillId or goalId" },
 );
 
 export type LinkResponsibility = z.infer<typeof linkResponsibilitySchema>;
@@ -232,9 +234,10 @@ export const responsibilityLinkLookupQuerySchema = z.object({
   projectId: z.string().uuid().optional(),
   routineId: z.string().uuid().optional(),
   skillId: z.string().uuid().optional(),
+  goalId: z.string().uuid().optional(),
 }).refine(
-  (value) => [value.projectId, value.issueId, value.routineId, value.skillId].filter((id) => id !== undefined).length === 1,
-  { message: "Provide exactly one of issueId, projectId, routineId or skillId" },
+  (value) => [value.projectId, value.issueId, value.routineId, value.skillId, value.goalId].filter((id) => id !== undefined).length === 1,
+  { message: "Provide exactly one of issueId, projectId, routineId, skillId or goalId" },
 );
 
 export type ResponsibilityLinkLookupQuery = z.infer<typeof responsibilityLinkLookupQuerySchema>;

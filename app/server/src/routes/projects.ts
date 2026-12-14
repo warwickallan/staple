@@ -143,6 +143,32 @@ export function projectRoutes(db: Db) {
     }
   }
 
+  /**
+   * GH-14: a human project lead mirrors goals' human owner (PR 151). Only board users set or clear it, it must be an
+   * active member, it can't sit beside an agent lead, and an agent can't replace a human lead with an agent.
+   */
+  async function assertProjectLeadUser(
+    req: Request,
+    companyId: string,
+    body: { leadUserId?: unknown; leadAgentId?: unknown },
+    current: { leadUserId: string | null } | null = null,
+  ) {
+    const leadUserId = body.leadUserId;
+    if (leadUserId != null && body.leadAgentId != null) {
+      throw unprocessable("A project can only have one lead");
+    }
+    if (current?.leadUserId && req.actor.type !== "board" && body.leadAgentId != null) {
+      throw forbidden("Only board users can replace a project's human lead");
+    }
+    if (leadUserId === undefined || leadUserId === (current?.leadUserId ?? null)) return;
+    if (req.actor.type !== "board") throw forbidden("Only board users can set or clear a project's human lead");
+    if (typeof leadUserId !== "string") return;
+    const membership = await access.getMembership(companyId, "user", leadUserId.trim());
+    if (membership?.status !== "active") {
+      throw unprocessable("Project lead user must be an active member of this company");
+    }
+  }
+
   async function resolveCompanyIdForProjectReference(req: Request) {
     const companyIdQuery = req.query.companyId;
     const requestedCompanyId =
@@ -417,6 +443,7 @@ export function projectRoutes(db: Db) {
     const runContext = req.actor.type === "agent" && req.actor.source === "agent_jwt" && req.actor.runId
       ? await projectToolContext(db, req.actor, true) : null;
     await assertProjectDecisionOwner(req, companyId, projectData.decisionOwnerUserId);
+    await assertProjectLeadUser(req, companyId, projectData);
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       [
@@ -546,6 +573,7 @@ export function projectRoutes(db: Db) {
       collectProjectExecutionWorkspaceCommandPaths(body.executionWorkspacePolicy),
     );
     await assertProjectDecisionOwner(req, existing.companyId, body.decisionOwnerUserId, existing.decisionOwnerUserId ?? null);
+    await assertProjectLeadUser(req, existing.companyId, body, { leadUserId: existing.leadUserId ?? null });
     if (typeof body.archivedAt === "string") {
       body.archivedAt = new Date(body.archivedAt);
     }

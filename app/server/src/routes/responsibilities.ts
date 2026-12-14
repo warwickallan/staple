@@ -62,14 +62,15 @@ function fileTarget(item: { kind: ResponsibilityFileItemKind; id: string }): Res
   return { kind: item.kind === "task" ? "issue" : item.kind, id: item.id };
 }
 
-function linkTargetType(link: { projectId: string | null; issueId: string | null; routineId: string | null }) {
-  return link.projectId ? "project" : link.issueId ? "issue" : link.routineId ? "routine" : "skill";
+function linkTargetType(link: { projectId: string | null; issueId: string | null; routineId: string | null; goalId?: string | null }) {
+  return link.projectId ? "project" : link.issueId ? "issue" : link.routineId ? "routine" : link.goalId ? "goal" : "skill";
 }
 
 function linkTarget(body: LinkResponsibility | ResponsibilityLinkLookupQuery): ResponsibilityLinkTarget {
   if (body.projectId) return { kind: "project", id: body.projectId };
   if (body.issueId) return { kind: "issue", id: body.issueId };
   if (body.skillId) return { kind: "skill", id: body.skillId };
+  if (body.goalId) return { kind: "goal", id: body.goalId };
   return { kind: "routine", id: body.routineId! };
 }
 
@@ -455,7 +456,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     await logMutation(req, row.companyId, "responsibility.unlinked", row.id, {
       linkId: removed.id,
       targetType,
-      targetId: removed.projectId ?? removed.issueId ?? removed.routineId ?? removed.skillId,
+      targetId: removed.projectId ?? removed.issueId ?? removed.routineId ?? removed.skillId ?? removed.goalId,
     });
     res.json(removed);
   });
@@ -501,7 +502,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       await logMutation(req, row.companyId, "responsibility.unlinked", link.responsibilityId, {
         linkId: link.id,
         targetType: linkTargetType(link),
-        targetId: link.projectId ?? link.issueId ?? link.routineId ?? link.skillId,
+        targetId: link.projectId ?? link.issueId ?? link.routineId ?? link.skillId ?? link.goalId,
         movedToResponsibilityId: row.id,
       });
     }
@@ -524,7 +525,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       await logMutation(req, row.companyId, "responsibility.unlinked", row.id, {
         linkId: link.id,
         targetType: linkTargetType(link),
-        targetId: link.projectId ?? link.issueId ?? link.routineId ?? link.skillId,
+        targetId: link.projectId ?? link.issueId ?? link.routineId ?? link.skillId ?? link.goalId,
       });
     }
     res.json({ unfiled: removed });

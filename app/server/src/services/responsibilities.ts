@@ -5,6 +5,7 @@ import {
   authUsers,
   companyMemberships,
   companySkills,
+  goals,
   issues,
   projects,
   responsibilities,
@@ -109,14 +110,16 @@ export type ResponsibilityLinkTarget =
   | { kind: "project"; id: string }
   | { kind: "issue"; id: string }
   | { kind: "routine"; id: string }
-  | { kind: "skill"; id: string };
+  | { kind: "skill"; id: string }
+  | { kind: "goal"; id: string };
 
 /** The link column that holds a target of this kind. */
 function linkColumn(kind: ResponsibilityLinkTarget["kind"]) {
   return kind === "project" ? responsibilityLinks.projectId
     : kind === "issue" ? responsibilityLinks.issueId
       : kind === "routine" ? responsibilityLinks.routineId
-        : responsibilityLinks.skillId;
+        : kind === "goal" ? responsibilityLinks.goalId
+          : responsibilityLinks.skillId;
 }
 
 /**
@@ -984,6 +987,13 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       if (!row) throw notFound("Skill not found");
       return row;
     }
+    if (target.kind === "goal") {
+      const [row] = await db.select({ id: goals.id }).from(goals)
+        .where(and(eq(goals.id, target.id), eq(goals.companyId, companyId)))
+        .limit(1);
+      if (!row) throw notFound("Goal not found");
+      return row;
+    }
     const [row] = await db.select({ id: routines.id, projectId: routines.projectId }).from(routines)
       .where(and(eq(routines.id, target.id), eq(routines.companyId, companyId)))
       .limit(1);
@@ -1018,6 +1028,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       issueId: target.kind === "issue" ? target.id : null,
       routineId: target.kind === "routine" ? target.id : null,
       skillId: target.kind === "skill" ? target.id : null,
+      goalId: target.kind === "goal" ? target.id : null,
     };
     const [inserted] = await tx.insert(responsibilityLinks).values(values).onConflictDoNothing().returning();
     if (inserted) return { link: toLink(inserted), created: true };

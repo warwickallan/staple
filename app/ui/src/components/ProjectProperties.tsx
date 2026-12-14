@@ -279,7 +279,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   const { data: userDirectory } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
     queryFn: () => accessApi.listUserDirectory(companyId),
-    enabled: Boolean(companyId) && Boolean(onUpdate || onFieldUpdate || project.decisionOwnerUserId),
+    enabled: Boolean(companyId) && Boolean(onUpdate || onFieldUpdate || project.decisionOwnerUserId || project.leadUserId),
   });
   const { data: companyAgents = [] } = useQuery({
     queryKey: queryKeys.agents.list(companyId),
@@ -296,6 +296,14 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
     ? companyAgents.find((agent) => agent.id === project.leadAgentId) ?? null
     : null;
   const decisionOwnerOptions = (userDirectory?.users ?? []).filter((entry) => entry.user?.id);
+  // GH-14: the lead can be a person (an active member) or an agent, never both; the same picker shape as a goal's owner.
+  const leadUserOptions = decisionOwnerOptions;
+  const selectedLeadValue = project.leadUserId ? `user:${project.leadUserId}` : project.leadAgentId ?? "";
+  function leadPatch(value: string) {
+    if (value === "") return { leadAgentId: null, leadUserId: null };
+    if (value.startsWith("user:")) return { leadUserId: value.slice("user:".length), leadAgentId: null };
+    return { leadAgentId: value, leadUserId: null };
+  }
   const projectGoalIds = useMemo(
     () => (project.goalIds?.length ? project.goalIds : project.goalId ? [project.goalId] : []),
     [project.goalIds, project.goalId],
@@ -630,15 +638,24 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
               <NativeSelect
                 aria-label="Project lead"
                 data-testid="project-lead-agent"
-                value={project.leadAgentId ?? ""}
+                value={selectedLeadValue}
                 disabled={!canMutate}
-                onChange={(event) =>
-                  commitField("lead_agent", {
-                    leadAgentId: event.target.value === "" ? null : event.target.value,
-                  })
-                }
+                onChange={(event) => commitField("lead_agent", leadPatch(event.target.value))}
               >
-                <option value="">No lead agent</option>
+                <option value="">No lead</option>
+                {leadUserOptions.length > 0 || project.leadUserId ? (
+                  <optgroup label="People">
+                    {leadUserOptions.map((entry) => (
+                      <option key={entry.user!.id} value={`user:${entry.user!.id}`}>
+                        {entry.user!.name?.trim() || entry.user!.email?.trim() || entry.user!.id}
+                      </option>
+                    ))}
+                    {project.leadUserId && !leadUserOptions.some((entry) => entry.user!.id === project.leadUserId) ? (
+                      <option value={`user:${project.leadUserId}`}>Former member ({project.leadUserId.slice(0, 8)})</option>
+                    ) : null}
+                  </optgroup>
+                ) : null}
+                <optgroup label="Agents">
                 {leadAgentOptions.map((agent) => (
                   <option key={agent.id} value={agent.id}>
                     {formatAgentOptionLabel(agent)}
@@ -649,6 +666,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                     Assigned agent ({project.leadAgentId.slice(0, 8)})
                   </option>
                 ) : null}
+                </optgroup>
               </NativeSelect>
               {selectedLeadAgent ? (
                 <Link

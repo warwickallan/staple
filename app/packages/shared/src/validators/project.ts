@@ -115,6 +115,9 @@ const projectFields = {
   visibility: z.enum(["open", "private"]).optional().default("open"),
   status: z.enum(PROJECT_STATUSES).optional().default("backlog"),
   leadAgentId: z.string().guid().optional().nullable(),
+  // GH-14: a human project lead (an active member). At most one of leadUserId and leadAgentId; the server clears the
+  // other one and enforces board-only changes.
+  leadUserId: z.string().trim().min(1).optional().nullable(),
   // PAP-749 task 1d: the project's decision owner (a user). `null` clears it.
   decisionOwnerUserId: z.string().min(1).optional().nullable(),
   targetDate: z.string().optional().nullable(),

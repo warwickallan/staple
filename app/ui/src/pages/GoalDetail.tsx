@@ -4,6 +4,8 @@ import { useParams } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { goalsApi } from "../api/goals";
 import { assetsApi } from "../api/assets";
+import { accessApi } from "../api/access";
+import { canEditCompanyResources } from "../lib/issuePrivacy";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -65,6 +67,12 @@ export function GoalDetail() {
     enabled: !!goalId
   });
   const { data: goal, isLoading, error } = goalQuery;
+  // GH-14: read-only for people who can't edit this company's resources (the same rule as ProjectDetail).
+  const boardAccessQuery = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+  });
+  const canMutateGoal = canEditCompanyResources(goal?.companyId, boardAccessQuery.data);
   const goalView = useQueryView(goalQuery);
   const resolvedCompanyId = goal?.companyId ?? selectedCompanyId;
 
@@ -130,12 +138,12 @@ export function GoalDetail() {
       openPanel(
         <GoalProperties
           goal={goal}
-          onUpdate={(data) => updateGoal.mutate(data)}
+          onUpdate={canMutateGoal ? (data) => updateGoal.mutate(data) : undefined}
         />
       );
     }
     return () => closePanel();
-  }, [goal]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [goal, canMutateGoal]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (isLoading || goalView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
   if (goalView.kind === "error") {
@@ -169,13 +177,18 @@ export function GoalDetail() {
           </div>
         </div>
 
+        {canMutateGoal ? (
         <InlineEditor
           value={goal.title}
           onSave={(title) => updateGoal.mutate({ title })}
           as="h2"
           className="text-xl font-bold"
         />
+        ) : (
+          <h2 className="text-xl font-bold">{goal.title}</h2>
+        )}
 
+        {canMutateGoal ? (
         <InlineEditor
           value={goal.description ?? ""}
           onSave={(description) => updateGoal.mutate({ description })}
@@ -188,6 +201,9 @@ export function GoalDetail() {
             return asset.contentPath;
           }}
         />
+        ) : goal.description ? (
+          <p className="text-sm text-muted-foreground whitespace-pre-wrap">{goal.description}</p>
+        ) : null}
       </div>
 
       <Tabs defaultValue="children">
@@ -201,6 +217,7 @@ export function GoalDetail() {
         </TabsList>
 
         <TabsContent value="children" className="mt-4 space-y-3">
+          {canMutateGoal ? (
           <div className="flex items-center justify-start">
             <Button
               size="sm"
@@ -211,6 +228,7 @@ export function GoalDetail() {
               Sub Goal
             </Button>
           </div>
+          ) : null}
           {childGoals.length === 0 ? (
             <p className="text-sm text-muted-foreground">No sub-goals.</p>
           ) : (
@@ -250,7 +268,7 @@ export function GoalDetail() {
             <div className="px-4 pb-4">
               <GoalProperties
                 goal={goal}
-                onUpdate={(data) => updateGoal.mutate(data)}
+                onUpdate={canMutateGoal ? (data) => updateGoal.mutate(data) : undefined}
               />
             </div>
           </ScrollArea>

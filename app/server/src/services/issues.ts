@@ -37,7 +37,7 @@ import { readNativeMonitorSource } from "./native-runtime/native-monitor-deliver
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
+import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, projectLeadCompletedCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
@@ -3106,7 +3106,8 @@ export function unreadForUserCondition(companyId: string, userId: string, facts?
             OR ${issueComments.authorUserId} <> ${userId}
           )
           AND ${issueComments.createdAt} > ${myLastTouchAt}
-      )`} OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
+      )`} OR (${projectLeadCompletedCondition(companyId, userId)} AND ${issues.completedAt} > ${myLastTouchAt})
+      OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
       OR ${withdrawnForUserCondition(companyId, userId, myLastRequestReadAt)})
     )
   `;
@@ -3138,6 +3139,10 @@ export function mineParticipationIssueIds(db: Db, companyId: string, userId: str
     db.select({ id: sql<string | null>`${issues.id}`.as("id") }).from(issueThreadInteractions)
       .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, companyId)))
       .where(pendingUserRequestRowCondition(companyId, userId)),
+    // GH-14: completed tasks in projects the user leads (the projectLeadCompletedCondition branch).
+    db.select({ id: sql<string | null>`${issues.id}`.as("id") }).from(issues)
+      .innerJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId), eq(projects.leadUserId, userId)))
+      .where(and(eq(issues.companyId, companyId), eq(issues.status, "done"))),
   ).as("mine_participation_sources");
   return db.selectDistinct({ id: participationSources.id }).from(participationSources).as("mine_participants");
 }
