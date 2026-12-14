@@ -12,6 +12,7 @@ login_flag=
 start_script=
 stop_script=
 instance_flag=
+plugin_dir=
 explicit=()
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
@@ -45,7 +46,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [--target test|live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]] [MAIN_COMMIT_SHA]' >&2; }
+usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [--target test|live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
 flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
 while (($#)); do
   case "$1" in
@@ -57,6 +58,7 @@ while (($#)); do
     --start-script) flag_value "$@"; shift; start_script=$1; explicit+=(start-script) ;;
     --stop-script) flag_value "$@"; shift; stop_script=$1; explicit+=(stop-script) ;;
     --instance) flag_value "$@"; shift; instance_flag=$1; explicit+=(instance) ;;
+    --plugin-dir) flag_value "$@"; shift; plugin_dir=$1 ;;
     --dry-run) dry_run=true ;;
     --repro) repro=true ;;
     --backup-done) usage; exit 2 ;;
@@ -118,6 +120,35 @@ if [[ $(id -un) != "$user" || $HOME != "$home" ]]; then
 fi
 case "$repo_root" in "$home"/*) ;; *) echo "Run the installer from a checkout inside $home." >&2; exit 2 ;; esac
 echo "Target: $target ($user, $home, :$port)" >&2
+
+# Plugin SDK link (GH-36, from Mack's STA-74 proof). A plugin tarball that does not bundle @paperclipai/plugin-sdk gets
+# node_modules/@paperclipai/plugin-sdk linked to THE SAME RELEASE's SDK: never another version, never a bundled swap.
+# The SDK's own version is the release version (e.g. 2026.1207.0-staple.g<sha>), not the plugin's declared 1.0.0.
+plugin_sdk_of() {   # plugin_sdk_of <install dir>: print the SDK dir if it is that release's own SDK, else fail
+  local dir=$1/node_modules/@paperclipai/plugin-sdk release sdk_name sdk_version
+  [[ -d $dir && ! -L $dir && -f $dir/package.json ]] || { echo "No @paperclipai/plugin-sdk in $1." >&2; return 1; }
+  release=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$1/node_modules/paperclipai/package.json") || return 1
+  sdk_name=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name)' "$dir/package.json") || return 1
+  sdk_version=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$dir/package.json") || return 1
+  [[ $sdk_name == @paperclipai/plugin-sdk && -n $release && $sdk_version == "$release" ]] \
+    || { echo "SDK in $1 is $sdk_name $sdk_version, not the release's own ($release)." >&2; return 1; }
+  printf '%s\n' "$dir"
+}
+plugin_sdk_link() {   # plugin_sdk_link <install dir>: point the plugin at that release's SDK and prove it
+  local sdk link
+  sdk=$(plugin_sdk_of "$1") || return 1
+  link="$plugin_dir/node_modules/@paperclipai/plugin-sdk"
+  mkdir -p -- "$plugin_dir/node_modules/@paperclipai"
+  ln -sfn -- "$sdk" "$link"
+  [[ $(readlink -f -- "$link") == "$sdk" ]] || { echo "Plugin SDK link did not resolve to $sdk." >&2; return 1; }
+  echo "Plugin SDK linked: $link -> $sdk ($(node -p 'require(process.argv[1]).version' "$sdk/package.json"))"
+}
+if [[ -n $plugin_dir ]]; then
+  case "$plugin_dir" in "$home"/*) ;; *) echo "--plugin-dir must be inside $home." >&2; exit 2 ;; esac
+  [[ -d $plugin_dir && ! -L $plugin_dir && -f $plugin_dir/package.json ]] || { echo "--plugin-dir is not an unpacked plugin package." >&2; exit 2; }
+  existing="$plugin_dir/node_modules/@paperclipai/plugin-sdk"
+  [[ ! -e $existing || -L $existing ]] || { echo "$existing is a real directory (a bundled SDK); refusing to replace it." >&2; exit 2; }
+fi
 
 if $dry_run; then
   node "$helper" plan "$requested_sha" "$($repro && echo repro || echo no-repro)" "$artifact_dir"
@@ -360,6 +391,7 @@ if [[ -d "$pg_pkg" ]]; then
   echo "Embedded Postgres libraries linked: $pg_links symlinks, none broken."
 fi
 node "$helper" install-check "$new_dir" "$new_dir/verified.json" "$version"
+if [[ -n $plugin_dir ]]; then plugin_sdk_of "$new_dir" >/dev/null || { echo 'New release has no usable plugin SDK; refusing to switch.' >&2; exit 1; }; fi
 node "$new_dir/node_modules/paperclipai/dist/index.js" --version | grep -Fx -- "$version"
 
 old_version=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$old_target/node_modules/paperclipai/package.json")
@@ -395,6 +427,9 @@ restore_old() {
   if [[ $(readlink -f -- "$pc") != "$old_target" ]]; then
     echo 'pc does not resolve to the rollback target; refusing to start.' >&2
     return 1
+  fi
+  if [[ -n $plugin_dir ]] && ! plugin_sdk_link "$old_target"; then
+    echo "Old install has no matching plugin SDK: disable the plugin in $plugin_dir through the board API before relying on it." >&2
   fi
   if ((result == 0)); then
     "$start_script" 9>&- || result=1
@@ -501,6 +536,7 @@ switch_started=true
 backup_stopped=false
 rm -- "$pc"
 ln -s -- "$new_dir" "$pc"
+if [[ -n $plugin_dir ]]; then plugin_sdk_link "$new_dir"; fi
 "$start_script" 9>&-
 wait_health "$version"
 node "$helper" no-login

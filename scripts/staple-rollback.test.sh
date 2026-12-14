@@ -71,4 +71,35 @@ check 'unhealthy OLD: exits non-zero and says it put the RC back' '[[ $rc != 0 &
 check 'unhealthy OLD: pc links to NEW again and the post-RC data is live again' '[[ "$(readlink -f "$h/pc")" == "$h/installs/2026.1207.0-new" && "$(cat "$(inst "$h")/.env")" == NEW-ENV && ! -e "$(inst "$h").post-$rc_sha" ]]'
 check 'unhealthy OLD: the failed rollback instance is kept, not deleted' 'ls -d "$(inst "$h")".failed-rollback-* >/dev/null 2>&1'
 
+# ---- plugin SDK link (Mack's STA-74 step): the plugin uses the release's own SDK, version = release version ----------
+add_sdk() { mkdir -p "$1/node_modules/@paperclipai/plugin-sdk"; printf '{"name":"@paperclipai/plugin-sdk","version":"%s"}\n' "$2" > "$1/node_modules/@paperclipai/plugin-sdk/package.json"; }
+add_plugin() { mkdir -p "$1/plugins/p/package"; echo '{"name":"@paperclipai/plugin-github-card-sync","version":"0.1.0","dependencies":{"@paperclipai/plugin-sdk":"1.0.0"}}' > "$1/plugins/p/package/package.json"; }
+sdk_link() { readlink -f "$1/plugins/p/package/node_modules/@paperclipai/plugin-sdk"; }
+
+h="$base/p1"; make_home "$h"; add_plugin "$h"; add_sdk "$h/installs/2026.1207.0-old" 2026.1207.0-old; add_sdk "$h/installs/2026.1207.0-new" 2026.1207.0-new
+mkdir -p "$h/plugins/p/package/node_modules/@paperclipai"; ln -s "$h/installs/2026.1207.0-new/node_modules/@paperclipai/plugin-sdk" "$h/plugins/p/package/node_modules/@paperclipai/plugin-sdk"
+echo 2026.1207.0-old > "$h/healthy"
+out=$(run "$h" $(args "$h") --confirm-rollback --plugin-dir "$h/plugins/p/package" 2>&1) && rc=0 || rc=$?
+check 'plugin: rollback relinks the plugin to OLD'"'"'s own SDK' '[[ $rc == 0 && "$(sdk_link "$h")" == "$h/installs/2026.1207.0-old/node_modules/@paperclipai/plugin-sdk" && $out == *"Plugin SDK linked:"*"(2026.1207.0-old)"* ]]'
+
+h="$base/p2"; make_home "$h"; add_plugin "$h"; add_sdk "$h/installs/2026.1207.0-new" 2026.1207.0-new
+out=$(run "$h" $(args "$h") --confirm-rollback --plugin-dir "$h/plugins/p/package" 2>&1) && rc=0 || rc=$?
+check 'plugin: OLD without an SDK refuses before any stop' '[[ $rc == 2 && $out == *"OLD has no matching plugin SDK"* && ! -e "$h/calls" ]]'
+
+h="$base/p3"; make_home "$h"; add_plugin "$h"; add_sdk "$h/installs/2026.1207.0-old" 1.0.0
+out=$(run "$h" $(args "$h") --confirm-rollback --plugin-dir "$h/plugins/p/package" 2>&1) && rc=0 || rc=$?
+check 'plugin: an SDK whose version is not the release'"'"'s refuses (1.0.0 is not 2026.1207.0-old)' '[[ $rc == 2 && $out == *"not the release'"'"'s own (2026.1207.0-old)"* && ! -e "$h/calls" ]]'
+
+h="$base/p4"; make_home "$h"; add_plugin "$h"; add_sdk "$h/installs/2026.1207.0-old" 2026.1207.0-old; add_sdk "$h/plugins/p/package" 1.0.0
+out=$(run "$h" $(args "$h") --confirm-rollback --plugin-dir "$h/plugins/p/package" 2>&1) && rc=0 || rc=$?
+check 'plugin: a bundled (real) SDK directory is never replaced' '[[ $rc == 2 && $out == *"a bundled SDK"* && ! -e "$h/calls" ]]'
+
+h="$base/p5"; make_home "$h"; add_plugin "$h"; add_sdk "$h/installs/2026.1207.0-old" 2026.1207.0-old; add_sdk "$h/installs/2026.1207.0-new" 2026.1207.0-new
+echo 2026.1207.0-new > "$h/healthy"   # OLD never healthy: the RC and its SDK link come back
+out=$(run "$h" $(args "$h") --confirm-rollback --plugin-dir "$h/plugins/p/package" 2>&1) && rc=0 || rc=$?
+check 'plugin: a failed rollback links the plugin back to the RC'"'"'s SDK' '[[ $rc != 0 && "$(sdk_link "$h")" == "$h/installs/2026.1207.0-new/node_modules/@paperclipai/plugin-sdk" ]]'
+
+fn() { sed -n '/^plugin_sdk_of() {/,/^}/p;/^plugin_sdk_link() {/,/^}/p' "$1"; }
+check 'installer and rollback use the identical SDK link functions' '[[ -n "$(fn "$here/staple-rollback.sh")" && "$(fn "$here/staple-test-install.sh")" == "$(fn "$here/staple-rollback.sh")" ]]'
+
 ((fails == 0)) && echo 'PASS all' || { echo "FAIL $fails case(s)"; exit 1; }

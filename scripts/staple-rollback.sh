@@ -3,7 +3,7 @@
 # step 3 as a script, with the installer's target flags. It needs Warwick's yes first (runbook step 3), so it refuses
 # without --confirm-rollback. Run step 2's restore drill on the archive before this.
 #   staple-rollback.sh --rc <40-char sha> --archive <staple-pre-<rc>-*.tgz> --old <installs/<version>> --confirm-rollback
-#     [--target live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]]
+#     [--target live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]
 # With no target flags it is the :3200 test copy as staple-test. On a failure after the instance is moved aside, it puts
 # the post-RC instance and the RC install back (runbook step 6) and exits non-zero.
 set -Eeuo pipefail
@@ -20,12 +20,13 @@ rc=
 archive=
 old=
 confirmed=false
+plugin_dir=
 explicit=()
 moved=false
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 
-usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback [--target test|live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]]' >&2; }
+usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback [--target test|live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]' >&2; }
 flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
 while (($#)); do
   case "$1" in
@@ -41,6 +42,7 @@ while (($#)); do
     --archive) flag_value "$@"; shift; archive=$1 ;;
     --old) flag_value "$@"; shift; old=$1 ;;
     --confirm-rollback) confirmed=true ;;
+    --plugin-dir) flag_value "$@"; shift; plugin_dir=$1 ;;
     *) usage; exit 2 ;;
   esac
   shift
@@ -79,6 +81,27 @@ if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_
 if [[ $(id -un) != "$user" || $HOME != "$home" ]]; then echo "Run as $user with HOME=$home." >&2; exit 2; fi
 echo "Target: $target ($user, $home, :$port)"
 
+# Plugin SDK link: the same verified step as staple-test-install.sh (GH-36, Mack's STA-74 proof). On rollback the plugin
+# must use the rolled-back release's own SDK; if that release has none, refuse before stopping anything.
+plugin_sdk_of() {   # plugin_sdk_of <install dir>: print the SDK dir if it is that release's own SDK, else fail
+  local dir=$1/node_modules/@paperclipai/plugin-sdk release sdk_name sdk_version
+  [[ -d $dir && ! -L $dir && -f $dir/package.json ]] || { echo "No @paperclipai/plugin-sdk in $1." >&2; return 1; }
+  release=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$1/node_modules/paperclipai/package.json") || return 1
+  sdk_name=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name)' "$dir/package.json") || return 1
+  sdk_version=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$dir/package.json") || return 1
+  [[ $sdk_name == @paperclipai/plugin-sdk && -n $release && $sdk_version == "$release" ]] \
+    || { echo "SDK in $1 is $sdk_name $sdk_version, not the release's own ($release)." >&2; return 1; }
+  printf '%s\n' "$dir"
+}
+plugin_sdk_link() {   # plugin_sdk_link <install dir>: point the plugin at that release's SDK and prove it
+  local sdk link
+  sdk=$(plugin_sdk_of "$1") || return 1
+  link="$plugin_dir/node_modules/@paperclipai/plugin-sdk"
+  mkdir -p -- "$plugin_dir/node_modules/@paperclipai"
+  ln -sfn -- "$sdk" "$link"
+  [[ $(readlink -f -- "$link") == "$sdk" ]] || { echo "Plugin SDK link did not resolve to $sdk." >&2; return 1; }
+  echo "Plugin SDK linked: $link -> $sdk ($(node -p 'require(process.argv[1]).version' "$sdk/package.json"))"
+}
 # Preconditions (runbook steps 0 and 1). Nothing changes until all pass.
 for f in "$start_script" "$stop_script"; do [[ -x $f ]] || { echo "Missing executable $f" >&2; exit 2; }; done
 [[ -n ${STAPLE_TEST_LOGIN:-} && -f $STAPLE_TEST_LOGIN ]] || { echo 'Set STAPLE_TEST_LOGIN (or --login) to the board login file.' >&2; exit 2; }
@@ -99,6 +122,13 @@ case "$(basename -- "$archive")" in "staple-pre-$rc-"*.tgz) ;; *) echo "--archiv
 listing=$(tar -tzf "$archive")
 for entry in .env config.json; do grep -Fxq -- "$entry" <<< "$listing" || { echo "Archive has no $entry." >&2; exit 2; }; done
 ! grep -q '^external-db/' <<< "$listing" || { echo 'Archive has external-db/: not the installer default layout; stop (runbook step 3).' >&2; exit 2; }
+if [[ -n $plugin_dir ]]; then
+  case "$plugin_dir" in "$home"/*) ;; *) echo "--plugin-dir must be inside $home." >&2; exit 2 ;; esac
+  [[ -d $plugin_dir && ! -L $plugin_dir && -f $plugin_dir/package.json ]] || { echo '--plugin-dir is not an unpacked plugin package.' >&2; exit 2; }
+  existing="$plugin_dir/node_modules/@paperclipai/plugin-sdk"
+  [[ ! -e $existing || -L $existing ]] || { echo "$existing is a real directory (a bundled SDK); refusing to replace it." >&2; exit 2; }
+  plugin_sdk_of "$old" >/dev/null || { echo 'OLD has no matching plugin SDK: disable the plugin through the board API first, then roll back without --plugin-dir.' >&2; exit 2; }
+fi
 post="$instance.post-$rc"
 [[ ! -e $post && ! -L $post ]] || { echo "$post already exists; refusing." >&2; exit 2; }
 exec 9>"$home/.staple-test-install.lock"
@@ -113,7 +143,7 @@ on_exit() {
     echo 'Rollback failed after the instance moved; putting the RC back (runbook step 6).' >&2
     "$stop_script" 9>&-
     mv -- "$instance" "$instance.failed-rollback-$(date -u +%Y%m%dT%H%M%SZ)" && mv -- "$post" "$instance" \
-      && ln -sfn -- "$new" "$pc" && "$start_script" 9>&- && node "$helper" health-version "$new_version" "$STAPLE_TEST_LOGIN" \
+      && ln -sfn -- "$new" "$pc" && { [[ -z $plugin_dir ]] || plugin_sdk_link "$new"; } && "$start_script" 9>&- && node "$helper" health-version "$new_version" "$STAPLE_TEST_LOGIN" \
       && echo "Back on the RC: $new ($new_version)" >&2 || echo 'Putting the RC back failed; Mack must intervene.' >&2
   fi
   exit "$status"
@@ -128,6 +158,7 @@ moved=true
 (umask 077; mkdir -m 700 -- "$instance")
 tar -C "$instance" -xzpf "$archive" --no-same-owner
 ln -sfn -- "$old" "$pc"
+if [[ -n $plugin_dir ]]; then plugin_sdk_link "$old"; fi
 "$start_script" 9>&-
 deadline=$((SECONDS + 300))
 until node "$helper" health-version "$old_version" "$STAPLE_TEST_LOGIN" >/dev/null 2>&1; do
