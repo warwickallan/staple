@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { constants, copyFileSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseEnv } from 'node:util';
 
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -12,6 +13,67 @@ const BASE = 'http://127.0.0.1:3200';
 export function requireArtifactSha(sha) {
   assert.match(sha ?? '', SHA, 'local artifact requires a full lowercase 40-character main SHA');
   return sha;
+}
+
+export function resolveBackupPaths(configPath, instanceRoot, env = process.env) {
+  const configuredHome = env.PAPERCLIP_HOME?.replace(/^~(?=$|\/)/, env.HOME || '/home/staple-test');
+  assert.ok(!env.DATABASE_URL, 'DATABASE_URL is set; refusing an ambiguous database backup');
+  assert.ok(!env.PAPERCLIP_CONFIG, 'PAPERCLIP_CONFIG is set; refusing an ambiguous instance config');
+  assert.ok(!configuredHome || resolve(configuredHome) === resolve(instanceRoot, '..', '..'), 'PAPERCLIP_HOME is set to a different instance home; refusing an ambiguous database backup');
+  assert.ok(!env.PAPERCLIP_INSTANCE_ID || env.PAPERCLIP_INSTANCE_ID === 'default', 'PAPERCLIP_INSTANCE_ID selects a different instance; refusing an ambiguous database backup');
+  assert.ok(!env.PAPERCLIP_SECRETS_MASTER_KEY && !env.PAPERCLIP_SECRETS_MASTER_KEY_FILE, 'Secrets key is overridden by the process environment; refusing an ambiguous secrets backup');
+  let config;
+  try { config = JSON.parse(readFileSync(configPath, 'utf8')); }
+  catch { throw new Error('Instance config is missing or invalid; refusing to switch'); }
+  assert.ok(config && typeof config === 'object' && !Array.isArray(config), 'Instance config is invalid; refusing to switch');
+  assert.ok(!config.database?.mode || config.database.mode === 'embedded-postgres', 'Instance uses external PostgreSQL; refusing to switch');
+  assert.ok(!config.database?.connectionString, 'Instance config has a database connection string; refusing to switch');
+  const raw = config.database?.embeddedPostgresDataDir;
+  let databaseDir = raw ? String(raw) : join(instanceRoot, 'db');
+  if (databaseDir.startsWith('~/')) databaseDir = join(env.HOME || '/home/staple-test', databaseDir.slice(2));
+  if (raw && !isAbsolute(databaseDir)) throw new Error('Relative embedded database path is ambiguous; refusing to switch');
+  databaseDir = resolve(databaseDir);
+  const root = resolve(instanceRoot);
+  const relativeDatabase = relative(root, databaseDir);
+  const external = relativeDatabase === '..' || relativeDatabase.startsWith(`..${sep}`) || isAbsolute(relativeDatabase);
+  if (!external) {
+    const archivePath = relativeDatabase.split(sep).join('/');
+    assert.ok(archivePath && archivePath !== '.', 'Embedded database path must be inside a child folder of the instance');
+    assert.ok(!archivePath.split('/').some(part => part.startsWith('-')), 'Embedded database path contains an unsafe tar operand');
+    const reserved = ['.env', 'config.json', 'secrets', 'data/storage'];
+    assert.ok(!reserved.some(path => archivePath === path || archivePath.startsWith(`${path}/`) || path.startsWith(`${archivePath}/`)), 'Embedded database path conflicts with instance archive paths');
+  }
+  const keyPath = config.secrets?.localEncrypted?.keyFilePath;
+  if (keyPath) {
+    let resolvedKey = String(keyPath);
+    if (resolvedKey.startsWith('~/')) resolvedKey = join(env.HOME || '/home/staple-test', resolvedKey.slice(2));
+    assert.ok(isAbsolute(resolvedKey), 'Relative secrets key path is ambiguous; refusing to switch');
+    resolvedKey = resolve(resolvedKey);
+    const relativeKey = relative(join(root, 'secrets'), resolvedKey);
+    assert.ok(relativeKey !== '..' && !relativeKey.startsWith(`..${sep}`) && !isAbsolute(relativeKey), 'Secrets key path is outside the instance secrets folder; refusing to switch');
+  }
+  return { databaseDir, databaseArchivePath: external ? 'external-db' : relativeDatabase.split(sep).join('/'), external };
+}
+
+export function checkInstanceEnv(envPath, expectedHome, expectedInstanceId = 'default', env = process.env) {
+  const raw = readFileSync(envPath, 'utf8');
+  assert.ok(!/^\s*(?:export\s+)?(?:DATABASE_URL|PAPERCLIP_CONFIG|PAPERCLIP_HOME|PAPERCLIP_INSTANCE_ID|PAPERCLIP_SECRETS_MASTER_KEY_FILE)\s*:/m.test(raw), 'Instance .env uses unsupported override syntax; refusing an ambiguous backup');
+  let values;
+  try { values = parseEnv(raw); }
+  catch { throw new Error('Instance .env is invalid; refusing to switch'); }
+  if (values.DATABASE_URL) throw new Error('Instance .env configures DATABASE_URL; refusing an ambiguous database backup');
+  if (values.PAPERCLIP_CONFIG) throw new Error('Instance .env overrides PAPERCLIP_CONFIG; refusing an ambiguous instance backup');
+  if (values.PAPERCLIP_SECRETS_MASTER_KEY_FILE) throw new Error('Instance .env overrides the secrets key file; refusing an ambiguous secrets backup');
+  if (values.PAPERCLIP_HOME) {
+    const resolvedHome = resolve(values.PAPERCLIP_HOME.replace(/^~(?=$|\/)/, env.HOME || '/home/staple-test'));
+    if (resolvedHome !== resolve(expectedHome)) {
+      throw new Error('Instance .env overrides PAPERCLIP_HOME; refusing an ambiguous instance backup');
+    }
+  }
+  if (values.PAPERCLIP_INSTANCE_ID && values.PAPERCLIP_INSTANCE_ID !== expectedInstanceId) {
+    throw new Error('Instance .env selects a different instance; refusing an ambiguous instance backup');
+  }
+  return true;
 }
 
 export function copyArtifactFolder(source, destination, sha) {
@@ -103,12 +165,12 @@ export function dryRunPlan(sha, repro, artifactDir) {
   return [
     artifactDir ? `Use local artifact folder ${artifactDir} for main ${target} (WSL, staple-test; no gh)` : `Select successful main run for ${target} with gh (WSL, staple-test)`,
     'Refuse a real pc directory; show its top-level contents for Mack to inspect and convert manually',
-    'Require --backup-done after Mack snapshots the embedded-Postgres data directory',
     artifactDir ? 'Refuse symlinks, subfolders and non-regular files; copy the artifact into a separate tarball folder inside /home/staple-test/installs before verification' : 'Download its exact staple-package-<sha> artifact into a separate tarball folder inside /home/staple-test/installs',
     'Verify manifest headSha/stapleSha/main ref, every tarball, SHA256SUMS and file inventory',
     'Install local tarballs in a new /home/staple-test/installs/<version> folder; third-party dependencies may use npm registry',
     'Check installed Staple packages against verified tarball hashes and lockfile integrity where present; record current pc target',
-    'Run stop-test.sh; repoint the existing pc link; run start-test.sh',
+    'Stop the old service; create and verify a private archive of .env, config.json, secrets, the configured embedded database, and optional local storage',
+    'After backup passes, repoint the existing pc link and start the new service',
     'Wait up to the configured timeout for :3200 status ok and authenticated health version',
     'Refuse an unauthenticated GET /api/companies (401 or 403); roll back if that admin request is accepted',
     'Read /api/companies with the test board login',
@@ -184,6 +246,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (command === 'install-check') verifyInstall(args[0], JSON.parse(readFileSync(args[1], 'utf8')).packages, args[2]);
     else if (command === 'plan') console.log(dryRunPlan(args[0] || undefined, args[1] === 'repro', args[2] || undefined).join('\n'));
     else if (command === 'copy-artifact') console.log(JSON.stringify(copyArtifactFolder(args[0], args[1], args[2])));
+    else if (command === 'backup-paths') {
+      const paths = resolveBackupPaths(args[0], args[1]);
+      for (const value of [paths.databaseDir, paths.databaseArchivePath, String(paths.external)]) {
+        assert.ok(/[\u0000-\u001f\u007f]/.test(value) === false, 'Unsupported control character in configured database path');
+        console.log(value);
+      }
+    }
+    else if (command === 'check-instance-env') checkInstanceEnv(args[0], args[1], args[2]);
     else if (command === 'login-check') readLoginPassword(args[0]);
     else if (command === 'health-version') await checkHealthVersion(args[0], args[1]);
     else if (command === 'no-login') await checkNoLoginRefused();

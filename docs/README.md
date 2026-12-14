@@ -14,6 +14,7 @@ Durable Markdown lives here in git; live status and coordination stay in records
 - [`../MARLEY-CONTRACT.md`](../MARLEY-CONTRACT.md): standing five engineering rules and working agreement.
 - [`lessons.md`](lessons.md): one-line-per-lesson log; update in the same PR as the `Lesson:` line.
 - [`gen3-agent.md`](gen3-agent.md): Gen 3 agent definition and the read-only reference check (`node scripts/gen3-check.mjs`).
+- [`staple-test-install.md`](staple-test-install.md): installer backup contents, validation, and restore layout.
 - `../work/` (git-ignored): local working notes and staged drafts, never committed.
 
 ## Dated background (9–10 Dec 2026 — historical, not live plan)

@@ -16,3 +16,7 @@ Decision: routine
 ## Lesson
 <!-- One line a future builder should know, also added to docs/lessons.md in this PR, or "none". -->
 Lesson: none
+
+## Built by
+<!-- Format: agent / harness / model / effort (or agent / harness / model). -->
+Built by: 
