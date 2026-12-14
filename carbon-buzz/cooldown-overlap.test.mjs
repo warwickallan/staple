@@ -7,9 +7,8 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
 
-const bridgePath = pathToFileURL(join(import.meta.dirname, 'bridge.mjs')).pathname;
+const bridgePath = join(import.meta.dirname, 'bridge.mjs');
 const OTHER = '22'.repeat(32);
 const ROOM = 'room-1';
 
