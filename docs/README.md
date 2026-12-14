@@ -24,7 +24,7 @@ Superseded on live plan and workflow by `#6` and `../AGENTS.md`.
 1. Read `AGENTS.md`, `MARLEY-CONTRACT.md`, this index, and `docs/lessons.md`.
 2. If a live record or `gh` won't answer, see Retrieval gaps below.
 3. Query `#6`, the target issue, recent PRs, and your Paperclip card via CLI/tools before acting.
-4. When you start a job, add its Buzz thread link to the card (#4): `node scripts/buzz-thread-link.mjs <card> --link <buzz://message link>` checks first (dry run), then `--live` posts it once.
+4. When you start a job, add its Buzz thread link to the card (#4): `node scripts/buzz-thread-link.mjs <card> --link <buzz://message link>` checks first (dry run), then `--live` posts it once (`--run-id` is optional for seats with `tasks:write_without_run`). To promote a Buzz thread into a new unassigned card (#17), use `--create --title "<title>" [--parent <card>] [--description "<text>"]` (also dry-run by default and idempotent).
 
 ## Retrieval gaps
 - Seats without a board key can't read live cards (Mack is fixing that).
