@@ -410,7 +410,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const allowed = req.actor.source === "local_implicit" || req.actor.isInstanceAdmin
       ? null
       : new Set(req.actor.companyIds ?? []);
-    const stats = await svc.stats();
+    const stats = await svc.stats(await issueReadSqlCondition(db, req.actor));
     if (!allowed) {
       res.json(stats);
       return;

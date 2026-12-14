@@ -3664,10 +3664,15 @@ async function liveDescendantCountMapForIssues(
   dbOrTx: any,
   companyId: string,
   issueIds: string[],
+  readCondition?: SQL<boolean>,
 ): Promise<Map<string, LiveDescendantCounts>> {
   const uniqueIssueIds = [...new Set(issueIds)];
   const map = new Map<string, LiveDescendantCounts>();
   if (uniqueIssueIds.length === 0) return map;
+  // A live descendant the actor cannot read must not be counted.
+  const liveIssueReadable = readCondition
+    ? sql`AND EXISTS (SELECT 1 FROM issues WHERE issues.id = live_issue.id AND ${readCondition})`
+    : sql``;
 
   for (const issueIdChunk of chunkList(
     uniqueIssueIds,
@@ -3691,6 +3696,7 @@ async function liveDescendantCountMapForIssues(
             AND live_issue.harness_kind IS NULL
             AND live_run.company_id = ${companyId}
             AND live_run.status IN ('queued', 'running')
+            ${liveIssueReadable}
           UNION
           SELECT DISTINCT live_issue.id, live_issue.parent_id, (live_run.status = 'running' OR live_run.started_at IS NOT NULL)
           FROM heartbeat_runs live_run
@@ -3700,6 +3706,7 @@ async function liveDescendantCountMapForIssues(
             AND live_issue.harness_kind IS NULL
             AND live_run.company_id = ${companyId}
             AND live_run.status IN ('queued', 'running')
+            ${liveIssueReadable}
         ),
         live_ancestors(live_issue_id, started, ancestor_id, next_parent_id, visited_issue_ids) AS (
           SELECT live_issues.live_issue_id, live_issues.started, parent.id, parent.parent_id, ARRAY[live_issues.live_issue_id, parent.id]
@@ -6975,7 +6982,7 @@ async function listBlockedInboxIssues(
     listIssueReviewAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
     listIssueBlockedInboxAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
     includeLiveDescendantSummary
-      ? liveDescendantCountMapForIssues(dbOrTx, companyId, issueIds)
+      ? liveDescendantCountMapForIssues(dbOrTx, companyId, issueIds, filters?.readCondition)
       : Promise.resolve(new Map<string, LiveDescendantCounts>()),
   ]);
 
@@ -8955,7 +8962,7 @@ export function issueService(db: Db) {
           ? timePhase("blocked_by", () => blockedByMapForIssues(db, companyId, issueIds))
           : Promise.resolve(new Map<string, IssueRelationIssueSummary[]>()),
         includeLiveDescendantSummary
-          ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, issueIds))
+          ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, issueIds, filters?.readCondition))
           : Promise.resolve(new Map<string, LiveDescendantCounts>()),
       ]);
       const statsByIssueId = new Map(
