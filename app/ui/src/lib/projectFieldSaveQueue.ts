@@ -1,10 +1,15 @@
 export type ProjectFieldSaveLifecycleState = "saving" | "saved" | "error";
 
-export interface ProjectFieldSaveQueueOptions<TField extends string, TPayload, TResult> {
-  save: (field: TField, payload: TPayload) => Promise<TResult>;
-  onStateChange?: (field: TField, state: ProjectFieldSaveLifecycleState) => void;
-  onBatchSuccess?: (field: TField, payload: TPayload, result: TResult) => void;
-  onSettledSuccess?: (field: TField, payload: TPayload, result: TResult) => void;
+export interface ProjectFieldSaveQueueOptions<
+  TField extends string,
+  TPayload,
+  TResult,
+  TProjectId extends string = string,
+> {
+  save: (projectId: TProjectId, field: TField, payload: TPayload) => Promise<TResult>;
+  onStateChange?: (projectId: TProjectId, field: TField, state: ProjectFieldSaveLifecycleState) => void;
+  onBatchSuccess?: (projectId: TProjectId, field: TField, payload: TPayload, result: TResult) => void;
+  onSettledSuccess?: (projectId: TProjectId, field: TField, payload: TPayload, result: TResult) => void;
 }
 
 interface PendingBatch<TPayload> {
@@ -21,54 +26,75 @@ interface FieldRunner<TPayload> {
 }
 
 /**
- * Serializes field mutations per field so overlapping edits run one after
- * another, coalescing unstarted edits onto the latest intended payload and
- * deferring cache invalidation / settled callbacks until the queue drains.
+ * Serializes field mutations per `(projectId, field)` so overlapping edits on
+ * the same project field run one after another, coalescing unstarted edits onto
+ * the latest intended payload and deferring cache invalidation / settled
+ * callbacks until that project field's queue drains, without colliding across
+ * different projects.
  */
-export function createProjectFieldSaveQueue<TField extends string, TPayload, TResult>(
-  options: ProjectFieldSaveQueueOptions<TField, TPayload, TResult>,
+export function createProjectFieldSaveQueue<
+  TField extends string,
+  TPayload,
+  TResult,
+  TProjectId extends string = string,
+>(
+  options: ProjectFieldSaveQueueOptions<TField, TPayload, TResult, TProjectId>,
 ) {
-  const runners = new Map<TField, FieldRunner<TPayload>>();
+  const runners = new Map<TProjectId, Map<TField, FieldRunner<TPayload>>>();
 
-  function getRunner(field: TField): FieldRunner<TPayload> {
-    let runner = runners.get(field);
+  function getRunner(projectId: TProjectId, field: TField): FieldRunner<TPayload> {
+    let projectRunners = runners.get(projectId);
+    if (!projectRunners) {
+      projectRunners = new Map<TField, FieldRunner<TPayload>>();
+      runners.set(projectId, projectRunners);
+    }
+    let runner = projectRunners.get(field);
     if (!runner) {
       runner = { inFlight: false, pending: null };
-      runners.set(field, runner);
+      projectRunners.set(field, runner);
     }
     return runner;
   }
 
-  async function drain(field: TField, runner: FieldRunner<TPayload>) {
+  async function drain(projectId: TProjectId, field: TField, runner: FieldRunner<TPayload>) {
     runner.inFlight = true;
     try {
       while (runner.pending) {
         const batch = runner.pending;
         runner.pending = null;
-        options.onStateChange?.(field, "saving");
+        options.onStateChange?.(projectId, field, "saving");
 
         try {
-          const result = await options.save(field, batch.payload);
-          options.onBatchSuccess?.(field, batch.payload, result);
+          const result = await options.save(projectId, field, batch.payload);
+          options.onBatchSuccess?.(projectId, field, batch.payload, result);
           if (!runner.pending) {
-            options.onSettledSuccess?.(field, batch.payload, result);
-            options.onStateChange?.(field, "saved");
+            options.onSettledSuccess?.(projectId, field, batch.payload, result);
+            options.onStateChange?.(projectId, field, "saved");
           }
           for (const waiter of batch.waiters) waiter.resolve();
         } catch (error) {
           if (!runner.pending) {
-            options.onStateChange?.(field, "error");
+            options.onStateChange?.(projectId, field, "error");
           }
           for (const waiter of batch.waiters) waiter.reject(error);
         }
       }
     } finally {
       runner.inFlight = false;
+      if (!runner.pending) {
+        const projectRunners = runners.get(projectId);
+        if (projectRunners?.get(field) === runner) {
+          projectRunners.delete(field);
+          if (projectRunners.size === 0) {
+            runners.delete(projectId);
+          }
+        }
+      }
     }
   }
 
-  function enqueue(field: TField, payload: TPayload): Promise<void> {
-    const runner = getRunner(field);
+  function enqueue(projectId: TProjectId, field: TField, payload: TPayload): Promise<void> {
+    const runner = getRunner(projectId, field);
     return new Promise<void>((resolve, reject) => {
       if (runner.pending) {
         runner.pending.payload = payload;
@@ -77,16 +103,16 @@ export function createProjectFieldSaveQueue<TField extends string, TPayload, TRe
         runner.pending = { payload, waiters: [{ resolve, reject }] };
       }
 
-      options.onStateChange?.(field, "saving");
+      options.onStateChange?.(projectId, field, "saving");
 
       if (!runner.inFlight) {
-        void drain(field, runner);
+        void drain(projectId, field, runner);
       }
     });
   }
 
-  function hasPending(field: TField): boolean {
-    const runner = runners.get(field);
+  function hasPending(projectId: TProjectId, field: TField): boolean {
+    const runner = runners.get(projectId)?.get(field);
     return Boolean(runner?.inFlight || runner?.pending);
   }
 

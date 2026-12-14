@@ -1,7 +1,7 @@
 import { authApi } from "@/api/auth";
 import { accessApi } from "@/api/access";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project, SharedWorkspaceConcurrency } from "@paperclipai/shared";
@@ -301,58 +301,83 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
     [project.goalIds, project.goalId],
   );
   const projectGoalIdsKey = JSON.stringify(projectGoalIds);
-  const [goalIdsOverride, setGoalIdsOverride] = useState<string[] | null>(null);
-  const inFlightGoalSavesRef = useRef(0);
-  const latestGoalRevisionRef = useRef(0);
-  const lastProjectIdRef = useRef(project.id);
-  const lastProjectGoalIdsKeyRef = useRef(projectGoalIdsKey);
+  const [goalIdsOverridesByProject, setGoalIdsOverridesByProject] = useState<Record<string, string[]>>({});
+  const inFlightGoalSavesByProjectRef = useRef<Map<string, number>>(new Map());
+  const latestGoalRevisionByProjectRef = useRef<Map<string, number>>(new Map());
+  const lastGoalIdsKeyByProjectRef = useRef<Map<string, string>>(new Map());
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    if (lastProjectIdRef.current !== project.id) {
-      lastProjectIdRef.current = project.id;
-      lastProjectGoalIdsKeyRef.current = projectGoalIdsKey;
-      latestGoalRevisionRef.current += 1;
-      inFlightGoalSavesRef.current = 0;
-      setGoalIdsOverride(null);
-      return;
-    }
-    if (lastProjectGoalIdsKeyRef.current !== projectGoalIdsKey) {
-      lastProjectGoalIdsKeyRef.current = projectGoalIdsKey;
-      if (inFlightGoalSavesRef.current === 0) {
-        setGoalIdsOverride(null);
-      }
-    }
-  }, [project.id, projectGoalIdsKey]);
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
-  const displayedGoalIds = goalIdsOverride ?? projectGoalIds;
+  const clearProjectGoalOverride = useCallback((targetProjectId: string) => {
+    setGoalIdsOverridesByProject((current) => {
+      if (!(targetProjectId in current)) return current;
+      const next = { ...current };
+      delete next[targetProjectId];
+      return next;
+    });
+  }, []);
+
+  const finishProjectGoalSave = (targetProjectId: string): number => {
+    const remaining = Math.max(
+      0,
+      (inFlightGoalSavesByProjectRef.current.get(targetProjectId) ?? 1) - 1,
+    );
+    if (remaining === 0) inFlightGoalSavesByProjectRef.current.delete(targetProjectId);
+    else inFlightGoalSavesByProjectRef.current.set(targetProjectId, remaining);
+    return remaining;
+  };
+
+  useEffect(() => {
+    const previousKey = lastGoalIdsKeyByProjectRef.current.get(project.id);
+    lastGoalIdsKeyByProjectRef.current.set(project.id, projectGoalIdsKey);
+    if (previousKey === undefined || previousKey === projectGoalIdsKey) return;
+    if ((inFlightGoalSavesByProjectRef.current.get(project.id) ?? 0) === 0) {
+      clearProjectGoalOverride(project.id);
+    }
+  }, [clearProjectGoalOverride, project.id, projectGoalIdsKey]);
+
+  const displayedGoalIds = goalIdsOverridesByProject[project.id] ?? projectGoalIds;
 
   const handleGoalsChange = (nextGoalIds: string[]) => {
-    setGoalIdsOverride(nextGoalIds);
+    const targetProjectId = project.id;
+    setGoalIdsOverridesByProject((current) => ({
+      ...current,
+      [targetProjectId]: nextGoalIds,
+    }));
     if (!onFieldUpdate) {
       onUpdate?.({ goalIds: nextGoalIds });
       return;
     }
-    const targetProjectId = project.id;
-    const revision = ++latestGoalRevisionRef.current;
-    inFlightGoalSavesRef.current += 1;
+    const revision = (latestGoalRevisionByProjectRef.current.get(targetProjectId) ?? 0) + 1;
+    latestGoalRevisionByProjectRef.current.set(targetProjectId, revision);
+    inFlightGoalSavesByProjectRef.current.set(
+      targetProjectId,
+      (inFlightGoalSavesByProjectRef.current.get(targetProjectId) ?? 0) + 1,
+    );
     const nextGoalIdsKey = JSON.stringify(nextGoalIds);
     void (async () => {
       try {
         await onFieldUpdate("goals", { goalIds: nextGoalIds });
-        if (lastProjectIdRef.current !== targetProjectId) return;
-        inFlightGoalSavesRef.current = Math.max(0, inFlightGoalSavesRef.current - 1);
+        const remaining = finishProjectGoalSave(targetProjectId);
+        if (!isMountedRef.current) return;
         if (
-          latestGoalRevisionRef.current === revision &&
-          inFlightGoalSavesRef.current === 0 &&
-          lastProjectGoalIdsKeyRef.current === nextGoalIdsKey
+          latestGoalRevisionByProjectRef.current.get(targetProjectId) === revision &&
+          remaining === 0 &&
+          lastGoalIdsKeyByProjectRef.current.get(targetProjectId) === nextGoalIdsKey
         ) {
-          setGoalIdsOverride(null);
+          clearProjectGoalOverride(targetProjectId);
         }
       } catch {
-        if (lastProjectIdRef.current !== targetProjectId) return;
-        inFlightGoalSavesRef.current = Math.max(0, inFlightGoalSavesRef.current - 1);
-        if (latestGoalRevisionRef.current === revision) {
-          setGoalIdsOverride(null);
+        finishProjectGoalSave(targetProjectId);
+        if (!isMountedRef.current) return;
+        if (latestGoalRevisionByProjectRef.current.get(targetProjectId) === revision) {
+          clearProjectGoalOverride(targetProjectId);
         }
       }
     })();
@@ -670,6 +695,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
         <PropertyRow label={<FieldLabel label="Goals" state={fieldState("goals")} />} alignStart>
           <div className="space-y-1" data-testid="project-goals">
             <ProjectGoalPicker
+              key={project.id}
               goals={companyGoals}
               selectedGoalIds={displayedGoalIds}
               selectedGoalRefs={project.goals}

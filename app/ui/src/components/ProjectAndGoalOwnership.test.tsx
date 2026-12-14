@@ -159,12 +159,13 @@ vi.mock("@/features/connections/ConnectionSetupFlow", () => ({
   ConnectionSetupFlow: () => <div />,
 }));
 
+import { createProjectFieldSaveQueue } from "@/lib/projectFieldSaveQueue";
 import { GoalProperties } from "./GoalProperties";
 import { GoalTree } from "./GoalTree";
 import { NewGoalDialog } from "./NewGoalDialog";
 import { NewProjectForm } from "./NewProjectDialog";
 import { ProjectGoalPicker } from "./ProjectGoalPicker";
-import { ProjectProperties } from "./ProjectProperties";
+import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "./ProjectProperties";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -341,6 +342,16 @@ describe("Project lead, goal link, and goal ownership UI", () => {
     });
   }
 
+  function createDeferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
   it("edits project lead, decision owner (via user-directory), and linked goals, and keeps state on reload", async () => {
     const onFieldUpdate = vi.fn(async () => undefined);
     const initialProject = makeProject();
@@ -413,16 +424,6 @@ describe("Project lead, goal link, and goal ownership UI", () => {
   });
 
   it("keeps both intended goal picks when two picks happen during a delayed save", async () => {
-    function createDeferred<T>() {
-      let resolve!: (value: T) => void;
-      let reject!: (reason?: unknown) => void;
-      const promise = new Promise<T>((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
-      return { promise, resolve, reject };
-    }
-
     const deferred1 = createDeferred<void>();
     const deferred2 = createDeferred<void>();
     const onFieldUpdate = vi.fn()
@@ -551,6 +552,230 @@ describe("Project lead, goal link, and goal ownership UI", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(container.querySelector('[data-testid="project-goals"]')!.textContent).not.toContain("Reliability SLA");
+  });
+
+  it("isolates queued goal saves, indicators, and optimistic state across two projects during navigation", async () => {
+    const projectA = makeProject({ id: "project-a", urlKey: "project-a", name: "Alpha" });
+    const projectB = makeProject({ id: "project-b", urlKey: "project-b", name: "Beta" });
+    const projectsById = new Map<string, Project>([
+      ["project-a", projectA],
+      ["project-b", projectB],
+    ]);
+    const fieldStates: Record<string, Partial<Record<ProjectConfigFieldKey, ProjectFieldSaveState>>> = {};
+    const saveCalls: Array<{
+      projectId: string;
+      field: ProjectConfigFieldKey;
+      goalIds: string[];
+      deferred: ReturnType<typeof createDeferred<Project>>;
+    }> = [];
+
+    const queue = createProjectFieldSaveQueue<
+      ProjectConfigFieldKey,
+      Record<string, unknown>,
+      Project
+    >({
+      save: async (projectId, field, data) => {
+        const deferred = createDeferred<Project>();
+        saveCalls.push({
+          projectId,
+          field,
+          goalIds: [...((data.goalIds as string[] | undefined) ?? [])],
+          deferred,
+        });
+        return deferred.promise;
+      },
+      onStateChange: (projectId, field, state) => {
+        fieldStates[projectId] = {
+          ...fieldStates[projectId],
+          [field]: state,
+        };
+      },
+      onSettledSuccess: (projectId, _field, _payload, updated) => {
+        projectsById.set(projectId, updated);
+      },
+    });
+
+    const renderProject = (projectId: string) =>
+      renderTree(
+        <ProjectProperties
+          key={projectId}
+          project={projectsById.get(projectId)!}
+          repositories={<div data-testid="repos" />}
+          onFieldUpdate={(field, data) => queue.enqueue(projectId, field, data)}
+          getFieldSaveState={(field) => fieldStates[projectId]?.[field] ?? "idle"}
+        />,
+      );
+
+    await renderProject("project-a");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="project-add-goal"]')!.click();
+    });
+    const pickA1 = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Reliability SLA"))!;
+    await act(async () => {
+      pickA1.click();
+    });
+    const pickA2 = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Ship API v2"))!;
+    await act(async () => {
+      pickA2.click();
+    });
+
+    expect(saveCalls).toHaveLength(1);
+    expect(saveCalls[0]!.projectId).toBe("project-a");
+    expect(saveCalls[0]!.goalIds).toEqual(["goal-1"]);
+
+    // Navigate to Project B while Project A's first save is in flight and second pick is queued
+    await renderProject("project-b");
+    const goalsRowB = container.querySelector('[data-testid="project-goals"]')!.parentElement!.parentElement!;
+    expect(goalsRowB.textContent).not.toContain("Reliability SLA");
+    expect(goalsRowB.textContent).not.toContain("Saving");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="project-add-goal"]')!.click();
+    });
+    const pickB1 = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Company North Star"))!;
+    await act(async () => {
+      pickB1.click();
+    });
+
+    expect(saveCalls).toHaveLength(2);
+    expect(saveCalls[1]!.projectId).toBe("project-b");
+    expect(saveCalls[1]!.goalIds).toEqual(["goal-root"]);
+
+    // Resolve Project B first; Project A must keep its queued edit and saving state
+    await act(async () => {
+      saveCalls[1]!.deferred.resolve(
+        makeProject({
+          id: "project-b",
+          urlKey: "project-b",
+          name: "Beta",
+          goalId: "goal-root",
+          goalIds: ["goal-root"],
+          goals: [{ id: "goal-root", title: "Company North Star" }],
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await renderProject("project-b");
+    const goalsSectionB = container.querySelector('[data-testid="project-goals"]')!;
+    expect(goalsSectionB.textContent).toContain("Company North Star");
+    expect(goalsSectionB.textContent).not.toContain("Reliability SLA");
+    expect(goalsSectionB.parentElement!.parentElement!.textContent).toContain("Saved");
+    expect(fieldStates["project-b"]?.goals).toBe("saved");
+    expect(fieldStates["project-a"]?.goals).toBe("saving");
+
+    // Resolve Project A's first save; its queued ["goal-1", "goal-2"] save must run next
+    await act(async () => {
+      saveCalls[0]!.deferred.resolve(
+        makeProject({
+          id: "project-a",
+          urlKey: "project-a",
+          name: "Alpha",
+          goalId: "goal-1",
+          goalIds: ["goal-1"],
+          goals: [{ id: "goal-1", title: "Reliability SLA" }],
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(saveCalls).toHaveLength(3);
+    expect(saveCalls[2]!.projectId).toBe("project-a");
+    expect(saveCalls[2]!.goalIds).toEqual(["goal-1", "goal-2"]);
+
+    await act(async () => {
+      saveCalls[2]!.deferred.resolve(
+        makeProject({
+          id: "project-a",
+          urlKey: "project-a",
+          name: "Alpha",
+          goalId: "goal-1",
+          goalIds: ["goal-1", "goal-2"],
+          goals: [
+            { id: "goal-1", title: "Reliability SLA" },
+            { id: "goal-2", title: "Ship API v2" },
+          ],
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    await renderProject("project-b");
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).toContain("Company North Star");
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).not.toContain("Reliability SLA");
+
+    await renderProject("project-a");
+    const goalsSectionA = container.querySelector('[data-testid="project-goals"]')!;
+    expect(goalsSectionA.textContent).toContain("Reliability SLA");
+    expect(goalsSectionA.textContent).toContain("Ship API v2");
+    expect(goalsSectionA.parentElement!.parentElement!.textContent).toContain("Saved");
+    expect(fieldStates["project-a"]?.goals).toBe("saved");
+  });
+
+  it("does not leak optimistic overrides or errors across projects when ProjectProperties switches projects", async () => {
+    const projectA = makeProject({ id: "project-a", urlKey: "project-a", name: "Alpha" });
+    const projectB = makeProject({ id: "project-b", urlKey: "project-b", name: "Beta" });
+    const deferredByProject = new Map<string, ReturnType<typeof createDeferred<void>>>();
+
+    const makeUpdater = (projectId: string) =>
+      vi.fn(() => {
+        const deferred = createDeferred<void>();
+        deferredByProject.set(projectId, deferred);
+        return deferred.promise;
+      });
+
+    const updateA = makeUpdater("project-a");
+    const updateB = makeUpdater("project-b");
+
+    await renderTree(
+      <ProjectProperties
+        project={projectA}
+        repositories={<div data-testid="repos" />}
+        onFieldUpdate={updateA}
+      />,
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="project-add-goal"]')!.click();
+    });
+    const pickA = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Reliability SLA"))!;
+    await act(async () => {
+      pickA.click();
+    });
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).toContain("Reliability SLA");
+
+    await renderTree(
+      <ProjectProperties
+        project={projectB}
+        repositories={<div data-testid="repos" />}
+        onFieldUpdate={updateB}
+      />,
+    );
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).not.toContain("Reliability SLA");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="project-add-goal"]')!.click();
+    });
+    const pickB = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Ship API v2"))!;
+    await act(async () => {
+      pickB.click();
+    });
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).toContain("Ship API v2");
+
+    await act(async () => {
+      deferredByProject.get("project-a")!.reject(new Error("project-a failed"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).toContain("Ship API v2");
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).not.toContain("Reliability SLA");
+
+    await act(async () => {
+      deferredByProject.get("project-b")!.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).toContain("Ship API v2");
   });
 
   it("locks ProjectProperties and GoalProperties for viewer members", async () => {
