@@ -2,8 +2,11 @@
 // Daily usage trend from usage-history.jsonl (GH-52, option B). Local JSON only: no model calls, no network, never writes.
 //
 // For each pool: how much of its window was used in the last 24 hours, and where that pace leaves it at reset.
-//   anthropic +6.5%/24h, ~71% left at reset (6.9d)
+//   anthropic +6%/24h, ~47% left at reset (6.2d)
 //   grok +40%/24h (over 10h), runs out in ~9h, before reset (15h)
+//   openai +12%/24h, ~30% left at reset (2.1d) [as of 26h ago]
+// Countdowns run from the newest sample, so when that sample is an hour old or more the line says how old: a stale
+// history file then can't pass for a current figure. The JSON has sampleAt and sampleAgeHours for every pool.
 // Only rows from the pool's current quota period count (same window, resetsAt within 10 minutes of the newest row's), so a
 // reset never reads as negative use. The span must be at least MIN_SPAN_HOURS; a shorter or missing span is
 // "no trend yet". The pace is the average over the span (up to 24h), projected linearly to the reset.
@@ -59,7 +62,8 @@ export function poolTrend(history, pool, now = new Date()) {
   const all = readingsFor(history, pool).filter((r) => r.ts <= nowMs);
   if (!all.length) return { pool, status: 'no-history' };
   const latest = all[all.length - 1];
-  if (latest.resetMs === null) return { pool, status: 'no-reset', remainingPercent: latest.remaining };
+  const sample = { sampleAt: new Date(latest.ts).toISOString(), sampleAgeHours: round((nowMs - latest.ts) / HOUR_MS, 2) };
+  if (latest.resetMs === null) return { pool, status: 'no-reset', remainingPercent: latest.remaining, ...sample };
   // Current quota period only: the same window and the same reset as the newest reading. Readers report the reset
   // with jitter (Hermes: 16:00:00.215 then 16:00:00.285), so resets within SAME_RESET_MS count as one period.
   const period = all.filter((r) => r.window === latest.window && r.resetMs !== null && Math.abs(r.resetMs - latest.resetMs) <= SAME_RESET_MS);
@@ -68,7 +72,7 @@ export function poolTrend(history, pool, now = new Date()) {
   const spanHours = (latest.ts - base.ts) / HOUR_MS;
   const hoursToReset = Math.max(0, (latest.resetMs - latest.ts) / HOUR_MS);
   if (spanHours < MIN_SPAN_HOURS) {
-    return { pool, status: 'too-short', remainingPercent: latest.remaining, hoursToReset: round(hoursToReset, 2), spanHours: round(spanHours, 2) };
+    return { pool, status: 'too-short', remainingPercent: latest.remaining, hoursToReset: round(hoursToReset, 2), spanHours: round(spanHours, 2), ...sample };
   }
   const usedInSpan = Math.max(0, latest.used - base.used);   // usage within one period never goes down; treat noise as 0
   const perHour = usedInSpan / spanHours;
@@ -85,8 +89,13 @@ export function poolTrend(history, pool, now = new Date()) {
     hoursToReset: round(hoursToReset, 2),
     projectedRemainingAtReset: runsOut ? 0 : round(Math.min(100, projected), 1),
     runsOutInHours: runsOut ? round(latest.remaining / perHour, 1) : null,
+    ...sample,
   };
 }
+
+export const STALE_SAMPLE_HOURS = 1;
+// " [as of 26h ago]" when the newest sample is STALE_SAMPLE_HOURS old or more: the countdowns run from that sample.
+const asOf = (t) => (typeof t.sampleAgeHours === 'number' && t.sampleAgeHours >= STALE_SAMPLE_HOURS ? ` [as of ${span(t.sampleAgeHours)} ago]` : '');
 
 const round = (v, d) => Math.round(v * 10 ** d) / 10 ** d;
 
@@ -99,12 +108,12 @@ const span = (h) => (h >= 48 ? `${round(h / 24, 1)}d` : `${round(h, 1)}h`);
 export function formatTrend(trends) {
   return trends.map((t) => {
     if (t.status === 'no-history') return `${t.pool} no trend`;
-    if (t.status === 'no-reset') return `${t.pool} no trend (reset unknown)`;
-    if (t.status === 'too-short') return `${t.pool} no trend yet (${span(t.spanHours)} of history)`;
+    if (t.status === 'no-reset') return `${t.pool} no trend (reset unknown)${asOf(t)}`;
+    if (t.status === 'too-short') return `${t.pool} no trend yet (${span(t.spanHours)} of history)${asOf(t)}`;
     // Under a full day of history the pace is an extrapolation, so say how long it was measured over.
     const pace = `+${t.usedPer24h}%/24h${t.spanHours < TREND_WINDOW_HOURS ? ` (over ${span(t.spanHours)})` : ''}`;
-    if (t.runsOutInHours !== null) return `${t.pool} ${pace}, runs out in ~${span(t.runsOutInHours)}, before reset (${span(t.hoursToReset)})`;
-    return `${t.pool} ${pace}, ~${t.projectedRemainingAtReset}% left at reset (${span(t.hoursToReset)})`;
+    if (t.runsOutInHours !== null) return `${t.pool} ${pace}, runs out in ~${span(t.runsOutInHours)}, before reset (${span(t.hoursToReset)})${asOf(t)}`;
+    return `${t.pool} ${pace}, ~${t.projectedRemainingAtReset}% left at reset (${span(t.hoursToReset)})${asOf(t)}`;
   }).join('; ');
 }
 
