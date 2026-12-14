@@ -170,7 +170,7 @@ test('promote dry run checks existing cards and performs zero POST/PATCH', async
     companyId: COMPANY_ID,
     parent: 'STA-17',
     title: 'Promote thread to card',
-    description: 'Scoped summary',
+    description: `Buzz thread: ${LINK}\n\nScoped summary`,
     body: `Buzz thread: ${LINK}`,
   });
   assert.ok(!b.calls.some(c => c.method === 'POST' || c.method === 'PATCH'));
@@ -207,7 +207,7 @@ test('promote --live creates one unassigned card (with parent & description) and
     title: 'Follow up on Buzz decision',
     parentId: PARENT.id,
     assigneeAgentId: null,
-    description: 'Short context from Warwick.',
+    description: `Buzz thread: ${LINK}\n\nShort context from Warwick.`,
   });
   assert.equal(posts[1].path, `/api/issues/${CREATED.id}/comments`);
   assert.deepEqual(posts[1].body, { body: `Buzz thread: ${LINK}` });
@@ -231,6 +231,7 @@ test('promote --live without --parent or --company resolves companyId via /api/a
     title: 'Standalone card',
     parentId: null,
     assigneeAgentId: null,
+    description: `Buzz thread: ${LINK}`,
   });
 });
 
