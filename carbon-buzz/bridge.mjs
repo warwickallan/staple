@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { minutesFromConfig, recordUnanswered } from './unanswered.mjs';
 
-const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, retryMs: 5000, maxRetryMs: 300000,
+const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, maxQueue: 50, retryMs: 5000, maxRetryMs: 300000,
   reconnectMs: 5000, tickMs: 1000, quietMs: 0, agentArgs: [], agentExe: process.env.ANTIGRAVITY_AGENTAPI_EXE,
   ...JSON.parse(readFileSync(process.argv[2], 'utf-8')) };
 const { loadIdentity, connect, publish, query } = await import(pathToFileURL(join(cfg.buzzDir, 'lib.mjs')));
@@ -24,44 +24,54 @@ const now = () => Date.now();
 const TOKEN_TTL_MS = 24 * 3600000;
 // used: consumed tokens (24 h), never live again. inflight: a claimed reply file whose token was consumed before posting,
 // so the SAME file can retry after a failure or crash, but no other file can use that token (PR 66 review, finding 2).
-const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], wakes: [], tokens: {}, used: {}, inflight: {}, noticed: {},
+const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], queued: [], wakes: [], tokens: {}, used: {}, inflight: {}, queuedNoticed: {},
   ...(existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {}) };
-st.tokens ??= {}; st.used ??= {}; st.inflight ??= {}; st.noticed ??= {};
+st.tokens ??= {}; st.used ??= {}; st.inflight ??= {}; st.queued ??= []; st.queuedNoticed ??= {};
+if (st.held) { if (!st.queued.some((q) => q.id === st.held.id)) st.queued.unshift(st.held); delete st.held; }
 const save = () => { st.seen = st.seen.slice(-1000); writeFileSync(stateFile + '.tmp', JSON.stringify(st)); renameSync(stateFile + '.tmp', stateFile); };
 const log = (o) => appendFileSync(join(cfg.dataDir, 'log.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n');
 const mention = new RegExp('@' + cfg.name + '\\b', 'i');
 let ws = null, channels = {}, sending = false, nextTry = 0, posting = false, catchingUp = true, ahead = 0;
 
-// GH-22: a capped mention used to vanish silently. Tell the sender once, in their own thread, when the next slot frees.
-// One notice per sender until that slot time passes (st.noticed[pk]), so two agents can't loop on it; the notice carries no @mention.
-// The wake that frees a slot: the oldest wake that must leave the window (and/or the day) before we are under the cap again.
-function nextSlot() {
-  const w = st.wakes, win = w.filter((t) => t > now() - cfg.wakeWindowMs);
-  return Math.max(win.length >= cfg.maxWakes ? win[win.length - cfg.maxWakes] + cfg.wakeWindowMs : 0,
-    w.length >= cfg.maxPerDay ? w[w.length - cfg.maxPerDay] + 86400000 : 0);
-}
-function tellCapped(m) {   // m: a capped mention that will NOT be delivered (a held item replaced by a newer one)
-  for (const [k, until] of Object.entries(st.noticed)) if (until <= now()) delete st.noticed[k];
-  if (!m.channel || Object.hasOwn(st.noticed, m.from) || !ws || ws.readyState !== 1) return false;
-  const slot = Math.ceil(nextSlot() / 60000) * 60000; st.noticed[m.from] = slot; // rounded UP to the minute shown, so a retry at the told time is not dropped
+// GH-22: capped mentions are kept in a persisted, deduped, bounded FIFO queue instead of dropped.
+// Tell each sender once ('queued, N ahead') in their own thread while queued/capped, with no @mention so agents can't loop.
+const maxQueue = Math.max(0, Number.isFinite(cfg.maxQueue) ? cfg.maxQueue : 50);
+function tellQueued(m, queueAhead) {
+  if (!m.channel || Object.hasOwn(st.queuedNoticed, m.from) || !ws || ws.readyState !== 1) return false;
+  st.queuedNoticed[m.from] = true;
   const to = m.root || m.id, tags = [['h', m.channel]]; if (/^[0-9a-f]{64}$/.test(to)) tags.push(['e', to, '', 'reply']);
-  const text = `${cfg.name}'s wake cap is reached, so your message was not delivered. The next slot frees at ${new Date(slot).toISOString().slice(0, 16).replace('T', ' ')} UTC; please resend then. This notice is sent once per sender per window.`;
+  const text = `queued, ${queueAhead} ahead — will pick up when a slot frees.`;
   publish(ws, id, { kind: 9, content: text, tags, created_at: Math.floor(now() / 1000) })
     .then((r) => { if (!r.ok) log({ ev: 'notice-failed', id: m.id, msg: r.msg }); }).catch((e) => log({ ev: 'notice-failed', id: m.id, msg: String(e.message).slice(0, 200) }));
   return true;
 }
 
-// True when another wake is allowed. A mention that arrives while this is false is not dropped:
-// it is already marked seen, so the newest one is held and sent from pump once a slot frees (GH-22).
+// True when another wake is allowed. Daily and burst caps stay unchanged.
 function wakeRoom() {
   st.wakes = st.wakes.filter((t) => t > now() - 86400000);
   return st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length < cfg.maxWakes && st.wakes.length < cfg.maxPerDay;
 }
 
+// Promote oldest queued mentions into pending as cap slots free, preserving strict FIFO order.
+function drainQueue() {
+  let moved = false;
+  while (st.queued.length && wakeRoom()) {
+    const m = st.queued.shift();
+    if (!st.queued.some((q) => q.from === m.from)) delete st.queuedNoticed[m.from];
+    st.wakes.push(now());
+    st.pending.push(m);
+    moved = true;
+  }
+  if (!st.queued.length) st.queuedNoticed = {};
+  if (moved) save();
+  return moved;
+}
+
 function onEvent(ev) {
   if (!ev) return;
   const tag = (n) => (ev.tags.find((t) => t[0] === n) || [])[1];
-  if (ev.kind !== 9 || ev.pubkey === id.pk || st.seen.includes(ev.id)) return;
+  if (ev.kind !== 9 || ev.pubkey === id.pk || st.seen.includes(ev.id) ||
+    st.queued.some((q) => q.id === ev.id) || st.pending.some((p) => p.id === ev.id)) return;
   st.seen.push(ev.id);
   // While catching up, the cursor stays put until the server says that's everything: a drop halfway must not skip older messages.
   ahead = Math.max(ahead, Math.min(ev.created_at, Math.floor(now() / 1000)));
@@ -72,10 +82,16 @@ function onEvent(ev) {
     // ("root tag does not match thread ancestry", Mack 13 Dec). Same rule as buzz-bell/say.mjs.
     const anc = ev.tags.find((t) => t[0] === 'e' && t[3] === 'root') || ev.tags.find((t) => t[0] === 'e' && t[3] === 'reply');
     const item = { id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') };
-    if (!wakeRoom()) {
-      // One held slot, newest wins. The held mention will be delivered, so it gets no notice; the older one it replaces is dropped, so its sender is told (GH-22).
-      const dropped = st.held; st.held = item;
-      const notice = dropped ? tellCapped(dropped) : false; log({ ev: 'capped', id: ev.id, held: true, ...(dropped ? { dropped: dropped.id } : {}), notice });
+    drainQueue();
+    if (!wakeRoom() || st.queued.length > 0) {
+      if (st.queued.length >= maxQueue) {
+        log({ ev: 'queue_full', id: ev.id, from: ev.pubkey, queueLength: st.queued.length, maxQueue });
+      } else {
+        const queueAhead = st.queued.length;
+        st.queued.push(item);
+        const notice = tellQueued(item, queueAhead);
+        log({ ev: 'capped', id: ev.id, queued: true, ahead: queueAhead, queueLength: st.queued.length, notice });
+      }
     }
     else { st.wakes.push(now()); st.pending.push(item); }
   }
@@ -115,7 +131,7 @@ const agentapi = (args) => new Promise((ok, no) => execFile(cfg.agentExe, [...cf
   { timeout: 300000, windowsHide: true, env: process.env }, (e, out, err) => (e ? no(new Error(String(err || e.message).slice(0, 300))) : ok(out))));
 
 async function pump() {   // one wake at a time, oldest first, kept on disk until delivered
-  if (st.held && wakeRoom()) { const m = st.held; st.held = null; st.wakes.push(now()); st.pending.push(m); save(); }
+  drainQueue();
   if (sending || !st.pending.length || now() < nextTry) return;
   sending = true; const m = st.pending[0];
   await learnName(m.from);   // at most one 3 s lookup per sender per run; a failure just leaves "unrecognised member"

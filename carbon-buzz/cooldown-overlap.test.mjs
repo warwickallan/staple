@@ -157,21 +157,25 @@ function start({ maxWakes, wakeWindowMs, hold }) {
   };
 }
 
-test('the latest mention is kept when it arrives during the wake cooldown', async () => {
+test('mentions arriving during the wake cooldown are queued and delivered oldest-first (FIFO)', async () => {
   const bridge = start({ maxWakes: 1, wakeWindowMs: 1200 });
   try {
     await bridge.listening();
     bridge.say('first-mention');
     await waitFor(() => bridge.wakes().includes('first-mention'));
     bridge.say('middle-mention');
+    await new Promise((r) => setTimeout(r, 40));
     bridge.say('newest-mention');
     await new Promise((r) => setTimeout(r, 250));
+    assert.equal(bridge.wakes().includes('middle-mention'), false, 'a mention inside the cooldown must not wake immediately');
     assert.equal(bridge.wakes().includes('newest-mention'), false, 'a mention inside the cooldown must not wake immediately');
+    await waitFor(() => bridge.wakes().includes('middle-mention'), 5000);
+    assert.equal(bridge.wakes().includes('newest-mention'), false, 'older queued mention delivers before newer one');
     await waitFor(() => bridge.wakes().includes('newest-mention'), 5000);
-    assert.equal(bridge.wakes().includes('newest-mention'), true);
-    assert.equal(bridge.wakes().includes('middle-mention'), false, 'only the newest mention from the cooldown is kept');
     const after = bridge.wakes();
-    assert.equal(after.split('newest-mention').length - 1, 1, 'the kept mention is delivered once');
+    assert.ok(after.indexOf('middle-mention') < after.indexOf('newest-mention'), 'FIFO order preserved');
+    assert.equal(after.split('middle-mention').length - 1, 1, 'middle-mention delivered once');
+    assert.equal(after.split('newest-mention').length - 1, 1, 'newest-mention delivered once');
   } catch (error) {
     error.message += '\n' + bridge.stderr();
     throw error;
