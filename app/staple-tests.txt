@@ -14,3 +14,8 @@ server/src/__tests__/heartbeat-follow-up-limit.test.ts
 server/src/__tests__/legacy-continuation-authority.test.ts
 server/src/services/heartbeat/run-completion.test.ts
 server/src/__tests__/issue-backlog-close-wake.test.ts
+server/src/__tests__/buzz-thread.test.ts
+server/src/__tests__/buzz-thread-route-handler.test.ts
+server/src/__tests__/buzz-thread-routes.test.ts
+server/src/__tests__/openapi-routes.test.ts
+ui/src/components/BuzzThreadPanel.test.tsx

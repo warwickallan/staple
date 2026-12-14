@@ -16,6 +16,7 @@ import { CONFIDENCE, DEFAULT_USAGE_DIR, kindFromWindowName, parseArgs, reading, 
 
 export const CONFIDENCE_AGY = CONFIDENCE.cliUntrusted;
 export const POOL_BY_GROUP = Object.freeze({ 'gemini models': 'google-gemini', 'claude and gpt models': 'google-thirdparty' });
+const SCOPE_ID_BY_GROUP = Object.freeze({ 'gemini models': 'gemini-models', 'claude and gpt models': 'claude-and-gpt-models' });
 
 export function fromAgyUsage(doc, fetchedAt = new Date().toISOString()) {
   if (!doc || doc.status !== 'SUCCESS') throw new Error('antigravity: agy usage did not succeed');
@@ -24,12 +25,26 @@ export function fromAgyUsage(doc, fetchedAt = new Date().toISOString()) {
   if (!Array.isArray(groups)) throw new Error('antigravity: no quota groups');
   const out = [];
   for (const g of groups) {
-    const pool = POOL_BY_GROUP[String(g?.name ?? '').toLowerCase()];
+    const groupName = String(g?.name ?? '').toLowerCase();
+    const pool = POOL_BY_GROUP[groupName];
     if (!pool || !Array.isArray(g.buckets)) continue;
-    const windows = g.buckets.filter(b => b && !b.disabled && typeof b.remaining_fraction === 'number')
-      .map(b => windowFrom({ kind: kindFromWindowName(b.window), remainingPercent: b.remaining_fraction * 100, resetsAt: b.reset_time ?? null }));
-    if (!windows.filter(Boolean).length) continue;
-    out.push(reading({ pool, source: 'agy-usage', confidence: CONFIDENCE_AGY, fetchedAt, windows }));
+    const buckets = g.buckets.flatMap((b) => {
+      if (!b || b.disabled || typeof b.remaining_fraction !== 'number') return [];
+      const window = windowFrom({ kind: kindFromWindowName(b.window), remainingPercent: b.remaining_fraction * 100, resetsAt: b.reset_time ?? null });
+      return window ? [{ id: typeof b.id === 'string' ? b.id : null, window }] : [];
+    });
+    if (!buckets.length) continue;
+    const windows = buckets.map(b => b.window);
+    out.push(reading({
+      pool, source: 'agy-usage', confidence: CONFIDENCE_AGY, fetchedAt, windows,
+      extra: {
+        capacityScope: {
+          kind: 'shared', id: SCOPE_ID_BY_GROUP[groupName], group: g.name, model: 'unknown',
+          bucketIds: buckets.map(b => b.id).filter(Boolean),
+        },
+        meteredLimits: 'unknown',
+      },
+    }));
   }
   if (!out.length) throw new Error('antigravity: no known group had a usable bucket');
   return out;

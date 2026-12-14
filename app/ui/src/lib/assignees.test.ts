@@ -10,6 +10,13 @@ import {
 } from "./assignees";
 
 describe("assignee selection helpers", () => {
+  it("assigns a peer directly; no chief executive is required", () => {
+    expect(parseAssigneeValue("agent:peer-1")).toEqual({
+      assigneeAgentId: "peer-1",
+      assigneeUserId: null,
+    });
+  });
+
   it("encodes and parses agent assignees", () => {
     const value = assigneeValueFromSelection({ assigneeAgentId: "agent-123" });
 

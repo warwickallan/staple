@@ -7,11 +7,13 @@ Durable Markdown lives here in git; live status and coordination stay in records
 - **GitHub issues (`#<n>`):** job scope and acceptance criteria (`gh issue view <n> -R warwickallan/staple`).
 - **Paperclip cards (`STA-*`):** live owner, status, and next step (one parent card per issue, sub-cards per job).
 - **Pull requests (`.github/pull_request_template.md`):** what changed, how it was proved, what wasn't tested, cross-family check, `Decision:`, and `Lesson:`.
+- **Trace (#18):** `node scripts/trace.mjs 44` (or `STA-74`, `--pr 108`, `--json`) prints an issue's PRs with their `Decision:`/`Lesson:`/`Built by:` lines, checker verdicts (STALE if not at head) and CI, read live, no files written. `GITHUB_TOKEN` is optional; `STA-n` needs `STAPLE_BOARD_KEY`.
 
 ## Repo Markdown (durable, versioned)
 - [`../AGENTS.md`](../AGENTS.md): worker boot and routing map (kept under one page).
 - [`../MARLEY-CONTRACT.md`](../MARLEY-CONTRACT.md): standing five engineering rules and working agreement.
 - [`lessons.md`](lessons.md): one-line-per-lesson log; update in the same PR as the `Lesson:` line.
+- [`staple-test-install.md`](staple-test-install.md): installer backup contents, validation, and restore layout.
 - `../work/` (git-ignored): local working notes and staged drafts, never committed.
 
 ## Dated background (9–10 Dec 2026 — historical, not live plan)

@@ -14,6 +14,11 @@ describe("dashboard onboarding recovery", () => {
     expect(dashboardOnboardingOptions("company-1", [], null)).toEqual({ companyId: "company-1", initialStep: 3 });
   });
 
+  it("does not reopen onboarding for a human-led company with no agents", () => {
+    expect(dashboardOnboardingOptions("company-1", [], null, { humanLed: true })).toBeNull();
+    expect(dashboardOnboardingOptions("company-1", [], draft, { humanLed: true })).toBeNull();
+  });
+
   it("keeps the dashboard after the agent is hired or another agent exists", () => {
     expect(dashboardOnboardingOptions("company-1", [{ ...setup, pauseReason: null, status: "idle" }], draft)).toBeNull();
     expect(dashboardOnboardingOptions("company-1", [setup, { ...setup, id: "ready", pauseReason: null, status: "idle" }], draft)).toBeNull();

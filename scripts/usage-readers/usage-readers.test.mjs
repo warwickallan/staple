@@ -56,7 +56,7 @@ test('codex session-log event -> openai.json dated at the event, not now', () =>
   assert.equal(doc.windows.find(w => w.kind === 'five_hour').usedPercent, 19);
 });
 
-function fakeAppServer({ answer = true } = {}) {
+function fakeAppServer({ answer = true, result = APP_SERVER_RESULT } = {}) {
   const sent = [];
   const child = new EventEmitter();
   child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.kill = () => {};
@@ -67,7 +67,7 @@ function fakeAppServer({ answer = true } = {}) {
       const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); sent.push(m.method);
       if (!answer) continue;
       if (m.method === 'initialize') child.stdout.write(`${JSON.stringify({ id: m.id, result: {} })}\n`);
-      if (m.method === 'account/rateLimits/read') child.stdout.write(`${JSON.stringify({ id: m.id, result: APP_SERVER_RESULT })}\n`);
+      if (m.method === 'account/rateLimits/read') child.stdout.write(`${JSON.stringify({ id: m.id, result })}\n`);
     }
   });
   return { spawnFn: () => child, sent };
@@ -95,8 +95,41 @@ test('codex falls back to the newest session log when the app-server does not an
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('codex uses the session shared window but retains app-server metered provenance', async () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, 'rollout.jsonl'), `${JSON.stringify(SESSION_EVENT)}\n`);
+    const appResult = { rateLimitsByLimitId: {
+      'meter-bucket-1': { limitId: 'meter-bucket-1', primary: { usedPercent: 25, windowDurationMins: 300 } },
+    } };
+    const doc = await readOpenAI({
+      codexExe: 'codex.exe', sessionsDir: dir, spawnFn: fakeAppServer({ result: appResult }).spawnFn,
+    });
+    assert.equal(doc.source, 'codex-session-log');
+    assert.equal(weekly(doc).remainingPercent, 95);
+    assert.equal(doc.meteredLimits[0].id, 'meter-bucket-1');
+    assert.equal(doc.meteredLimits[0].source, 'codex-app-server');
+    assert.equal(doc.meteredLimits[0].confidence, 'provider-reported');
+    assert.notEqual(doc.meteredLimits[0].fetchedAt, doc.fetchedAt);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('codex keeps session fallback when app-server has neither a shared window nor metered windows', async () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, 'rollout.jsonl'), `${JSON.stringify(SESSION_EVENT)}\n`);
+    const doc = await readOpenAI({
+      codexExe: 'codex.exe', sessionsDir: dir,
+      spawnFn: fakeAppServer({ result: { rateLimitsByLimitId: { codex: {} } } }).spawnFn,
+    });
+    assert.equal(doc.source, 'codex-session-log');
+    assert.equal(weekly(doc).remainingPercent, 95);
+    assert.equal(doc.meteredLimits, 'unknown');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 // PR 65 review, finding 2 (guard and test ported from Rook's aa8880ae)
-test('codex uses only the general codex bucket, never a model-specific one', () => {
+test('codex uses only the general codex bucket for the shared pool', () => {
   const general = APP_SERVER_RESULT.rateLimitsByLimitId.codex;
   const preferred = fromAppServer({ rateLimits: { limitId: 'codex_other', primary: { usedPercent: 0, windowDurationMins: 10080 } },
     rateLimitsByLimitId: { codex: general } }, '2026-12-12T21:40:00.000Z');
@@ -105,6 +138,40 @@ test('codex uses only the general codex bucket, never a model-specific one', () 
   assert.equal(weekly(fromAppServer({ rateLimits: { ...general, limitId: undefined } }, '2026-12-12T21:40:00.000Z')).remainingPercent, 95);
   const other = structuredClone(SESSION_EVENT); other.payload.rate_limits.limit_id = 'gpt_model_x';
   assert.throws(() => fromSessionEvent(other), /not the general codex bucket/);
+});
+
+test('codex keeps opaque metered limit IDs separate and uses only an explicit model slug', () => {
+  const modelResult = structuredClone(APP_SERVER_RESULT);
+  modelResult.rateLimitsByLimitId['gpt-5.1'] = {
+    limitId: 'gpt-5.1', normalModelSlug: 'gpt-5.1',
+    primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1797130213 },
+    secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1797654043 },
+  };
+  modelResult.rateLimitsByLimitId['gpt-5.2'] = {
+    limitId: 'gpt-5.2', primary: { usedPercent: 35, windowDurationMins: 300, resetsAt: 1797130213 },
+  };
+  modelResult.rateLimitsByLimitId.codex_other = {
+    limitId: 'codex', primary: { usedPercent: 99, windowDurationMins: 300 },
+  };
+  const doc = fromAppServer(modelResult, '2026-12-12T21:40:00.000Z');
+  assert.deepEqual(doc.capacityScope, { kind: 'shared', id: 'codex', model: 'unknown' });
+  assert.deepEqual(doc.meteredLimits, [{ id: 'gpt-5.1', model: 'gpt-5.1', windows: [
+    { kind: 'five_hour', usedPercent: 25, remainingPercent: 75, resetsAt: '2026-12-13T02:50:13.000Z' },
+    { kind: 'seven_day', usedPercent: 40, remainingPercent: 60, resetsAt: '2026-12-19T04:20:43.000Z' },
+  ], source: 'codex-app-server', confidence: 'provider-reported', fetchedAt: '2026-12-12T21:40:00.000Z' }, { id: 'gpt-5.2', model: 'unknown', windows: [
+    { kind: 'five_hour', usedPercent: 35, remainingPercent: 65, resetsAt: '2026-12-13T02:50:13.000Z' },
+  ], source: 'codex-app-server', confidence: 'provider-reported', fetchedAt: '2026-12-12T21:40:00.000Z' }]);
+  assert.equal(fromSessionEvent(SESSION_EVENT).meteredLimits, 'unknown');
+});
+
+test('codex app-server preserves metered limits when the shared quota is missing', () => {
+  const doc = fromAppServer({ rateLimitsByLimitId: {
+    'gpt-5.1': { limitId: 'gpt-5.1', primary: { usedPercent: 25, windowDurationMins: 300 } },
+  } }, '2026-12-12T21:40:00.000Z');
+  assert.deepEqual(doc.windows, []);
+  assert.equal(doc.capacityScope, 'unknown');
+  assert.equal(doc.meteredLimits[0].id, 'gpt-5.1');
+  assert.throws(() => fromAppServer({ rateLimitsByLimitId: { codex: {} } }, '2026-12-12T21:40:00.000Z'), /no general codex bucket/);
 });
 
 // PR 65 review, finding 3: newest valid event by its own timestamp, guard applied to the fallback too
@@ -134,6 +201,11 @@ test('agy usage -> google-gemini and google-thirdparty, untrusted, disabled buck
   assert.ok(docs.every(d => d.confidence === CONFIDENCE_AGY && CONFIDENCE_AGY === 'cli-reported-untrusted'));
   const [gemini, third] = docs;
   assert.deepEqual(gemini.windows, [{ kind: 'seven_day', usedPercent: 100, remainingPercent: 0, resetsAt: '2026-12-13T22:15:01.000Z' }]);
+  assert.deepEqual(gemini.capacityScope, {
+    kind: 'shared', id: 'gemini-models', group: 'Gemini Models', model: 'unknown',
+    bucketIds: ['gemini-weekly'],
+  });
+  assert.equal(gemini.meteredLimits, 'unknown');
   assert.equal(weekly(third).remainingPercent, 1.3276);
   assert.equal(third.windows.find(w => w.kind === 'five_hour').remainingPercent, 100);
 });
@@ -203,11 +275,35 @@ test('snapshot: an empty pool is not ranked first just because it resets soonest
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('snapshot keeps metered limits visible while a missing shared quota stays unknown', () => {
+  const dir = tmp();
+  try {
+    const doc = fromAppServer({ rateLimitsByLimitId: {
+      'limit-bucket-7': { limitId: 'limit-bucket-7', primary: { usedPercent: 35, windowDurationMins: 300 } },
+    } }, '2026-12-12T21:40:00.000Z');
+    writeReading(dir, doc);
+    const snap = buildSnapshot({ dir, now: new Date('2026-12-12T22:00:00.000Z') });
+    const openai = snap.pools.find((row) => row.pool === 'openai');
+    assert.equal(openai.remainingPercent, 'unknown');
+    assert.equal(openai.capacityScope, 'unknown');
+    assert.equal(openai.confidence, 'provider-reported');
+    assert.deepEqual(openai.meteredLimits, [{
+      id: 'limit-bucket-7', model: 'unknown',
+      windows: [{ kind: 'five_hour', remainingPercent: 65, resetsAt: 'unknown' }],
+      source: 'codex-app-server', confidence: 'provider-reported', fetchedAt: '2026-12-12T21:40:00.000Z', stale: false,
+    }]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('snapshot: a reader file beats manual.json, and untrusted pools stay out of the use-first order', () => {
   const dir = tmp();
   try {
     const at = '2026-12-12T21:40:00.000Z';
-    writeReading(dir, fromAppServer(APP_SERVER_RESULT, at));
+    const modelResult = structuredClone(APP_SERVER_RESULT);
+    modelResult.rateLimitsByLimitId['gpt-5.1'] = {
+      limitId: 'gpt-5.1', primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1797130213 },
+    };
+    writeReading(dir, fromAppServer(modelResult, at));
     for (const d of fromAgyUsage(AGY_USAGE, at)) writeReading(dir, d);
     writeFileSync(join(dir, 'manual.json'), JSON.stringify({ pools: [
       { pool: 'openai', kind: 'seven_day', remainingPercent: 98, resetsAt: null, fetchedAt: '2026-12-12T11:57:00.000Z' },
@@ -216,7 +312,20 @@ test('snapshot: a reader file beats manual.json, and untrusted pools stay out of
     const row = (p) => snap.pools.find(r => r.pool === p);
     assert.equal(row('openai').remainingPercent, 95);
     assert.equal(row('openai').source, 'codex-app-server');
+    assert.deepEqual(row('openai').capacityScope, {
+      kind: 'shared', id: 'codex', group: 'unknown', model: 'unknown', bucketIds: [],
+    });
+    assert.deepEqual(row('openai').meteredLimits, [{
+      id: 'gpt-5.1',
+      model: 'unknown',
+      windows: [{ kind: 'five_hour', remainingPercent: 75, resetsAt: '2026-12-13T02:50:13.000Z' }],
+      source: 'codex-app-server', confidence: 'provider-reported', fetchedAt: at, stale: false,
+    }]);
     assert.equal(row('google-thirdparty').confidence, 'cli-reported-untrusted');
+    assert.deepEqual(row('google-thirdparty').capacityScope, {
+      kind: 'shared', id: 'claude-and-gpt-models', group: 'Claude and GPT models', model: 'unknown',
+      bucketIds: ['3p-weekly', '3p-5h'],
+    });
     const order = snap.pools.map(r => r.pool);
     assert.ok(order.indexOf('openai') < order.indexOf('google-thirdparty'), 'untrusted pool ranks after a trusted one');
     assert.match(snap.summary, /google-thirdparty .*fresh, untrusted/);

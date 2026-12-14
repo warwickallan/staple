@@ -1,5 +1,6 @@
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
+import { BuzzThreadPanel } from "@/components/BuzzThreadPanel";
 import { IssuePullRequestLinks } from "../IssuePullRequestLinks";
 import { useIssueWorkProducts } from "../../hooks/useIssueWorkProducts";
 import { getIssuePullRequests, pullRequestHref, pullRequestIdentity } from "../../lib/issue-pull-requests";
@@ -3107,6 +3108,11 @@ export function IssueProperties({
       <div className="pt-3">
         <IssueCasesPanel issueId={issue.id} />
       </div>
+      {!taskChatShellEnabled && !sidePanelContentOnly && !issue.id.startsWith("chat:") ? (
+        <div className="pt-3">
+          <BuzzThreadPanel issueId={issue.id} compact hideWhenNoThread />
+        </div>
+      ) : null}
     </div>
   );
 

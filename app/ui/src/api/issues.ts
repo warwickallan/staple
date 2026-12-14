@@ -54,6 +54,47 @@ import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
 
+export interface BuzzThreadLink {
+  link: string;
+  channel: string;
+  threadRoot: string;
+  linkedMessageId: string;
+}
+
+export interface BuzzThreadMessage {
+  id: string;
+  pubkey: string;
+  shortPubkey: string;
+  authorName: string | null;
+  isRoot: boolean;
+  replyToId: string | null;
+  createdAt: string;
+  createdAtUnix: number;
+  text: string;
+}
+
+export interface BuzzThreadView {
+  link: string;
+  channel: string;
+  threadRoot: string;
+  linkedMessageId: string;
+  status: "ok" | "empty";
+  messages: BuzzThreadMessage[];
+}
+
+export type BuzzThreadStatus = "ok" | "no_thread" | "unconfigured" | "error";
+
+export interface IssueBuzzThreadResponse {
+  issueId: string;
+  configured: boolean;
+  status: BuzzThreadStatus;
+  readOnly: true;
+  links: BuzzThreadLink[];
+  threads: BuzzThreadView[];
+  message: string | null;
+  fetchedAt: string;
+}
+
 function hasCommentReceipt(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
@@ -875,4 +916,9 @@ export const issuesApi = {
     api.patch<IssueWorkProduct>(`/work-products/${id}`, data),
   deleteWorkProduct: (id: string) =>
     api.delete<IssueWorkProduct>(`/work-products/${id}`),
+  getBuzzThread: (id: string, options?: { signal?: AbortSignal; fresh?: boolean }) => {
+    const path = `/issues/${encodeURIComponent(id)}/buzz-thread`;
+    if (options?.fresh) detachInflightGet(path);
+    return api.get<IssueBuzzThreadResponse>(path, { signal: options?.signal });
+  },
 };

@@ -5,6 +5,16 @@ const geometry: ChartGeometry = { leaderWidth: 280, leaderHeight: 368, managerWi
 const node = (id: string, reports: OrgNode[] = []): OrgNode => ({ id, name: id, role: "general", status: "idle", reports });
 function flatten(roots: LayoutNode[]): LayoutNode[] { return roots.flatMap(root => [root, ...flatten(root.children)]); }
 describe("compact organization layout", () => {
+  it("lays out peer roots when no chief executive exists", () => {
+    const result = layoutOrganization(
+      [node("peer-a"), node("peer-b")],
+      { width: 1500, height: 900 },
+      geometry,
+    );
+    expect(result.roots.map((root) => root.id)).toEqual(["peer-a", "peer-b"]);
+    expect(result.roots.every((root) => root.depth === 0 && root.children.length === 0)).toBe(true);
+  });
+
   it("wraps broad teams, cascades leaders, and keeps every card separate", () => {
     const tree = [node("ceo", [node("cto", Array.from({ length: 12 }, (_, i) => node(`eng-${i}`))), node("cmo", Array.from({ length: 4 }, (_, i) => node(`mkt-${i}`))), node("staff")])];
     for (const viewport of [{ width: 1500, height: 900 }, { width: 390, height: 750 }]) {

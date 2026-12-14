@@ -168,6 +168,8 @@ import { getAdapterDisplay } from "../adapters/adapter-display-registry";
 import { buildFixedClaudeOAuthBinding, CLAUDE_OAUTH_TOKEN_ENV_KEY } from "./environment-variables-editor/model";
 import { defaultCreateValues } from "./agent-config-defaults";
 import { onboardingDraftStorage, restoreOnboardingState } from "../lib/onboarding-state";
+import { claimOnboardingOffer } from "../lib/onboarding-auto-open";
+import { leaveHumanLedWizard, startHumanLedOnboarding } from "../lib/start-human-led";
 import { selectDefaultCompanyGoalId } from "../lib/onboarding-launch";
 import { buildNewAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
 import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@paperclipai/adapter-codex-local";
@@ -2813,6 +2815,38 @@ function OnboardingWizardInner({
     }
   }
 
+  // Step 3 can finish with no agent. The company is human-led until someone
+  // hires a peer, invites an external agent, or commissions a managed one.
+  async function handleStartHumanLed() {
+    if (!createdCompanyId || loading) return;
+    setLoading(true);
+    setError(null);
+    const result = await startHumanLedOnboarding({
+      companyId: createdCompanyId,
+      updateCompany: (companyId, patch) => companiesApi.update(companyId, patch),
+      onSaved: (companyId) => {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+        claimOnboardingOffer(companyId);
+        const issuePrefix = createdCompanyPrefix;
+        leaveHumanLedWizard({
+          companyId,
+          issuePrefix,
+          pathname: location.pathname,
+          selectCompany: (id) => setSelectedCompanyId(id, { source: "route_sync" }),
+          reset: () => {
+            reset();
+            createdCompanyIdRef.current = null;
+          },
+          close: closeOnboarding,
+          dismissRoute: () => setRouteDismissed(true),
+          navigate: (path) => navigate(path),
+        });
+      },
+    });
+    if (result.status === "failed") setError(result.message);
+    setLoading(false);
+  }
+
 
   // Step 4 → 5 ("Give it a heartbeat"): hire the lead agent + seed its
   // instructions, then advance to Review. Guarded so revisiting step 4
@@ -3541,6 +3575,22 @@ function OnboardingWizardInner({
                       }}
                       autoFocus
                     />
+                  </div>
+                  <div className="flex flex-col items-start gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="h-auto justify-start px-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
+                      disabled={!createdCompanyId || loading}
+                      onClick={() => {
+                        void handleStartHumanLed();
+                      }}
+                    >
+                      Start human-led
+                    </Button>
+                    <p className="text-sm text-muted-foreground">
+                      Finish with no agents. You can add peer agents, invite an external agent, or commission a managed agent later.
+                    </p>
                   </div>
                 </motion.div>
               )}
