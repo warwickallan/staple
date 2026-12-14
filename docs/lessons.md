@@ -3,6 +3,27 @@
 One line each, newest first: what went wrong or nearly did, and what to do instead. A PR that teaches something adds its
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
 
+## 14 December 2026: backfilled from merged PRs #92–#128
+
+- **Validate URL paths on the raw string.** `URL()` normalises `..` away before you can see it. *([PR #128](https://github.com/warwickallan/staple/pull/128), GH-18.)*
+- **Keep third-party GitHub fetches apart from the local board snapshot route,** and never cache transient errors. *([PR #126](https://github.com/warwickallan/staple/pull/126), GH-18.)*
+- **Never prune before the new backup is verified and moved into place.** *([PR #125](https://github.com/warwickallan/staple/pull/125), GH-36.)*
+- **In a public repo, a roster holds only declared identity.** Machine-specific facts live in an untracked local file that the checker reads. *([PR #124](https://github.com/warwickallan/staple/pull/124), GH-73.)*
+- **Strip a leading UTF-8 BOM when reading JSON or JSONL on Windows,** and clamp Wilson bounds at k=0 and k=n. *([PR #123](https://github.com/warwickallan/staple/pull/123), GH-74.)*
+- **Trace by querying the records (titles, branches, verdict comments, check-runs) rather than mirroring them,** and the gaps show up on their own. *([PR #122](https://github.com/warwickallan/staple/pull/122), GH-18.)*
+- **Status-change wakes must exclude closed targets.** A "from backlog" check on its own treats closing a card as starting work. *([PR #121](https://github.com/warwickallan/staple/pull/121), GH-120.)*
+- **Escalation targets, not level numbers, decide who gets told.** A card with no deputy reaches Warwick at level 1. *([PR #119](https://github.com/warwickallan/staple/pull/119), GH-21.)*
+- **`POST /api/companies/:id/issues` needs a parent UUID (not STA-N), and an explicit `parentId: null` for standalone cards.** Search with `?q=<root>` already covers comment bodies. *([PR #117](https://github.com/warwickallan/staple/pull/117), GH-17.)*
+- **Hand-rolled crypto must be checked against the official vectors.** They found two bugs that self-consistency tests missed. *([PR #114](https://github.com/warwickallan/staple/pull/114), GH-4.)*
+- **Check what has merged since an issue's last comment before reproducing it.** Two slices had already closed most of #13. *([PR #113](https://github.com/warwickallan/staple/pull/113), GH-13.)*
+- **A silent cap is worse than a refusal.** Tell the sender once, with when to retry. *([PR #112](https://github.com/warwickallan/staple/pull/112), GH-22.)*
+- **The board's list view leaves out dependency fields,** so fetch the single issue for `blockedBy`. *([PR #111](https://github.com/warwickallan/staple/pull/111), GH-19.)*
+- **Write retrieval gaps down,** so a fresh seat knows its fallback. *([PR #110](https://github.com/warwickallan/staple/pull/110), GH-20.)*
+- **A required check behind a path filter blocks every PR that doesn't touch those paths.** Gate it with an always-run job instead. *([PR #106](https://github.com/warwickallan/staple/pull/106), GH-6.)*
+- **Memory provenance dates are mostly written as "13 Dec: ..." at the start of a line.** A date-equals-live-state rule needs to tell those apart. *([PR #99](https://github.com/warwickallan/staple/pull/99), GH-71.)*
+- **Trust-preset boundaries require at least one concrete scope field (`issueIds`/`projectIds`/`rootIssueId`)** before reaching the `decideLowTrustAccess` action gates, and `agent_wakeup_requests` records `status: "skipped"` for disabled peer wakes even when zero runs are admitted. *([PR #92](https://github.com/warwickallan/staple/pull/92), GH-49.)*
+- **A skipped wake row only shows a wake that was already dispatched and then refused.** Turning `wakeOnDemand` off hid runless writes that start a run when the peer's wake policy is on. *([PR #92](https://github.com/warwickallan/staple/pull/92), GH-49.)*
+
 ## 14 December 2026: a living chief executive still receives new hires
 
 - **Stopping a compulsory chief executive is not the same as dropping their chain.** A new hire stays a peer. When a living chief executive already exists, the hire still reports to them. *(PR #102)*
