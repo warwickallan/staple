@@ -261,7 +261,11 @@ describeEmbeddedPostgres("company portability import grant audit precision (Post
         type: "inline",
         files: buildSingleAgentBundle({
           slug: "fresh", name: "Fresh", role: "engineer",
-          permissionGrantsYaml: ["- permissionKey: agents:create", "- permissionKey: agents:read"],
+          permissionGrantsYaml: [
+            "- permissionKey: agents:create",
+            "- permissionKey: company:manage_settings",
+            "- permissionKey: agents:read",
+          ],
         }),
       },
       include: { company: false, agents: true, projects: false, issues: false },
@@ -274,6 +278,6 @@ describeEmbeddedPostgres("company portability import grant audit precision (Post
     const audit = await auditRows(companyId, createdId!);
     expect(audit).toHaveLength(2);
     expect(audit.map((row) => (row.details as { permissionKey: string }).permissionKey).sort())
-      .toEqual(["agents:create", "agents:read"]);
+      .toEqual(["agents:create", "company:manage_settings"]);
   });
 });
