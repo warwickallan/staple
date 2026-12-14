@@ -16,6 +16,7 @@ Durable Markdown lives here in git; live status and coordination stay in records
 - [`gen3-agent.md`](gen3-agent.md): Gen 3 agent definition and the read-only reference check (`node scripts/gen3-check.mjs`).
 - [`memory-routine.md`](memory-routine.md): per-machine memory check that posts count-only lines to home cards (`node scripts/memory-routine.mjs`).
 - [`staple-test-install.md`](staple-test-install.md): installer backup contents, validation, and restore layout.
+- [`staple-restore-drill.md`](staple-restore-drill.md): scripted restore drill into scratch (touches nothing live); live rollback stays manual.
 - `../work/` (git-ignored): local working notes and staged drafts, never committed.
 
 ## Dated background (9–10 Dec 2026 — historical, not live plan)
