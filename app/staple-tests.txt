@@ -31,3 +31,4 @@ server/src/__tests__/org-teams.test.ts
 server/src/__tests__/org-teams-routes.test.ts
 server/src/__tests__/org-team-responsibility-link-owner.test.ts
 server/src/__tests__/agent-created-private-visibility.test.ts
+server/src/__tests__/agent-created-private-count-leaks.test.ts
