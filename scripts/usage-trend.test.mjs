@@ -74,6 +74,37 @@ test('no history, no reset, or less than an hour of history: no trend, nothing g
   assert.equal(formatTrend([anthropic, openai, grok]), 'anthropic no trend (reset unknown); openai no trend; grok no trend yet (0.5h of history)');
 });
 
+// Elon, PR 145: countdowns run from the newest sample, so a stale history file overstated the time left.
+test('a stale newest sample is named on the line; a fresh one adds nothing', () => {
+  const h = hist(row(-24, [p('anthropic', 10)]), row(0, [p('anthropic', 16)]));
+  const fresh = poolTrend(h, 'anthropic', new Date(T0 + 20 * 60 * 1000));
+  assert.equal(fresh.sampleAt, new Date(T0).toISOString());
+  assert.equal(fresh.sampleAgeHours, 0.33);
+  assert.doesNotMatch(formatTrend([fresh]), /as of/);
+  const stale = poolTrend(h, 'anthropic', new Date(T0 + 26 * H));
+  assert.equal(stale.sampleAgeHours, 26);
+  assert.match(formatTrend([stale]), /^anthropic \+6%\/24h, ~47% left at reset \(6\.2d\) \[as of 26h ago\]$/);
+  const old = poolTrend(h, 'anthropic', new Date(T0 + 3 * 24 * H));
+  assert.match(formatTrend([old]), /\[as of 3d ago\]$/);
+  const short = poolTrend(hist(row(0, [p('anthropic', 16)])), 'anthropic', new Date(T0 + 5 * H));
+  assert.equal(formatTrend([short]), 'anthropic no trend yet (0h of history) [as of 5h ago]');
+});
+
+// Elon, PR 145: the header's sample lines must be possible: remaining now = left at reset + pace x days to reset.
+test('the sample lines in the file header are arithmetically possible', () => {
+  const header = readFileSync(new URL('./usage-trend.mjs', import.meta.url), 'utf8').split('\n').slice(0, 12).join('\n');
+  const samples = [...header.matchAll(/\+([\d.]+)%\/24h.*?~(\d+)% left at reset \(([\d.]+)d\)/g)];
+  assert.ok(samples.length >= 1);
+  for (const [line, pace, left, days] of samples) {
+    const nowRemaining = Number(left) + Number(pace) * Number(days);
+    assert.ok(nowRemaining <= 100, `${line} needs ${nowRemaining}% remaining now`);
+  }
+  for (const [line, pace, out, reset] of header.matchAll(/\+([\d.]+)%\/24h.*?runs out in ~([\d.]+)h, before reset \(([\d.]+)h\)/g)) {
+    assert.ok(Number(out) < Number(reset), line);
+    assert.ok((Number(pace) / 24) * Number(out) <= 100, line);
+  }
+});
+
 test('flat use is a zero pace; a small drop in used (noise) is treated as zero, not negative', () => {
   const h = hist(row(-6, [p('anthropic', 20)]), row(0, [p('anthropic', 19.9)]));
   const t = poolTrend(h, 'anthropic', new Date(T0));
