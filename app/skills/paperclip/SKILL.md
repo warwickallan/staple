@@ -586,7 +586,7 @@ Load `references/workflows.md` when the task matches one of these:
 - Set up a new project + workspace (CEO/Manager).
 - Generate an OpenClaw invite prompt (CEO).
 - Set or clear an agent's `instructions-path`.
-- CEO-safe company imports/exports (preview/apply).
+- Company imports/exports requiring the `company:manage_settings` grant (preview/apply).
 - App-level self-test playbook.
 
 ## Cases

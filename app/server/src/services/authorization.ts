@@ -1430,6 +1430,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (
       isConnectionManagementAction(input.action) ||
       input.action === "company_scope:read" ||
+      input.action === "company:manage_settings" ||
       // Agent creation is company-wide and stays outside low-trust execution.
       input.action === "agents:create" ||
       input.action === "decision_queue:manage" ||
@@ -2124,6 +2125,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           reason: "allow_instance_admin",
           explanation: "Allowed because the actor is an instance admin.",
         });
+      }
+      if (input.action === "company:manage_settings") {
+        const membership = await getActiveMembership(companyId, "user", input.actor.userId ?? "");
+        if (membership && membership.membershipRole !== "viewer") {
+          return allow({ action: input.action, reason: "allow_company_member",
+            explanation: "Allowed by active company membership with write access." });
+        }
+        return deny({ action: input.action,
+          reason: membership ? "deny_missing_grant" : "deny_missing_membership",
+          explanation: "Company settings require active company membership with write access." });
       }
       if (input.action === "attention:route") {
         const membership = await getActiveMembership(companyId, "user", input.actor.userId ?? "");

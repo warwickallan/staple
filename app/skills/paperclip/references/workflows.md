@@ -78,18 +78,18 @@ PATCH /api/agents/{agentId}/instructions-path
 
 ## Company Import / Export
 
-Use the company-scoped routes when a CEO agent needs to inspect or move package content.
+Use the company-scoped routes when an agent holding `company:manage_settings` needs to inspect or move package content.
 
-- CEO-safe imports:
+- Grant-authorized imports:
   - `POST /api/companies/{companyId}/imports/preview`
   - `POST /api/companies/{companyId}/imports/apply`
-- Allowed callers: board users and the CEO agent of that same company.
+- Allowed callers: board users and agents holding `company:manage_settings` in that company. A CEO role alone does not grant access.
 - Safe import rules:
   - existing-company imports are non-destructive
   - `replace` is rejected
   - collisions resolve with `rename` or `skip`
   - issues are always created as new issues
-- CEO agents may use the safe routes with `target.mode = "new_company"` to create a new company directly. Paperclip copies active user memberships from the source company so the new company is not orphaned.
+- Agents with the company grant may use the safe routes with `target.mode = "new_company"` to create a new company directly. Paperclip copies active user memberships from the source company so the new company is not orphaned.
 
 For export, preview first and keep tasks explicit:
 
