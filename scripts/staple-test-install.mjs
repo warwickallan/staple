@@ -209,11 +209,20 @@ export async function checkHealthUp(fetchImpl = fetch) {
   assert.equal((await health.json()).status, 'ok', 'health status is not ok');
 }
 
+// GH-36: the login file may name its board email with an `email:` line (live's board user is not the test one).
+// Without it, the test copy's user is used, as before.
+export function parseLoginEmail(contents) {
+  const match = String(contents).match(/^email:[ \t]*([^\s@]+@[^\s@]+)[ \t]*$/m);
+  return match ? match[1] : 'warwick@staple.test';
+}
+
 async function boardCookie(loginPath, fetchImpl, readPassword = readLoginPassword) {
   const password = readPassword(loginPath);
+  let email = 'warwick@staple.test';
+  try { email = parseLoginEmail(readFileSync(loginPath, 'utf8')); } catch { /* a stubbed readPassword in tests: keep the default */ }
   const login = await fetchImpl(`${BASE}/api/auth/sign-in/email`, {
     method: 'POST', headers: { 'content-type': 'application/json', origin: BASE },
-    body: JSON.stringify({ email: 'warwick@staple.test', password }),
+    body: JSON.stringify({ email, password }),
     signal: AbortSignal.timeout(10000),
   });
   assert.ok(login.ok, `test board login returned HTTP ${login.status}`);

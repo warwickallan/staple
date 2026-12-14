@@ -3,7 +3,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { installBase } from './staple-test-install.mjs';
+import { installBase, parseLoginEmail } from './staple-test-install.mjs';
+
+test('login email: an email: line in the login file is used; without one it is the test user, as before', () => {
+  assert.equal(parseLoginEmail('password: x\n'), 'warwick@staple.test');
+  assert.equal(parseLoginEmail('email: owner@example.com\npassword: x\n'), 'owner@example.com');
+  assert.equal(parseLoginEmail('password: x\r\nemail:\towner@example.com \r\n'), 'owner@example.com');
+  assert.equal(parseLoginEmail('email: not-an-email\npassword: x\n'), 'warwick@staple.test');
+  assert.equal(parseLoginEmail('# email: a@b.c\npassword: x\n'), 'warwick@staple.test');
+});
 
 const helper = new URL('./staple-test-install.mjs', import.meta.url);
 
