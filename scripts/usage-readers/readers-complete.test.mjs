@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { buildSnapshot } from '../usage-snapshot.mjs';
 import { ALLOWED_ENDPOINTS, checkAgyRun, endpointsFromAgyLog } from './agy-no-model-call.mjs';
-import { CONFIDENCE_AGY } from './antigravity.mjs';
+import { CONFIDENCE_AGY, fromAgyUsage } from './antigravity.mjs';
+import { writeReading } from './lib.mjs';
 import { fromAppServer, readOpenAI, resetCreditsOf } from './codex.mjs';
 import { READERS, runReadAll } from './read-all.mjs';
 
@@ -27,9 +28,36 @@ const AGY_LOG = [
 ].join('\n');
 const AGY_DOC = { status: 'SUCCESS', num_turns: 0, usage: { total_tokens: 0 } };
 
-test('read-all runs Antigravity by default, and it stays untrusted', () => {
+test('read-all runs Antigravity by default, and it is app-checked (Warwick matched it with the app, 14 Dec)', () => {
   assert.deepEqual(READERS.map(([n]) => n), ['openai', 'grok', 'antigravity']);
-  assert.equal(CONFIDENCE_AGY, 'cli-reported-untrusted');
+  assert.equal(CONFIDENCE_AGY, 'cli-reported-app-checked');
+});
+
+// The numbers Warwick read in the Antigravity app on 14 Dec (~14:00Z), as agy reports them.
+const AGY_14DEC = { status: 'SUCCESS', num_turns: 0, usage: { total_tokens: 0 }, command: { data: { groups: [
+  { name: 'Gemini Models', buckets: [
+    { id: 'g-weekly', window: 'weekly', remaining_fraction: 0.723767, reset_time: '2026-12-20T11:00:00Z' },
+    { id: 'g-5h', window: '5h', remaining_fraction: 1 }] },
+  { name: 'Claude and GPT models', buckets: [
+    { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.940008, reset_time: '2026-12-17T14:00:00Z' },
+    { id: '3p-5h', window: '5h', remaining_fraction: 1 }] }] } } };
+
+test('app-checked Antigravity pools enter the use-first order and are not labelled untrusted', () => {
+  const dir = tmp();
+  for (const d of fromAgyUsage(AGY_14DEC, '2026-12-14T14:00:00.000Z')) writeReading(dir, d);
+  const snap = buildSnapshot({ dir, now: new Date('2026-12-14T14:05:00.000Z') });
+  const row = (p) => snap.pools.find(r => r.pool === p);
+  assert.equal(row('google-gemini').remainingPercent, 72.3767);
+  assert.equal(row('google-thirdparty').remainingPercent, 94.0008);
+  assert.equal(row('google-gemini').confidence, 'cli-reported-app-checked');
+  assert.doesNotMatch(snap.summary, /untrusted/);
+  // ranked among usable pools: both ahead of every unknown pool, not pushed to the back as untrusted ones are
+  const order = snap.pools.map(r => r.pool);
+  const firstUnknown = snap.pools.findIndex(r => typeof r.remainingPercent !== 'number');
+  assert.ok(order.indexOf('google-gemini') < firstUnknown && order.indexOf('google-thirdparty') < firstUnknown);
+  // the same readings marked untrusted are labelled so
+  for (const d of fromAgyUsage(AGY_14DEC, '2026-12-14T14:00:00.000Z')) writeReading(dir, { ...d, confidence: 'cli-reported-untrusted' });
+  assert.match(buildSnapshot({ dir, now: new Date('2026-12-14T14:05:00.000Z') }).summary, /google-gemini [^;]*untrusted/);
 });
 
 test('--with antigravity still works and runs the reader once, not twice', async () => {

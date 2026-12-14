@@ -20,7 +20,7 @@ import { checkUsageDir } from '../usage-dir.mjs';
 // someone proved that `agy usage` makes no model call. Proof, agy 1.5.30 on the HP, with agy's own --log-file and a TCP
 // watch: the only HTTP calls were cloudcode-pa v1internal:loadCodeAssist (x3) and :fetchAvailableModels (x1), with no
 // generateContent or streamGenerateContent; num_turns 0, total_tokens 0; both 5-hour buckets still 100% left afterwards.
-// Its confidence stays cli-reported-untrusted until Warwick compares it with the Antigravity app (antigravity.mjs).
+// Warwick compared it with the Antigravity app on 14 Dec and it matched, so it is cli-reported-app-checked (antigravity.mjs).
 // --with antigravity is still accepted, and does nothing extra.
 export const READERS = Object.freeze([
   ['openai', readOpenAI],

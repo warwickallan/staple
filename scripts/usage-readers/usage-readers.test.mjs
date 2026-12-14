@@ -206,10 +206,11 @@ test('read-all runs Antigravity by default once proven to make no model call', (
 });
 
 // ---- Antigravity ---------------------------------------------------------------------------------------------------------
-test('agy usage -> google-gemini and google-thirdparty, untrusted, disabled bucket skipped', () => {
+// Was untrusted; Warwick compared agy with the app on 14 Dec and it matched (Marley's product-owner ruling, PR 158).
+test('agy usage -> google-gemini and google-thirdparty, app-checked, disabled bucket skipped', () => {
   const docs = fromAgyUsage(AGY_USAGE, '2026-12-12T21:40:00.000Z');
   assert.deepEqual(docs.map(d => d.pool), ['google-gemini', 'google-thirdparty']);
-  assert.ok(docs.every(d => d.confidence === CONFIDENCE_AGY && CONFIDENCE_AGY === 'cli-reported-untrusted'));
+  assert.ok(docs.every(d => d.confidence === CONFIDENCE_AGY && CONFIDENCE_AGY === 'cli-reported-app-checked'));
   const [gemini, third] = docs;
   assert.deepEqual(gemini.windows, [{ kind: 'seven_day', usedPercent: 100, remainingPercent: 0, resetsAt: '2026-12-13T22:15:01.000Z' }]);
   assert.deepEqual(gemini.capacityScope, {
@@ -461,7 +462,8 @@ test('snapshot: a reader file beats manual.json, and untrusted pools stay out of
       limitId: 'gpt-5.1', primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1797130213 },
     };
     writeReading(dir, fromAppServer(modelResult, at));
-    for (const d of fromAgyUsage(AGY_USAGE, at)) writeReading(dir, d);
+    // agy is app-checked since 14 Dec, so mark these readings untrusted here to keep testing the untrusted rule itself.
+    for (const d of fromAgyUsage(AGY_USAGE, at)) writeReading(dir, { ...d, confidence: 'cli-reported-untrusted' });
     writeFileSync(join(dir, 'manual.json'), JSON.stringify({ pools: [
       { pool: 'openai', kind: 'seven_day', remainingPercent: 98, resetsAt: null, fetchedAt: '2026-12-12T11:57:00.000Z' },
       { pool: 'meta-muse', kind: 'seven_day', remainingPercent: 74, resetsAt: '2026-12-13T13:20:00.000Z', fetchedAt: at }] }));

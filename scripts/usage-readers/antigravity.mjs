@@ -4,9 +4,10 @@
 //   else is refused and nothing is written. That check runs AFTER agy has run, so on its own it can't prevent a billable
 //   call. The proof that the installed `agy usage` makes no model call is in read-all.mjs (GH-52, 14 Dec 2026): it only
 //   calls loadCodeAssist and fetchAvailableModels, so read-all now runs this reader by default.
-// Confidence: cli-reported-untrusted. GPT and Warwick found `agy usage` disagreeing with the Antigravity app once (12 Dec),
-//   and it hasn't been checked against the app since. The snapshot shows these pools but leaves them out of the use-first
-//   order until someone proves agy against the app and changes CONFIDENCE_AGY below.
+// Confidence: cli-reported-app-checked. GPT and Warwick found `agy usage` disagreeing with the Antigravity app once (12 Dec),
+//   so it was untrusted. On 14 Dec, about 14:00Z, Warwick compared it with the app and it matched (Gemini weekly 72% left,
+//   Claude and GPT models weekly 94% left, both 5h 100% left), so these pools now enter the use-first order. If agy and the
+//   app disagree again, set CONFIDENCE_AGY back to CONFIDENCE.cliUntrusted.
 // Groups: "Gemini Models" -> google-gemini; "Claude and GPT models" -> google-thirdparty. A disabled bucket is skipped.
 //   node scripts/usage-readers/antigravity.mjs [--dir <usage dir>] [--agy <agy.exe>]
 import { homedir } from 'node:os';
@@ -14,7 +15,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CONFIDENCE, DEFAULT_USAGE_DIR, kindFromWindowName, parseArgs, reading, runJson, windowFrom, writeReading } from './lib.mjs';
 
-export const CONFIDENCE_AGY = CONFIDENCE.cliUntrusted;
+export const CONFIDENCE_AGY = CONFIDENCE.cliAppChecked;
 export const POOL_BY_GROUP = Object.freeze({ 'gemini models': 'google-gemini', 'claude and gpt models': 'google-thirdparty' });
 const SCOPE_ID_BY_GROUP = Object.freeze({ 'gemini models': 'gemini-models', 'claude and gpt models': 'claude-and-gpt-models' });
 
