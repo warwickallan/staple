@@ -29,7 +29,7 @@ It acts on reversible decisions itself, "asking Warwick only at one-way doors", 
 Applies: skill d, h. Worker a to f. Collaborator a to h. Evidence from real work counts for the judgement points.
 
 ## Running it
-`docs/agents.json` holds declared identity only: name, type, family, checker, boardAgentName, wakeRoute (bridge, gateway, cards-only, none). No paths, hosts or keys; the script rejects them.
+`docs/agents.json` holds declared identity only: name, type, family, checker, boardAgentName, wakeRoute (bridge, gateway, cards-only, none). Allowlist only: each value is null, an enum (type; family claude, gpt, grok, meta, antigravity, gemini; wakeRoute), or a plain name: name and checker match `^[A-Z][A-Za-z]{1,20}$` (checker must also be a declared agent); boardAgentName allows single inner spaces, letters only, at most 30 characters, and never starts with Bearer. Anything else is rejected, and the error names only the entry and field, never the value or an unknown key.
 
 ```
 STAPLE_URL=... STAPLE_COMPANY_ID=... STAPLE_BOARD_KEY=... node scripts/gen3-check.mjs [--local] [--json]
@@ -39,3 +39,10 @@ STAPLE_URL=... STAPLE_COMPANY_ID=... STAPLE_BOARD_KEY=... node scripts/gen3-chec
 - Output per point: PROVEN, NOT YET with the reason, BLOCKED with why, or JUDGEMENT. There is no overall grade.
 - Exit 0: no machine point is NOT YET. 1: one is. 2: config or auth error (no board key makes a, b, c BLOCKED).
 - Never prints keys, adapter config or local paths.
+
+## Null fields and verdicts
+- A declared agent with a null field is NOT YET "<field> not declared", never BLOCKED.
+- BLOCKED is only for missing access: no board key, no `--local`, or no local entry.
+- Live board facts still apply when declarations are null: a seat with wakeOnDemand off (and not selfWakeOnly) is NOT YET even if wakeRoute is null.
+- A null boardAgentName means no seat can be matched: a, b and c are NOT YET.
+- A null type applies the collaborator set (a to h), the strictest, until the type is declared.

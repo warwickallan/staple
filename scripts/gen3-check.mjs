@@ -18,6 +18,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const DAY = 86400000;
 const BANK_MAX_DAYS = 3;
 export const TYPES = ['collaborator', 'worker', 'skill'];
+export const FAMILIES = ['claude', 'gpt', 'grok', 'meta', 'antigravity', 'gemini'];
 export const WAKE_ROUTES = ['bridge', 'gateway', 'cards-only', 'none'];
 const KEYS = ['name', 'type', 'family', 'checker', 'boardAgentName', 'wakeRoute'];
 
@@ -37,33 +38,34 @@ const proven = (note = '') => ({ status: 'PROVEN', note });
 const notYet = (note) => ({ status: 'NOT YET', note });
 const blocked = (note) => ({ status: 'BLOCKED', note });
 
-// Declared file: no unknown keys, no value that looks like a path, hostname, email or 64-hex string.
+// Declared file: ALLOWLIST. Each value is null, one of the enums, or (name, checker, boardAgentName) a plain
+// name matching NAME_RE. Anything else is rejected, and no message ever echoes a key or a value.
+const NAME_RE = /^[A-Z][A-Za-z]{1,20}$/;
+// Seat names may hold single inner spaces (letters only, max 30). 'Bearer <x>' matches the shape but is a credential header.
+const SEAT_RE = /^[A-Z][A-Za-z]*( [A-Za-z]+)*$/;
+const seatOk = (v) => v.length <= 30 && SEAT_RE.test(v) && !/^bearer\b/i.test(v);
+const ENUMS = { type: TYPES, family: FAMILIES, wakeRoute: WAKE_ROUTES };
 export function validateAgents(data) {
   const errs = [];
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return ['top level must be an object'];
-  for (const k of Object.keys(data)) if (k !== 'agents') errs.push(`unknown top-level key "${k}"`);
-  if (!Array.isArray(data.agents)) return [...errs, 'agents must be an array'];
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return ['agents.json: top level must be an object'];
+  if (Object.keys(data).some((k) => k !== 'agents')) errs.push('agents.json: unknown top-level key');
+  if (!Array.isArray(data.agents)) return [...errs, 'agents.json: agents must be an array'];
   const names = new Set();
   data.agents.forEach((a, i) => {
-    const at = `agents[${i}]`;
-    if (!a || typeof a !== 'object' || Array.isArray(a)) { errs.push(`${at}: must be an object`); return; }
-    for (const k of Object.keys(a)) if (!KEYS.includes(k)) errs.push(`${at}: unknown key "${k}"`);
+    const at = `agents.json: entry ${i}`;
+    if (!a || typeof a !== 'object' || Array.isArray(a)) { errs.push(`${at} must be an object`); return; }
+    if (Object.keys(a).some((k) => !KEYS.includes(k))) errs.push(`${at} has an unknown key`);
     for (const k of KEYS) {
-      if (!(k in a)) { errs.push(`${at}.${k}: missing (use null if unknown)`); continue; }
+      if (!(k in a)) { errs.push(`${at} field ${k} missing (use null if unknown)`); continue; }
       const val = a[k];
-      if (val === null) { if (k === 'name') errs.push(`${at}.name: must not be null`); continue; }
-      if (typeof val !== 'string' || !val.trim()) { errs.push(`${at}.${k}: must be a non-empty string or null`); continue; }
-      if (/[\/\\~]/.test(val)) errs.push(`${at}.${k}: looks like a path`);
-      if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(val) || /:\/\//.test(val)) errs.push(`${at}.${k}: looks like a hostname`);
-      if (/[0-9a-f]{64}/i.test(val)) errs.push(`${at}.${k}: looks like a 64-hex string`);
-      if (/@/.test(val)) errs.push(`${at}.${k}: looks like an email or handle`);
+      if (val === null) { if (k === 'name') errs.push(`${at} field name invalid`); continue; }
+      const ok = typeof val === 'string' && (ENUMS[k] ? ENUMS[k].includes(val) : k === 'boardAgentName' ? seatOk(val) : NAME_RE.test(val));
+      if (!ok) errs.push(`${at} field ${k} invalid`);
     }
-    if (a.type != null && !TYPES.includes(a.type)) errs.push(`${at}.type: must be one of ${TYPES.join('|')}`);
-    if (a.wakeRoute != null && !WAKE_ROUTES.includes(a.wakeRoute)) errs.push(`${at}.wakeRoute: must be one of ${WAKE_ROUTES.join('|')}`);
-    if (typeof a.name === 'string') { if (names.has(a.name)) errs.push(`${at}.name: duplicate`); names.add(a.name); }
+    if (typeof a.name === 'string') { if (names.has(a.name.toLowerCase())) errs.push(`${at} field name duplicate`); names.add(a.name.toLowerCase()); }
   });
   data.agents.forEach((a, i) => {
-    if (a && typeof a.checker === 'string' && !names.has(a.checker)) errs.push(`agents[${i}].checker: not a declared agent`);
+    if (a && typeof a.checker === 'string' && NAME_RE.test(a.checker) && !names.has(a.checker.toLowerCase())) errs.push(`agents.json: entry ${i} field checker invalid`);
   });
   return errs;
 }
@@ -74,7 +76,7 @@ const set = (x) => x !== undefined && x !== null && String(x).trim() !== '';
 
 function seatPoint(decl, seats, board) {
   if (board.blocked) return blocked(board.blocked);
-  if (!decl.boardAgentName) return blocked('boardAgentName not declared');
+  if (!decl.boardAgentName) return notYet('boardAgentName not declared');
   const seat = findSeat(decl, seats);
   if (!seat) return notYet('no board seat');
   if (seat.status === 'paused' || seat.pausedAt) return notYet('seat paused');
@@ -82,13 +84,13 @@ function seatPoint(decl, seats, board) {
   return proven();
 }
 const findSeat = (decl, seats) => {
+  if (!decl.boardAgentName) return undefined;
   const m = (seats || []).filter((s) => norm(s?.name) === norm(decl.boardAgentName));
   return m.find((s) => s.status !== 'terminated') ?? m[0];
 };
 
 function wakePoint(decl, seats, board) {
   if (decl.wakeRoute === 'none') return notYet('no wake path');
-  if (!decl.wakeRoute) return blocked('wakeRoute not declared');
   if (board.blocked) return blocked(board.blocked);
   const seat = findSeat(decl, seats);
   if (!seat) return notYet('no board seat');
@@ -96,8 +98,10 @@ function wakePoint(decl, seats, board) {
   // Same rule as heartbeat-policy.ts: wakeOnDemand, or its aliases, default true.
   const raw = hb.wakeOnDemand ?? hb.wakeOnAssignment ?? hb.wakeOnOnDemand ?? hb.wakeOnAutomation;
   const on = raw === undefined || raw === null ? true : !(raw === false || raw === 'false' || raw === 0);
+  // Live board facts apply even when the route is undeclared.
+  if (!on && hb.selfWakeOnly !== true) return notYet('wakeOnDemand off (wakes are skipped as heartbeat.wakeOnDemand.disabled)');
+  if (!decl.wakeRoute) return notYet('wakeRoute not declared');
   if (hb.selfWakeOnly === true) return proven('self-wake only');
-  if (!on) return notYet('wakeOnDemand off (wakes are skipped as heartbeat.wakeOnDemand.disabled)');
   return proven();
 }
 
@@ -113,7 +117,7 @@ function checkerPoint(decl, byName) {
   if (!decl.checker) return notYet('no checker named');
   const ck = byName.get(decl.checker);
   if (!ck) return notYet('checker not a declared agent');
-  if (!decl.family || !ck.family) return blocked('family not declared');
+  if (!decl.family || !ck.family) return notYet('family not declared');
   return norm(decl.family) === norm(ck.family) ? notYet('checker is the same family') : proven('different family');
 }
 
@@ -151,7 +155,7 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, age
   let declared;
   try { declared = JSON.parse(readFileSync(agentsFile, 'utf8')); } catch { return { code: 2, stdout: '', stderr: 'agents file unreadable or not JSON' }; }
   const verr = validateAgents(declared);
-  if (verr.length) return { code: 2, stdout: '', stderr: `agents file invalid:\n${verr.join('\n')}` };
+  if (verr.length) return { code: 2, stdout: '', stderr: verr.join('\n') };
   const agents = declared.agents;
   const byName = new Map(agents.map((a) => [a.name, a]));
 
@@ -179,14 +183,13 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, age
   const ctx = { useLocal, local, now };
 
   const out = agents.map((decl) => {
-    if (!decl.type) return { name: decl.name, type: null, points: [{ id: 'type', label: 'declaration', machine: true, ...blocked('type not declared') }] };
     const loc = localPoints(decl, ctx);
     const results = {
       a: seatPoint(decl, seats, board), b: wakePoint(decl, seats, board), c: modelPoint(decl, seats, board),
       d: checkerPoint(decl, byName), e: loc.e, f: loc.f,
       g: { status: 'JUDGEMENT', note: '' }, h: { status: 'JUDGEMENT', note: '' },
     };
-    return { name: decl.name, type: decl.type, points: APPLIES[decl.type].map((id) => ({ id, label: POINTS[id].label, machine: POINTS[id].machine, ...results[id] })) };
+    return { name: decl.name, type: decl.type, points: APPLIES[decl.type || 'collaborator'].map((id) => ({ id, label: POINTS[id].label, machine: POINTS[id].machine, ...results[id] })) };
   });
 
   const anyNotYet = out.some((a) => a.points.some((p) => p.machine && p.status === 'NOT YET'));
