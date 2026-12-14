@@ -3222,6 +3222,9 @@ function buildManifestFromPackageFiles(
         asString(paperclipCompany.feedbackDataSharingConsentByUserId),
       feedbackDataSharingTermsVersion:
         asString(paperclipCompany.feedbackDataSharingTermsVersion),
+      ...(typeof paperclipCompany.onboardingCompletedAt === "string"
+        ? { onboardingCompletedAt: paperclipCompany.onboardingCompletedAt }
+        : {}),
     },
     sidebar: paperclipSidebar,
     labels: paperclipLabels,
@@ -4767,6 +4770,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           feedbackDataSharingConsentAt: company.feedbackDataSharingConsentAt?.toISOString() ?? null,
           feedbackDataSharingConsentByUserId: company.feedbackDataSharingConsentByUserId ?? null,
           feedbackDataSharingTermsVersion: company.feedbackDataSharingTermsVersion ?? null,
+          onboardingCompletedAt: company.onboardingCompletedAt?.toISOString() ?? null,
         }),
         sidebar: stripEmptyValues(sidebarOrder),
         labels: exportedLabels.length > 0 ? exportedLabels : undefined,
@@ -5460,6 +5464,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         feedbackDataSharingTermsVersion: include.company
           ? (sourceManifest.company?.feedbackDataSharingTermsVersion ?? null)
           : null,
+        ...(include.company && sourceManifest.company?.onboardingCompletedAt
+          ? { onboardingCompletedAt: new Date(sourceManifest.company.onboardingCompletedAt) }
+          : {}),
       });
       if (mode === "agent_safe" && options?.sourceCompanyId) {
         await access.copyActiveUserMemberships(options.sourceCompanyId, created.id);
@@ -5489,6 +5496,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             : null,
           feedbackDataSharingConsentByUserId: sourceManifest.company.feedbackDataSharingConsentByUserId,
           feedbackDataSharingTermsVersion: sourceManifest.company.feedbackDataSharingTermsVersion,
+          ...(sourceManifest.company.onboardingCompletedAt
+            ? { onboardingCompletedAt: new Date(sourceManifest.company.onboardingCompletedAt) }
+            : {}),
         });
         targetCompany = updated ?? targetCompany;
         companyAction = "updated";

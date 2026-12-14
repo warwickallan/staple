@@ -15,9 +15,11 @@ import {
   DEFAULT_STALE_HOURS,
   buildBoardView,
 } from './lib/board-view.mjs';
+import { buildBuildView } from './lib/build-view.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML = readFileSync(join(__dirname, 'public', 'index.html'), 'utf8');
+const BUILD_HTML = readFileSync(join(__dirname, 'public', 'build.html'), 'utf8');
 
 export const DEFAULT_PORT = 3210;
 export const LOOPBACK_HOST = '127.0.0.1';
@@ -91,6 +93,46 @@ export function createStapleServer(options = {}) {
 
       if (url.pathname === '/' || url.pathname === '/index.html') {
         return sendHtml(res, INDEX_HTML, headOnly);
+      }
+
+      if (/^\/build\/[^/]+$/.test(url.pathname)) {
+        return sendHtml(res, BUILD_HTML, headOnly);
+      }
+
+      const buildMatch = url.pathname.match(/^\/api\/build\/([^/]+)$/);
+      if (buildMatch) {
+        const now = nowFn();
+        try {
+          let identifier = '';
+          try { identifier = decodeURIComponent(buildMatch[1]); } catch { /* not a build */ }
+          const snapshot = await loadSnapshot({
+            apiBase,
+            keyFile,
+            companyId: STAPLE_COMPANY_ID,
+            timeoutMs,
+            now,
+            fetchImpl: options.fetchImpl,
+            readFile: options.readFile,
+            buildIdentifier: identifier,
+          });
+          // 404 is only for a successfully loaded board; a failed /issues load is an outage.
+          if (snapshot?.availability && snapshot.availability.issues === false) {
+            return sendJson(res, 503, {
+              ok: false,
+              status: 'offline',
+              error: redactSecret((snapshot.warnings || []).join(' ') || 'Paperclip cards could not be loaded.'),
+            }, headOnly);
+          }
+          const view = buildBuildView(snapshot, identifier, { boardUiBaseUrl });
+          if (!view) return sendJson(res, 404, { ok: false, error: 'Not a build.' }, headOnly);
+          return sendJson(res, 200, view, headOnly);
+        } catch (err) {
+          return sendJson(res, 503, {
+            ok: false,
+            status: 'offline',
+            error: redactSecret(err?.message || 'Paperclip did not answer.'),
+          }, headOnly);
+        }
       }
 
       if (url.pathname === '/favicon.ico') {

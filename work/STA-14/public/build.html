@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Build progress</title>
+<style>body{font:16px system-ui,sans-serif;max-width:40rem;margin:1rem auto;padding:0 1rem}
+h2{margin-top:1.5rem}li{margin:.4rem 0}.s{font-size:.8rem;border:1px solid #999;border-radius:4px;padding:0 .3rem}</style></head>
+<body><p><a href="/">&larr; Status screen</a></p><div id="app">Loading&hellip;</div>
+<script>
+const id = decodeURIComponent(location.pathname.split('/').pop());
+const el = (t, x) => { const e = document.createElement(t); if (x) e.textContent = x; return e; };
+const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
+function section(app, title, steps, extra) {
+  app.append(el('h2', title));
+  if (!steps.length) { app.append(el('p', 'None.')); return; }
+  const ul = el('ul');
+  for (const s of steps) {
+    const li = el('li'); li.append(link(s.url, s.identifier), ' ' + s.title + ' ', el('span', s.status));
+    li.lastChild.className = 's';
+    if (s.waitingOn.length) li.append(' waiting on ' + s.waitingOn.map(w => (w.identifier || '?') + ' ' + w.title).join(', '));
+    li.append(' ', link(s.evidenceUrl, 'evidence'));
+    ul.append(li);
+  }
+  app.append(ul);
+}
+fetch('/api/build/' + encodeURIComponent(id)).then(r => r.json().then(b => ({ r, b }))).then(({ r, b }) => {
+  const app = document.getElementById('app'); app.textContent = '';
+  if (!r.ok) { app.append(el('p', 'Not a build, or the board did not answer.')); return; }
+  app.append(el('h1', b.identifier + ' ' + b.title));
+  app.append(el('p', b.progress.label));
+  const p = el('p'); p.append(link(b.githubIssueUrl, 'GitHub issue'), ' · ', link(b.url, 'Card'), ' · ', link(b.evidenceUrl, 'Evidence'));
+  app.append(p);
+  section(app, 'Happening now', b.current);
+  section(app, 'Stuck', b.blocked);
+  section(app, 'All steps', b.steps);
+}).catch(() => { document.getElementById('app').textContent = 'Could not load.'; });
+</script></body></html>

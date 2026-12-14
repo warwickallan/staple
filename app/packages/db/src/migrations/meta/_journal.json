@@ -3608,10 +3608,24 @@
       "breakpoints": true
     },
     {
+      "idx": 517,
+      "version": "7",
+      "when": 1797214752653,
+      "tag": "0517_human_led_onboarding",
+      "breakpoints": true
+    },
+    {
       "idx": 518,
       "version": "7",
-      "when": 1797210000000,
-      "tag": "0518_mushy_penance",
+      "when": 1797220000000,
+      "tag": "0518_legacy_ceo_manage_permissions_grant",
+      "breakpoints": true
+    },
+    {
+      "idx": 519,
+      "version": "7",
+      "when": 1797225000000,
+      "tag": "0519_mushy_penance",
       "breakpoints": true
     }
   ]

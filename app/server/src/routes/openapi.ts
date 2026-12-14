@@ -4111,6 +4111,7 @@ registry.registerPath({
   path: "/api/agents/{id}/permissions",
   tags: ["agents"],
   summary: "Update agent permissions",
+  description: "Board users with write access, or same-company agents with the users:manage_permissions grant, may update an agent's permissions. An agent's CEO role alone does not grant access. Granting agents:create through this route also requires the caller to be allowed to create agents.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateAgentPermissionsSchema),
@@ -5104,6 +5105,60 @@ registry.registerPath({
   description: "Lists discussion comments, not complete status or assignment history. For progress walkthroughs and handoff attribution, use GET /api/companies/{companyId}/timeline for the requested interval and GET /api/issues/{id}/activity for saved transitions and their recorded actors. Do not infer prior ownership from the current assignee or from successful runs.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+const buzzThreadLinkSchema = z.object({
+  link: z.string(),
+  channel: z.string(),
+  threadRoot: z.string(),
+  linkedMessageId: z.string(),
+}).strict();
+
+const buzzThreadMessageSchema = z.object({
+  id: z.string(),
+  pubkey: z.string(),
+  shortPubkey: z.string(),
+  authorName: z.string().nullable(),
+  isRoot: z.boolean(),
+  replyToId: z.string().nullable(),
+  createdAt: z.string(),
+  createdAtUnix: z.number(),
+  text: z.string(),
+}).strict();
+
+const buzzThreadViewSchema = z.object({
+  link: z.string(),
+  channel: z.string(),
+  threadRoot: z.string(),
+  linkedMessageId: z.string(),
+  status: z.enum(["ok", "empty"]),
+  messages: z.array(buzzThreadMessageSchema),
+}).strict();
+
+const issueBuzzThreadResponseSchema = z.object({
+  issueId: z.string(),
+  configured: z.boolean(),
+  status: z.enum(["ok", "no_thread", "unconfigured", "error"]),
+  readOnly: z.literal(true),
+  links: z.array(buzzThreadLinkSchema),
+  threads: z.array(buzzThreadViewSchema),
+  message: z.string().nullable(),
+  fetchedAt: z.string(),
+}).strict();
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/buzz-thread",
+  tags: ["issues"],
+  summary: "Read live Buzz thread linked in issue comments",
+  description: "Extracts buzz://message links from issue comments and queries Buzz live over read-only WebSocket without storing thread messages in Staple.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: r.ok(issueBuzzThreadResponseSchema),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
 });
 
 registry.registerPath({

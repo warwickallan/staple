@@ -202,6 +202,17 @@ describe("shouldRouteAgentlessCompanyToOnboarding", () => {
     ).toBe(true);
   });
 
+  it("leaves a human-led company with no agents on the dashboard", () => {
+    expect(
+      shouldRouteAgentlessCompanyToOnboarding({
+        pathname: "/PC1/dashboard",
+        agentsLoaded: true,
+        agentCount: 0,
+        humanLed: true,
+      }),
+    ).toBe(false);
+  });
+
   it("leaves a company that has agents alone", () => {
     expect(
       shouldRouteAgentlessCompanyToOnboarding({

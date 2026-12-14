@@ -20,7 +20,8 @@ import { queryKeys } from "@/lib/queryKeys";
  * page is the company home (Dashboard, or Responsibilities when that
  * experiment is on).
  *
- * A company with no agent cannot do anything — no runs, no tasks. This also
+ * A company with no agent cannot do anything — no runs, no tasks — unless the
+ * founder finished human-led. That choice is stored on the company. This also
  * closes the gap a Cloud-provisioned stack falls into: Cloud creates the
  * company before the tenant boots, so the companyless redirect never fires and
  * a seeded customer lands on the home page straight out of signup.
@@ -35,7 +36,8 @@ import { queryKeys } from "@/lib/queryKeys";
  * Shares the agents list query with the page, so it adds no request.
  */
 export function useAgentlessOnboardingAutoOpen() {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, selectedCompany } = useCompany();
+  const humanLed = selectedCompany?.onboardingCompletedAt != null;
   const { openOnboarding } = useDialogActions();
   const location = useLocation();
   // `isFetching` is read alongside the data: a cached list is served while its
@@ -48,7 +50,7 @@ export function useAgentlessOnboardingAutoOpen() {
   });
 
   const onboardingOptions = selectedCompanyId
-    ? dashboardOnboardingOptions(selectedCompanyId, agents, onboardingDraftStorage.read())
+    ? dashboardOnboardingOptions(selectedCompanyId, agents, onboardingDraftStorage.read(), { humanLed })
     : null;
   const onboardingInitialStep = onboardingOptions?.initialStep;
   const shouldOpenOnboarding = shouldRouteAgentlessCompanyToOnboarding({
@@ -56,6 +58,7 @@ export function useAgentlessOnboardingAutoOpen() {
     agentsLoaded: agents !== undefined,
     agentsRefreshing,
     agentCount: onboardingOptions ? 0 : agents?.length ?? 0,
+    humanLed,
   });
 
   // Auto-open once per company and report workspace arrival with the exact
@@ -78,12 +81,14 @@ export function useAgentlessOnboardingAutoOpen() {
         hasAgent,
         willAutoOpen,
         ...(!willAutoOpen
-          ? {
-              skipReason: canOpen && alreadyOffered
-                ? "already_offered"
-                : hasAgent
-                  ? "has_agent"
-                  : "not_home_route",
+            ? {
+              skipReason: humanLed
+                ? "human_led"
+                : canOpen && alreadyOffered
+                  ? "already_offered"
+                  : hasAgent
+                    ? "has_agent"
+                    : "not_home_route",
             }
           : {}),
         ...(typeof isMobile === "boolean" ? { isMobile } : {}),
@@ -100,5 +105,6 @@ export function useAgentlessOnboardingAutoOpen() {
     shouldOpenOnboarding,
     onboardingInitialStep,
     openOnboarding,
+    humanLed,
   ]);
 }

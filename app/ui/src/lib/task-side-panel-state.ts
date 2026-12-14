@@ -34,6 +34,7 @@ export type TaskSidePanelTabPayload =
   | { kind: "plugin-panel"; pluginKey: string; slotId: string; entityId: string }
   | { kind: "properties" }
   | { kind: "subtasks" }
+  | { kind: "buzz-thread" }
   | { kind: "artifacts" }
   | { kind: "agent-tasks" }
   | { kind: "attachment"; attachmentId: string }
@@ -97,6 +98,7 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
     ? { kind, pluginKey: input.pluginKey as string, slotId: input.slotId as string, entityId: input.entityId as string } : null;
   if (kind === "properties") return { kind };
   if (kind === "subtasks") return { kind };
+  if (kind === "buzz-thread") return { kind };
   if (kind === "artifacts") return { kind };
   if (kind === "agent-tasks") return { kind };
   if (kind === "attachment") {
@@ -228,6 +230,10 @@ export function taskPanelPropertiesTab(): SidePanelTabRecord<TaskSidePanelTabPay
 
 export function taskPanelSubtasksTab(): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: "subtasks", type: "subtasks", label: "Subtasks", closable: true, contentMode: "padded", payload: { kind: "subtasks" } };
+}
+
+export function taskPanelBuzzThreadTab(): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  return { id: "buzz-thread", type: "buzz-thread", label: "Buzz", closable: true, contentMode: "padded", payload: { kind: "buzz-thread" } };
 }
 
 /** Agent chats only: every task the conversation's agent has worked on. */
