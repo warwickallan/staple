@@ -26,6 +26,7 @@ export function issueWriteDenialForActivity(
       ...labels,
       issueIdentifier: typeof details?.identifier === "string" ? details.identifier : null,
       cap: typeof details?.cap === "number" ? details.cap : null,
+      scope: details?.scope === "daily" ? "daily" : details?.scope === "run" ? "run" : null,
       count: typeof details?.count === "number" ? details.count : null,
       enforceAt: typeof details?.enforceAt === "string" ? details.enforceAt : null,
     },

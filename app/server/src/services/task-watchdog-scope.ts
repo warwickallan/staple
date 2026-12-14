@@ -1,4 +1,5 @@
 import { and, eq } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues, issueWatchdogs } from "@paperclipai/db";
 
@@ -56,7 +57,7 @@ export async function resolveTaskWatchdogMutationScope(
   const agentId = readString(actor.agentId);
   const runId = readString(actor.runId);
   const actorCompanyId = readString(actor.companyId);
-  if (!agentId || !runId) return { kind: "none" };
+  if (!agentId || !runId || !isUuidLike(runId)) return { kind: "none" };
 
   const run = await db
     .select({
