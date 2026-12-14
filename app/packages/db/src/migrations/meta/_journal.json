@@ -3601,6 +3601,13 @@
       "breakpoints": true
     },
     {
+      "idx": 516,
+      "version": "7",
+      "when": 1797170700283,
+      "tag": "0516_legacy_ceo_company_settings_grant",
+      "breakpoints": true
+    },
+    {
       "idx": 517,
       "version": "7",
       "when": 1797200000000,

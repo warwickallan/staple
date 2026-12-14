@@ -22,5 +22,10 @@ Superseded on live plan and workflow by `#6` and `../AGENTS.md`.
 
 ## Fresh-session start
 1. Read `AGENTS.md`, `MARLEY-CONTRACT.md`, this index, and `docs/lessons.md`.
-2. Query `#6`, the target issue, recent PRs, and your Paperclip card via CLI/tools before acting.
-3. When you start a job, add its Buzz thread link to the card (#4): `node scripts/buzz-thread-link.mjs <card> --link <buzz://message link>` checks first (dry run), then `--live` posts it once.
+2. If a live record or `gh` won't answer, see Retrieval gaps below.
+3. Query `#6`, the target issue, recent PRs, and your Paperclip card via CLI/tools before acting.
+4. When you start a job, add its Buzz thread link to the card (#4): `node scripts/buzz-thread-link.mjs <card> --link <buzz://message link>` checks first (dry run), then `--live` posts it once.
+
+## Retrieval gaps
+- Seats without a board key can't read live cards (Mack is fixing that).
+- When `gh` isn't installed or isn't signed in, fall back to the GitHub web pages, or the GitHub API without sign-in (limited to 60 requests an hour). Sign in where you can.

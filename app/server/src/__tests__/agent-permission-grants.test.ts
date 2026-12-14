@@ -7,6 +7,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, createDb,
   principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { companyRoutes } from "../routes/companies.js";
 import { agentCommentaryRoutes } from "../routes/agent-commentary.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -43,6 +45,7 @@ describe("Board agent permission grants", () => {
     api.use((req, _res, next) => { req.actor = actor; next(); });
     api.use(agentPermissionGrantRoutes(db));
     api.use(agentCommentaryRoutes(db));
+    api.use("/companies", companyRoutes(db));
     api.use(errorHandler);
     return api;
   }
@@ -80,6 +83,37 @@ describe("Board agent permission grants", () => {
     expect(audit).toHaveLength(2);
     expect(audit.map(row => row.details)).toEqual(expect.arrayContaining([grant, { ...grant, enabled: false }]));
     expect(audit.every(row => row.actorId === f.userId && row.companyId === f.companyId)).toBe(true);
+  });
+
+  it("enforces the company settings grant and the agent's authorization scope at the route", async () => {
+    const f = await seed();
+    const settingsGrant = { permissionKey: "company:manage_settings", enabled: true };
+    const actor = {
+      type: "agent", source: "agent_key", companyId: f.companyId, agentId: f.agentId,
+      onBehalfOfUserId: f.userId,
+      onBehalfOfMemberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+    } satisfies express.Request["actor"];
+    const update = (currentActor: express.Request["actor"]) =>
+      request(app(currentActor)).patch(`/companies/${f.companyId}`).send({ description: "Updated settings" });
+
+    await update(actor).expect(403);
+    await request(owner(f)).patch(path(f)).send(settingsGrant).expect(200);
+    await update(actor).expect(200);
+
+    const issueId = randomUUID();
+    await update({ ...actor, source: "agent_jwt", keyScope: { kind: "skill_test", issueId } }).expect(403);
+    await update({ ...actor, keyId: randomUUID(), keyScope: { kind: "task_bridge", parentIssueId: issueId } }).expect(403);
+    await update({ ...actor, authorizingUserId: randomUUID() }).expect(403);
+
+    await db.update(agents).set({ permissions: {
+      trustPreset: LOW_TRUST_REVIEW_PRESET,
+      authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId } },
+    } }).where(eq(agents.id, f.agentId));
+    await update(actor).expect(403);
+
+    await db.update(agents).set({ permissions: {} }).where(eq(agents.id, f.agentId));
+    await request(owner(f)).patch(path(f)).send({ ...settingsGrant, enabled: false }).expect(200);
+    await update(actor).expect(403);
   });
 
   it("denies agent self-grants, foreign-company owners, and users without permission-management authority", async () => {
@@ -164,5 +198,41 @@ describe("Board agent permission grants", () => {
     await request(owner(f)).patch(path(f)).send({ permissionKey: "agents:invite", enabled: false }).expect(200);
     await expect(access.hasPermission(f.companyId, "agent", f.agentId, "agents:invite")).resolves.toBe(false);
     await expect(grants(f)).resolves.toEqual([]);
+  });
+
+  it("backfills a revocable company settings grant only for eligible existing CEO seats", async () => {
+    const f = await seed();
+    await db.update(agents).set({ role: "ceo" }).where(eq(agents.id, f.agentId));
+    const otherSeats = [
+      { role: "engineer", status: "idle", membership: "active" },
+      { role: "ceo", status: "pending_approval", membership: "active" },
+      { role: "ceo", status: "terminated", membership: "active" },
+      { role: "ceo", status: "idle", membership: "active", lifecycleHolds: ["setup"] },
+      { role: "ceo", status: "idle", membership: "suspended" },
+      { role: "ceo", status: "idle", membership: null },
+    ].map((seat) => ({ ...seat, id: randomUUID() }));
+    await db.insert(agents).values(otherSeats.map(({ id, role, status, lifecycleHolds }) => ({
+      id, companyId: f.companyId, name: id, adapterType: "process", role, status, lifecycleHolds,
+    })));
+    await db.insert(companyMemberships).values(otherSeats.flatMap(({ id, membership }) => membership ? [{
+      companyId: f.companyId, principalType: "agent", principalId: id, membershipRole: "member", status: membership,
+    }] : []));
+
+    const migration = await readFile(new URL(
+      "../../../packages/db/src/migrations/0516_legacy_ceo_company_settings_grant.sql", import.meta.url,
+    ), "utf8");
+    await db.execute(sql.raw(migration));
+    await db.execute(sql.raw(migration));
+
+    const seatGrants = await db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, f.companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+    ));
+    expect(seatGrants).toEqual([
+      expect.objectContaining({ principalId: f.agentId, permissionKey: "company:manage_settings", scope: null }),
+    ]);
+    const access = accessService(db);
+    await expect(access.hasPermission(f.companyId, "agent", f.agentId, "company:manage_settings")).resolves.toBe(true);
+    await expect(access.hasPermission(f.companyId, "agent", otherSeats[0].id, "company:manage_settings")).resolves.toBe(false);
   });
 });
