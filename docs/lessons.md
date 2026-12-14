@@ -3,6 +3,10 @@
 One line each, newest first: what went wrong or nearly did, and what to do instead. A PR that teaches something adds its
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
 
+## 14 December 2026
+
+- **A capped mention is already marked seen.** Keep the newest one and send it when the wake window frees, or it is gone for good. *(GH-22.)*
+
 ## 13 December 2026
 
 - **Append an UNANSWERED line; don't rewrite the bridge log.** The wake path appends `log.jsonl` while the check reads it, and a full rewrite can drop a `woke` line. *(PR #103, GH-21.)*
