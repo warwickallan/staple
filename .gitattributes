@@ -2,3 +2,5 @@ scripts/staple-test-install.sh text eol=lf
 scripts/staple-test-backup-archive.test.sh text eol=lf
 scripts/staple-test-installer-failure-fixture.test.sh text eol=lf
 scripts/staple-test-installer-secrets-optional.test.sh text eol=lf
+scripts/staple-restore-drill.sh text eol=lf
+scripts/staple-restore-drill.test.sh text eol=lf

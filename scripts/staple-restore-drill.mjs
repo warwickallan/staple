@@ -1,0 +1,247 @@
+// GH-23: helper for scripts/staple-restore-drill.sh (config rewrite, port picking, API comparison).
+// Read-only against any server: GET requests and one board login. Never prints secrets or config values.
+import assert from 'node:assert/strict';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const DEFAULT_LIVE_URL = 'http://127.0.0.1:3200';
+const ALWAYS_EXCLUDED = [3200, 3100];
+const PAGE = 1000;
+const MAX_PAGES = 200;
+
+export const expandHome = (value, home) => value.replace(/^~(?=$|\/)/, home);
+
+function normalise(value, home) {
+  const expanded = expandHome(value, home);
+  return expanded.startsWith('/') ? posix.normalize(expanded) : null;
+}
+
+function inside(parent, child) {
+  const rel = relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+// The archive-relative database path, the way the installer stores it.
+export function dbArchivePath(config, liveInstance, home) {
+  const raw = config?.database?.embeddedPostgresDataDir;
+  if (!raw) return 'db';
+  const dir = expandHome(String(raw), home);
+  if (!dir.startsWith('/')) throw new Error('Relative embedded database path is ambiguous; refusing');
+  const full = posix.normalize(dir);
+  const rel = posix.relative(posix.normalize(liveInstance), full);
+  if (rel === '' || rel === '..' || rel.startsWith('../')) return 'external-db';
+  return rel;
+}
+
+function liveRefs(node, liveInstance, home, trail = '$') {
+  const found = [];
+  if (typeof node === 'string') {
+    const expanded = expandHome(node, home);
+    if (expanded.includes(liveInstance) || posix.normalize(expanded).includes(liveInstance)) found.push(trail);
+  } else if (Array.isArray(node)) node.forEach((v, i) => found.push(...liveRefs(v, liveInstance, home, `${trail}[${i}]`)));
+  else if (node && typeof node === 'object') for (const [k, v] of Object.entries(node)) found.push(...liveRefs(v, liveInstance, home, `${trail}.${k}`));
+  return found;
+}
+
+function repoint(node, { liveInstance, scratch, home }) {
+  if (typeof node === 'string') {
+    const full = normalise(node, home);
+    if (full && inside(liveInstance, full)) return join(scratch, relative(liveInstance, full)).split(sep).join('/');
+    return node;
+  }
+  if (Array.isArray(node)) return node.map(v => repoint(v, { liveInstance, scratch, home }));
+  if (node && typeof node === 'object') return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, repoint(v, { liveInstance, scratch, home })]));
+  return node;
+}
+
+export function rewriteConfig(config, { liveInstance, scratch, home, dbRel, ports }) {
+  const out = repoint(structuredClone(config), { liveInstance, scratch, home });
+  const set = (path, value) => {
+    let node = out;
+    for (const key of path.slice(0, -1)) { if (!node[key] || typeof node[key] !== 'object') node[key] = {}; node = node[key]; }
+    node[path.at(-1)] = value;
+  };
+  // Every path the server would otherwise default into the live instance is made explicit.
+  set(['database', 'embeddedPostgresDataDir'], `${scratch}/${dbRel}`);
+  set(['database', 'backup', 'dir'], `${scratch}/data/backups`);
+  set(['logging', 'logDir'], `${scratch}/logs`);
+  set(['storage', 'localDisk', 'baseDir'], `${scratch}/data/storage`);
+  set(['secrets', 'localEncrypted', 'keyFilePath'], `${scratch}/secrets/master.key`);
+  set(['server', 'port'], ports.port);
+  set(['database', 'embeddedPostgresPort'], ports.pgPort);
+  const left = liveRefs(out, liveInstance, home);
+  if (left.length) throw new Error(`Rewritten config still contains the live instance dir at ${left.join(', ')}; refusing to start`);
+  return out;
+}
+
+export function excludedPorts(liveConfig, liveUrl = DEFAULT_LIVE_URL) {
+  const set = new Set(ALWAYS_EXCLUDED);
+  for (const value of [liveConfig?.server?.port, liveConfig?.database?.embeddedPostgresPort, new URL(liveUrl).port]) {
+    const n = Number(value);
+    if (Number.isInteger(n) && n > 0) set.add(n);
+  }
+  return set;
+}
+
+export function validatePorts({ port, pgPort }, excluded) {
+  for (const [name, value] of [['server', port], ['database', pgPort]]) {
+    assert.ok(Number.isInteger(value) && value >= 1024 && value <= 65535, `Scratch ${name} port is not a usable number`);
+    assert.ok(!excluded.has(value), `Scratch ${name} port ${value} collides with a live or reserved port`);
+  }
+  assert.notEqual(port, pgPort, 'Scratch server and database ports must differ');
+}
+
+async function osFreePort() {
+  return new Promise((res, rej) => {
+    const s = createServer();
+    s.once('error', rej);
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); });
+  });
+}
+
+export async function pickFreePorts(excluded, candidate = osFreePort) {
+  const picked = [];
+  for (let tries = 0; picked.length < 2 && tries < 100; tries++) {
+    const value = await candidate();
+    if (excluded.has(value) || picked.includes(value)) continue;
+    picked.push(value);
+  }
+  assert.equal(picked.length, 2, 'Could not find two free scratch ports');
+  return { port: picked[0], pgPort: picked[1] };
+}
+
+// ---- API comparison
+
+const card = ({ id, identifier, title, status }) => ({ id, identifier, title, status });
+
+// `get(path)` returns parsed JSON. Company names are never kept; ids only.
+export async function snapshotApi(get) {
+  const companies = await get('/api/companies');
+  assert.ok(Array.isArray(companies), 'company list is not an array');
+  const out = [];
+  for (const company of companies) {
+    const all = [];
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const rows = await get(`/api/companies/${encodeURIComponent(company.id)}/issues?limit=${PAGE}&offset=${page * PAGE}`);
+      assert.ok(Array.isArray(rows), 'issue list is not an array');
+      all.push(...rows);
+      if (rows.length < PAGE) break;
+    }
+    const samples = all.map(card).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, 3);
+    out.push({ id: company.id, issueCount: all.length, samples });
+  }
+  out.sort((a, b) => (a.id < b.id ? -1 : 1));
+  return { companyCount: out.length, companies: out };
+}
+
+export function compareSnapshots(live, scratch) {
+  const diffs = [];
+  if (live.companyCount !== scratch.companyCount) diffs.push(`company count: live ${live.companyCount}, scratch ${scratch.companyCount}`);
+  const byId = new Map(scratch.companies.map(c => [c.id, c]));
+  for (const l of live.companies) {
+    const s = byId.get(l.id);
+    if (!s) { diffs.push(`company ${l.id}: missing in scratch`); continue; }
+    if (l.issueCount !== s.issueCount) diffs.push(`company ${l.id}: issue count live ${l.issueCount}, scratch ${s.issueCount}`);
+    if (JSON.stringify(l.samples) !== JSON.stringify(s.samples)) diffs.push(`company ${l.id}: sample cards differ`);
+    byId.delete(l.id);
+  }
+  for (const id of byId.keys()) diffs.push(`company ${id}: only in scratch`);
+  return diffs;
+}
+
+// ---- network (read-only)
+
+function readPassword(loginPath) {
+  assert.equal(statSync(loginPath).mode & 0o777, 0o600, 'test board login file must have mode 600');
+  const match = readFileSync(loginPath, 'utf8').match(/^password:[ \t]*([^\r\n]+)[ \t]*$/m);
+  assert.ok(match && match[1].trim(), 'test board login file lacks password');
+  return match[1].trim();
+}
+
+async function login(base, loginPath) {
+  const res = await fetch(`${base}/api/auth/sign-in/email`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: base },
+    body: JSON.stringify({ email: 'warwick@staple.test', password: readPassword(loginPath) }),
+    signal: AbortSignal.timeout(10000),
+  });
+  assert.ok(res.ok, `board login at ${base} returned HTTP ${res.status}`);
+  const cookie = res.headers.getSetCookie().map(v => v.split(';')[0]).join('; ');
+  assert.ok(cookie, `board login at ${base} returned no cookie`);
+  return cookie;
+}
+
+async function getter(base, loginPath) {
+  const cookie = await login(base, loginPath);
+  return async path => {
+    const res = await fetch(`${base}${path}`, { headers: { cookie }, signal: AbortSignal.timeout(15000) });
+    assert.ok(res.ok, `GET ${path.split('?')[0].replace(/[0-9a-f-]{8,}/g, ':id')} returned HTTP ${res.status}`);
+    return res.json();
+  };
+}
+
+const loopback = url => { const u = new URL(url); assert.ok(['127.0.0.1', 'localhost'].includes(u.hostname), 'URL must be loopback'); return u.origin; };
+
+async function commandHealth(base) {
+  const res = await fetch(`${loopback(base)}/api/health`, { signal: AbortSignal.timeout(5000) });
+  assert.ok(res.ok, `health returned HTTP ${res.status}`);
+  assert.equal((await res.json()).status, 'ok', 'health status is not ok');
+}
+
+async function commandUnauth(base) {
+  const res = await fetch(`${loopback(base)}/api/companies`, { signal: AbortSignal.timeout(10000) });
+  assert.ok(res.status === 401 || res.status === 403, `unauthenticated GET /api/companies returned HTTP ${res.status}, not 401/403`);
+  console.log(`unauthenticated GET /api/companies refused with HTTP ${res.status}`);
+}
+
+async function commandCompanies(base, loginPath) {
+  const list = await (await getter(loopback(base), loginPath))('/api/companies');
+  assert.ok(Array.isArray(list) && list.length >= 1, `company count is ${Array.isArray(list) ? list.length : 'not a list'}, need at least 1`);
+  console.log(`companies: ${list.length}`);
+}
+
+async function commandCompare(scratchBase, liveBase, loginPath) {
+  const live = await snapshotApi(await getter(loopback(liveBase), loginPath));
+  const scratch = await snapshotApi(await getter(loopback(scratchBase), loginPath));
+  const diffs = compareSnapshots(live, scratch);
+  console.log(`compared ${live.companyCount} live and ${scratch.companyCount} scratch companies; ${live.companies.reduce((n, c) => n + c.issueCount, 0)} and ${scratch.companies.reduce((n, c) => n + c.issueCount, 0)} issues`);
+  for (const d of diffs) console.log(`DIFF ${d}`);
+  console.log(`differences: ${diffs.length}`);
+}
+
+// prepare-config HOME LIVE_INSTANCE SCRATCH ARCHIVE_DB_REL LIVE_URL [PORTS]
+async function commandPrepare(args) {
+  const [home, liveInstance, scratch, dbRel, liveUrl, portsArg] = args;
+  const liveConfig = JSON.parse(readFileSync(join(liveInstance, 'config.json'), 'utf8'));
+  const archived = JSON.parse(readFileSync(join(scratch, 'config.json'), 'utf8'));
+  const excluded = excludedPorts(liveConfig, loopback(liveUrl));
+  for (const value of [archived?.server?.port, archived?.database?.embeddedPostgresPort]) { const n = Number(value); if (Number.isInteger(n) && n > 0) excluded.add(n); }
+  let ports;
+  if (portsArg) {
+    const [port, pgPort] = portsArg.split(',').map(Number);
+    ports = { port, pgPort };
+  } else ports = await pickFreePorts(excluded);
+  validatePorts(ports, excluded);
+  const rewritten = rewriteConfig(archived, { liveInstance, scratch, home, dbRel, ports });
+  writeFileSync(join(scratch, 'config.json'), `${JSON.stringify(rewritten, null, 2)}\n`, { mode: 0o600 });
+  console.log(`${ports.port} ${ports.pgPort}`);
+}
+
+function commandDbRel(home, liveInstance) {
+  const config = JSON.parse(readFileSync(0, 'utf8'));
+  console.log(dbArchivePath(config, liveInstance, home));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const [command, ...args] = process.argv.slice(2);
+  try {
+    if (command === 'prepare-config') await commandPrepare(args);
+    else if (command === 'db-rel') commandDbRel(args[0], args[1]);
+    else if (command === 'health') await commandHealth(args[0]);
+    else if (command === 'unauth') await commandUnauth(args[0]);
+    else if (command === 'companies') await commandCompanies(args[0], args[1]);
+    else if (command === 'compare') await commandCompare(args[0], args[1], args[2]);
+    else throw new Error(`unknown command: ${command}`);
+  } catch (error) { console.error(error.message); process.exitCode = 1; }
+}
