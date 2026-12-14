@@ -9,8 +9,9 @@
 //   name, description or type; a broken [[link]] or file link; two facts with the same name.
 // WARN (exit 0): a type outside user/feedback/project/reference; near-identical descriptions; a fact file the
 //   index never mentions; an index line over 150 characters; a line that reads as live state ("pending",
-//   "awaiting", "next step", or today's date, unless the date is provenance in brackets after a name, such as
-//   "(Warwick, 13 Dec)", or the date opens the line before a colon, such as "13 Dec: ..."). Live state belongs on the card, not in memory (#71, Pax point 1).
+//   "awaiting", "next step" or "next steps"). Live state belongs on the card, not in memory (#71, Pax point 1).
+//   Dates are never flagged: a bare date is usually provenance, and flagging it was noise (PR 99 review).
+//   --today and checkMemory's `today` option are still accepted, so existing callers keep working, but no rule uses them.
 // Fenced and inline code are ignored. Content is reported by file and line only; the checker repairs nothing.
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -21,7 +22,6 @@ export const REQUIRED = Object.freeze(['name', 'description', 'type']);
 export const TYPES = Object.freeze(['user', 'feedback', 'project', 'reference']);
 export const MAX_INDEX_LINE = 150;
 export const NEAR_DUPLICATE = 0.85;
-const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
 const LIVE_WORDS = /\b(pending|awaiting|next step|next steps)\b/i;
 
 // Frontmatter: '---' first line, 'key: value' lines, '---'. Indented lines continue the previous value.
@@ -80,24 +80,6 @@ export function linksIn(line) {
   return out;
 }
 
-export function todayPatterns(today) {
-  const [y, mo, d] = today.split('-').map(Number);
-  const full = MONTHS[mo - 1], mon = `(?:${full}|${full.slice(0, 3)}${full === 'september' ? '|sept' : ''})`;
-  return [new RegExp(`\\b${today}\\b`), new RegExp(`\\b0?${d}\\s+${mon}\\b\\.?(\\s+${y})?`, 'i'), new RegExp(`\\b${mon}\\b\\.?\\s+0?${d}(st|nd|rd|th)?\\b`, 'i')];
-}
-
-// A date in brackets after a name is provenance, not live state: "(Warwick, 13 Dec)" (Marley, 13 Dec).
-// Only that bracket is dropped before the date check, so a bare date elsewhere on the line is still flagged.
-// So is a line that starts with a date and a colon: "13 Dec: ..." or "- **2026-12-13:** ..." (Marley's pilot, 13 Dec).
-export function withoutProvenance(line, patterns) {
-  const lead = /^(\s*(?:[-*+]\s+|\d+\.\s+)?(?:\*\*|__)?)([^:*_]{1,40}?)((?:\*\*|__)?\s*:(?:\*\*|__)?)/.exec(line);
-  // The part before the colon must be the date alone (a weekday may go with it): "Deploy on 13 Dec: ..." is still live.
-  const onlyDate = lead && patterns.some(r => r.test(lead[2]))
-    && /^[\s,.()-]*$/.test(patterns.reduce((s, r) => s.replace(new RegExp(r.source, 'gi'), ''), lead[2]).replace(/\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\b/gi, ''));
-  const rest = onlyDate ? lead[1] + line.slice(lead[0].length) : line;
-  return rest.replace(/\(\s*[A-Z][^(),]{0,40},\s*([^()]{1,40})\)/g, (whole, inner) => (patterns.some(r => r.test(inner)) ? '' : whole));
-}
-
 const words = (s) => new Set(String(s).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean));
 export function similarity(a, b) {
   const x = words(a), y = words(b);
@@ -120,7 +102,7 @@ function listMarkdown(dir) {
   return out.sort();
 }
 
-export function checkMemory(dir, { today = new Date().toISOString().slice(0, 10) } = {}) {
+export function checkMemory(dir, _options = {}) {   // _options.today is accepted for old callers and unused
   const root = resolve(dir);
   if (!existsSync(root) || !statSync(root).isDirectory()) throw new Error(`not a folder: ${dir}`);
   const findings = [];
@@ -131,7 +113,6 @@ export function checkMemory(dir, { today = new Date().toISOString().slice(0, 10)
   const facts = files.filter(f => !isIndexFile(f));
   const byStem = new Map(files.map(f => [basename(f, '.md').toLowerCase(), f]));
   const names = new Map();
-  const live = todayPatterns(today);
 
   // Facts: frontmatter, required fields, type, duplicate names.
   const parsed = [];
@@ -186,8 +167,7 @@ export function checkMemory(dir, { today = new Date().toISOString().slice(0, 10)
         if (line.length > MAX_INDEX_LINE) add('warn', f, n, 'index-line', `${line.length} characters (over ${MAX_INDEX_LINE})`);
       }
       if (i < bodyStart && !isIndex) return;   // frontmatter: links checked above, no live-state scan
-      const dated = withoutProvenance(line, live);
-      const why = LIVE_WORDS.exec(line)?.[0] ?? (live.some(r => r.test(dated)) ? `today's date (${today})` : null);
+      const why = LIVE_WORDS.exec(line)?.[0];
       if (why) add('warn', f, n, 'live-state', `reads as live state ("${why}"): put it on the card`);
     });
   }

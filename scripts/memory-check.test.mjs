@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkMemory, fieldOf, formatReport, linksIn, parseFrontmatter, similarity, todayPatterns, withoutProvenance } from './memory-check.mjs';
+import { checkMemory, fieldOf, formatReport, linksIn, parseFrontmatter, similarity } from './memory-check.mjs';
 
 // Fixtures are made-up memory folders: no real agent memory.
 const here = dirname(fileURLToPath(import.meta.url));
@@ -41,13 +41,13 @@ test('the faulty folder reports every planted fault, at the right level', () => 
     'warn MEMORY.md index-line',       // over 150 characters
     'warn alpha.md live-state',        // "Next step"
     'warn beta.md duplicate',          // description nearly the same as alpha's
-    'warn beta.md live-state',         // "awaiting" and today's date on one line
+    'warn beta.md live-state',         // "awaiting" (the date on the same line doesn't count)
     'warn odd-type.md type',           // "gossip"
     'warn stray.md index',             // never mentioned in MEMORY.md
-    'warn twin.md live-state',         // "13 Dec"
+    // twin.md "Seen on 13 Dec" is a bare date: no longer a warning
   ].sort());
   assert.equal(r.errors, 6);
-  assert.equal(r.warnings, 7);
+  assert.equal(r.warnings, 6);
 });
 
 test('exit code: 1 only on errors, 0 on warnings or a clean pass, 2 on bad usage', () => {
@@ -57,7 +57,7 @@ test('exit code: 1 only on errors, 0 on warnings or a clean pass, 2 on bad usage
   assert.match(clean.stdout, /^memory-check: PASS {2}4 files, 0 errors, 0 warnings/);
   const faulty = run(fixture('faulty'), '--today', TODAY);
   assert.equal(faulty.status, 1);
-  assert.match(faulty.stdout, /^memory-check: FAIL {2}9 files, 6 errors, 7 warnings/);
+  assert.match(faulty.stdout, /^memory-check: FAIL {2}9 files, 6 errors, 6 warnings/);
   const dir = tmp({ 'MEMORY.md': '- [A](a.md): pending item\n', 'a.md': fact('A', 'An example') });
   try {
     const warnOnly = run(dir, '--today', TODAY, '--json');
@@ -105,24 +105,27 @@ test('frontmatter: quoted values, continuation lines, unclosed blocks and repeat
   assert.equal(parseFrontmatter('no fence').reason, 'no frontmatter');
 });
 
-test("today's date is recognised in ISO and written forms, other dates are not", () => {
-  const hit = (s) => todayPatterns(TODAY).some(r => r.test(s));
-  for (const s of ['on 2026-12-13', 'on 13 Dec 2026', 'on 13 December', 'on Dec 13th']) assert.ok(hit(s), s);
-  for (const s of ['on 2026-12-12', 'on 3 Dec', 'on 13 Nov', 'build 113 decisions', '13 decisions made']) assert.ok(!hit(s), s);
-});
-
-// Marley, 13 Dec: a date in brackets after a name is provenance, not live state.
-test("a provenance date in brackets after a name isn't live state; other dates on the line still are", () => {
-  const live = todayPatterns(TODAY);
-  const flagged = (s) => live.some(r => r.test(withoutProvenance(s, live)));
-  assert.ok(!flagged('- Owner-only rule (Warwick, 13 Dec): only the owner tells Warwick.'));
-  assert.ok(!flagged('Agreed (Marley, 2026-12-13).'));
-  assert.ok(!flagged('Seen twice (Mack Smith, 13 December 2026).'));
-  assert.ok(flagged('Deploy on 13 Dec (Warwick, 13 Dec).'), 'a bare date elsewhere still counts');
-  assert.ok(flagged('Check again (13 Dec).'), 'a date in brackets with no name is not provenance');
-  assert.ok(flagged('Check again (today, 13 Dec).'), 'a lower-case word is not a name');
-  const dir = tmp({ 'MEMORY.md': '- [A](a.md): a rule (Warwick, 13 Dec)\n', 'a.md': fact('A', 'An example', 'user', 'Agreed (Marley, 13 Dec).') });
-  try { assert.equal(checkMemory(dir, { today: TODAY }).result, 'PASS'); } finally { rmSync(dir, { recursive: true, force: true }); }
+// PR 99 review (nice-to-have): live state is only "pending", "awaiting" and "next step(s)". Dates never warn.
+test('only "pending", "awaiting" and "next step(s)" read as live state; dates never do, today\'s included', () => {
+  const dated = [
+    'Seen on 13 Dec.', 'Deploy on 13 Dec: tonight.', 'Note: deploy 2026-12-13.', 'Check again (13 Dec).',
+    '- Owner-only rule (Warwick, 13 Dec): only the owner tells Warwick.', 'On Dec 13th we agreed.', '13 December: x',
+  ];
+  const live = ['Status: pending.', 'Awaiting review.', 'Next step: ask the owner.', 'Next steps are on the card.',
+    'Deploy on 13 Dec, pending sign-off.'];
+  const body = (lines) => lines.join('\n');
+  for (const [lines, expected] of [[dated, []], [live, live.map(() => 'warn a.md live-state')]]) {
+    const dir = tmp({ 'MEMORY.md': '- [A](a.md): example\n', 'a.md': fact('A', 'An example', 'user', body(lines)) });
+    try {
+      // With today set to the date in the text, and with no today at all: the result is the same.
+      assert.deepEqual(rules(checkMemory(dir, { today: TODAY })), expected);
+      assert.deepEqual(rules(checkMemory(dir)), expected);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  for (const s of ['pendingly', 'next stepping stone', 'awaitingly']) {
+    const dir = tmp({ 'MEMORY.md': '- [A](a.md): example\n', 'a.md': fact('A', 'An example', 'user', s) });
+    try { assert.equal(checkMemory(dir).result, 'PASS', s); } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 // Marley's pilot, 13 Dec, finding 1 (material): Claude Code memory nests the type under metadata:.
@@ -165,14 +168,6 @@ test('descriptions written as nested maps are missing, not compared as near-dupl
   });
   try { assert.deepEqual(rules(checkMemory(dir, { today: TODAY })), ['error b.md frontmatter', 'error c.md frontmatter']); }
   finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-// Marley's pilot, 13 Dec, finding 2: a line that opens with the date and a colon is provenance.
-test('a line that opens with a date and a colon is provenance; a date later in the line is not', () => {
-  const live = todayPatterns(TODAY);
-  const flagged = (s) => live.some(r => r.test(withoutProvenance(s, live)));
-  for (const s of ['13 Dec: Warwick set the rule.', '- 13 Dec 2026: done.', '- **2026-12-13:** agreed.', '1. Sun 13 Dec: noted.', '13 December: x']) assert.ok(!flagged(s), s);
-  for (const s of ['Deploy on 13 Dec: tonight.', 'Note: deploy 13 Dec.', '- Next run 2026-12-13: book it.']) assert.ok(flagged(s), s);
 });
 
 test('near-duplicate descriptions use word overlap, and the report names file and line', () => {
