@@ -20,6 +20,7 @@ type FakeActor =
       companyId: string;
       source?: string;
       onBehalfOfUserId?: string;
+      onBehalfOfMemberships?: Array<{ companyId: string; membershipRole?: string | null; status?: string }>;
       authorizingUserId?: string;
       runDirected?: boolean;
       companyScopeDenied?: boolean;
@@ -161,12 +162,20 @@ vi.mock("../routes/agent-person-authz.js", () => ({
     if (req.actor.type !== "agent" || !req.actor.runDirected || !req.actor.onBehalfOfUserId || req.actor.companyId !== companyId) {
       return null;
     }
-    return { userId: req.actor.onBehalfOfUserId, role: "owner" };
+    const membership = req.actor.onBehalfOfMemberships?.find(
+      (item) => item.companyId === companyId && item.status === "active",
+    );
+    if (!membership) return null;
+    return { userId: req.actor.onBehalfOfUserId, role: membership.membershipRole ?? null };
   },
   agentActsForResponsibilityOwner: async (_db: unknown, req: FakeReq, companyId: string, ownerUserId: string) => {
     if (req.actor.type !== "agent" || !req.actor.runDirected || !req.actor.onBehalfOfUserId || req.actor.companyId !== companyId) {
       return null;
     }
+    const membership = req.actor.onBehalfOfMemberships?.find(
+      (item) => item.companyId === companyId && item.status === "active",
+    );
+    if (!membership) return null;
     if (req.actor.onBehalfOfUserId !== ownerUserId) return null;
     if (req.actor.authorizingUserId && req.actor.authorizingUserId !== ownerUserId) return null;
     return ownerUserId;
@@ -238,6 +247,7 @@ function actingAgentActor(agentId: string, ownerUserId: string, companyId = COMP
     companyId,
     source: "agent_jwt",
     onBehalfOfUserId: ownerUserId,
+    onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }],
     runDirected: true,
   };
 }
@@ -817,10 +827,12 @@ describe("org-teams routes", () => {
     })).status).toBe(403);
 
     // Lead agent acting for the wrong person (alex) -> 403 linking warwick's RESP_A
-    expect((await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
+    const wrongOwnerRes = await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
       actor: actingAgentActor(LEAD_A, "alex"),
       body: { responsibilityId: RESP_A },
-    })).status).toBe(403);
+    });
+    expect(wrongOwnerRes.status).toBe(403);
+    expect(wrongOwnerRes.body).toMatchObject({ error: "Only the person who owns this responsibility can link it to a team" });
 
     // Member, outsider, and another team's lead (not acting for owner) get 403 on mutations and non-member reads
     expect((await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
@@ -872,9 +884,13 @@ describe("org-teams routes", () => {
     })).status).toBe(400);
 
     // Non-lead agent acting for owner can unlink own responsibility, not someone else's
-    expect((await dispatch(router, "DELETE", `/org-teams/${platform.id}/responsibilities/${RESP_B}`, {
+    const wrongUnlinkRes = await dispatch(router, "DELETE", `/org-teams/${platform.id}/responsibilities/${RESP_B}`, {
       actor: actingAgentActor(GUIDE, "warwick"),
-    })).status).toBe(403);
+    });
+    expect(wrongUnlinkRes.status).toBe(403);
+    expect(wrongUnlinkRes.body).toMatchObject({
+      error: "Only the responsibility owner, team lead, or board can unlink a responsibility from a team",
+    });
     const ownerAgentUnlink = await dispatch(router, "DELETE", `/org-teams/${platform.id}/responsibilities/${RESP_A}`, {
       actor: actingAgentActor(GUIDE, "warwick"),
     });
@@ -937,13 +953,18 @@ describe("org-teams routes", () => {
     expect((scopedDeniedWork.body as { responsibilities: unknown[] }).responsibilities).toEqual([]);
 
     // Low-trust agent cannot link or unlink even when acting for owner or team lead
-    expect((await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
+    const lowTrustLinkRes = await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
       actor: actingAgentActor(LOW_TRUST_MEMBER, "warwick"),
       body: { responsibilityId: RESP_A },
-    })).status).toBe(403);
-    expect((await dispatch(router, "DELETE", `/org-teams/${platform.id}/responsibilities/${RESP_A}`, {
+    });
+    expect(lowTrustLinkRes.status).toBe(403);
+    expect(lowTrustLinkRes.body).toMatchObject({ details: { reason: "deny_low_trust_boundary" } });
+
+    const lowTrustUnlinkRes = await dispatch(router, "DELETE", `/org-teams/${platform.id}/responsibilities/${RESP_A}`, {
       actor: agentActor(LEAD_A, COMPANY_A, { companyScopeDenied: true }),
-    })).status).toBe(403);
+    });
+    expect(lowTrustUnlinkRes.status).toBe(403);
+    expect(lowTrustUnlinkRes.body).toMatchObject({ details: { reason: "deny_low_trust_boundary" } });
   });
 
   it("disables team responsibility link/unlink routes and hides workload responsibilities when enableResponsibilities is off", async () => {
