@@ -197,9 +197,11 @@ test('codex fallback picks the newest valid event by timestamp, not the newest f
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// PR 65 review, finding 1
-test('read-all leaves Antigravity out by default', () => {
-  assert.deepEqual(READERS.map(([n]) => n), ['openai', 'grok']);
+// PR 65 review, finding 1 kept Antigravity out until `agy usage` was proven to make no model call. Proven 14 Dec 2026
+// (agy's own call log: loadCodeAssist and fetchAvailableModels only; see read-all.mjs and agy-no-model-call.mjs), so by
+// Marley's product-owner ruling on PR 158 it is now a default reader. --with antigravity is still accepted.
+test('read-all runs Antigravity by default once proven to make no model call', () => {
+  assert.deepEqual(READERS.map(([n]) => n), ['openai', 'grok', 'antigravity']);
   assert.ok(OPTIONAL_READERS.antigravity);
 });
 
