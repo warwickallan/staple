@@ -5106,6 +5106,60 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
+const buzzThreadLinkSchema = z.object({
+  link: z.string(),
+  channel: z.string(),
+  threadRoot: z.string(),
+  linkedMessageId: z.string(),
+}).strict();
+
+const buzzThreadMessageSchema = z.object({
+  id: z.string(),
+  pubkey: z.string(),
+  shortPubkey: z.string(),
+  authorName: z.string().nullable(),
+  isRoot: z.boolean(),
+  replyToId: z.string().nullable(),
+  createdAt: z.string(),
+  createdAtUnix: z.number(),
+  text: z.string(),
+}).strict();
+
+const buzzThreadViewSchema = z.object({
+  link: z.string(),
+  channel: z.string(),
+  threadRoot: z.string(),
+  linkedMessageId: z.string(),
+  status: z.enum(["ok", "empty"]),
+  messages: z.array(buzzThreadMessageSchema),
+}).strict();
+
+const issueBuzzThreadResponseSchema = z.object({
+  issueId: z.string(),
+  configured: z.boolean(),
+  status: z.enum(["ok", "no_thread", "unconfigured", "error"]),
+  readOnly: z.literal(true),
+  links: z.array(buzzThreadLinkSchema),
+  threads: z.array(buzzThreadViewSchema),
+  message: z.string().nullable(),
+  fetchedAt: z.string(),
+}).strict();
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/buzz-thread",
+  tags: ["issues"],
+  summary: "Read live Buzz thread linked in issue comments",
+  description: "Extracts buzz://message links from issue comments and queries Buzz live over read-only WebSocket without storing thread messages in Staple.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: r.ok(issueBuzzThreadResponseSchema),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
 registry.registerPath({
   method: "post",
   path: "/api/issues/{id}/comments",
