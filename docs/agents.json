@@ -8,6 +8,9 @@
     { "name": "Elon", "type": "worker", "family": "grok", "checker": null, "boardAgentName": "Elon", "wakeRoute": null },
     { "name": "Rook", "type": "worker", "family": "gpt", "checker": null, "boardAgentName": "Rook", "wakeRoute": "gateway" },
     { "name": "Carbon", "type": "worker", "family": "antigravity", "checker": null, "boardAgentName": "Carbon", "wakeRoute": "bridge" },
+    { "name": "Keel", "type": "worker", "family": "claude", "checker": null, "boardAgentName": "Keel", "wakeRoute": null },
+    { "name": "Hermes", "type": "collaborator", "family": "claude", "checker": null, "boardAgentName": "Hermes", "wakeRoute": null },
+    { "name": "Gravity", "type": "worker", "family": "antigravity", "checker": null, "boardAgentName": "Gravity", "wakeRoute": "bridge" },
     { "name": "Kimbal", "type": null, "family": null, "checker": null, "boardAgentName": null, "wakeRoute": null }
   ]
 }
