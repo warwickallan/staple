@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Agent, Goal, ProjectGoalRef } from "@paperclipai/shared";
 import { Check, Plus, Target, X } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -85,11 +85,24 @@ export function ProjectGoalPicker({
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
 
-  const uniqueSelectedIds = useMemo(
+  const uniquePropSelectedIds = useMemo(
     () => Array.from(new Set(selectedGoalIds)),
     [selectedGoalIds],
   );
+  const propSelectedKey = JSON.stringify(uniquePropSelectedIds);
 
+  const [draftSelectedIds, setDraftSelectedIds] = useState<string[]>(uniquePropSelectedIds);
+  const latestSelectedIdsRef = useRef<string[]>(uniquePropSelectedIds);
+  const lastPropSelectedKeyRef = useRef<string>(propSelectedKey);
+
+  useEffect(() => {
+    if (lastPropSelectedKeyRef.current === propSelectedKey) return;
+    lastPropSelectedKeyRef.current = propSelectedKey;
+    latestSelectedIdsRef.current = uniquePropSelectedIds;
+    setDraftSelectedIds(uniquePropSelectedIds);
+  }, [propSelectedKey, uniquePropSelectedIds]);
+
+  const uniqueSelectedIds = draftSelectedIds;
   const selectedSet = useMemo(() => new Set(uniqueSelectedIds), [uniqueSelectedIds]);
 
   const titleById = useMemo(() => {
@@ -110,11 +123,13 @@ export function ProjectGoalPicker({
   }, [goals, search]);
 
   const toggleGoal = (goalId: string) => {
-    if (selectedSet.has(goalId)) {
-      onChange(uniqueSelectedIds.filter((id) => id !== goalId));
-      return;
-    }
-    onChange([...uniqueSelectedIds, goalId]);
+    const current = latestSelectedIdsRef.current;
+    const next = current.includes(goalId)
+      ? current.filter((id) => id !== goalId)
+      : [...current, goalId];
+    latestSelectedIdsRef.current = next;
+    setDraftSelectedIds(next);
+    onChange(next);
   };
 
   return (

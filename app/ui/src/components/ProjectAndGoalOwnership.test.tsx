@@ -163,6 +163,7 @@ import { GoalProperties } from "./GoalProperties";
 import { GoalTree } from "./GoalTree";
 import { NewGoalDialog } from "./NewGoalDialog";
 import { NewProjectForm } from "./NewProjectDialog";
+import { ProjectGoalPicker } from "./ProjectGoalPicker";
 import { ProjectProperties } from "./ProjectProperties";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -409,6 +410,147 @@ describe("Project lead, goal link, and goal ownership UI", () => {
       removeGoalBtn.click();
     });
     expect(onFieldUpdate).toHaveBeenCalledWith("goals", { goalIds: [] });
+  });
+
+  it("keeps both intended goal picks when two picks happen during a delayed save", async () => {
+    function createDeferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    const deferred1 = createDeferred<void>();
+    const deferred2 = createDeferred<void>();
+    const onFieldUpdate = vi.fn()
+      .mockReturnValueOnce(deferred1.promise)
+      .mockReturnValueOnce(deferred2.promise);
+
+    await renderTree(
+      <ProjectProperties
+        project={makeProject()}
+        repositories={<div data-testid="repos" />}
+        onFieldUpdate={onFieldUpdate}
+      />,
+    );
+
+    const addGoalTrigger = container.querySelector<HTMLButtonElement>('[data-testid="project-add-goal"]')!;
+    await act(async () => {
+      addGoalTrigger.click();
+    });
+
+    const firstOption = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Reliability SLA"))!;
+    await act(async () => {
+      firstOption.click();
+    });
+    expect(onFieldUpdate).toHaveBeenNthCalledWith(1, "goals", { goalIds: ["goal-1"] });
+
+    // Second pick while the first save promise is still delayed
+    const secondOption = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Ship API v2"))!;
+    await act(async () => {
+      secondOption.click();
+    });
+    expect(onFieldUpdate).toHaveBeenNthCalledWith(2, "goals", { goalIds: ["goal-1", "goal-2"] });
+
+    const goalsSection = container.querySelector('[data-testid="project-goals"]')!;
+    expect(goalsSection.textContent).toContain("Reliability SLA");
+    expect(goalsSection.textContent).toContain("Ship API v2");
+
+    // Even if an intermediate refetch or first save settles with only goal-1 while the second save
+    // is still in flight, the intended two-goal selection must not be overwritten.
+    await act(async () => {
+      deferred1.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await renderTree(
+      <ProjectProperties
+        project={makeProject({
+          goalId: "goal-1",
+          goalIds: ["goal-1"],
+          goals: [{ id: "goal-1", title: "Reliability SLA" }],
+        })}
+        repositories={<div data-testid="repos" />}
+        onFieldUpdate={onFieldUpdate}
+      />,
+    );
+    expect(goalsSection.textContent).toContain("Reliability SLA");
+    expect(goalsSection.textContent).toContain("Ship API v2");
+
+    await act(async () => {
+      deferred2.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(goalsSection.textContent).toContain("Reliability SLA");
+    expect(goalsSection.textContent).toContain("Ship API v2");
+  });
+
+  it("accumulates rapid picks in standalone ProjectGoalPicker before props update", async () => {
+    const onChange = vi.fn();
+    await renderTree(
+      <ProjectGoalPicker
+        goals={[
+          makeGoal("goal-1", "Reliability SLA"),
+          makeGoal("goal-2", "Ship API v2"),
+        ]}
+        selectedGoalIds={[]}
+        onChange={onChange}
+      />,
+    );
+
+    const standaloneTrigger = container.querySelector<HTMLButtonElement>('[data-testid="project-goal-picker-trigger"]')!;
+    await act(async () => {
+      standaloneTrigger.click();
+    });
+    const pick1 = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Reliability SLA"))!;
+    const pick2 = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Ship API v2"))!;
+    await act(async () => {
+      pick1.click();
+      pick2.click();
+    });
+    expect(onChange).toHaveBeenNthCalledWith(1, ["goal-1"]);
+    expect(onChange).toHaveBeenNthCalledWith(2, ["goal-1", "goal-2"]);
+  });
+
+  it("reverts optimistic goal selection if the latest save fails", async () => {
+    let rejectSave!: (reason?: unknown) => void;
+    const failingSave = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+
+    await renderTree(
+      <ProjectProperties
+        project={makeProject()}
+        repositories={<div data-testid="repos" />}
+        onFieldUpdate={failingSave}
+      />,
+    );
+
+    const addGoalTrigger = container.querySelector<HTMLButtonElement>('[data-testid="project-add-goal"]')!;
+    await act(async () => {
+      addGoalTrigger.click();
+    });
+    const firstOption = [...document.body.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')]
+      .find((button) => button.textContent?.includes("Reliability SLA"))!;
+    await act(async () => {
+      firstOption.click();
+    });
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).toContain("Reliability SLA");
+
+    await act(async () => {
+      rejectSave(new Error("save denied"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.querySelector('[data-testid="project-goals"]')!.textContent).not.toContain("Reliability SLA");
   });
 
   it("locks ProjectProperties and GoalProperties for viewer members", async () => {

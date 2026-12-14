@@ -3,7 +3,7 @@ import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary } from "@paperclipai/shared";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
 import { accessApi } from "../api/access";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
@@ -53,12 +53,24 @@ import {
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { canEditCompanyResources } from "../lib/issuePrivacy";
+import {
+  createProjectFieldSaveQueue,
+  type ProjectFieldSaveQueueOptions,
+} from "../lib/projectFieldSaveQueue";
 
 /* ── Top-level tab types ── */
 
 type ProjectBaseTab = "list" | "plugin-operations" | "workspaces" | "configuration" | "budget";
 type ProjectPluginTab = `plugin:${string}`;
 type ProjectTab = ProjectBaseTab | ProjectPluginTab;
+
+type QueuedProjectFieldSave = {
+  data: Record<string, unknown>;
+  projectLookupRef: string;
+  routeProjectRef: string;
+  requestCompanyId: string | undefined;
+  invalidationCompanyId: string | null | undefined;
+};
 
 function isProjectPluginTab(value: string | null): value is ProjectPluginTab {
   return typeof value === "string" && value.startsWith("plugin:");
@@ -349,8 +361,8 @@ export function ProjectDetail() {
   const location = useLocation();
   const [fieldSaveStates, setFieldSaveStates] = useState<Partial<Record<ProjectConfigFieldKey, ProjectFieldSaveState>>>({});
   const [dismissedLeftProjectIds, setDismissedLeftProjectIds] = useState<Set<string>>(() => new Set());
-  const fieldSaveRequestIds = useRef<Partial<Record<ProjectConfigFieldKey, number>>>({});
   const fieldSaveTimers = useRef<Partial<Record<ProjectConfigFieldKey, ReturnType<typeof setTimeout>>>>({});
+  const isMountedRef = useRef(true);
   const routeProjectRef = projectId ?? "";
   const routeCompanyId = useMemo(() => {
     if (!companyPrefix) return null;
@@ -585,7 +597,9 @@ export function ProjectDetail() {
   }, [project?.id, projectMembershipState]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       Object.values(fieldSaveTimers.current).forEach((timer) => {
         if (timer) clearTimeout(timer);
       });
@@ -593,6 +607,11 @@ export function ProjectDetail() {
   }, []);
 
   const setFieldState = useCallback((field: ProjectConfigFieldKey, state: ProjectFieldSaveState) => {
+    const existing = fieldSaveTimers.current[field];
+    if (existing) {
+      clearTimeout(existing);
+      delete fieldSaveTimers.current[field];
+    }
     setFieldSaveStates((current) => ({ ...current, [field]: state }));
   }, []);
 
@@ -609,27 +628,73 @@ export function ProjectDetail() {
     }, delayMs);
   }, []);
 
-  const updateProjectField = useCallback(async (field: ProjectConfigFieldKey, data: Record<string, unknown>) => {
-    const requestId = (fieldSaveRequestIds.current[field] ?? 0) + 1;
-    fieldSaveRequestIds.current[field] = requestId;
-    setFieldState(field, "saving");
-    try {
-      const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
+  const fieldSaveHandlersRef = useRef<
+    ProjectFieldSaveQueueOptions<ProjectConfigFieldKey, QueuedProjectFieldSave, Project>
+  >({
+    save: (_field, payload) =>
+      projectsApi.update(payload.projectLookupRef, payload.data, payload.requestCompanyId),
+  });
+  fieldSaveHandlersRef.current = {
+    save: (_field, payload) =>
+      projectsApi.update(payload.projectLookupRef, payload.data, payload.requestCompanyId),
+    onStateChange: (field, state) => {
+      if (!isMountedRef.current) return;
+      setFieldState(field, state);
+      if (state === "saved") scheduleFieldReset(field, 1800);
+      else if (state === "error") scheduleFieldReset(field, 3000);
+    },
+    onBatchSuccess: (_field, payload, updated) => {
       const notice = configurationWarningMessages(updated);
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
-      invalidateProject();
-      if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
-      if (data.leadAgentId !== undefined) queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.all });
-      if (fieldSaveRequestIds.current[field] !== requestId) return;
-      setFieldState(field, "saved");
-      scheduleFieldReset(field, 1800);
-    } catch (error) {
-      if (fieldSaveRequestIds.current[field] !== requestId) return;
-      setFieldState(field, "error");
-      scheduleFieldReset(field, 3000);
-      throw error;
-    }
-  }, [invalidateProject, lookupCompanyId, projectLookupRef, pushToast, queryClient, resolvedCompanyId, scheduleFieldReset, setFieldState]);
+      if (payload.data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
+      if (payload.data.leadAgentId !== undefined) queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.all });
+    },
+    onSettledSuccess: (_field, payload, updated) => {
+      const refs = new Set([payload.routeProjectRef, payload.projectLookupRef]);
+      for (const ref of refs) {
+        if (updated && typeof updated === "object" && "id" in updated) {
+          queryClient.setQueriesData<Project>(
+            { queryKey: queryKeys.projects.detail(ref) },
+            (previous) => (previous ? { ...previous, ...updated } : updated),
+          );
+        }
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(ref) });
+      }
+      if (payload.invalidationCompanyId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(payload.invalidationCompanyId) });
+      }
+    },
+  };
+
+  const fieldSaveQueueRef = useRef<ReturnType<
+    typeof createProjectFieldSaveQueue<ProjectConfigFieldKey, QueuedProjectFieldSave, Project>
+  > | null>(null);
+  if (!fieldSaveQueueRef.current) {
+    fieldSaveQueueRef.current = createProjectFieldSaveQueue<
+      ProjectConfigFieldKey,
+      QueuedProjectFieldSave,
+      Project
+    >({
+      save: (field, payload) => fieldSaveHandlersRef.current.save(field, payload),
+      onStateChange: (field, state) => fieldSaveHandlersRef.current.onStateChange?.(field, state),
+      onBatchSuccess: (field, payload, result) =>
+        fieldSaveHandlersRef.current.onBatchSuccess?.(field, payload, result),
+      onSettledSuccess: (field, payload, result) =>
+        fieldSaveHandlersRef.current.onSettledSuccess?.(field, payload, result),
+    });
+  }
+
+  const updateProjectField = useCallback(
+    (field: ProjectConfigFieldKey, data: Record<string, unknown>) =>
+      fieldSaveQueueRef.current!.enqueue(field, {
+        data,
+        projectLookupRef,
+        routeProjectRef,
+        requestCompanyId: resolvedCompanyId ?? lookupCompanyId,
+        invalidationCompanyId: resolvedCompanyId,
+      }),
+    [lookupCompanyId, projectLookupRef, resolvedCompanyId, routeProjectRef],
+  );
 
   const projectBudgetSummary = useMemo(() => {
     const matched = budgetOverview?.policies.find(

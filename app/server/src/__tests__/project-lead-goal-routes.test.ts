@@ -61,9 +61,9 @@ describeEmbeddedPostgres("project lead, goal link, and goal ownership routes", (
     await db.delete(activityLog);
     await db.delete(projectGoals);
     await db.delete(projectAccessMembers);
+    await db.delete(projects);
     await db.update(goals).set({ parentId: null });
     await db.delete(goals);
-    await db.delete(projects);
     await db.update(agents).set({ reportsTo: null });
     await db.delete(agents);
     await db.delete(companyMemberships);
@@ -403,6 +403,12 @@ describeEmbeddedPostgres("project lead, goal link, and goal ownership routes", (
       status: "planned",
       visibility: "open",
     }).returning();
+    const [outsideProject] = await db.insert(projects).values({
+      companyId,
+      name: "Outside Boundary Project",
+      status: "planned",
+      visibility: "open",
+    }).returning();
     const [privateProject] = await db.insert(projects).values({
       companyId,
       name: "Private Project",
@@ -486,17 +492,42 @@ describeEmbeddedPostgres("project lead, goal link, and goal ownership routes", (
     expect((await request(agentForViewerApp).patch(`/api/goals/${goalId}`).send({ ownerAgentId: null })).status).toBe(403);
 
     // Low-trust, skill_test, task_bridge, pending_approval, and terminated agents are denied
-    const restrictedActors: Express.Request["actor"][] = [
-      { type: "agent", source: "agent_key", agentId: lowTrustAgentId, companyId, keyScope: { kind: "standard" } },
-      { type: "agent", source: "agent_jwt", agentId: standardAgentId, companyId, keyScope: { kind: "skill_test", issueId: randomUUID() } },
-      { type: "agent", source: "agent_key", agentId: standardAgentId, companyId, keyScope: { kind: "task_bridge", parentIssueId: randomUUID() } },
-      { type: "agent", source: "agent_key", agentId: pendingAgentId, companyId, keyScope: { kind: "standard" } },
-      { type: "agent", source: "agent_key", agentId: terminatedAgentId, companyId, keyScope: { kind: "standard" } },
+    // mutations; PATCH on an unreadable project hides existence behind 404 while a readable
+    // project whose edit is denied returns 403.
+    const restrictedCases: Array<{
+      actor: Express.Request["actor"];
+      openProjectPatchStatus: 403 | 404;
+      outsideProjectPatchStatus?: 403 | 404;
+    }> = [
+      {
+        actor: { type: "agent", source: "agent_key", agentId: lowTrustAgentId, companyId, keyScope: { kind: "standard" } },
+        openProjectPatchStatus: 403,
+        outsideProjectPatchStatus: 404,
+      },
+      {
+        actor: { type: "agent", source: "agent_jwt", agentId: standardAgentId, companyId, keyScope: { kind: "skill_test", issueId: randomUUID() } },
+        openProjectPatchStatus: 404,
+      },
+      {
+        actor: { type: "agent", source: "agent_key", agentId: standardAgentId, companyId, keyScope: { kind: "task_bridge", parentIssueId: randomUUID() } },
+        openProjectPatchStatus: 404,
+      },
+      {
+        actor: { type: "agent", source: "agent_key", agentId: pendingAgentId, companyId, keyScope: { kind: "standard" } },
+        openProjectPatchStatus: 403,
+      },
+      {
+        actor: { type: "agent", source: "agent_key", agentId: terminatedAgentId, companyId, keyScope: { kind: "standard" } },
+        openProjectPatchStatus: 403,
+      },
     ];
-    for (const actor of restrictedActors) {
-      const restrictedApp = createApp(db, actor);
+    for (const testCase of restrictedCases) {
+      const restrictedApp = createApp(db, testCase.actor);
       expect((await request(restrictedApp).post(`/api/companies/${companyId}/projects`).send({ name: "Blocked" })).status).toBe(403);
-      expect((await request(restrictedApp).patch(`/api/projects/${openProject!.id}`).send({ name: "Blocked" })).status).toBe(403);
+      expect((await request(restrictedApp).patch(`/api/projects/${openProject!.id}`).send({ name: "Blocked" })).status).toBe(testCase.openProjectPatchStatus);
+      if (testCase.outsideProjectPatchStatus !== undefined) {
+        expect((await request(restrictedApp).patch(`/api/projects/${outsideProject!.id}`).send({ name: "Blocked" })).status).toBe(testCase.outsideProjectPatchStatus);
+      }
       expect((await request(restrictedApp).post(`/api/companies/${companyId}/goals`).send({ title: "Blocked" })).status).toBe(403);
       expect((await request(restrictedApp).patch(`/api/goals/${goalId}`).send({ title: "Blocked" })).status).toBe(403);
     }

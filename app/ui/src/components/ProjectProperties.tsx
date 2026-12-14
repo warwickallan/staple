@@ -1,7 +1,7 @@
 import { authApi } from "@/api/auth";
 import { accessApi } from "@/api/access";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
-import { useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project, SharedWorkspaceConcurrency } from "@paperclipai/shared";
@@ -296,11 +296,67 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
     ? companyAgents.find((agent) => agent.id === project.leadAgentId) ?? null
     : null;
   const decisionOwnerOptions = (userDirectory?.users ?? []).filter((entry) => entry.user?.id);
-  const projectGoalIds = project.goalIds?.length
-    ? project.goalIds
-    : project.goalId
-      ? [project.goalId]
-      : [];
+  const projectGoalIds = useMemo(
+    () => (project.goalIds?.length ? project.goalIds : project.goalId ? [project.goalId] : []),
+    [project.goalIds, project.goalId],
+  );
+  const projectGoalIdsKey = JSON.stringify(projectGoalIds);
+  const [goalIdsOverride, setGoalIdsOverride] = useState<string[] | null>(null);
+  const inFlightGoalSavesRef = useRef(0);
+  const latestGoalRevisionRef = useRef(0);
+  const lastProjectIdRef = useRef(project.id);
+  const lastProjectGoalIdsKeyRef = useRef(projectGoalIdsKey);
+
+  useEffect(() => {
+    if (lastProjectIdRef.current !== project.id) {
+      lastProjectIdRef.current = project.id;
+      lastProjectGoalIdsKeyRef.current = projectGoalIdsKey;
+      latestGoalRevisionRef.current += 1;
+      inFlightGoalSavesRef.current = 0;
+      setGoalIdsOverride(null);
+      return;
+    }
+    if (lastProjectGoalIdsKeyRef.current !== projectGoalIdsKey) {
+      lastProjectGoalIdsKeyRef.current = projectGoalIdsKey;
+      if (inFlightGoalSavesRef.current === 0) {
+        setGoalIdsOverride(null);
+      }
+    }
+  }, [project.id, projectGoalIdsKey]);
+
+  const displayedGoalIds = goalIdsOverride ?? projectGoalIds;
+
+  const handleGoalsChange = (nextGoalIds: string[]) => {
+    setGoalIdsOverride(nextGoalIds);
+    if (!onFieldUpdate) {
+      onUpdate?.({ goalIds: nextGoalIds });
+      return;
+    }
+    const targetProjectId = project.id;
+    const revision = ++latestGoalRevisionRef.current;
+    inFlightGoalSavesRef.current += 1;
+    const nextGoalIdsKey = JSON.stringify(nextGoalIds);
+    void (async () => {
+      try {
+        await onFieldUpdate("goals", { goalIds: nextGoalIds });
+        if (lastProjectIdRef.current !== targetProjectId) return;
+        inFlightGoalSavesRef.current = Math.max(0, inFlightGoalSavesRef.current - 1);
+        if (
+          latestGoalRevisionRef.current === revision &&
+          inFlightGoalSavesRef.current === 0 &&
+          lastProjectGoalIdsKeyRef.current === nextGoalIdsKey
+        ) {
+          setGoalIdsOverride(null);
+        }
+      } catch {
+        if (lastProjectIdRef.current !== targetProjectId) return;
+        inFlightGoalSavesRef.current = Math.max(0, inFlightGoalSavesRef.current - 1);
+        if (latestGoalRevisionRef.current === revision) {
+          setGoalIdsOverride(null);
+        }
+      }
+    })();
+  };
   const providerConfiguration = project.workspaceProvider;
   const projectStoragePluginId = project.executionWorkspacePolicy?.storageProviderPluginId ?? null;
   const showStorageAvailability = Boolean(projectStoragePluginId || providerConfiguration?.providers.length);
@@ -615,13 +671,13 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
           <div className="space-y-1" data-testid="project-goals">
             <ProjectGoalPicker
               goals={companyGoals}
-              selectedGoalIds={projectGoalIds}
+              selectedGoalIds={displayedGoalIds}
               selectedGoalRefs={project.goals}
               linkGoals
               disabled={!canMutate}
               triggerTestId="project-add-goal"
-              buttonLabel={projectGoalIds.length > 0 ? "Edit goals" : "Add goal"}
-              onChange={(goalIds) => commitField("goals", { goalIds })}
+              buttonLabel={displayedGoalIds.length > 0 ? "Edit goals" : "Add goal"}
+              onChange={handleGoalsChange}
             />
             <p className="text-(length:--text-micro) text-muted-foreground">
               Link the organization or team goals this project advances.
