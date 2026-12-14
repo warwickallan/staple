@@ -32,5 +32,6 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 ## What's here
 - `app\`: Paperclip's source, our starting point.
 - `carbon-buzz\`: lets Carbon answer in Buzz. Working since 10 Dec 2026; tests in `test.mjs`.
+- `AntiGravity\`: Carbon's early plans. Ideas, not orders.
 - `docs\`: knowledge index (`README.md`) and `lessons.md`.
 - `START-HERE.md`: background kept by GPT.
