@@ -3,6 +3,14 @@
 One line each, newest first: what went wrong or nearly did, and what to do instead. A PR that teaches something adds its
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
 
+## 14 December 2026: a living chief executive still receives new hires
+
+- **Stopping a compulsory chief executive is not the same as dropping their chain.** A new hire stays a peer. When a living chief executive already exists, the hire still reports to them. *(PR #102)*
+
+## 13 December 2026: a company with no agent can be finished
+
+- **An empty agent list is not an unfinished company.** Remember when the founder starts human-led, and file a new hire as a peer. A chief executive stays optional. *(#16)*
+
 ## 13 December 2026
 
 - **Append an UNANSWERED line; don't rewrite the bridge log.** The wake path appends `log.jsonl` while the check reads it, and a full rewrite can drop a `woke` line. *(PR #103, GH-21.)*

@@ -9,6 +9,7 @@ import {
   Users,
   MessageCircle,
   Inbox,
+  ShieldCheck,
 } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -59,8 +60,9 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
   // PAP-670: with both flags off the bar is the original Home · Tasks · + ·
   // Agents · Inbox. Agent Chat adds Chat in the second slot (Home · Chat · + ·
   // Tasks · Agents). Combined Inbox + Task List drops Inbox as a destination —
-  // it is a view inside Tasks, so its unread badge rides on Tasks. The grid
-  // tracks the live count, so the bar stays evenly divided in every mix.
+  // it is a view inside Tasks, so its unread badge rides on Tasks. Approvals
+  // stays at the end of each layout so existing controls keep their positions.
+  // The grid tracks the live count, so the bar stays evenly divided in every mix.
   const items = useMemo<MobileNavItem[]>(
     () => coordinatorWorkspaceEnabled ? [
       ...(responsibilitiesHome
@@ -70,6 +72,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
       { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
       { type: "link", to: "/decisions", label: "Inbox", icon: Inbox, badge: attentionCount },
       { type: "action", label: "New task", icon: SquarePen, onClick: () => openNewIssue() },
+      { type: "link", to: "/approvals", label: "Approvals", icon: ShieldCheck },
     ] : !agentChatEnabled && !combinedInboxTasksEnabled ? [
       { type: "link", to: homePath, label: "Home", icon: House },
       { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
@@ -82,6 +85,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
         icon: Inbox,
         badge: inboxBadge.inbox,
       },
+      { type: "link", to: "/approvals", label: "Approvals", icon: ShieldCheck },
     ] : [
       { type: "link", to: homePath, label: "Home", icon: House },
       ...(agentChatEnabled
@@ -99,6 +103,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
       ...(!combinedInboxTasksEnabled
         ? [{ type: "link", to: "/inbox", label: "Inbox", icon: Inbox, badge: inboxBadge.inbox } as MobileNavItem]
         : []),
+      { type: "link", to: "/approvals", label: "Approvals", icon: ShieldCheck },
     ],
     [openNewIssue, inboxBadge.inbox, agentChatEnabled, combinedInboxTasksEnabled, coordinatorWorkspaceEnabled, attentionCount, homePath, responsibilitiesHome],
   );

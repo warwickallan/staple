@@ -149,7 +149,9 @@ test('end to end: moving an app file out of app/ still runs both checks (rename,
   assert.equal(r.status, 1, r.stdout);
 });
 
-test('end to end: a docs file whose name contains a newline is not misread as an app path', () => {
+test('end to end: a docs file whose name contains a newline is not misread as an app path', {
+  skip: process.platform === 'win32' ? 'Windows cannot create a file name containing a newline' : false,
+}, () => {
   const o = runChanges(['docs/a\napp/x.ts']);
   assert.deepEqual(o, { tests: 'false', package: 'false' });
 });

@@ -27,6 +27,9 @@ export const companies = pgTable(
     // user's "For you" list (Raise limit / Keep paused) while the Company view
     // keeps showing it. Placement only; it grants no authority.
     budgetOwnerUserId: text("budget_owner_user_id"),
+    // Set when a founder finishes onboarding with no agents. Until then, an
+    // empty company is still the first-agent step.
+    onboardingCompletedAt: timestamp("onboarding_completed_at", { withTimezone: true }),
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()
       .default(false),
