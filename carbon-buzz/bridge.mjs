@@ -43,7 +43,7 @@ function nextSlot() {
 function tellCapped(ev, anc, channel) {
   for (const [k, until] of Object.entries(st.noticed)) if (until <= now()) delete st.noticed[k];
   if (!channel || Object.hasOwn(st.noticed, ev.pubkey) || !ws || ws.readyState !== 1) return false;
-  const slot = nextSlot(); st.noticed[ev.pubkey] = slot;
+  const slot = Math.ceil(nextSlot() / 60000) * 60000; st.noticed[ev.pubkey] = slot; // rounded UP to the minute shown, so a retry at the told time is not dropped
   const to = anc ? anc[1] : ev.id, tags = [['h', channel]]; if (/^[0-9a-f]{64}$/.test(to)) tags.push(['e', to, '', 'reply']);
   const text = `${cfg.name}'s wake cap is reached, so your message was not delivered. The next slot frees at ${new Date(slot).toISOString().slice(0, 16).replace('T', ' ')} UTC; please resend then. This notice is sent once per sender per window.`;
   publish(ws, id, { kind: 9, content: text, tags, created_at: Math.floor(now() / 1000) })

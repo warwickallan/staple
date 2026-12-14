@@ -146,7 +146,7 @@ try {
   const notices = () => posts.filter((p) => /wake cap/i.test(p.content));
   const cappedLog = () => readFileSync(join(dir, 'data', 'log.jsonl'), 'utf-8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.ev === 'capped');
   t('no cap notice is sent while mentions are still being woken', notices().length === 0);
-  const loops = [];
+  const loops = []; let shown = 0;
   for (let i = 0; i < 5; i++) loops.push(say('@Carbon loop ' + i).id); await until(() => wakes().length >= 10); await wait(2000);
   t('runaway chatter is capped', wakes().length === 10);
   // GH-22: a capped sender is told once, in their own thread, when the next slot frees.
@@ -154,7 +154,10 @@ try {
     /\d{4}-\d\d-\d\d \d\d:\d\d UTC/.test(notices()[0].content) && notices()[0].tags.some((x) => x[0] === 'h' && x[1] === ROOM) &&
     notices()[0].tags.some((x) => x[0] === 'e' && loops.includes(x[1])) && !/@/.test(notices()[0].content));
   { const m = (notices()[0]?.content || '').match(/(\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC/), at = m ? Date.parse(m[1] + 'T' + m[2] + ':00Z') : 0;
-    t('the next-slot time is in the future and within the wake window', at > Date.now() - 60000 && at <= Date.now() + 600000 + 60000); }
+    const w = JSON.parse(readFileSync(join(dir, 'data', 'state.json'))).wakes.sort((a, b) => a - b), slot = w[w.length - 10] + 600000;
+    t('the next-slot time is a whole minute, never earlier than the true slot, and less than a minute later', at > 0 && at % 60000 === 0 && at >= slot && at < slot + 60000);
+    t('the next-slot time is in the future and within the wake window', at > Date.now() - 1000 && at <= Date.now() + 600000 + 60000);
+    shown = at; }
   say('@Carbon still capped', other); await wait(1500);
   t('a second capped mention from the same sender in the same window gets no second notice', notices().length === 1 && wakes().length === 10);
   { const c = cappedLog(); t('every capped mention is still logged, with whether a notice went out', c.length >= 5 && c.filter((x) => x.notice === true).length === 1 && c.filter((x) => x.notice === false).length >= 1); }
@@ -164,5 +167,11 @@ try {
   { const f = join(dir, 'data', 'state.json'), s2 = JSON.parse(readFileSync(f)); for (const k of Object.keys(s2.noticed ?? {})) s2.noticed[k] = Date.now() - 1000; writeFileSync(f, JSON.stringify(s2)); }
   start(); await listening(); say('@Carbon after the window', other);
   t('in a new window the same sender can be told again', await until(() => notices().length === 3) && wakes().length === 10);
+  // Retry at exactly the told time: move the clock so the told time is now (shift every stored time back by that much).
+  await stop();
+  { const f = join(dir, 'data', 'state.json'), s3 = JSON.parse(readFileSync(f)), d = shown - Date.now();
+    s3.wakes = s3.wakes.map((x) => x - d); for (const k of Object.keys(s3.noticed ?? {})) s3.noticed[k] -= d; writeFileSync(f, JSON.stringify(s3)); }
+  start(); await listening(); say('@Carbon retry at the told time', other);
+  t('a retry at exactly the told time is woken, not silently dropped', await until(() => wakes().length === 11));
 } finally { proc?.kill(); wss.close(); for (const s of socks) s.terminate(); await wait(300); rmSync(dir, { recursive: true, force: true }); }
 console.log(fails ? fails + ' FAILED' : 'ALL PASS'); process.exit(fails ? 1 : 0);
