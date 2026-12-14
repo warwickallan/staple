@@ -162,6 +162,12 @@ import {
   // Goal
   createGoalSchema,
   updateGoalSchema,
+  // Org teams
+  addOrgTeamMemberSchema,
+  addOrgTeamObjectiveSchema,
+  createOrgTeamSchema,
+  linkOrgTeamProjectSchema,
+  setOrgTeamChannelSchema,
   // Secret
   createSecretSchema,
   updateSecretSchema,
@@ -1522,6 +1528,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/approvals/{id}/reject",
   "GET /api/agents/{id}/project-access",
   "POST /api/agents/{id}/project-access",
+  "POST /api/companies/{companyId}/org-teams",
   "GET /api/issues/{id}/pending-questions",
   "GET /api/issues/{id}/decision-receipts",
   "GET /api/issues/{id}/chat-handoffs",
@@ -5970,6 +5977,121 @@ registry.registerPath({
   summary: "Delete a goal",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+// ─── Org teams ───────────────────────────────────────────────────────────────
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/companies/{companyId}/org-teams",
+  tags: ["org-teams"],
+  summary: "List organization teams in a company",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/companies/{companyId}/org-teams",
+  tags: ["org-teams"],
+  summary: "Create an organization team",
+  body: createOrgTeamSchema,
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/org-teams/{id}/workload",
+  tags: ["org-teams"],
+  summary: "Get workload for an organization team",
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registerCurrentRoute({
+  method: "patch",
+  path: "/api/org-teams/{id}",
+  tags: ["org-teams"],
+  summary: "Set the channel for an organization team",
+  body: setOrgTeamChannelSchema,
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/org-teams/{id}/members",
+  tags: ["org-teams"],
+  summary: "Add a member agent to an organization team",
+  body: addOrgTeamMemberSchema,
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
+});
+
+registerCurrentRoute({
+  method: "delete",
+  path: "/api/org-teams/{id}/members/{agentId}",
+  tags: ["org-teams"],
+  summary: "Remove a member agent from an organization team",
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/org-teams/{id}/objectives",
+  tags: ["org-teams"],
+  summary: "Add an objective goal to an organization team",
+  body: addOrgTeamObjectiveSchema,
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/org-teams/{id}/projects",
+  tags: ["org-teams"],
+  summary: "Link a project to an organization team",
+  body: linkOrgTeamProjectSchema,
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
 });
 
 // ─── Secrets ─────────────────────────────────────────────────────────────────
