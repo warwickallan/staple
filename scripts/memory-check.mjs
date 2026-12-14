@@ -9,10 +9,10 @@
 //   name, description or type; a broken [[link]] or file link; two facts with the same name.
 // WARN (exit 0): a type outside user/feedback/project/reference; near-identical descriptions; a fact file the
 //   index never mentions; an index line over 150 characters; a line that reads as live state ("pending",
-//   "awaiting", "next step" or "next steps"). Live state belongs on the card, not in memory (#71, Pax point 1).
+//   "awaiting", "waiting on", "next step", "next steps" or "TODO"). Live state belongs on the card, not in memory (#71, Pax point 1).
 //   Dates are never flagged: a bare date is usually provenance, and flagging it was noise (PR 99 review).
 //   --today and checkMemory's `today` option are still accepted, so existing callers keep working, but no rule uses them.
-// Fenced and inline code are ignored. Content is reported by file and line only; the checker repairs nothing.
+// Fenced and inline code are ignored; quoted (`>`) lines are ignored for live state. Content is reported by file and line only; the checker repairs nothing.
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,7 +22,7 @@ export const REQUIRED = Object.freeze(['name', 'description', 'type']);
 export const TYPES = Object.freeze(['user', 'feedback', 'project', 'reference']);
 export const MAX_INDEX_LINE = 150;
 export const NEAR_DUPLICATE = 0.85;
-const LIVE_WORDS = /\b(pending|awaiting|next step|next steps)\b/i;
+const LIVE_WORDS = /\b(pending|awaiting|waiting on|next step|next steps|todo)\b/i;
 
 // Frontmatter: '---' first line, 'key: value' lines, '---'. Indented lines continue the previous value.
 export function parseFrontmatter(text) {
@@ -167,6 +167,7 @@ export function checkMemory(dir, _options = {}) {   // _options.today is accepte
         if (line.length > MAX_INDEX_LINE) add('warn', f, n, 'index-line', `${line.length} characters (over ${MAX_INDEX_LINE})`);
       }
       if (i < bodyStart && !isIndex) return;   // frontmatter: links checked above, no live-state scan
+      if (/^\s*>/.test(line)) return;          // quoted text: not the author's own live state
       const why = LIVE_WORDS.exec(line)?.[0];
       if (why) add('warn', f, n, 'live-state', `reads as live state ("${why}"): put it on the card`);
     });

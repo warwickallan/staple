@@ -105,13 +105,14 @@ test('frontmatter: quoted values, continuation lines, unclosed blocks and repeat
   assert.equal(parseFrontmatter('no fence').reason, 'no frontmatter');
 });
 
-// PR 99 review (nice-to-have): live state is only "pending", "awaiting" and "next step(s)". Dates never warn.
-test('only "pending", "awaiting" and "next step(s)" read as live state; dates never do, today\'s included', () => {
+// PR 99 review (nice-to-have) & #71 follow-up: live state is "pending", "awaiting", "waiting on", "next step(s)" and "TODO". Dates never warn.
+test('live words ("pending", "awaiting", "waiting on", "next step(s)", "TODO") warn; dates and partial words never do', () => {
   const dated = [
     'Seen on 13 Dec.', 'Deploy on 13 Dec: tonight.', 'Note: deploy 2026-12-13.', 'Check again (13 Dec).',
     '- Owner-only rule (Warwick, 13 Dec): only the owner tells Warwick.', 'On Dec 13th we agreed.', '13 December: x',
   ];
-  const live = ['Status: pending.', 'Awaiting review.', 'Next step: ask the owner.', 'Next steps are on the card.',
+  const live = ['Status: pending.', 'Awaiting review.', 'Waiting on Marley.', 'Next step: ask the owner.',
+    'Next steps are on the card.', 'TODO: move this to the card.', 'todo: lowercase still matches.',
     'Deploy on 13 Dec, pending sign-off.'];
   const body = (lines) => lines.join('\n');
   for (const [lines, expected] of [[dated, []], [live, live.map(() => 'warn a.md live-state')]]) {
@@ -122,10 +123,35 @@ test('only "pending", "awaiting" and "next step(s)" read as live state; dates ne
       assert.deepEqual(rules(checkMemory(dir)), expected);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
-  for (const s of ['pendingly', 'next stepping stone', 'awaitingly']) {
+  for (const s of ['pendingly', 'next stepping stone', 'awaitingly', 'TODOs', 'myTODO', 'pseudocode', 'waiting onward']) {
     const dir = tmp({ 'MEMORY.md': '- [A](a.md): example\n', 'a.md': fact('A', 'An example', 'user', s) });
     try { assert.equal(checkMemory(dir).result, 'PASS', s); } finally { rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+test('TODO and waiting on do not trigger inside code fences, inline code, or > quoted lines', () => {
+  const body = [
+    'Inline `TODO` and `waiting on` are ignored.',
+    '> TODO: quoted note',
+    '  > waiting on someone in an indented quote',
+    '>> TODO: nested quote',
+    '```',
+    'TODO: inside backtick fence',
+    'waiting on fence example',
+    '```',
+    '~~~',
+    'TODO: inside tilde fence',
+    '~~~',
+  ].join('\n');
+  const dir = tmp({
+    'MEMORY.md': '- [A](a.md): example\n> TODO: quoted in index\n',
+    'a.md': fact('A', 'An example', 'user', body),
+  });
+  try {
+    const r = checkMemory(dir, { today: TODAY });
+    assert.equal(r.result, 'PASS');
+    assert.deepEqual(r.findings, []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // Marley's pilot, 13 Dec, finding 1 (material): Claude Code memory nests the type under metadata:.
