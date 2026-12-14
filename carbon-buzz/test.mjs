@@ -161,12 +161,12 @@ try {
   say('@Carbon still capped', other); await wait(1500);
   t('a second capped mention from the same sender in the same window gets no second notice', notices().length === 1 && wakes().length === 10);
   { const c = cappedLog(); t('every capped mention is still logged, with whether a notice went out', c.length >= 5 && c.filter((x) => x.notice === true).length === 1 && c.filter((x) => x.notice === false).length >= 1); }
-  say('@Carbon capped too', nt.generateSecretKey());
-  t('a different sender gets its own notice', await until(() => notices().length === 2) && wakes().length === 10);
+  const c2 = say('@Carbon capped too', nt.generateSecretKey()); say('@Carbon replaces held', other);
+  t('a different sender gets its own notice when its capped mention is dropped', await until(() => notices().length === 2) && wakes().length === 10 && notices()[1].tags.some((x) => x[0] === 'e' && x[1] === c2.id));
   await stop();
   { const f = join(dir, 'data', 'state.json'), s2 = JSON.parse(readFileSync(f)); for (const k of Object.keys(s2.noticed ?? {})) s2.noticed[k] = Date.now() - 1000; writeFileSync(f, JSON.stringify(s2)); }
   start(); await listening(); say('@Carbon after the window', other);
-  t('in a new window the same sender can be told again', await until(() => notices().length === 3) && wakes().length === 10);
+  t('in a new window the same sender can be told again when its held mention is dropped', await until(() => notices().length === 3) && wakes().length === 10);
   // Retry at exactly the told time: move the clock so the told time is now (shift every stored time back by that much).
   await stop();
   { const f = join(dir, 'data', 'state.json'), s3 = JSON.parse(readFileSync(f)), d = shown - Date.now();
