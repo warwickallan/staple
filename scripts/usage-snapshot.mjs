@@ -32,7 +32,8 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { trendWithCurrent } from './usage-trend.mjs';
 
-export const DEFAULT_USAGE_DIR = 'C:\\ClaudeStuff\\Shared\\usage';
+import { checkUsageDir, DEFAULT_USAGE_DIR } from './usage-dir.mjs';
+export { DEFAULT_USAGE_DIR };
 export const USAGE_HISTORY_FILENAME = 'usage-history.jsonl';
 export const DEFAULT_USAGE_HISTORY = join(DEFAULT_USAGE_DIR, USAGE_HISTORY_FILENAME);
 export const POOLS = Object.freeze([
@@ -68,7 +69,7 @@ export function usageDir(argv, fallback = DEFAULT_USAGE_DIR) {
     if (dir) throw new Error('--dir was given twice');
     dir = value;
   }
-  return dir ?? fallback;
+  return checkUsageDir(dir ?? fallback);
 }
 
 export function parseSnapshotArgs(argv, fallbackDir = DEFAULT_USAGE_DIR) {
@@ -100,10 +101,10 @@ export function parseSnapshotArgs(argv, fallbackDir = DEFAULT_USAGE_DIR) {
     }
     throw new Error('Invalid command-line arguments');
   }
-  const resolvedDir = dir ?? fallbackDir;
+  const resolvedDir = checkUsageDir(dir ?? fallbackDir);
   return {
     dir: resolvedDir,
-    historyPath: historyPath ?? join(resolvedDir, USAGE_HISTORY_FILENAME),
+    historyPath: checkUsageDir(historyPath ?? join(resolvedDir, USAGE_HISTORY_FILENAME)),
     dryRun,
     appendHistory,
   };
