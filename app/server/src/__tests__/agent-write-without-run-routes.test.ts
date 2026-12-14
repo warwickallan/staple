@@ -45,6 +45,15 @@ const HEARTBEAT = {
   intervalSec: 0,
   maxConcurrentRuns: 1,
 };
+// Wake-enabled peer (Rook, PR 92): wakes on demand and on assignment, so only the
+// runless-write rule can keep it asleep. The timer stays off so nothing else wakes it.
+const WAKE_ENABLED_HEARTBEAT = {
+  enabled: false,
+  wakeOnDemand: true,
+  wakeOnAssignment: true,
+  intervalSec: 0,
+  maxConcurrentRuns: 1,
+};
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 
 /**
@@ -74,8 +83,13 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
   const peerId = randomUUID();
   const lowTrustId = randomUUID();
   const foreignAgentId = randomUUID();
+  const wakePeerId = randomUUID();
 
   const activeRunId = randomUUID();
+  const wakeTestRunId = randomUUID();
+  const wakePeerIssueId = randomUUID();
+  const wakeReassignIssueId = randomUUID();
+  const wakeRunBackedIssueId = randomUUID();
   const ownOpenIssueId = randomUUID();
   const ownUnlockedInProgressId = randomUUID();
   const ownLockedInProgressId = randomUUID();
@@ -198,6 +212,13 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
         status: "active",
         membershipRole: "member",
       },
+      {
+        companyId: companyAId,
+        principalType: "agent",
+        principalId: wakePeerId,
+        status: "active",
+        membershipRole: "member",
+      },
     ]);
 
     await db.insert(agents).values([
@@ -247,16 +268,37 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
         adapterConfig: {},
         runtimeConfig: { heartbeat: HEARTBEAT },
       },
+      {
+        id: wakePeerId,
+        companyId: companyAId,
+        name: "Wake-Enabled Peer Seat",
+        adapterType: ADAPTER,
+        status: "idle",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: WAKE_ENABLED_HEARTBEAT },
+      },
     ]);
 
-    await db.insert(heartbeatRuns).values({
-      id: activeRunId,
-      companyId: companyAId,
-      agentId: writerId,
-      status: "running",
-      responsibleUserId: boardUserId,
-      contextSnapshot: { issueId: ownLockedInProgressId },
-    });
+    await db.insert(heartbeatRuns).values([
+      {
+        id: activeRunId,
+        companyId: companyAId,
+        agentId: writerId,
+        status: "running",
+        responsibleUserId: boardUserId,
+        contextSnapshot: { issueId: ownLockedInProgressId },
+      },
+      {
+        // A separate live run for the run-backed wake check, so the cap test's
+        // per-run counter on activeRunId is untouched.
+        id: wakeTestRunId,
+        companyId: companyAId,
+        agentId: writerId,
+        status: "running",
+        responsibleUserId: boardUserId,
+        contextSnapshot: { issueId: ownOpenIssueId },
+      },
+    ]);
 
     await db.insert(issues).values([
       {
@@ -328,6 +370,33 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
         conversationState: "active",
         responsibleUserId: boardUserId,
         issueNumber: 7,
+      },
+      {
+        id: wakePeerIssueId,
+        companyId: companyAId,
+        title: "Wake-enabled peer todo card",
+        status: "todo",
+        assigneeAgentId: wakePeerId,
+        responsibleUserId: boardUserId,
+        issueNumber: 8,
+      },
+      {
+        id: wakeReassignIssueId,
+        companyId: companyAId,
+        title: "Unassigned card to hand to the wake-enabled peer",
+        status: "todo",
+        assigneeAgentId: null,
+        responsibleUserId: boardUserId,
+        issueNumber: 9,
+      },
+      {
+        id: wakeRunBackedIssueId,
+        companyId: companyAId,
+        title: "Wake-enabled peer card for the run-backed check",
+        status: "todo",
+        assigneeAgentId: wakePeerId,
+        responsibleUserId: boardUserId,
+        issueNumber: 10,
       },
       {
         id: foreignIssueId,
@@ -623,7 +692,11 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     const extraRuns = await db
       .select()
       .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyAId), ne(heartbeatRuns.id, activeRunId)));
+      .where(and(
+        eq(heartbeatRuns.companyId, companyAId),
+        ne(heartbeatRuns.id, activeRunId),
+        ne(heartbeatRuns.id, wakeTestRunId),
+      ));
     expect(extraRuns).toHaveLength(0);
     expect(wakeRequests).toHaveLength(0);
     expect(startedRuns).toHaveLength(0);
@@ -661,6 +734,93 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
       { message: "Hello" },
     );
     expect(chatMsgDenied.status, chatMsgDenied.text).toBe(403);
+  }, 60_000);
+
+  it("runless @mention comments and runless assignment wake no one on a separate wake-enabled peer; run-backed still wakes (Hermes, PR 92)", async () => {
+    const granted = await requestJson(
+      "PATCH",
+      `/agents/${writerId}/permission-grants`,
+      boardToken,
+      { permissionKey: "tasks:write_without_run", enabled: true },
+    );
+    expect(granted.status, granted.text).toBe(200);
+
+    const wakeRowsFor = (agentId: string) =>
+      db
+        .select()
+        .from(agentWakeupRequests)
+        .where(and(
+          eq(agentWakeupRequests.companyId, companyAId),
+          eq(agentWakeupRequests.agentId, agentId),
+        ));
+    // Wakes are dispatched after the response, so give a would-be wake time to land.
+    const settle = async (agentId: string, minCount: number) => {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        const rows = await wakeRowsFor(agentId);
+        if (rows.length >= minCount) return rows;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return wakeRowsFor(agentId);
+    };
+    expect(await wakeRowsFor(wakePeerId)).toHaveLength(0);
+
+    // 1. Runless comment on the wake-enabled peer's card: the ordinary
+    //    issue_commented wake would be accepted by the scheduler, so it must not be sent.
+    const runlessComment = await requestJson(
+      "POST",
+      `/issues/${wakePeerIssueId}/comments`,
+      writerToken,
+      { body: `Chat note for the peer [Peer](agent://${wakePeerId})` },
+    );
+    expect(runlessComment.status, runlessComment.text).toBe(201);
+    expect(runlessComment.body).toMatchObject({ createdByRunId: null });
+
+    // 2. Runless PATCH with a comment on the same card.
+    const runlessPatchComment = await requestJson(
+      "PATCH",
+      `/issues/${wakePeerIssueId}`,
+      writerToken,
+      { priority: "high", comment: "Runless PATCH comment for the peer" },
+    );
+    expect(runlessPatchComment.status, runlessPatchComment.text).toBe(200);
+
+    // 3. Runless PATCH that assigns a card to the peer (issue_assigned path).
+    const runlessAssign = await requestJson(
+      "PATCH",
+      `/issues/${wakeReassignIssueId}`,
+      writerToken,
+      { assigneeAgentId: wakePeerId },
+    );
+    expect(runlessAssign.status, runlessAssign.text).toBe(200);
+    expect(runlessAssign.body).toMatchObject({ assigneeAgentId: wakePeerId });
+
+    expect(await settle(wakePeerId, 1)).toHaveLength(0);
+    const peerRuns = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyAId), eq(heartbeatRuns.agentId, wakePeerId)));
+    expect(peerRuns).toHaveLength(0);
+
+    // 4. Run-backed comment on the peer's other card: unchanged, the peer is woken.
+    const runBacked = await requestJson(
+      "POST",
+      `/issues/${wakeRunBackedIssueId}/comments`,
+      writerToken,
+      { body: "Run-backed note for the peer" },
+      { "x-paperclip-run-id": wakeTestRunId },
+    );
+    expect(runBacked.status, runBacked.text).toBe(201);
+    expect(runBacked.body).toMatchObject({ createdByRunId: wakeTestRunId });
+
+    const wakeRows = await settle(wakePeerId, 1);
+    expect(wakeRows).toHaveLength(1);
+    expect(wakeRows[0]).toMatchObject({
+      agentId: wakePeerId,
+      reason: "issue_commented",
+      payload: expect.objectContaining({ issueId: wakeRunBackedIssueId }),
+    });
+    expect(wakeRows[0]?.status).not.toBe("skipped");
   }, 60_000);
 
   it("enforces revocation, paused/terminated status, membership, company scope, viewer ceiling, scoped keys, low trust, and bogus run headers", async () => {
@@ -735,6 +895,16 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
       { permissionKey: "tasks:write_without_run", enabled: true },
     );
     expect(lowTrustGrant.status, lowTrustGrant.text).toBe(200);
+    const lowTrustGrantRows = await db
+      .select()
+      .from(principalPermissionGrants)
+      .where(and(
+        eq(principalPermissionGrants.companyId, companyAId),
+        eq(principalPermissionGrants.principalType, "agent"),
+        eq(principalPermissionGrants.principalId, lowTrustId),
+        eq(principalPermissionGrants.permissionKey, "tasks:write_without_run"),
+      ));
+    expect(lowTrustGrantRows).toHaveLength(1);
     expect((await requestJson(
       "POST",
       `/issues/${ownOpenIssueId}/comments`,
