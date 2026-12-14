@@ -14,6 +14,7 @@ Durable Markdown lives here in git; live status and coordination stay in records
 - [`../MARLEY-CONTRACT.md`](../MARLEY-CONTRACT.md): standing five engineering rules and working agreement.
 - [`lessons.md`](lessons.md): one-line-per-lesson log; update in the same PR as the `Lesson:` line.
 - [`gen3-agent.md`](gen3-agent.md): Gen 3 agent definition and the read-only reference check (`node scripts/gen3-check.mjs`).
+- [`memory-routine.md`](memory-routine.md): per-machine memory check that posts count-only lines to home cards (`node scripts/memory-routine.mjs`).
 - [`staple-test-install.md`](staple-test-install.md): installer backup contents, validation, and restore layout.
 - `../work/` (git-ignored): local working notes and staged drafts, never committed.
 
@@ -27,7 +28,7 @@ Superseded on live plan and workflow by `#6` and `../AGENTS.md`.
 1. Read `AGENTS.md`, `MARLEY-CONTRACT.md`, this index, and `docs/lessons.md`.
 2. If a live record or `gh` won't answer, see Retrieval gaps below.
 3. Query `#6`, the target issue, recent PRs, and your Paperclip card via CLI/tools before acting.
-4. When you start a job, add its Buzz thread link to the card (#4): `node scripts/buzz-thread-link.mjs <card> --link <buzz://message link>` checks first (dry run), then `--live` posts it once (`--run-id` is optional for seats with `tasks:write_without_run`). To promote a Buzz thread into a new unassigned card (#17), use `--create --title "<title>" [--parent <card>] [--description "<text>"]` (also dry-run by default and idempotent).
+4. When you start a job, add its Buzz thread link to the card (#4): `node scripts/buzz-thread-link.mjs <card> --link <buzz://message link>` checks first (dry run), then `--live` posts it once (`--run-id` is optional for seats with `tasks:write_without_run`; pass `--runless` to ignore `PAPERCLIP_RUN_ID` unless `--run-id` is given explicitly). To promote a Buzz thread into a new unassigned card (#17), use `--create --title "<title>" [--parent <card>] [--description "<text>"]` (also dry-run by default and idempotent).
 
 ## Retrieval gaps
 - Seats without a board key can't read live cards (Mack is fixing that).

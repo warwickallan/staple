@@ -44,7 +44,10 @@ export function useGiveToAgent(companyId: string) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.all });
       if (item.kind === "task") void queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
       if (item.kind === "routine") void queryClient.invalidateQueries({ queryKey: ["routines", companyId] });
-      if (item.kind === "project") void queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
+      if (item.kind === "project") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(item.id) });
+      }
     },
   });
 }

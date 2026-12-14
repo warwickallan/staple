@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { run } from './memory-routine.mjs';
+import { checkMemory } from './memory-check.mjs';
+
+// Made-up memory folders written at runtime, temp dirs only, a mocked fetch. No real memory, no board.
+const NOW = Date.parse('2026-12-14T09:00:00Z');
+const KEY = 'test-board-key-1234567890';
+const fact = (name, description, type = 'user', body = 'Plain text.') => `---\nname: ${name}\ndescription: ${description}\ntype: ${type}\n---\n${body}\n`;
+
+function rig(agents) {
+  const root = mkdtempSync(join(tmpdir(), 'memory-routine-'));
+  const cfg = {};
+  for (const [name, spec] of Object.entries(agents)) {
+    const dir = join(root, 'mem-' + name);
+    mkdirSync(dir, { recursive: true });
+    for (const [f, t] of Object.entries(spec.files ?? {})) writeFileSync(join(dir, f), t);
+    cfg[name] = { bank: join(root, 'bank.md'), ...(spec.noMemory ? {} : { memory: spec.asFile ? join(dir, 'MEMORY.md') : dir }), ...(spec.card ? { card: spec.card } : {}) };
+  }
+  const local = join(root, 'agents-local.json');
+  writeFileSync(local, JSON.stringify(cfg));
+  return { root, local, dir: (n) => join(root, 'mem-' + n), env: { STAPLE_AGENTS_LOCAL: local, STAPLE_BOARD_KEY: KEY, STAPLE_URL: 'http://board.test' } };
+}
+const CLEAN = { 'MEMORY.md': '- [A](a.md): a note\n', 'a.md': fact('A', 'A note') };
+const FAULTY = { 'MEMORY.md': '- [A](a.md): a note\n- [gone](gone.md): missing\n', 'a.md': fact('A', 'A note', 'user', 'Next step: ship it.'), 'b.md': fact('B', 'Something else entirely', 'gossip') };
+
+// status: map card -> board status; posts and gets are recorded.
+function board(statuses = {}) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    const u = new URL(url); const method = init.method || 'GET';
+    calls.push({ method, path: u.pathname, body: init.body ? JSON.parse(init.body) : null, auth: init.headers?.authorization });
+    const get = /^\/api\/issues\/(STA-\d+)$/.exec(u.pathname);
+    const post = /^\/api\/issues\/([^/]+)\/comments$/.exec(u.pathname);
+    const reply = (code, obj) => ({ status: code, ok: code < 300, headers: new Headers(), text: async () => JSON.stringify(obj) });
+    if (method === 'GET' && get) return statuses[get[1]] === undefined && !(get[1] in statuses) ? reply(404, { error: 'nf' }) : reply(200, { id: 'id-' + get[1], identifier: get[1], status: statuses[get[1]] ?? 'in_progress' });
+    if (method === 'POST' && post) return reply(201, { id: 'c1' });
+    return reply(500, {});
+  };
+  return { fetch, calls, posts: () => calls.filter((c) => c.method === 'POST') };
+}
+const go = (r, argv, b, extra = {}) => run(argv, { env: r.env, fetch: b.fetch, now: NOW, ...extra });
+const cleanup = (r) => rmSync(r.root, { recursive: true, force: true });
+
+test('M1: a clean and a faulty agent give PASS and FAIL lines with per-rule counts, exit 1', async () => {
+  const r = rig({ Ann: { files: CLEAN, card: 'STA-1' }, Bob: { files: FAULTY, card: 'STA-2' } });
+  try {
+    const b = board({ 'STA-1': 'in_progress', 'STA-2': 'in_progress' });
+    const out = await go(r, ['--live'], b);
+    const pm = Object.fromEntries(b.posts().map((p) => [p.path, p.body.body]));
+    assert.equal(pm['/api/issues/id-STA-1/comments'], 'memory-check PASS: 0 errors, 0 warnings — 2026-12-14');
+    const faulty = pm['/api/issues/id-STA-2/comments'];
+    const real = checkMemory(r.dir('Bob'), { today: '2026-12-14' });
+    assert.match(faulty, /^memory-check FAIL: 1 errors, 3 warnings \(/);
+    assert.match(faulty, /live-state 1/); assert.match(faulty, /link 1/); assert.match(faulty, /type 1/);
+    assert.match(faulty, / — 2026-12-14$/);
+    assert.equal(real.errors, 1);
+    assert.equal(out.code, 1);
+    const ok = rig({ Ann: { files: CLEAN, card: 'STA-1' } });
+    try { assert.equal((await go(ok, [], board({ 'STA-1': 'todo' }))).code, 0); } finally { cleanup(ok); }
+  } finally { cleanup(r); }
+});
+
+test('M1b: warnings only exit 0; --agents limits the run; memory may be a MEMORY.md file', async () => {
+  const warn = { 'MEMORY.md': '- [A](a.md): a note\n', 'a.md': fact('A', 'A note', 'gossip') };
+  const r = rig({ Ann: { files: warn, card: 'STA-1', asFile: true }, Bob: { files: FAULTY, card: 'STA-2' } });
+  try {
+    const b = board({ 'STA-1': 'todo', 'STA-2': 'todo' });
+    const out = await go(r, ['--live', '--agents', 'Ann'], b);
+    assert.equal(out.code, 0);
+    assert.equal(b.posts().length, 1);
+    assert.match(b.posts()[0].body.body, /^memory-check WARN: 0 errors, 1 warnings \(type 1\)/);
+  } finally { cleanup(r); }
+});
+
+test('M2: privacy: file names, link targets and fact text stay out of the card and stdout, in the local report only', async () => {
+  const files = {
+    'MEMORY.md': '- [S](zzqsecretname.md): s\n- [x](zzqlinktarget.md): broken\n',
+    'zzqsecretname.md': fact('S', 'S fact', 'user', 'pending zzqfacttext'),
+  };
+  const r = rig({ Ann: { files, card: 'STA-1' } });
+  try {
+    const b = board({ 'STA-1': 'todo' });
+    const out = await go(r, ['--live'], b);
+    const body = b.posts()[0].body.body;
+    for (const s of ['zzqsecretname', 'zzqlinktarget', 'zzqfacttext', 'pending', r.root]) {
+      assert.ok(!body.includes(s), `card body leaks ${s}`);
+      assert.ok(!out.stdout.includes(s) && !out.stderr.includes(s), `output leaks ${s}`);
+    }
+    const dir = join(r.root, 'memory-reports');
+    const files2 = readdirSync(dir);
+    assert.deepEqual(files2, ['Ann-2026-12-14.txt']);
+    const rep = readFileSync(join(dir, files2[0]), 'utf8');
+    assert.ok(rep.includes('zzqsecretname') && rep.includes('zzqlinktarget'));
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(join(dir, files2[0])).mode & 0o777, 0o600);
+      assert.equal(statSync(dir).mode & 0o777, 0o700);
+    }
+  } finally { cleanup(r); }
+});
+
+test('M3: an unchanged folder is skipped next run; a touched file runs again; --force always runs', async () => {
+  const r = rig({ Ann: { files: CLEAN, card: 'STA-1' } });
+  try {
+    const b = board({ 'STA-1': 'todo' });
+    const first = await go(r, ['--live'], b);
+    assert.ok(!/unchanged/.test(first.stdout));
+    assert.ok(existsSync(join(r.root, 'memory-routine-state.json')));
+    const second = await go(r, ['--live'], b);
+    assert.match(second.stdout, /Ann: unchanged/);
+    const f = join(r.dir('Ann'), 'a.md');
+    writeFileSync(f, fact('A', 'A note', 'user', 'More text so the size changes.'));
+    utimesSync(f, new Date(NOW + 5000), new Date(NOW + 5000));
+    const third = await go(r, ['--live'], b);
+    assert.ok(!/Ann: unchanged/.test(third.stdout));
+    const forced = await go(r, ['--live', '--force'], b);
+    assert.ok(!/Ann: unchanged/.test(forced.stdout));
+  } finally { cleanup(r); }
+});
+
+test('M4: same counts as the last post means no new POST; changed counts post exactly once', async () => {
+  const r = rig({ Ann: { files: FAULTY, card: 'STA-1' } });
+  try {
+    const b = board({ 'STA-1': 'todo' });
+    await go(r, ['--live'], b);
+    assert.equal(b.posts().length, 1);
+    await go(r, ['--live', '--force'], b);
+    assert.equal(b.posts().length, 1, 'same line, no new post');
+    writeFileSync(join(r.dir('Ann'), 'c.md'), fact('C', 'Third thing', 'user', 'awaiting a reply'));
+    writeFileSync(join(r.dir('Ann'), 'MEMORY.md'), FAULTY['MEMORY.md'] + '- [C](c.md): c\n');
+    await go(r, ['--live'], b);
+    assert.equal(b.posts().length, 2);
+    assert.match(b.posts()[1].body.body, /live-state 2/);
+  } finally { cleanup(r); }
+});
+
+test('M4b: a failed post is not recorded, so the next run retries it', async () => {
+  const r = rig({ Ann: { files: CLEAN, card: 'STA-1' } });
+  try {
+    const bad = board({ 'STA-1': 'todo' });
+    const failing = async (url, init) => (init?.method === 'POST' ? { status: 500, ok: false, headers: new Headers(), text: async () => '{}' } : bad.fetch(url, init));
+    const a = await run(['--live'], { env: r.env, fetch: failing, now: NOW });
+    assert.notEqual(a.code, 0);
+    const good = board({ 'STA-1': 'todo' });
+    const b2 = await go(r, ['--live'], good);
+    assert.equal(good.posts().length, 1);
+    assert.equal(b2.code, 0);
+  } finally { cleanup(r); }
+});
+
+test('M5: dry-run is the default and posts nothing; --live posts once per changed agent to the right card id', async () => {
+  const r = rig({ Ann: { files: CLEAN, card: 'STA-11' }, Bob: { files: FAULTY, card: 'STA-22' } });
+  try {
+    const b = board({ 'STA-11': 'todo', 'STA-22': 'todo' });
+    const dry = await go(r, [], b);
+    assert.equal(b.posts().length, 0);
+    assert.match(dry.stdout, /would post to STA-11/);
+    assert.match(dry.stdout, /would post to STA-22/);
+    assert.ok(!existsSync(join(r.root, 'memory-routine-state.json')), 'dry-run records nothing, so a later --live still posts');
+    await go(r, ['--live'], b);
+    assert.deepEqual(b.posts().map((p) => p.path).sort(), ['/api/issues/id-STA-11/comments', '/api/issues/id-STA-22/comments']);
+    assert.ok(b.calls.every((c) => c.auth === `Bearer ${KEY}`));
+  } finally { cleanup(r); }
+});
+
+test('M6: no memory path or no card is skipped with a reason; others carry on; unreadable folder is FAIL for that agent only', async () => {
+  const r = rig({ NoMem: { noMemory: true, card: 'STA-1' }, NoCard: { files: CLEAN }, Gone: { files: CLEAN, card: 'STA-3' }, Fine: { files: CLEAN, card: 'STA-4' } });
+  try {
+    rmSync(r.dir('Gone'), { recursive: true, force: true });
+    const b = board({ 'STA-1': 'todo', 'STA-3': 'todo', 'STA-4': 'todo' });
+    const out = await go(r, ['--live'], b);
+    assert.match(out.stdout, /NoMem: skipped: no memory path/);
+    assert.match(out.stdout, /NoCard: skipped: no card/);
+    assert.match(out.stdout, /Gone: memory-check FAIL/);
+    assert.equal(out.code, 1);
+    const targets = b.posts().map((p) => p.path).sort();
+    assert.deepEqual(targets, ['/api/issues/id-STA-3/comments', '/api/issues/id-STA-4/comments']);
+    assert.match(b.posts().find((p) => p.path.includes('STA-4')).body.body, /PASS/);
+  } finally { cleanup(r); }
+});
+
+test('M6b: a card the board does not know is skipped for that agent only', async () => {
+  const r = rig({ Ann: { files: CLEAN, card: 'STA-9' }, Bob: { files: CLEAN, card: 'STA-2' } });
+  try {
+    const b = board({ 'STA-2': 'todo' });
+    const out = await go(r, ['--live'], b);
+    assert.match(out.stdout, /Ann: .*skipped: card STA-9 not found/);
+    assert.equal(b.posts().length, 1);
+  } finally { cleanup(r); }
+});
+
+test('M7: --live with no key exits 2 and never prints the key; bad config exits 2', async () => {
+  const r = rig({ Ann: { files: CLEAN, card: 'STA-1' } });
+  try {
+    const b = board({ 'STA-1': 'todo' });
+    const out = await run(['--live'], { env: { ...r.env, STAPLE_BOARD_KEY: '' }, fetch: b.fetch, now: NOW });
+    assert.equal(out.code, 2);
+    assert.equal(b.calls.length, 0);
+    const out2 = await run(['--live'], { env: { ...r.env, STAPLE_BOARD_KEY: KEY, STAPLE_AGENTS_LOCAL: join(r.root, 'nope.json') }, fetch: b.fetch, now: NOW });
+    assert.equal(out2.code, 2);
+    assert.ok(!(out.stdout + out.stderr + out2.stdout + out2.stderr).includes(KEY));
+  } finally { cleanup(r); }
+});
+
+test('a done or cancelled home card gets no POST: "skipped: home card <status>"; other agents still post', async () => {
+  const r = rig({ A: { files: CLEAN, card: 'STA-1' }, B: { files: CLEAN, card: 'STA-2' }, C: { files: CLEAN, card: 'STA-3' } });
+  try {
+    const b = board({ 'STA-1': 'done', 'STA-2': 'cancelled', 'STA-3': 'in_review' });
+    const out = await go(r, ['--live'], b);
+    assert.match(out.stdout, /skipped: home card done/);
+    assert.match(out.stdout, /skipped: home card cancelled/);
+    assert.deepEqual(b.posts().map((p) => p.path), ['/api/issues/id-STA-3/comments']);
+    assert.equal(out.code, 0);
+  } finally { cleanup(r); }
+});
+
+// (b) bare-date drop: NOT applied. memory-check.test.mjs asserts a bare date warning (the faulty fixture's twin.md "13 Dec",
+// beta.md's date, and the withoutProvenance cases), so it stays as is; no test of "bare date no longer flagged" belongs here.

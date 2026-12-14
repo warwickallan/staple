@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -5,12 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { buildSnapshot } from '../usage-snapshot.mjs';
+import { buildSnapshot, USAGE_HISTORY_FILENAME } from '../usage-snapshot.mjs';
 import { CONFIDENCE_AGY, fromAgyUsage, readAntigravity } from './antigravity.mjs';
 import { ALLOWED_METHODS, fromAppServer, fromSessionEvent, newestSessionEvent, readAppServer, readOpenAI } from './codex.mjs';
 import { fromGrokUsage, readGrok } from './grok.mjs';
+import { extraUsageFrom, fromHermesUsage, hermesCommand, readHermes } from './hermes.mjs';
 import { reading, windowFrom, writeReading } from './lib.mjs';
-import { OPTIONAL_READERS, READERS, readAll } from './read-all.mjs';
+import { exitCodeFor, FALLBACK_READERS, mainAnthropicUsable, OPTIONAL_READERS, READERS, readAll, runReadAll } from './read-all.mjs';
 
 // ---- sample outputs, captured on the HP on 12 Dec 2026 (shapes unchanged; no account data) ----------------------------
 const APP_SERVER_RESULT = {
@@ -34,6 +36,13 @@ const AGY_USAGE = { conversation_id: '', status: 'SUCCESS', duration_seconds: 0,
       { id: '3p-5h', window: '5h', remaining_fraction: 1 }] }] } } };
 const GROK_USAGE = { status: 'ok', plan: 'Premium', period: 'weekly', usedPercent: 100.0, resetsAt: '2026-12-13T13:22:29Z',
   payAsYouGo: { mode: 'unlimited', usedCents: 0 }, partialFailure: null };
+// `hermes usage --json`, captured in the Beast's hermes distro on 13 Dec 2026 (no account data in it)
+const HERMES_USAGE = { provider: 'claude-subscription-directsdk-experimental', source: 'claude_code_get_usage', title: 'Claude plan limits',
+  plan: null, fetched_at: '2026-12-13T16:07:41.721655+00:00',
+  windows: [
+    { label: 'Current week', used_percent: 0.0, resets_at: '2026-12-20T16:00:00.495119+00:00', detail: null },
+    { label: 'Fable week', used_percent: 0.0, resets_at: '2026-12-20T16:00:00+00:00', detail: null }],
+  details: ['Extra usage: off', 'Usage credits spent: 0.00 USD'], unavailable_reason: null };
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'usage-readers-'));
 const weekly = (doc) => doc.windows.find(w => w.kind === 'seven_day');
@@ -241,11 +250,157 @@ test('grok reader runs exactly `grok usage --json`', async () => {
   assert.deepEqual(calls, [['grok.exe', ['usage', '--json']]]);
 });
 
+// ---- Hermes --------------------------------------------------------------------------------------------------------------
+test('hermes usage -> anthropic.json from hermes-cli, cli-reported, Current week is the seven_day, Fable week kept apart, extra usage copied', () => {
+  const doc = fromHermesUsage(HERMES_USAGE);
+  assert.equal(doc.pool, 'anthropic');
+  assert.equal(doc.source, 'hermes-cli');
+  assert.equal(doc.confidence, 'cli-reported');
+  assert.equal(doc.plan, 'unknown');
+  assert.equal(doc.fetchedAt, '2026-12-13T16:07:41.721Z');
+  assert.deepEqual(doc.windows, [
+    { kind: 'seven_day', usedPercent: 0, remainingPercent: 100, resetsAt: '2026-12-20T16:00:00.495Z' },
+    { kind: 'fable_week', usedPercent: 0, remainingPercent: 100, resetsAt: '2026-12-20T16:00:00.000Z' }]);
+  assert.deepEqual(doc.extraUsage, { state: 'off', creditsSpent: { amount: 0, currency: 'USD' } });
+});
+
+test('hermes extra usage: on is reported as on, and missing details are unknown, never guessed as off', () => {
+  assert.equal(extraUsageFrom(['Extra usage: on', 'Usage credits spent: 3.50 USD']).state, 'on');
+  assert.deepEqual(extraUsageFrom(['Extra usage: on', 'Usage credits spent: 3.50 USD']).creditsSpent, { amount: 3.5, currency: 'USD' });
+  assert.deepEqual(extraUsageFrom(undefined), { state: 'unknown', creditsSpent: null });
+});
+
+test('hermes usage that is unavailable or has no usable window is refused', () => {
+  assert.throws(() => fromHermesUsage({ ...HERMES_USAGE, unavailable_reason: 'no credential' }), /unavailable/);
+  assert.throws(() => fromHermesUsage({ ...HERMES_USAGE, windows: [{ label: 'Current week', used_percent: null }] }), /no usable window/);
+  assert.throws(() => fromHermesUsage(null), /did not print/);
+});
+
+test('hermes reader runs `hermes usage --json` in the configured WSL distro, or directly with distro none', async () => {
+  const calls = [];
+  const execFileFn = (exe, args, opts, cb) => { calls.push([exe, args]); cb(null, JSON.stringify(HERMES_USAGE)); };
+  await readHermes({ distro: 'hermes', execFileFn });
+  await readHermes({ distro: 'other', hermes: '/opt/hermes/bin/hermes', wsl: 'C:\\Windows\\System32\\wsl.exe', execFileFn });
+  await readHermes({ distro: 'none', hermes: 'hermes', execFileFn });
+  assert.deepEqual(calls, [
+    ['wsl.exe', ['-d', 'hermes', '--', 'sh', '-lc', 'exec "$@"', 'sh', 'hermes', 'usage', '--json']],
+    ['C:\\Windows\\System32\\wsl.exe', ['-d', 'other', '--', 'sh', '-lc', 'exec "$@"', 'sh', '/opt/hermes/bin/hermes', 'usage', '--json']],
+    ['hermes', ['usage', '--json']]]);
+  assert.deepEqual(hermesCommand({ distro: '' }), { exe: 'hermes', args: ['usage', '--json'] });
+});
+
+// Marley, 13 Dec: Hermes is on Warwick's same Claude plan, so it is ONE pool. It stands in only when the main reading fails.
+test('hermes writes anthropic.json only when the main anthropic reading is missing, stale, expired or our own fallback', async () => {
+  const dir = tmp();
+  try {
+    const now = new Date('2026-12-13T17:00:00.000Z');
+    const main = (fetchedAt, resetsAt = '2026-12-20T16:00:00.000Z') => writeFileSync(join(dir, 'anthropic.json'), JSON.stringify({
+      pool: 'anthropic', source: 'claude-code-rate-limits', confidence: 'provider-reported', fetchedAt,
+      windows: [{ kind: 'seven_day', usedPercent: 40, remainingPercent: 60, resetsAt }] }));
+    let calls = 0;
+    const fallbacks = [[FALLBACK_READERS[0][0], async () => { calls++; return fromHermesUsage(HERMES_USAGE, now.toISOString()); }, FALLBACK_READERS[0][2]]];
+    const source = () => JSON.parse(readFileSync(join(dir, 'anthropic.json'), 'utf8')).source;
+
+    main('2026-12-13T16:30:00.000Z');                                    // fresh main: hermes is not run, file untouched
+    assert.deepEqual(await readAll(dir, [], { fallbacks, now: () => now }), [{ name: 'hermes', ok: true, skipped: true }]);
+    assert.equal(calls, 0);
+    assert.equal(source(), 'claude-code-rate-limits');
+
+    main('2026-12-13T14:59:59.000Z');                                    // older than 2 hours: hermes stands in
+    await readAll(dir, [], { fallbacks, now: () => now });
+    assert.equal(calls, 1);
+    assert.equal(source(), 'hermes-cli');
+    assert.equal(mainAnthropicUsable(dir, now), false, 'our own fallback never counts as the main reading');
+
+    main('2026-12-13T16:30:00.000Z', '2026-12-13T16:45:00.000Z');        // fresh but its week has reset
+    assert.equal(mainAnthropicUsable(dir, now), false);
+    rmSync(join(dir, 'anthropic.json'));                                  // missing
+    assert.equal(mainAnthropicUsable(dir, now), false);
+    writeFileSync(join(dir, 'anthropic.json'), '{not json');               // unreadable
+    assert.equal(mainAnthropicUsable(dir, now), false);
+
+    rmSync(join(dir, 'anthropic.json'));                                  // no main file: one anthropic pool, no hermes pool
+    await readAll(dir, [], { fallbacks, now: () => now });
+    const snap = buildSnapshot({ dir, now });
+    assert.equal(snap.pools.filter(r => r.pool === 'anthropic').length, 1);
+    assert.equal(snap.pools.find(r => r.pool === 'anthropic').source, 'hermes-cli');
+    assert.ok(!snap.pools.some(r => r.pool === 'hermes'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 // ---- shared and end to end -------------------------------------------------------------------------------------------------
 test('no window is ever guessed: bad percents are dropped, and a reading with none is refused', () => {
   assert.equal(windowFrom({ kind: 'seven_day', usedPercent: 120 }), null);
   assert.equal(windowFrom({ kind: 'seven_day', usedPercent: 'lots' }), null);
   assert.throws(() => reading({ pool: 'grok', source: 's', confidence: 'cli-reported', windows: [null] }), /no usable window/);
+});
+
+// Gravity, PR 93: the login shell runs the command from its positional args, so spaces and quotes stay literal.
+const wrapperArgs = () => {
+  const { args } = hermesCommand({ distro: 'hermes', hermes: 'printf' });
+  return args.slice(args.indexOf('--') + 1);
+};
+
+test('the WSL command runs hermes through a login shell, with the command as positional args', () => {
+  assert.deepEqual(wrapperArgs(), ['sh', '-lc', 'exec "$@"', 'sh', 'printf', 'usage', '--json']);
+});
+
+// The live run needs a POSIX sh on the host. Windows has none (the real call runs sh inside WSL), so skip it there.
+test('the login-shell wrapper execs its positional args unchanged', {
+  skip: process.platform === 'win32' ? 'no sh on Windows; the structure test above still runs' : false,
+}, (t) => {
+  const [sh, ...rest] = [...wrapperArgs().slice(0, 5), '%s|', 'a b', '"q"; echo pwned'];
+  const r = spawnSync(sh, rest, { encoding: 'utf8' });
+  if (r.error?.code === 'ENOENT') { t.skip('no sh on this host'); return; }
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'a b|"q"; echo pwned|');
+});
+
+// Gravity, PR 93: a fresh fetchedAt isn't enough; the main reading's seven_day window must be valid.
+test('a fresh main anthropic.json with missing or invalid windows is not usable', () => {
+  const dir = tmp();
+  try {
+    const now = new Date('2026-12-13T17:00:00.000Z');
+    const fresh = '2026-12-13T16:30:00.000Z';
+    const write = (windows) => writeFileSync(join(dir, 'anthropic.json'), JSON.stringify({
+      pool: 'anthropic', source: 'claude-code-rate-limits', confidence: 'provider-reported', fetchedAt: fresh,
+      ...(windows === undefined ? {} : { windows }) }));
+    const good = { kind: 'seven_day', usedPercent: 40, remainingPercent: 60, resetsAt: '2026-12-20T16:00:00.000Z' };
+    write([good]);
+    assert.equal(mainAnthropicUsable(dir, now), true, 'a valid reading is usable');
+    const bad = {
+      'no windows': undefined,
+      'windows not a list': { seven_day: good },
+      'empty windows': [],
+      'no seven_day window': [{ ...good, kind: 'five_hour' }],
+      'null window': [null],
+      'no percentages': [{ kind: 'seven_day', resetsAt: good.resetsAt }],
+      'percentage out of range': [{ ...good, usedPercent: 140, remainingPercent: null }],
+      'percentage not a number': [{ ...good, usedPercent: 'lots', remainingPercent: null }],
+      'no resetsAt': [{ ...good, resetsAt: undefined }],
+      'resetsAt unparseable': [{ ...good, resetsAt: 'next week' }],
+      'resetsAt not a string': [{ ...good, resetsAt: 12345 }],
+    };
+    for (const [why, windows] of Object.entries(bad)) {
+      write(windows);
+      assert.equal(mainAnthropicUsable(dir, now), false, why);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Gravity, PR 93: a skipped fallback is not a success, so all real readers failing exits 1.
+test('read-all exits 1 when every real reader failed, even if a fallback was skipped', async () => {
+  const dir = tmp();
+  try {
+    const results = await readAll(dir, [
+      ['openai', async () => { throw new Error('codex missing'); }],
+      ['grok', async () => { throw new Error('grok missing'); }],
+    ], { fallbacks: [['hermes', async () => { throw new Error('should not run'); }, () => false]] });
+    assert.deepEqual(results.map(r => [r.name, r.ok, Boolean(r.skipped)]), [['openai', false, false], ['grok', false, false], ['hermes', true, true]]);
+    assert.equal(exitCodeFor(results), 1);
+    assert.equal(exitCodeFor([...results, { name: 'grok', pool: 'grok', ok: true }]), 0, 'one real success exits 0');
+    assert.equal(exitCodeFor([]), 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('read-all keeps going when one reader fails, and writes nothing for it', async () => {
@@ -255,7 +410,7 @@ test('read-all keeps going when one reader fails, and writes nothing for it', as
       ['openai', async () => fromAppServer(APP_SERVER_RESULT, '2026-12-12T21:40:00.000Z')],
       ['antigravity', async () => { throw new Error('agy missing'); }],
       ['grok', async () => fromGrokUsage(GROK_USAGE, '2026-12-12T21:40:00.000Z')],
-    ]);
+    ], { fallbacks: [] });
     assert.deepEqual(results.map(r => r.ok), [true, false, true]);
     assert.equal(JSON.parse(readFileSync(join(dir, 'openai.json'), 'utf8')).pool, 'openai');
     assert.throws(() => readFileSync(join(dir, 'google-gemini.json')));
@@ -329,5 +484,90 @@ test('snapshot: a reader file beats manual.json, and untrusted pools stay out of
     const order = snap.pools.map(r => r.pool);
     assert.ok(order.indexOf('openai') < order.indexOf('google-thirdparty'), 'untrusted pool ranks after a trusted one');
     assert.match(snap.summary, /google-thirdparty .*fresh, untrusted/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('runReadAll writes snapshot.json, appends usage-history.jsonl per run, and honors --no-history / --dry-run', async () => {
+  const dir = tmp();
+  try {
+    const t1 = new Date('2026-12-12T22:00:00.000Z');
+    const t2 = new Date('2026-12-12T23:00:00.000Z');
+    let grokUsed = 40;
+    const readers = [
+      ['openai', async () => fromAppServer(APP_SERVER_RESULT, t1.toISOString())],
+      ['grok', async () => fromGrokUsage({ ...GROK_USAGE, usedPercent: grokUsed }, t1.toISOString())],
+    ];
+    const r1 = await runReadAll(['--dir', dir], { readers, fallbacks: [], now: t1, log: () => {} });
+    assert.equal(r1.exitCode, 0);
+    assert.equal(r1.written, true);
+    grokUsed = 55;
+    const r2 = await runReadAll(['--dir', dir], { readers, fallbacks: [], now: t2, log: () => {} });
+    assert.equal(r2.exitCode, 0);
+    const historyFile = join(dir, USAGE_HISTORY_FILENAME);
+    const rows = readFileSync(historyFile, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].pools.find(p => p.pool === 'grok').usedPercent, 40);
+    assert.equal(rows[1].pools.find(p => p.pool === 'grok').usedPercent, 55);
+
+    const beforeNoHist = readFileSync(historyFile, 'utf8');
+    await runReadAll(['--dir', dir, '--no-history'], { readers, fallbacks: [], now: t2, log: () => {} });
+    assert.equal(readFileSync(historyFile, 'utf8'), beforeNoHist);
+
+    const dryDir = tmp();
+    try {
+      const dryRes = await runReadAll(['--dir', dryDir, '--dry-run'], { readers, fallbacks: [], now: t1, log: () => {} });
+      assert.equal(dryRes.written, false);
+      assert.throws(() => readFileSync(join(dryDir, 'openai.json')));
+      assert.throws(() => readFileSync(join(dryDir, 'snapshot.json')));
+      assert.throws(() => readFileSync(join(dryDir, USAGE_HISTORY_FILENAME)));
+    } finally { rmSync(dryDir, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 93 merged with PR 129: the Hermes fallback, the usable-window check and the skipped-reader exit all hold in runReadAll,
+// and the fallback's reading lands in the per-run history row.
+test('runReadAll: the Hermes fallback stands in, is recorded in history, and a skipped fallback is not a success', async () => {
+  const dir = tmp();
+  try {
+    const now = new Date('2026-12-13T17:00:00.000Z');
+    let hermesCalls = 0;
+    const fallbacks = [['hermes', async () => { hermesCalls++; return fromHermesUsage(HERMES_USAGE, now.toISOString()); }, FALLBACK_READERS[0][2]]];
+    const failing = [['openai', async () => { throw new Error('codex missing'); }]];
+
+    // No main anthropic.json: Hermes stands in, writes anthropic.json, and the history row has the anthropic pool.
+    const r1 = await runReadAll(['--dir', dir], { readers: failing, fallbacks, now, log: () => {} });
+    assert.equal(hermesCalls, 1);
+    assert.equal(r1.exitCode, 0, 'the fallback really ran and succeeded');
+    assert.equal(JSON.parse(readFileSync(join(dir, 'anthropic.json'), 'utf8')).source, 'hermes-cli');
+    const rows = readFileSync(join(dir, USAGE_HISTORY_FILENAME), 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+    assert.equal(rows.length, 1);
+    assert.ok(rows[0].pools.some(p => p.pool === 'anthropic'), 'history row has the Hermes-supplied anthropic pool');
+
+    // A fresh, valid main reading: the fallback is skipped, and with every real reader failing the exit is 1.
+    writeFileSync(join(dir, 'anthropic.json'), JSON.stringify({
+      pool: 'anthropic', source: 'claude-code-rate-limits', confidence: 'provider-reported', fetchedAt: '2026-12-13T16:30:00.000Z',
+      windows: [{ kind: 'seven_day', usedPercent: 40, remainingPercent: 60, resetsAt: '2026-12-20T16:00:00.000Z' }] }));
+    const lines = [];
+    const r2 = await runReadAll(['--dir', dir], { readers: failing, fallbacks, now, log: (l) => lines.push(l) });
+    assert.equal(hermesCalls, 1, 'not run again');
+    assert.equal(r2.exitCode, 1);
+    assert.ok(lines.includes('skip hermes: main reading is fresh'));
+
+    // Fresh fetchedAt but a malformed window: not usable, so Hermes stands in again.
+    writeFileSync(join(dir, 'anthropic.json'), JSON.stringify({
+      pool: 'anthropic', source: 'claude-code-rate-limits', confidence: 'provider-reported', fetchedAt: '2026-12-13T16:30:00.000Z',
+      windows: [{ kind: 'seven_day', usedPercent: 'lots' }] }));
+    const r3 = await runReadAll(['--dir', dir], { readers: failing, fallbacks, now, log: () => {} });
+    assert.equal(hermesCalls, 2);
+    assert.equal(r3.exitCode, 0);
+
+    // --dry-run: the fallback may read, but nothing is written.
+    const dryDir = tmp();
+    try {
+      const dry = await runReadAll(['--dir', dryDir, '--dry-run'], { readers: failing, fallbacks, now, log: () => {} });
+      assert.equal(dry.written, false);
+      assert.throws(() => readFileSync(join(dryDir, 'anthropic.json')));
+      assert.throws(() => readFileSync(join(dryDir, USAGE_HISTORY_FILENAME)));
+    } finally { rmSync(dryDir, { recursive: true, force: true }); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

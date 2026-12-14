@@ -3,6 +3,8 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { GOAL_STATUSES, GOAL_LEVELS } from "@paperclipai/shared";
 import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
+import { agentsApi } from "../api/agents";
+import { describeError } from "../api/errors";
 import { goalsApi } from "../api/goals";
 import { assetsApi } from "../api/assets";
 import { queryKeys } from "../lib/queryKeys";
@@ -17,11 +19,13 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import {
+  Bot,
   Maximize2,
   Minimize2,
   Target,
   Layers,
 } from "lucide-react";
+import { eligibleCompanyAgents, formatAgentOptionLabel } from "./ProjectGoalPicker";
 import { cn } from "../lib/utils";
 import { MarkdownEditor, type MarkdownEditorRef } from "./MarkdownEditor";
 import { StatusBadge } from "./StatusBadge";
@@ -42,11 +46,13 @@ export function NewGoalDialog() {
   const [status, setStatus] = useState("planned");
   const [level, setLevel] = useState("task");
   const [parentId, setParentId] = useState("");
+  const [ownerAgentId, setOwnerAgentId] = useState("");
   const [expanded, setExpanded] = useState(false);
 
   const [statusOpen, setStatusOpen] = useState(false);
   const [levelOpen, setLevelOpen] = useState(false);
   const [parentOpen, setParentOpen] = useState(false);
+  const [ownerOpen, setOwnerOpen] = useState(false);
   const descriptionEditorRef = useRef<MarkdownEditorRef>(null);
 
   // Apply defaults when dialog opens
@@ -57,6 +63,12 @@ export function NewGoalDialog() {
     queryFn: () => goalsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId && newGoalOpen,
   });
+  const { data: agents } = useQuery({
+    queryKey: queryKeys.agents.list(selectedCompanyId!),
+    queryFn: () => agentsApi.list(selectedCompanyId!),
+    enabled: !!selectedCompanyId && newGoalOpen,
+  });
+  const ownerAgentOptions = eligibleCompanyAgents(agents);
 
   const createGoal = useMutation({
     mutationFn: (data: Record<string, unknown>) =>
@@ -81,6 +93,8 @@ export function NewGoalDialog() {
     setStatus("planned");
     setLevel("task");
     setParentId("");
+    setOwnerAgentId("");
+    setOwnerOpen(false);
     setExpanded(false);
   }
 
@@ -92,6 +106,7 @@ export function NewGoalDialog() {
       status,
       level,
       ...(appliedParentId ? { parentId: appliedParentId } : {}),
+      ...(ownerAgentId ? { ownerAgentId } : {}),
     });
   }
 
@@ -103,6 +118,7 @@ export function NewGoalDialog() {
   }
 
   const currentParent = (goals ?? []).find((g) => g.id === appliedParentId);
+  const currentOwner = ownerAgentOptions.find((a) => a.id === ownerAgentId);
 
   return (
     <Dialog
@@ -235,13 +251,14 @@ export function NewGoalDialog() {
           {/* Parent goal */}
           <Popover open={parentOpen} onOpenChange={setParentOpen}>
             <PopoverTrigger asChild>
-              <button className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs hover:bg-accent/50 transition-colors">
+              <button type="button" className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs hover:bg-accent/50 transition-colors">
                 <Target className="h-3 w-3 text-muted-foreground" />
                 {currentParent ? currentParent.title : "Parent goal"}
               </button>
             </PopoverTrigger>
-            <PopoverContent className="w-48 p-1" align="start">
+            <PopoverContent className="w-48 p-1" align="start" disablePortal>
               <button
+                type="button"
                 className={cn(
                   "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50",
                   !appliedParentId && "bg-accent"
@@ -253,6 +270,7 @@ export function NewGoalDialog() {
               {(goals ?? []).map((g) => (
                 <button
                   key={g.id}
+                  type="button"
                   className={cn(
                     "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 truncate",
                     g.id === appliedParentId && "bg-accent"
@@ -264,7 +282,52 @@ export function NewGoalDialog() {
               ))}
             </PopoverContent>
           </Popover>
+
+          {/* Owner */}
+          <Popover open={ownerOpen} onOpenChange={setOwnerOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                data-testid="new-goal-owner-trigger"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs hover:bg-accent/50 transition-colors"
+              >
+                <Bot className="h-3 w-3 text-muted-foreground" />
+                {currentOwner ? currentOwner.name : "Owner agent"}
+              </button>
+            </PopoverTrigger>
+            <PopoverContent className="w-48 p-1" align="start" disablePortal>
+              <button
+                type="button"
+                className={cn(
+                  "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50",
+                  !ownerAgentId && "bg-accent"
+                )}
+                onClick={() => { setOwnerAgentId(""); setOwnerOpen(false); }}
+              >
+                No owner
+              </button>
+              {ownerAgentOptions.map((agent) => (
+                <button
+                  key={agent.id}
+                  type="button"
+                  className={cn(
+                    "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 truncate",
+                    agent.id === ownerAgentId && "bg-accent"
+                  )}
+                  onClick={() => { setOwnerAgentId(agent.id); setOwnerOpen(false); }}
+                >
+                  {formatAgentOptionLabel(agent)}
+                </button>
+              ))}
+            </PopoverContent>
+          </Popover>
         </div>
+
+        {createGoal.isError && (
+          <p role="alert" className="px-4 pb-2 text-xs text-destructive">
+            {describeError(createGoal.error).body}
+          </p>
+        )}
 
         {/* Footer */}
         <div className="flex items-center justify-end px-4 py-2.5 border-t border-border">

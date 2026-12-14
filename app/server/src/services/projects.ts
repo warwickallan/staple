@@ -5,6 +5,7 @@ import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "
 import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { enqueueProjectSkillSource, detachProjectSkillSource } from "./project-skill-source-bindings.js";
+import { assertCompanyAgentReference } from "./agent-assignability.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -701,6 +702,11 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
 
     return db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
+      await assertCompanyAgentReference(txDb, {
+        companyId,
+        agentId: projectData.leadAgentId,
+        label: "Project lead agent",
+      });
       const row = await tx
         .insert(projects)
         .values({ ...projectData, executionWorkspacePolicy, goalId: legacyGoalId, companyId })
@@ -1002,7 +1008,15 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       const { goalIds: inputGoalIds, ...projectData } = data;
       const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
       const existingProject = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, visibility: projects.visibility, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .select({
+          id: projects.id,
+          companyId: projects.companyId,
+          name: projects.name,
+          leadAgentId: projects.leadAgentId,
+          visibility: projects.visibility,
+          archivedAt: projects.archivedAt,
+          executionWorkspacePolicy: projects.executionWorkspacePolicy,
+        })
         .from(projects)
         .where(eq(projects.id, id)).for("update")
         .then((rows) => rows[0] ?? null);
@@ -1021,6 +1035,12 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       if (ids && ids.length > 0) {
         await assertGoalsBelongToCompany(db, existingProject.companyId, ids);
       }
+      await assertCompanyAgentReference(db, {
+        companyId: existingProject.companyId,
+        agentId: projectData.leadAgentId,
+        currentAgentId: existingProject.leadAgentId ?? null,
+        label: "Project lead agent",
+      });
 
       if (projectData.name !== undefined) {
         const existingShortname = normalizeProjectUrlKey(existingProject.name);

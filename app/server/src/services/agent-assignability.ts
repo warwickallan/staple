@@ -81,6 +81,40 @@ async function getAgent(db: Db, agentId: string): Promise<AssignabilityAgent | n
     .then((rows) => rows[0] ?? null);
 }
 
+/**
+ * Validate a project-lead or goal-owner agent reference without forcing full
+ * heartbeat assignment checks (e.g. allows clearing `null`, preserves an
+ * unchanged legacy value during unrelated edits, and keeps company import flows
+ * compatible before an agent is hired/approved while rejecting unknown,
+ * cross-company, or terminated agents).
+ */
+export async function assertCompanyAgentReference(
+  db: Pick<Db, "select">,
+  input: {
+    companyId: string;
+    agentId: string | null | undefined;
+    currentAgentId?: string | null;
+    label: string;
+  },
+): Promise<void> {
+  if (!input.agentId || input.agentId === input.currentAgentId) return;
+  const agent = await db
+    .select({
+      id: agents.id,
+      companyId: agents.companyId,
+      status: agents.status,
+    })
+    .from(agents)
+    .where(eq(agents.id, input.agentId))
+    .then((rows) => rows[0] ?? null);
+  if (!agent || agent.companyId !== input.companyId) {
+    throw unprocessable(`${input.label} not found in this company`);
+  }
+  if (agent.status === "terminated") {
+    throw unprocessable(`${input.label} cannot be a terminated agent`);
+  }
+}
+
 async function listCompanyAgents(db: Db, companyId: string): Promise<AssignabilityAgent[]> {
   return db
     .select({
