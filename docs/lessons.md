@@ -6,6 +6,7 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## 14 December 2026: added by scripts/lessons-gap.mjs
 
+- **Qualify the deploy path, not just the artifact.** Run the exact install and rollback against a target shaped like live before calling a release ready. *(GH-36: RC1 ff634a73 was qualified on the test copy, whose layout differs from live's (upstream CLI, systemd unit, shim); #36 step 4 was missed.)*
 - **An ownership field needs both an authz rule (who may set it) and a protection rule (who may not take it away).** *([PR #151](https://github.com/warwickallan/staple/pull/151), GH-14.)*
 - **Privacy has to be checked on every count path, not just lists; aggregates that query issues directly bypass issueReadSqlCondition.** *([PR #150](https://github.com/warwickallan/staple/pull/150), GH-13.)*
 - **Reproduce the acceptance end to end before changing code; the gaps then come with evidence.** *([PR #149](https://github.com/warwickallan/staple/pull/149), GH-16.)*

@@ -1,0 +1,50 @@
+# Staple live install (GH-36, part of #36)
+
+How a tested release goes onto live :3100. Mack runs every step in WSL Ubuntu-24.04 as `paperclip` (HOME `/home/paperclip`), from a Staple checkout inside `/home/paperclip`. Going live needs Warwick's yes for that release; a rollback needs it again. Each step that stops or starts the service is its own step: check health and login before the next one.
+
+The same scripts run the :3200 test copy with no target flags. On live, every run names its target: `--target live` with `--user`, `--home` and `--port` (and, for the installer and rollback, `--key-file`, `--start-script` and `--stop-script`) typed out. Port 3200 is refused for live, and a target-changing flag without `--target live` is refused, so a live command can't fall back to test defaults and a test command can't reach live.
+
+```sh
+L="--target live --user paperclip --home /home/paperclip --port 3100"
+RC=<40-char main SHA of the release>           # RC1: ff634a738fdb98f469728ae07bd0db434fc36fef
+KEY=<deploy board API key file inside /home/paperclip, mode 600>   # minted for the deploy, revoked after; live never takes a password (--login is refused on live)
+H="env STAPLE_INSTALL_BASE=http://127.0.0.1:3100 STAPLE_BOARD_AUTH=key STAPLE_INSTALL_TARGET=live node scripts/staple-test-install.mjs"   # direct helper calls: key auth, live target
+```
+
+## 0. Read-only dry run (changes nothing)
+
+```sh
+scripts/staple-legacy-to-pc.sh --dry-run $L
+scripts/staple-test-install.sh --dry-run $L --key-file "$KEY" \
+  --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh "$RC"
+```
+
+Expected:
+- The conversion prints `Target: live (paperclip, /home/paperclip, :3100, paperclipai.service) DRY RUN: nothing will change`, then `Upstream install: /home/paperclip/.paperclip/cli/installs/npm/2026.1207.0 (paperclipai 2026.1207.0)`, then `would:` lines for: create `/home/paperclip/installs`, hard-link copy to `/home/paperclip/installs/legacy-2026.1207.0`, link `/home/paperclip/pc`, create and write the drop-in `.../paperclipai.service.d/30-staple-pc.conf`, write `staple-start.sh` and `staple-stop.sh`, and `systemctl --user daemon-reload (no restart)`. The last line is `DRY RUN: 7 change(s) would be made; nothing changed.` (7 on live, which has no `~/installs` yet; the :3200 proof, which had one, listed 6).
+- The installer prints `Target: live (paperclip, /home/paperclip, :3100)` and a plan that names `:3100` and never `:3200` or `staple-test`.
+- Isolation check: `ls -la /home/paperclip` and `systemctl --user cat paperclipai.service` are unchanged; `ss -ltn` still shows 3100 and 54329 listening.
+
+## 1. Convert (no restart)
+
+Back up first, as for any change. Then `scripts/staple-legacy-to-pc.sh $L`. Its last line is `PASS converted (<n> change(s)). The running service is untouched: ...`. It never runs the CLI and never touches `~/.paperclip/cli` or the `~/.local/bin/paperclipai` shim (4 Dec lesson). A second run prints `PASS already converted; nothing changed.` Undo: remove `30-staple-pc.conf`, `systemctl --user daemon-reload`, restart.
+
+## 2. Restart onto ~/pc (its own step)
+
+`~/staple-stop.sh && ~/staple-start.sh`, then health and login with the key: `$H health-version 2026.1207.0 "$KEY"`, `$H no-login`, `$H smoke "$KEY"`. (`STAPLE_BOARD_AUTH=key` sends the key as a Bearer header; `STAPLE_INSTALL_TARGET=live` makes the helper refuse any password sign-in.) The program is the same 2026.1207.0, now started from `~/pc`.
+
+## 3. Install the release
+
+```sh
+scripts/staple-test-install.sh $L --key-file "$KEY" \
+  --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh "$RC"
+```
+
+It backs up the whole instance first (`.env`, `config.json`, `secrets/`, the embedded database and `data/storage/`), verified, mode 600 with a `.sha256`, into `~/backups/staple-pre-$RC-*.tgz`, then switches `~/pc`, starts, and checks health, unauthenticated refusal and an authenticated board read. Last line: `PASS installed <V> on :3100 from <sha>; old install retained at /home/paperclip/installs/legacy-2026.1207.0`. Any failure after the stop restores the old install.
+
+## 4. Plugin (live has none yet)
+
+Install the plugin package through the board API, then link its SDK to this release's own `@paperclipai/plugin-sdk`. The installer does this with `--plugin-dir <unpacked plugin package>` on a later install; for the first link, check that `<install>/node_modules/@paperclipai/plugin-sdk/package.json` has the release's version, then `ln -sfn <that SDK dir> <plugin>/node_modules/@paperclipai/plugin-sdk`. Never an SDK from another version, and never a bundled swap. Enable the plugin and confirm its first scheduled tick.
+
+## 5. Roll back (needs Warwick's yes again)
+
+First a rollback dry run that changes nothing: the same command with `--check-only` in place of `--confirm-rollback` must print `CHECK-ONLY PASS: ... nothing changed.` Then `docs/staple-rollback-runbook.md` steps 1-3, with `scripts/staple-rollback.sh $L --key-file "$KEY" --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh --rc "$RC" --archive <staple-pre-$RC-*.tgz> --old /home/paperclip/installs/legacy-2026.1207.0 --confirm-rollback [--plugin-dir <plugin>]`.
