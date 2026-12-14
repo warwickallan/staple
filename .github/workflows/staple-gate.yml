@@ -1,0 +1,45 @@
+name: Staple gate
+# The one required check for pull requests to main (GH-6). `changes` decides which checks this PR needs, the Staple
+# tests and package workflows run only when needed, and `gate` passes when every needed check passed and the rest
+# were skipped. A docs-only PR therefore gets a green gate instead of a missing required check.
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: staple-gate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tests: ${{ steps.changes.outputs.tests }}
+      package: ${{ steps.changes.outputs.package }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - id: changes
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: node scripts/ci-gate.mjs changes "$BASE_REF"
+  tests:
+    needs: changes
+    if: needs.changes.outputs.tests == 'true'
+    uses: ./.github/workflows/staple-tests.yml
+  package:
+    needs: changes
+    if: needs.changes.outputs.package == 'true'
+    uses: ./.github/workflows/staple-package.yml
+  gate:
+    needs: [changes, tests, package]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, sparse-checkout: scripts/ci-gate.mjs, sparse-checkout-cone-mode: false }
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-gate.mjs gate

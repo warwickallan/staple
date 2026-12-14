@@ -42,6 +42,8 @@ export interface CompanyPortabilityCompanyManifestEntry {
   feedbackDataSharingConsentAt: string | null;
   feedbackDataSharingConsentByUserId: string | null;
   feedbackDataSharingTermsVersion: string | null;
+  /** Present only when the exported company finished onboarding with no agents. */
+  onboardingCompletedAt?: string | null;
 }
 
 export interface CompanyPortabilitySidebarOrder {

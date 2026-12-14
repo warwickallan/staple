@@ -1,4 +1,5 @@
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
+import { crossIssueInfluenceRunContextError } from "./cross-issue-influence-limit.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -13375,6 +13376,9 @@ export function issueService(db: Db) {
       actorAgentId: string,
       actorRunId: string | null,
     ) => {
+      if (actorRunId !== null && !isUuidLike(actorRunId)) {
+        throw crossIssueInfluenceRunContextError();
+      }
       await clearExecutionRunIfTerminal(id);
       await clearCheckoutRunIfTerminal(id);
       const loadCurrent = () =>

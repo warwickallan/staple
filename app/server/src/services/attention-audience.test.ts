@@ -99,6 +99,11 @@ describe("resolveAttentionAudience — precedence", () => {
 });
 
 describe("resolveAttentionAudience — default decision owner (PAP-749 task 1d-lite, step 5)", () => {
+  it("routes ownerless work to the founding human", () => {
+    expect(resolveAttentionAudience(input(), EMPTY_CTX, { defaultDecisionOwnerUserId: "founder" }))
+      .toEqual({ kind: "user", userId: "founder", reason: "escalation_owner" });
+  });
+
   it("routes an ownerless card to the company default decision owner", () => {
     expect(resolveAttentionAudience(input(), EMPTY_CTX, { defaultDecisionOwnerUserId: "scott" }))
       .toEqual({ kind: "user", userId: "scott", reason: "escalation_owner" });

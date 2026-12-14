@@ -4,6 +4,7 @@ export const DEFAULT_API_BASE = 'http://127.0.0.1:3100/api';
 export const DEFAULT_KEY_FILE = 'C:\\Paperclip\\Agents\\Gravity-STA\\claim-response.json';
 export const STAPLE_COMPANY_ID = 'e77fd69d-582d-4f49-9d45-6561b1b704a6';
 export const DEFAULT_TIMEOUT_MS = 4000;
+export const BUILD_COMMENT_LIMIT = 100;
 
 export function redactSecret(text, token) {
   let out = String(text ?? '');
@@ -138,7 +139,7 @@ export async function loadStapleBoardSnapshot(options = {}) {
   const agents = agentsLoaded
     ? normalizeArray(agentsRes.value)
     : (warnings.push(`Could not load agents (${redactSecret(agentsRes.reason?.message, token)}).`), []);
-  const issues = issuesLoaded
+  let issues = issuesLoaded
     ? normalizeArray(issuesRes.value)
     : (warnings.push(`Could not load cards (${redactSecret(issuesRes.reason?.message, token)}).`), []);
   const approvals = approvalsLoaded
@@ -148,6 +149,23 @@ export async function loadStapleBoardSnapshot(options = {}) {
     ? normalizeArray(activityRes.value)
     : (warnings.push(`Could not load recent activity (${redactSecret(activityRes.reason?.message, token)}).`), []);
 
+  // The list endpoint omits blockedBy, so fetch the single-issue view for blocked cards only
+  // (GET /issues/:id, app/server/src/routes/issues.ts:10013; it returns blockedBy at :10134).
+  // One failed fetch leaves that card without blockers; it never fails the snapshot.
+  const blockedCards = issues.filter((x) => x && x.id && x.status === 'blocked');
+  const blockedByById = new Map();
+  await mapConcurrent(blockedCards, 5, async (issue) => {
+    try {
+      const one = await getJson(apiBase, `/issues/${encodeURIComponent(issue.id)}`, token, reqOpts);
+      if (Array.isArray(one?.blockedBy)) blockedByById.set(issue.id, one.blockedBy);
+    } catch {
+      // keep going: this card just shows no "waiting on"
+    }
+  });
+  if (blockedByById.size > 0) {
+    issues = issues.map((x) => (x && blockedByById.has(x.id) ? { ...x, blockedBy: blockedByById.get(x.id) } : x));
+  }
+
   const rankStatus = (s) => {
     if (s === 'done') return 0;
     if (s === 'blocked' || s === 'in_review') return 1;
@@ -156,17 +174,29 @@ export async function loadStapleBoardSnapshot(options = {}) {
     return 4;
   };
   const nonCancelled = issues.filter((x) => x && x.status !== 'cancelled' && x.id);
-  const commentTargets = [...nonCancelled]
-    .sort((a, b) => {
-      const dr = rankStatus(a.status) - rankStatus(b.status);
-      if (dr !== 0) return dr;
-      return Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0);
-    })
-    .slice(0, commentLimit);
+  // Build scope: comments for that build's parent and its non-cancelled steps only, so PR links in
+  // comments are not crowded out by the board-wide top-N. Bounded by BUILD_COMMENT_LIMIT.
+  const scoped = typeof options.buildIdentifier === 'string' && options.buildIdentifier !== '';
+  let commentTargets;
+  if (scoped) {
+    const parent = nonCancelled.find((x) => x.identifier === options.buildIdentifier);
+    commentTargets = parent
+      ? [parent, ...nonCancelled.filter((x) => x.parentId === parent.id)].slice(0, options.buildCommentLimit ?? BUILD_COMMENT_LIMIT)
+      : [];
+  } else {
+    commentTargets = [...nonCancelled]
+      .sort((a, b) => {
+        const dr = rankStatus(a.status) - rankStatus(b.status);
+        if (dr !== 0) return dr;
+        return Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0);
+      })
+      .slice(0, commentLimit);
+  }
+  const targetIds = new Set(commentTargets.map((t) => t.id));
 
-  const omittedCommentIssueIds = nonCancelled
-    .filter((x) => !commentTargets.some((t) => t.id === x.id))
-    .map((x) => x.id);
+  const omittedCommentIssueIds = scoped
+    ? []
+    : nonCancelled.filter((x) => !targetIds.has(x.id)).map((x) => x.id);
   const commentsCapped = omittedCommentIssueIds.length > 0;
 
   if (commentsCapped) {
