@@ -321,6 +321,7 @@ import {
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 import {
+  assertAuthenticated,
   assertBoard,
   assertCompanyAccess,
   getAccessibleResource,
@@ -399,6 +400,8 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { readBuzzThreadsForComments, type BuzzReadOptions } from "../services/buzz-thread.js";
+import { executeIssueBuzzThreadRoute } from "./buzz-thread-handler.js";
 import {
   deliverNativeQuestionResponse,
   requestNativeQuestionRunCancellation,
@@ -3755,6 +3758,8 @@ export function issueRoutes(
       proposalId: string;
       actor: { agentId?: string | null; userId?: string | null };
     }) => Promise<unknown>;
+    readBuzzThreads?: typeof readBuzzThreadsForComments;
+    buzzReadOptions?: BuzzReadOptions;
   } = {},
 ) {
   const router = Router();
@@ -3944,8 +3949,12 @@ export function issueRoutes(
 
   const issueDetailEtag = privateJsonEtag();
   router.use((req, res, next) => {
-    // The chat bootstrap is `no-store`: always a fresh body, never a 304.
-    if (/^\/issues\/[^/]+(?:\/|$)/.test(req.path) && !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(req.path)) {
+    // The chat bootstrap and live Buzz thread read are `no-store`: always fresh, never a 304.
+    if (
+      /^\/issues\/[^/]+(?:\/|$)/.test(req.path) &&
+      !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(req.path) &&
+      !/^\/issues\/[^/]+\/buzz-thread\/?$/.test(req.path)
+    ) {
       issueDetailEtag(req, res, next);
       return;
     }
@@ -18257,6 +18266,26 @@ export function issueRoutes(
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
     res.json(await readRecentComments(issue));
+  });
+
+  router.get("/issues/:id/buzz-thread", async (req, res) => {
+    assertAuthenticated(req);
+    const id = req.params.id as string;
+    const issue = await getAccessibleResource(
+      req,
+      res,
+      getIssueById(req, id),
+      "Issue not found",
+      issueNotFoundBody(req),
+    );
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue, { finalForAgents: true }))) return;
+    await executeIssueBuzzThreadRoute(issue, res, {
+      listComments: (issueId, query) => svc.listComments(issueId, query),
+      redactComments: (companyId, issueId, comments) =>
+        runRedactions.redactForIssue(companyId, issueId, comments),
+      readBuzzThreads: opts.readBuzzThreads,
+      buzzReadOptions: opts.buzzReadOptions,
+    });
   });
 
   router.get("/issues/:id/comments", async (req, res) => {

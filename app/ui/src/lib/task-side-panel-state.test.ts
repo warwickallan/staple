@@ -3,6 +3,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   readTaskSidePanelState,
+  taskPanelAgentTasksTab,
+  taskPanelBuzzThreadTab,
   taskPanelDocumentTab,
   taskPanelPluginTab,
   taskPanelFilesTab,
@@ -118,6 +120,28 @@ describe("task side-panel persistence", () => {
     const restored = readTaskSidePanelState("user-1", "company-1", "task-1", false);
     expect(restored?.state.tabs.map((tab) => tab.id)).toEqual(["properties", "subtasks"]);
     expect(restored?.state.activeTabId).toBe("subtasks");
+  });
+
+  it("round-trips the read-only Buzz thread tab", () => {
+    writeTaskSidePanelState("user-1", "company-1", "task-buzz", {
+      state: {
+        tabs: [taskPanelPropertiesTab(), taskPanelBuzzThreadTab(), taskPanelAgentTasksTab()],
+        activeTabId: "buzz-thread",
+      },
+      launcherOpen: false,
+      userInteracted: true,
+      autoPlanHandled: true,
+      updatedAt: 2,
+    });
+
+    const restored = readTaskSidePanelState("user-1", "company-1", "task-buzz", false);
+    expect(restored?.state.tabs.map((tab) => tab.id)).toEqual([
+      "properties",
+      "buzz-thread",
+      "agent-tasks",
+    ]);
+    expect(restored?.state.activeTabId).toBe("buzz-thread");
+    expect(restored?.state.tabs[1]?.payload).toEqual({ kind: "buzz-thread" });
   });
 
   it("retains only the 50 most recently written tasks", () => {
