@@ -813,7 +813,9 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     expect(runBacked.status, runBacked.text).toBe(201);
     expect(runBacked.body).toMatchObject({ createdByRunId: wakeTestRunId });
 
-    const wakeRows = await settle(wakePeerId, 1);
+    // Only the comment wake: once the woken run ends, the peer may also get its own
+    // issue_disposition_repair follow-up, which isn't what this checks.
+    const wakeRows = (await settle(wakePeerId, 1)).filter((row) => row.reason === "issue_commented");
     expect(wakeRows).toHaveLength(1);
     expect(wakeRows[0]).toMatchObject({
       agentId: wakePeerId,
@@ -821,6 +823,7 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
       payload: expect.objectContaining({ issueId: wakeRunBackedIssueId }),
     });
     expect(wakeRows[0]?.status).not.toBe("skipped");
+
   }, 60_000);
 
   it("enforces revocation, paused/terminated status, membership, company scope, viewer ceiling, scoped keys, low trust, and bogus run headers", async () => {
@@ -1075,16 +1078,28 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     expect(runCapLogs).toHaveLength(1);
     expect(runCapLogs[0]?.details).toMatchObject({ count: 1, cap: 20, kind: "comment" });
 
-    // Let the run-backed issue_commented wake check finish before later cases.
-    const wakeSettleDeadline = Date.now() + 2_000;
-    while (Date.now() < wakeSettleDeadline) {
-      const wakeRows = await db
-        .select({ id: agentWakeupRequests.id })
+    // Wait for this comment's own issue_commented wake row before later cases.
+    // A company-wide row count isn't enough: earlier cases already leave wake
+    // rows, so the loop would return at once and this wake could land inside
+    // the next case's "no new wake" window.
+    const runScopedCommentId = runScopedComment.body?.id;
+    expect(typeof runScopedCommentId).toBe("string");
+    const ownWake = async () =>
+      (await db
+        .select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
         .from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.companyId, companyAId));
-      if (wakeRows.length >= 1) break;
+        .where(and(
+          eq(agentWakeupRequests.companyId, companyAId),
+          eq(agentWakeupRequests.agentId, peerId),
+        )))
+        .filter((row) => (row.payload as { commentId?: unknown } | null)?.commentId === runScopedCommentId);
+    const wakeSettleDeadline = Date.now() + 10_000;
+    let ownWakeRows = await ownWake();
+    while (Date.now() < wakeSettleDeadline && ownWakeRows.length === 0) {
       await new Promise((resolve) => setTimeout(resolve, 25));
+      ownWakeRows = await ownWake();
     }
+    expect(ownWakeRows).toHaveLength(1);
   }, 60_000);
 
   it("creates no wake for a runless write when the peer's wakes are on, and still wakes for a run-backed write", async () => {
@@ -1125,7 +1140,14 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
       .from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyAId));
     const beforeIds = new Set((await listWakes()).map((row) => row.id));
-    const freshWakes = async () => (await listWakes()).filter((row) => !beforeIds.has(row.id));
+    // Only wakes for this case's peer or about its card count. Another case's woken
+    // wake-enabled peer can queue its own follow-up wakes (issue_disposition_repair)
+    // at any time, and those are not caused by this case's runless writes.
+    const aboutThisCase = (row: { agentId: string; payload: unknown }) =>
+      row.agentId === peerId ||
+      (row.payload as { issueId?: unknown } | null)?.issueId === peerOpenIssueId;
+    const freshWakes = async () =>
+      (await listWakes()).filter((row) => !beforeIds.has(row.id) && aboutThisCase(row));
 
     const runlessComment = await requestJson(
       "POST",
