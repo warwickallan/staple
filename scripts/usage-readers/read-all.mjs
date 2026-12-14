@@ -1,12 +1,10 @@
 #!/usr/bin/env node
-// Run every usage reader once, then rebuild snapshot.json (GH-52, part of #10).
+// Run every usage reader once, then rebuild snapshot.json and append usage-history.jsonl (GH-52, part of #10).
 // A reader that fails writes nothing, and that pool keeps whatever manual.json says, or stays unknown. One failure never
 // stops the others. Exit code 0 if at least one reader succeeded, 1 if none did.
-//   node scripts/usage-readers/read-all.mjs [--dir <usage dir>]
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+//   node scripts/usage-readers/read-all.mjs [--dir <usage dir>] [--usage-history <path>] [--no-history] [--dry-run]
 import { pathToFileURL } from 'node:url';
-import { buildSnapshot } from '../usage-snapshot.mjs';
+import { buildSnapshot, writeSnapshot } from '../usage-snapshot.mjs';
 import { readAntigravity } from './antigravity.mjs';
 import { readOpenAI } from './codex.mjs';
 import { readGrok } from './grok.mjs';
@@ -21,30 +19,49 @@ export const READERS = Object.freeze([
 ]);
 export const OPTIONAL_READERS = Object.freeze({ antigravity: readAntigravity });
 
-export async function readAll(dir, readers = READERS) {
+export async function readAll(dir, readers = READERS, { write = true } = {}) {
   const results = [];
   for (const [name, read] of readers) {
     try {
       const docs = [].concat(await read());
-      for (const doc of docs) results.push({ name, pool: doc.pool, ok: true, file: writeReading(dir, doc) });
+      for (const doc of docs) {
+        results.push({ name, pool: doc.pool, ok: true, file: write ? writeReading(dir, doc) : null });
+      }
     } catch (e) { results.push({ name, ok: false, error: e.message }); }
   }
   return results;
 }
 
-async function main() {
-  const a = parseArgs(process.argv.slice(2), ['dir', 'with']);
+export async function runReadAll(argv, {
+  readers = READERS,
+  optionalReaders = OPTIONAL_READERS,
+  now = new Date(),
+  log = console.log,
+} = {}) {
+  const a = parseArgs(argv, ['dir', 'with', 'usage-history'], ['dry-run', 'no-history']);
   const dir = a.dir ?? DEFAULT_USAGE_DIR;
   const extra = a.with ? a.with.split(',').map((n) => {
-    if (!OPTIONAL_READERS[n]) throw new Error(`--with knows only: ${Object.keys(OPTIONAL_READERS).join(', ')}`);
-    return [n, OPTIONAL_READERS[n]];
+    if (!optionalReaders[n]) throw new Error(`--with knows only: ${Object.keys(optionalReaders).join(', ')}`);
+    return [n, optionalReaders[n]];
   }) : [];
-  const results = await readAll(dir, [...READERS, ...extra]);
-  for (const r of results) console.log(r.ok ? `ok   ${r.pool}` : `FAIL ${r.name}: ${r.error}`);
-  const snapshot = buildSnapshot({ dir, now: new Date() });
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'snapshot.json'), `${JSON.stringify(snapshot, null, 2)}\n`);
-  console.log(snapshot.summary);
-  process.exitCode = results.some(r => r.ok) ? 0 : 1;
+  const dryRun = Boolean(a['dry-run']);
+  const appendHistory = !a['no-history'];
+  const results = await readAll(dir, [...readers, ...extra], { write: !dryRun });
+  for (const r of results) log(r.ok ? `ok   ${r.pool}` : `FAIL ${r.name}: ${r.error}`);
+  const snapshot = buildSnapshot({ dir, now });
+  const writeResult = writeSnapshot({
+    dir,
+    snapshot,
+    historyPath: a['usage-history'],
+    appendHistory,
+    dryRun,
+  });
+  log(snapshot.summary);
+  return { results, snapshot, ...writeResult, exitCode: results.some(r => r.ok) ? 0 : 1 };
+}
+
+async function main() {
+  const res = await runReadAll(process.argv.slice(2));
+  process.exitCode = res.exitCode;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
