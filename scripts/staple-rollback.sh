@@ -3,7 +3,7 @@
 # step 3 as a script, with the installer's target flags. It needs Warwick's yes first (runbook step 3), so it refuses
 # without --confirm-rollback. Run step 2's restore drill on the archive before this.
 #   staple-rollback.sh --rc <40-char sha> --archive <staple-pre-<rc>-*.tgz> --old <installs/<version>> --confirm-rollback
-#     [--target live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]
+#     [--target live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]
 # With no target flags it is the :3200 test copy as staple-test. On a failure after the instance is moved aside, it puts
 # the post-RC instance and the RC install back (runbook step 6) and exits non-zero.
 set -Eeuo pipefail
@@ -13,6 +13,7 @@ user=staple-test
 port=3200
 target=test
 login_flag=
+key_auth=false
 start_script=
 stop_script=
 instance_flag=
@@ -26,7 +27,7 @@ moved=false
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 
-usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback [--target test|live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]' >&2; }
+usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]' >&2; }
 flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
 while (($#)); do
   case "$1" in
@@ -34,7 +35,8 @@ while (($#)); do
     --user) flag_value "$@"; shift; user=$1; explicit+=(user) ;;
     --home) flag_value "$@"; shift; home=$1; explicit+=(home) ;;
     --port) flag_value "$@"; shift; port=$1; explicit+=(port) ;;
-    --login) flag_value "$@"; shift; login_flag=$1; explicit+=(login) ;;
+    --login) flag_value "$@"; shift; ! $key_auth || { echo '--login and --key-file are alternatives; give one.' >&2; exit 2; }; login_flag=$1; explicit+=(login) ;;
+    --key-file) flag_value "$@"; shift; [[ -z $login_flag ]] || { echo '--login and --key-file are alternatives; give one.' >&2; exit 2; }; login_flag=$1; key_auth=true; explicit+=(login) ;;
     --start-script) flag_value "$@"; shift; start_script=$1; explicit+=(start-script) ;;
     --stop-script) flag_value "$@"; shift; stop_script=$1; explicit+=(stop-script) ;;
     --instance) flag_value "$@"; shift; instance_flag=$1; explicit+=(instance) ;;
@@ -80,6 +82,7 @@ for s in "$start_script" "$stop_script"; do case "$s" in "$home"/*) ;; *) echo "
 instance=${instance_flag:-$home/.paperclip/instances/default}
 export STAPLE_INSTALL_BASE="http://127.0.0.1:$port"
 if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_LOGIN; fi
+if $key_auth; then export STAPLE_BOARD_AUTH=key; else unset STAPLE_BOARD_AUTH; fi   # --key-file: Bearer board key, no password
 if [[ $(id -un) != "$user" || $HOME != "$home" ]]; then echo "Run as $user with HOME=$home." >&2; exit 2; fi
 echo "Target: $target ($user, $home, :$port)"
 

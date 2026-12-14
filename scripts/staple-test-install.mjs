@@ -231,10 +231,34 @@ async function boardCookie(loginPath, fetchImpl, readPassword = readLoginPasswor
   return cookie;
 }
 
-export async function checkHealthVersion(expected, loginPath, fetchImpl = fetch, readPassword = readLoginPassword) {
+// GH-36: live signs in with a temporary board API key, never a person's password. STAPLE_BOARD_AUTH=key (set by the
+// installer's or rollback's --key-file) makes the "login file" a key file: mode 600, one token line or JSON with
+// token/key/apiKey. The token is sent as a Bearer header and never printed.
+export function parseBoardKey(contents) {
+  const text = String(contents).trim();
+  let token = text;
+  if (text.startsWith('{')) {
+    const json = JSON.parse(text);
+    token = json.token ?? json.key ?? json.apiKey;
+  }
+  assert.ok(typeof token === 'string' && /^[A-Za-z0-9._~+/=-]{16,512}$/.test(token), 'board key file holds no usable key');
+  return token;
+}
+
+export function readBoardKey(keyPath) {
+  assert.equal(statSync(keyPath).mode & 0o777, 0o600, 'board key file must have mode 600');
+  return parseBoardKey(readFileSync(keyPath, 'utf8'));
+}
+
+export async function boardAuthHeaders(loginPath, fetchImpl = fetch, readPassword = readLoginPassword, mode = process.env.STAPLE_BOARD_AUTH) {
+  if (mode === 'key') return { authorization: `Bearer ${readBoardKey(loginPath)}` };
+  return { cookie: await boardCookie(loginPath, fetchImpl, readPassword) };
+}
+
+export async function checkHealthVersion(expected, loginPath, fetchImpl = fetch, readPassword = readLoginPassword, mode = process.env.STAPLE_BOARD_AUTH) {
   await checkHealthUp(fetchImpl);
-  const cookie = await boardCookie(loginPath, fetchImpl, readPassword);
-  const health = await fetchImpl(`${BASE}/api/health`, { headers: { cookie }, signal: AbortSignal.timeout(5000) });
+  const headers = await boardAuthHeaders(loginPath, fetchImpl, readPassword, mode);
+  const health = await fetchImpl(`${BASE}/api/health`, { headers, signal: AbortSignal.timeout(5000) });
   assert.ok(health.ok, `authenticated health returned HTTP ${health.status}`);
   const body = await health.json();
   assert.equal(body.status, 'ok', 'authenticated health status is not ok');
@@ -251,10 +275,10 @@ export async function checkNoLoginRefused(fetchImpl = fetch) {
   throw new Error(`unauthenticated GET /api/companies was not refused with HTTP ${board.status}`);
 }
 
-export async function smoke(loginPath) {
-  await checkHealthUp();
-  const cookie = await boardCookie(loginPath, fetch);
-  const board = await fetch(`${BASE}/api/companies`, { headers: { cookie }, signal: AbortSignal.timeout(10000) });
+export async function smoke(loginPath, fetchImpl = fetch, mode = process.env.STAPLE_BOARD_AUTH) {
+  await checkHealthUp(fetchImpl);
+  const headers = await boardAuthHeaders(loginPath, fetchImpl, readLoginPassword, mode);
+  const board = await fetchImpl(`${BASE}/api/companies`, { headers, signal: AbortSignal.timeout(10000) });
   assert.ok(board.ok, `board read returned HTTP ${board.status}`);
   assert.ok(Array.isArray(await board.json()), 'board read did not return a company list');
   console.log(`PASS health and authenticated board API read on ${PORT}`);
@@ -275,7 +299,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       }
     }
     else if (command === 'check-instance-env') checkInstanceEnv(args[0], args[1], args[2]);
-    else if (command === 'login-check') readLoginPassword(args[0]);
+    else if (command === 'login-check') { if (process.env.STAPLE_BOARD_AUTH === 'key') readBoardKey(args[0]); else readLoginPassword(args[0]); }
     else if (command === 'health-version') await checkHealthVersion(args[0], args[1]);
     else if (command === 'no-login') await checkNoLoginRefused();
     else if (command === 'smoke') await smoke(args[0]);

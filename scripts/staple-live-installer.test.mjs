@@ -3,7 +3,51 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { installBase, parseLoginEmail } from './staple-test-install.mjs';
+import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { boardAuthHeaders, checkHealthVersion, installBase, parseBoardKey, parseLoginEmail, readBoardKey, smoke } from './staple-test-install.mjs';
+
+const KEY = 'pcp_test_keyfile_0000000000000001';   // synthetic, never a real key
+
+test('board key file: a raw token line or JSON token/key/apiKey; anything else refuses', () => {
+  assert.equal(parseBoardKey(`${KEY}\n`), KEY);
+  assert.equal(parseBoardKey(JSON.stringify({ token: KEY })), KEY);
+  assert.equal(parseBoardKey(JSON.stringify({ key: KEY })), KEY);
+  assert.equal(parseBoardKey(JSON.stringify({ apiKey: KEY })), KEY);
+  for (const bad of ['', 'short', 'has space in it 1234567890', '{"other":"x"}', `password: ${KEY}`]) {
+    assert.throws(() => parseBoardKey(bad), /no usable key|JSON/, bad);
+  }
+});
+
+test('board key file must be mode 600', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gh36-key-'));
+  const f = join(dir, 'key');
+  writeFileSync(f, KEY);
+  chmodSync(f, 0o644);
+  if (process.platform !== 'win32') assert.throws(() => readBoardKey(f), /mode 600/);
+  chmodSync(f, 0o600);
+  if (process.platform !== 'win32') assert.equal(readBoardKey(f), KEY);
+});
+
+test('key mode sends a Bearer header and never signs in with a password; login mode is unchanged', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gh36-key-'));
+  const f = join(dir, 'key');
+  writeFileSync(f, KEY, { mode: 0o600 });
+  if (process.platform === 'win32') return;   // mode checks need POSIX; the WSL run covers it
+  assert.deepEqual(await boardAuthHeaders(f, undefined, undefined, 'key'), { authorization: `Bearer ${KEY}` });
+  const calls = [];
+  const fakeFetch = async (url, init = {}) => {
+    calls.push({ url: String(url), auth: init.headers?.authorization ?? null, cookie: init.headers?.cookie ?? null, method: init.method ?? 'GET' });
+    if (String(url).endsWith('/api/companies')) return new Response('[]', { status: 200 });
+    return new Response(JSON.stringify({ status: 'ok', version: '9.9.9' }), { status: 200 });
+  };
+  await checkHealthVersion('9.9.9', f, fakeFetch, () => { throw new Error('password must not be read'); }, 'key');
+  await smoke(f, fakeFetch, 'key');
+  assert.ok(!calls.some(c => c.url.includes('/api/auth/sign-in')), 'key mode must not sign in');
+  assert.ok(calls.filter(c => c.url.endsWith('/api/health') && c.auth).every(c => c.auth === `Bearer ${KEY}` && c.cookie === null));
+  assert.ok(calls.some(c => c.url.endsWith('/api/companies') && c.auth === `Bearer ${KEY}`));
+});
 
 test('login email: an email: line in the login file is used; without one it is the test user, as before', () => {
   assert.equal(parseLoginEmail('password: x\n'), 'warwick@staple.test');

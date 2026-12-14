@@ -9,6 +9,7 @@ user=staple-test
 port=3200
 target=test
 login_flag=
+key_auth=false
 start_script=
 stop_script=
 instance_flag=
@@ -46,7 +47,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [--target test|live --user NAME --home PATH --port N --login FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
+usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
 flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
 while (($#)); do
   case "$1" in
@@ -54,7 +55,8 @@ while (($#)); do
     --user) flag_value "$@"; shift; user=$1; explicit+=(user) ;;
     --home) flag_value "$@"; shift; home=$1; explicit+=(home) ;;
     --port) flag_value "$@"; shift; port=$1; explicit+=(port) ;;
-    --login) flag_value "$@"; shift; login_flag=$1; explicit+=(login) ;;
+    --login) flag_value "$@"; shift; ! $key_auth || { echo '--login and --key-file are alternatives; give one.' >&2; exit 2; }; login_flag=$1; explicit+=(login) ;;
+    --key-file) flag_value "$@"; shift; [[ -z $login_flag ]] || { echo '--login and --key-file are alternatives; give one.' >&2; exit 2; }; login_flag=$1; key_auth=true; explicit+=(login) ;;
     --start-script) flag_value "$@"; shift; start_script=$1; explicit+=(start-script) ;;
     --stop-script) flag_value "$@"; shift; stop_script=$1; explicit+=(stop-script) ;;
     --instance) flag_value "$@"; shift; instance_flag=$1; explicit+=(instance) ;;
@@ -117,6 +119,7 @@ stop_script=${stop_script:-$home/stop-test.sh}
 for s in "$start_script" "$stop_script"; do case "$s" in "$home"/*) ;; *) echo "Start and stop scripts must be inside $home." >&2; exit 2 ;; esac; done
 export STAPLE_INSTALL_BASE="http://127.0.0.1:$port"
 if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_LOGIN; fi
+if $key_auth; then export STAPLE_BOARD_AUTH=key; else unset STAPLE_BOARD_AUTH; fi   # --key-file: Bearer board key, no password
 if [[ $(id -un) != "$user" || $HOME != "$home" ]]; then
   echo "Run as $user with HOME=$home." >&2; exit 2
 fi
