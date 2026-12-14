@@ -19,7 +19,7 @@ scripts/staple-test-install.sh --dry-run $L --login "$LOGIN" \
 ```
 
 Expected:
-- The conversion prints `Target: live (paperclip, /home/paperclip, :3100, paperclipai.service) DRY RUN: nothing will change`, then `Upstream install: /home/paperclip/.paperclip/cli/installs/npm/2026.1207.0 (paperclipai 2026.1207.0)`, then `would:` lines for: create `/home/paperclip/installs`, hard-link copy to `/home/paperclip/installs/legacy-2026.1207.0`, link `/home/paperclip/pc`, create and write the drop-in `.../paperclipai.service.d/30-staple-pc.conf`, write `staple-start.sh` and `staple-stop.sh`, and `systemctl --user daemon-reload (no restart)`. The last line is `DRY RUN: <n> change(s) would be made; nothing changed.`
+- The conversion prints `Target: live (paperclip, /home/paperclip, :3100, paperclipai.service) DRY RUN: nothing will change`, then `Upstream install: /home/paperclip/.paperclip/cli/installs/npm/2026.1207.0 (paperclipai 2026.1207.0)`, then `would:` lines for: create `/home/paperclip/installs`, hard-link copy to `/home/paperclip/installs/legacy-2026.1207.0`, link `/home/paperclip/pc`, create and write the drop-in `.../paperclipai.service.d/30-staple-pc.conf`, write `staple-start.sh` and `staple-stop.sh`, and `systemctl --user daemon-reload (no restart)`. The last line is `DRY RUN: 7 change(s) would be made; nothing changed.` (7 on live, which has no `~/installs` yet; the :3200 proof, which had one, listed 6).
 - The installer prints `Target: live (paperclip, /home/paperclip, :3100)` and a plan that names `:3100` and never `:3200` or `staple-test`.
 - Isolation check: `ls -la /home/paperclip` and `systemctl --user cat paperclipai.service` are unchanged; `ss -ltn` still shows 3100 and 54329 listening.
 
