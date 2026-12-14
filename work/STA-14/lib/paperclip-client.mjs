@@ -138,7 +138,7 @@ export async function loadStapleBoardSnapshot(options = {}) {
   const agents = agentsLoaded
     ? normalizeArray(agentsRes.value)
     : (warnings.push(`Could not load agents (${redactSecret(agentsRes.reason?.message, token)}).`), []);
-  const issues = issuesLoaded
+  let issues = issuesLoaded
     ? normalizeArray(issuesRes.value)
     : (warnings.push(`Could not load cards (${redactSecret(issuesRes.reason?.message, token)}).`), []);
   const approvals = approvalsLoaded
@@ -147,6 +147,23 @@ export async function loadStapleBoardSnapshot(options = {}) {
   const activity = activityLoaded
     ? normalizeArray(activityRes.value)
     : (warnings.push(`Could not load recent activity (${redactSecret(activityRes.reason?.message, token)}).`), []);
+
+  // The list endpoint omits blockedBy, so fetch the single-issue view for blocked cards only
+  // (GET /issues/:id, app/server/src/routes/issues.ts:10013; it returns blockedBy at :10134).
+  // One failed fetch leaves that card without blockers; it never fails the snapshot.
+  const blockedCards = issues.filter((x) => x && x.id && x.status === 'blocked');
+  const blockedByById = new Map();
+  await mapConcurrent(blockedCards, 5, async (issue) => {
+    try {
+      const one = await getJson(apiBase, `/issues/${encodeURIComponent(issue.id)}`, token, reqOpts);
+      if (Array.isArray(one?.blockedBy)) blockedByById.set(issue.id, one.blockedBy);
+    } catch {
+      // keep going: this card just shows no "waiting on"
+    }
+  });
+  if (blockedByById.size > 0) {
+    issues = issues.map((x) => (x && blockedByById.has(x.id) ? { ...x, blockedBy: blockedByById.get(x.id) } : x));
+  }
 
   const rankStatus = (s) => {
     if (s === 'done') return 0;
