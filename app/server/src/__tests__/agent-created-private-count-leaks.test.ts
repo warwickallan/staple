@@ -37,27 +37,21 @@ import {
 // A PRIVATE agent-created task must not be counted for a company member who cannot
 // read it. The sibling suite proves the list, summaries, sidebar badges, inbox and
 // the blocked-count route narrow with issueReadSqlCondition (services/authorization.ts).
-// This suite covers the count surfaces a reviewer says do not:
+// This suite covers count surfaces that used to query issues without the viewer's read
+// condition, and now take it from their route:
 //
-//   surface                                   query                                         read condition?
-//   GET /companies/:id/dashboard  tasks.*     services/dashboard.ts:47-51 (executionIssue-  NO  -> LEAK
-//                                             Condition only, no issueReadSqlCondition)
-//   GET /companies/:id/dashboard  pending-    services/dashboard.ts:53-57 (no approval-     NO  -> LEAK
-//     Approvals                               ReadSqlCondition)
-//   GET /companies/:id/projects   taskCount   services/projects.ts:471-479 (attachListMetrics) NO -> LEAK
-//   GET /companies/stats          issueCount  services/companies.ts:565-568 (group by company) NO -> LEAK
-//   GET /companies/:id/attention  blockedTask services/attention.ts:1143-1218 (blockedWork-   NO  -> LEAK
-//                                 Count     CountMap; dependents loaded without a read filter)
+//   GET /companies/:id/dashboard   tasks.* and pendingApprovals   (services/dashboard.ts summary)
+//   GET /companies/:id/projects    taskCount                      (services/projects.ts attachListMetrics)
+//   GET /companies/stats           issueCount                     (services/companies.ts stats)
+//   GET /companies/:id/attention   blockedTaskCount               (services/attention.ts blockedWorkCountMap)
 //   GET /companies/:id/issues?includeLiveDescendantSummary=true  liveDescendantCount
-//                                             services/issues.ts:3663-3749 (recursive CTE,  NO  -> LEAK
-//                                             no read filter on the descendants)
+//                                                                 (services/issues.ts liveDescendantCountMapForIssues)
 //
 // Each surface has a plain CONTROL test (200 for both users, the owner's number counts the
-// private task, the member's route works) and an `it.fails` LEAK test that asserts only the
-// member's number. A leak test is `it.fails` so the suite stays green until the product is
-// fixed; once it is fixed vitest reports the `it.fails` as failing, which is the cue to turn
-// it into a plain `it`. Status and shape checks live in the controls, so a 404, a typo or a
-// missing row cannot make a leak test pass by accident.
+// private task, the member's route works) and a FIXED test that asserts the member's number
+// leaves the private task out. Status and shape checks live in the controls, so a 404, a typo
+// or a missing row cannot make a FIXED test pass by accident. The per-surface notes below
+// describe the query as it was before the fix, which is how the private task was counted.
 
 const OLD = new Date("2026-01-01T00:00:00Z");
 
@@ -193,7 +187,7 @@ describeEmbeddedPostgres("private agent-created tasks and count surfaces", () =>
     });
   });
 
-  it.fails("LEAK #13: dashboard tasks counts private agent tasks for a user without access", async () => {
+  it("FIXED #13: dashboard tasks does not count private agent tasks for a user without access", async () => {
     const f = await seedDashboardTasks();
     const member = await get(f.member.app, `/api/companies/${f.companyId}/dashboard`);
     expect(member.tasks).toEqual({ open: 3, inProgress: 1, blocked: 1, done: 1 });
@@ -226,7 +220,7 @@ describeEmbeddedPostgres("private agent-created tasks and count surfaces", () =>
     expect(member.pendingApprovals).toEqual(expect.any(Number));
   });
 
-  it.fails("LEAK #13: dashboard pendingApprovals counts an approval about a private agent task for a user without access", async () => {
+  it("FIXED #13: dashboard pendingApprovals does not count an approval about a private agent task for a user without access", async () => {
     const f = await seedDashboardApprovals();
     const member = await get(f.member.app, `/api/companies/${f.companyId}/dashboard`);
     expect(member.pendingApprovals).toBe(1);
@@ -258,7 +252,7 @@ describeEmbeddedPostgres("private agent-created tasks and count surfaces", () =>
     expect(member?.taskCount).toEqual(expect.any(Number));
   });
 
-  it.fails("LEAK #13: projects taskCount counts a private agent task for a user without access", async () => {
+  it("FIXED #13: projects taskCount does not count a private agent task for a user without access", async () => {
     const f = await seedProjectTasks();
     const member = projectRow(await get(f.member.app, `/api/companies/${f.companyId}/projects`), f.projectId);
     expect(member?.taskCount).toBe(2);
@@ -284,7 +278,7 @@ describeEmbeddedPostgres("private agent-created tasks and count surfaces", () =>
     expect(member[f.companyId]).toEqual({ agentCount: 1, issueCount: expect.any(Number) });
   });
 
-  it.fails("LEAK #13: companies stats issueCount counts a private agent task for a user without access", async () => {
+  it("FIXED #13: companies stats issueCount does not count a private agent task for a user without access", async () => {
     const f = await seedStatsTasks();
     const member = await get(f.member.app, "/api/companies/stats");
     expect(member[f.companyId].issueCount).toBe(2);
@@ -327,7 +321,7 @@ describeEmbeddedPostgres("private agent-created tasks and count surfaces", () =>
     expect(member).toHaveLength(1);
   });
 
-  it.fails("LEAK #13: attention blockedTaskCount counts a private agent task for a user without access", async () => {
+  it("FIXED #13: attention blockedTaskCount does not count a private agent task for a user without access", async () => {
     const f = await seedBlockedWork();
     const member = blockerCards(await get(f.member.app, `/api/companies/${f.companyId}/attention?all=true`));
     expect(member[0]?.detail?.blockedTaskCount).toBe(1);
@@ -379,7 +373,7 @@ describeEmbeddedPostgres("private agent-created tasks and count surfaces", () =>
     expect(member.find((row) => row.id === f.parentId)?.liveDescendantCount).toBeGreaterThanOrEqual(1);
   });
 
-  it.fails("LEAK #13: liveDescendantCount counts a private agent child for a user without access", async () => {
+  it("FIXED #13: liveDescendantCount does not count a private agent child for a user without access", async () => {
     const f = await seedLiveDescendants();
     const member = await listed(f.member.app, f);
     expect(member.find((row) => row.id === f.parentId)?.liveDescendantCount).toBe(1);
