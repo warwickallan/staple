@@ -167,6 +167,7 @@ import {
   addOrgTeamObjectiveSchema,
   createOrgTeamSchema,
   linkOrgTeamProjectSchema,
+  linkOrgTeamResponsibilitySchema,
   setOrgTeamChannelSchema,
   // Secret
   createSecretSchema,
@@ -6091,6 +6092,35 @@ registerCurrentRoute({
     403: r.forbidden,
     404: r.notFound,
     409: r.conflict,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/org-teams/{id}/responsibilities",
+  tags: ["org-teams"],
+  summary: "Link a responsibility to an organization team",
+  body: linkOrgTeamResponsibilitySchema,
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
+});
+
+registerCurrentRoute({
+  method: "delete",
+  path: "/api/org-teams/{id}/responsibilities/{responsibilityId}",
+  tags: ["org-teams"],
+  summary: "Unlink a responsibility from an organization team",
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
   },
 });
 
