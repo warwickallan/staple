@@ -103,9 +103,11 @@ case "$target" in
     for f in user home port login start-script stop-script; do
       has_flag "$f" || { echo "--target live needs --$f typed out; refusing." >&2; exit 2; }
     done
-    [[ $port != 3200 ]] || { echo '--target live cannot use the test port 3200.' >&2; exit 2; } ;;
+    [[ $port != 3200 ]] || { echo '--target live cannot use the test port 3200.' >&2; exit 2; }
+    $key_auth || { echo '--target live needs --key-file (a board API key); a password login is refused on live.' >&2; exit 2; } ;;
   *) echo "Unknown --target '$target'; use test or live." >&2; exit 2 ;;
 esac
+if [[ $target == live ]] && $repro; then echo '--repro runs GH-7/GH-9 test fixtures; refused with --target live.' >&2; exit 2; fi
 [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid --user '$user'." >&2; exit 2; }
 if has_flag home; then
   [[ $home == /home/* && $home != */ && $home != *..* && $home != *//* ]] || { echo "--home must be an absolute /home/<dir> path." >&2; exit 2; }
@@ -119,7 +121,8 @@ stop_script=${stop_script:-$home/stop-test.sh}
 for s in "$start_script" "$stop_script"; do case "$s" in "$home"/*) ;; *) echo "Start and stop scripts must be inside $home." >&2; exit 2 ;; esac; done
 export STAPLE_INSTALL_BASE="http://127.0.0.1:$port"
 if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_LOGIN; fi
-if $key_auth; then export STAPLE_BOARD_AUTH=key; else unset STAPLE_BOARD_AUTH; fi   # --key-file: Bearer board key, no password
+if $key_auth; then export STAPLE_BOARD_AUTH=key; else unset STAPLE_BOARD_AUTH; fi
+export STAPLE_INSTALL_TARGET=$target   # the helper refuses any password sign-in, and the test email default, on live   # --key-file: Bearer board key, no password
 if [[ $(id -un) != "$user" || $HOME != "$home" ]]; then
   echo "Run as $user with HOME=$home." >&2; exit 2
 fi
@@ -436,6 +439,25 @@ restore_old() {
   if [[ -n $plugin_dir ]] && ! plugin_sdk_link "$old_target"; then
     echo "Old install has no matching plugin SDK: disable the plugin in $plugin_dir through the board API before relying on it." >&2
   fi
+  # GH-36 (Kimbal, PR 159): the new release may have migrated the database when it started, so the old binary must not
+  # start on that data. The verified pre-install archive was taken while the service was stopped, before any start, so
+  # it holds the pre-migration database: put that back first, keeping the migrated one aside (never deleted).
+  if [[ "$database_external" == true ]]; then
+    echo "External database: restore it from $backup_file by hand before starting the old install; leaving the service stopped." >&2
+    return 1
+  fi
+  if [[ -z ${backup_file:-} || ! -f $backup_file ]]; then
+    echo 'No verified pre-install archive to restore the database from; leaving the service stopped.' >&2
+    return 1
+  fi
+  local migrated="$database_dir.failed-install-$(date -u +%Y%m%dT%H%M%SZ)"
+  if ! mv -- "$database_dir" "$migrated"; then echo 'Cannot move the migrated database aside; leaving the service stopped.' >&2; return 1; fi
+  if ! (umask 077 && tar -C "$instance" -xzpf "$backup_file" --no-same-owner -- "$database_archive_path") \
+    || [[ ! -f "$database_dir/PG_VERSION" ]]; then
+    echo "Restoring the pre-install database failed; the migrated one is kept at $migrated; leaving the service stopped." >&2
+    return 1
+  fi
+  echo "Pre-install database restored from $backup_file; the migrated one is kept at $migrated"
   if ((result == 0)); then
     "$start_script" 9>&- || result=1
   fi

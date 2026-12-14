@@ -216,7 +216,13 @@ export function parseLoginEmail(contents) {
   return match ? match[1] : 'warwick@staple.test';
 }
 
+// GH-36 (Kimbal, PR 159): live never signs in with a password and never falls back to the test user.
+export function refuseLivePassword(target = process.env.STAPLE_INSTALL_TARGET) {
+  if (target === 'live') throw new Error('live board checks need a board key file (--key-file); a password sign-in is refused on live');
+}
+
 async function boardCookie(loginPath, fetchImpl, readPassword = readLoginPassword) {
+  refuseLivePassword();
   const password = readPassword(loginPath);
   let email = 'warwick@staple.test';
   try { email = parseLoginEmail(readFileSync(loginPath, 'utf8')); } catch { /* a stubbed readPassword in tests: keep the default */ }
@@ -299,7 +305,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       }
     }
     else if (command === 'check-instance-env') checkInstanceEnv(args[0], args[1], args[2]);
-    else if (command === 'login-check') { if (process.env.STAPLE_BOARD_AUTH === 'key') readBoardKey(args[0]); else readLoginPassword(args[0]); }
+    else if (command === 'login-check') { if (process.env.STAPLE_BOARD_AUTH === 'key') readBoardKey(args[0]); else { refuseLivePassword(); readLoginPassword(args[0]); } }
     else if (command === 'health-version') await checkHealthVersion(args[0], args[1]);
     else if (command === 'no-login') await checkNoLoginRefused();
     else if (command === 'smoke') await smoke(args[0]);

@@ -21,13 +21,14 @@ rc=
 archive=
 old=
 confirmed=false
+check_only=false
 plugin_dir=
 explicit=()
 moved=false
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 
-usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]' >&2; }
+usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback|--check-only [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]' >&2; }
 flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
 while (($#)); do
   case "$1" in
@@ -44,6 +45,7 @@ while (($#)); do
     --archive) flag_value "$@"; shift; archive=$1 ;;
     --old) flag_value "$@"; shift; old=$1 ;;
     --confirm-rollback) confirmed=true ;;
+    --check-only) check_only=true ;;
     --plugin-dir) flag_value "$@"; shift; plugin_dir=$1 ;;
     *) usage; exit 2 ;;
   esac
@@ -61,7 +63,8 @@ case "$target" in
     for f in user home port login start-script stop-script; do
       has_flag "$f" || { echo "--target live needs --$f typed out; refusing." >&2; exit 2; }
     done
-    [[ $port != 3200 ]] || { echo '--target live cannot use the test port 3200.' >&2; exit 2; } ;;
+    [[ $port != 3200 ]] || { echo '--target live cannot use the test port 3200.' >&2; exit 2; }
+    $key_auth || { echo '--target live needs --key-file (a board API key); a password login is refused on live.' >&2; exit 2; } ;;
   *) echo "Unknown --target '$target'; use test or live." >&2; exit 2 ;;
 esac
 [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid --user '$user'." >&2; exit 2; }
@@ -71,7 +74,7 @@ fi
 [[ $port =~ ^[1-9][0-9]{3,4}$ ]] && ((port <= 65535)) || { echo "Invalid --port '$port'." >&2; exit 2; }
 [[ $rc =~ ^[a-f0-9]{40}$ ]] || { echo '--rc must be the full lowercase 40-character SHA of the release being rolled back.' >&2; exit 2; }
 [[ -n $archive && -n $old ]] || { usage; exit 2; }
-$confirmed || { echo 'A rollback needs Warwick'"'"'s yes first (runbook step 3); add --confirm-rollback once you have it.' >&2; exit 2; }
+$confirmed || $check_only || { echo 'A rollback needs Warwick'"'"'s yes first (runbook step 3); add --confirm-rollback once you have it.' >&2; exit 2; }
 
 installs="$home/installs"
 pc="$home/pc"
@@ -82,7 +85,8 @@ for s in "$start_script" "$stop_script"; do case "$s" in "$home"/*) ;; *) echo "
 instance=${instance_flag:-$home/.paperclip/instances/default}
 export STAPLE_INSTALL_BASE="http://127.0.0.1:$port"
 if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_LOGIN; fi
-if $key_auth; then export STAPLE_BOARD_AUTH=key; else unset STAPLE_BOARD_AUTH; fi   # --key-file: Bearer board key, no password
+if $key_auth; then export STAPLE_BOARD_AUTH=key; else unset STAPLE_BOARD_AUTH; fi
+export STAPLE_INSTALL_TARGET=$target   # the helper refuses any password sign-in, and the test email default, on live   # --key-file: Bearer board key, no password
 if [[ $(id -un) != "$user" || $HOME != "$home" ]]; then echo "Run as $user with HOME=$home." >&2; exit 2; fi
 echo "Target: $target ($user, $home, :$port)"
 
@@ -125,7 +129,9 @@ case "$(basename -- "$archive")" in "staple-pre-$rc-"*.tgz) ;; *) echo "--archiv
 [[ $(stat -c '%a' -- "$archive") == 600 ]] || { echo 'Archive mode is not 600; refusing.' >&2; exit 2; }
 (cd -- "$(dirname -- "$archive")" && sha256sum -c --quiet -- "$(basename -- "$archive").sha256") || { echo 'Archive checksum failed.' >&2; exit 2; }
 listing=$(tar -tzf "$archive")
-for entry in .env config.json; do grep -Fxq -- "$entry" <<< "$listing" || { echo "Archive has no $entry." >&2; exit 2; }; done
+# The whole instance must be in it (Kimbal, PR 159): identity and config, the secrets key, the database and storage.
+for entry in .env config.json secrets/master.key data/storage/; do grep -Fxq -- "$entry" <<< "$listing" || { echo "Archive has no $entry; refusing before any stop." >&2; exit 2; }; done
+grep -Eq '(^|/)PG_VERSION$' <<< "$listing" || { echo 'Archive has no database (PG_VERSION); refusing before any stop.' >&2; exit 2; }
 ! grep -q '^external-db/' <<< "$listing" || { echo 'Archive has external-db/: not the installer default layout; stop (runbook step 3).' >&2; exit 2; }
 if [[ -n $plugin_dir ]]; then
   case "$plugin_dir" in "$home"/*) ;; *) echo "--plugin-dir must be inside $home." >&2; exit 2 ;; esac
@@ -138,6 +144,7 @@ post="$instance.post-$rc"
 [[ ! -e $post && ! -L $post ]] || { echo "$post already exists; refusing." >&2; exit 2; }
 exec 9>"$home/.staple-test-install.lock"
 flock -n 9 || { echo 'An install or rollback is running.' >&2; exit 2; }
+if $check_only; then echo "CHECK-ONLY PASS: would roll back $new ($new_version) -> $old ($old_version) with $archive; nothing changed."; exit 0; fi
 echo "Rolling back $new ($new_version) -> $old ($old_version) with $archive"
 
 on_exit() {

@@ -16,9 +16,9 @@ make_home() {   # make_home <dir>: NEW and OLD installs, pc -> NEW, a post-RC in
   done
   ln -s "$h/installs/2026.1207.0-new" "$h/pc"
   local i="$h/.paperclip/instances/default"
-  mkdir -p "$base/arc-$$" "$i/db"; (umask 077; echo OLD-ENV > "$base/arc-$$/.env"; echo '{}' > "$base/arc-$$/config.json"; mkdir -p "$base/arc-$$/db"; echo OLD-DB > "$base/arc-$$/db/PG_VERSION")
+  mkdir -p "$base/arc-$$" "$i/db"; (umask 077; echo OLD-ENV > "$base/arc-$$/.env"; echo '{}' > "$base/arc-$$/config.json"; mkdir -p "$base/arc-$$/db" "$base/arc-$$/secrets" "$base/arc-$$/data/storage"; echo OLD-DB > "$base/arc-$$/db/PG_VERSION"; echo k > "$base/arc-$$/secrets/master.key"; echo s > "$base/arc-$$/data/storage/f")
   mkdir -p -m 700 "$h/backups"
-  tar -czf "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz" -C "$base/arc-$$" .env config.json db
+  tar -czf "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz" -C "$base/arc-$$" ${ARC_PARTS:-.env config.json db secrets data}
   rm -rf "$base/arc-$$"; chmod 600 "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz"
   (cd "$h/backups" && sha256sum "staple-pre-$rc_sha-20261214T000000Z-1.tgz" > "staple-pre-$rc_sha-20261214T000000Z-1.tgz.sha256")
   chmod 700 "$i"; (umask 077; echo NEW-ENV > "$i/.env"; echo NEW-DB > "$i/db/PG_VERSION")
@@ -55,6 +55,13 @@ out=$(run "$h" $(args "$h") --confirm-rollback 2>&1) && rc=0 || rc=$?
 check 'a bad archive checksum refuses before any stop' '[[ $rc == 2 && ! -e "$h/calls" ]]'
 cp -p "$base/sha.keep" "$h/backups/staple-pre-$rc_sha-20261214T000000Z-1.tgz.sha256"
 
+out=$(run "$h" $(args "$h") --check-only 2>&1) && rc=0 || rc=$?
+check '--check-only runs every precondition and changes nothing' '[[ $rc == 0 && $out == *"CHECK-ONLY PASS: would roll back"*"nothing changed."* && ! -e "$h/calls" && "$(readlink -f "$h/pc")" == "$h/installs/2026.1207.0-new" ]]'
+for missing in 'secrets/master.key:.env config.json db data' 'data/storage/:.env config.json db secrets' 'PG_VERSION:.env config.json secrets data'; do
+  m=${missing%%:*}; hx="$base/miss-${m//\//_}"; ARC_PARTS=${missing#*:} make_home "$hx"
+  out=$(run "$hx" $(args "$hx") --confirm-rollback 2>&1) && rc=0 || rc=$?
+  check "an archive without $m refuses before any stop" '[[ $rc == 2 && $out == *"$m"* && ! -e "$hx/calls" ]]'
+done
 echo 2026.1207.0-old > "$h/healthy"
 out=$(run "$h" $(args "$h") --confirm-rollback 2>&1) && rc=0 || rc=$?
 check 'rolls back: exit 0 and PASS line' '[[ $rc == 0 && $out == *"PASS rolled back to 2026.1207.0-old on :3200"* ]]'

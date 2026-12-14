@@ -6,9 +6,29 @@ import test from 'node:test';
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { boardAuthHeaders, checkHealthVersion, installBase, parseBoardKey, parseLoginEmail, readBoardKey, smoke } from './staple-test-install.mjs';
+import { boardAuthHeaders, checkHealthVersion, installBase, parseBoardKey, parseLoginEmail, readBoardKey, refuseLivePassword, smoke } from './staple-test-install.mjs';
 
 const KEY = 'pcp_test_keyfile_0000000000000001';   // synthetic, never a real key
+
+test('live never signs in with a password and never falls back to the test user (Kimbal, PR 159)', async () => {
+  assert.throws(() => refuseLivePassword('live'), /board key file/);
+  assert.doesNotThrow(() => refuseLivePassword('test'));
+  assert.doesNotThrow(() => refuseLivePassword(undefined));
+  const before = process.env.STAPLE_INSTALL_TARGET;
+  process.env.STAPLE_INSTALL_TARGET = 'live';
+  try {
+    let signedIn = false;
+    const fakeFetch = async (url) => {
+      if (String(url).includes('/api/auth/sign-in')) signedIn = true;
+      return new Response(JSON.stringify({ status: 'ok', version: 'x' }), { status: 200 });
+    };
+    await assert.rejects(checkHealthVersion('x', '/nonexistent', fakeFetch, () => 'pw', 'password'), /board key file/);
+    await assert.rejects(smoke('/nonexistent', fakeFetch, undefined), /board key file/);
+    assert.equal(signedIn, false, 'no password sign-in may be attempted on live');
+  } finally {
+    if (before === undefined) delete process.env.STAPLE_INSTALL_TARGET; else process.env.STAPLE_INSTALL_TARGET = before;
+  }
+});
 
 test('board key file: a raw token line or JSON token/key/apiKey; anything else refuses', () => {
   assert.equal(parseBoardKey(`${KEY}\n`), KEY);
