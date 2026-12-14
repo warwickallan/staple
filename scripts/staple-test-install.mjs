@@ -8,7 +8,17 @@ import { parseEnv } from 'node:util';
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
-const BASE = 'http://127.0.0.1:3200';
+// The installer passes --port as STAPLE_INSTALL_BASE (GH-36 live installer). Loopback only; default is the :3200 test copy.
+export function installBase(value) {
+  if (value === undefined || value === '') return 'http://127.0.0.1:3200';
+  const m = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{1,4})$/.exec(value);
+  assert.ok(m, 'STAPLE_INSTALL_BASE must be http://127.0.0.1:<port>');
+  const port = Number(m[1]);   // not new URL(): it throws its own TypeError on ports above 65535
+  assert.ok(port >= 1024 && port <= 65535, 'STAPLE_INSTALL_BASE port must be 1024-65535');
+  return value;
+}
+const BASE = installBase(process.env.STAPLE_INSTALL_BASE);
+const PORT = `:${new URL(BASE).port}`;
 
 export function requireArtifactSha(sha) {
   assert.match(sha ?? '', SHA, 'local artifact requires a full lowercase 40-character main SHA');
@@ -173,10 +183,10 @@ export function dryRunPlan(sha, repro, artifactDir) {
     'Confirm free disk space (~2x backup payload) before stopping the old service',
     'Stop the old service; create and verify a private archive of .env, config.json, secrets, the configured embedded database, and optional local storage, and write its mode-600 .sha256 sidecar',
     'After backup passes, prune older pre-install archives and their .sha256 sidecars beyond STAPLE_BACKUP_KEEP, repoint the existing pc link and start the new service',
-    'Wait up to the configured timeout for :3200 status ok and authenticated health version',
+    `Wait up to the configured timeout for ${PORT} status ok and authenticated health version`,
     'Refuse an unauthenticated GET /api/companies (401 or 403); roll back if that admin request is accepted',
     'Read /api/companies with the test board login',
-    ...(repro ? ['Run GH-7 acceptance (self mode), then GH-9 reproduction against :3200'] : []),
+    ...(repro ? [`Run GH-7 acceptance (self mode), then GH-9 reproduction against ${PORT}`] : []),
     'On any post-stop failure, restore old pc target, start-test.sh, confirm old version and health, exit non-zero',
     'Retain the old install and write a log beside the new install',
   ];
@@ -238,7 +248,7 @@ export async function smoke(loginPath) {
   const board = await fetch(`${BASE}/api/companies`, { headers: { cookie }, signal: AbortSignal.timeout(10000) });
   assert.ok(board.ok, `board read returned HTTP ${board.status}`);
   assert.ok(Array.isArray(await board.json()), 'board read did not return a company list');
-  console.log('PASS health and authenticated board API read on :3200');
+  console.log(`PASS health and authenticated board API read on ${PORT}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
