@@ -170,7 +170,7 @@ test('promote dry run checks existing cards and performs zero POST/PATCH', async
     companyId: COMPANY_ID,
     parent: 'STA-17',
     title: 'Promote thread to card',
-    description: 'Scoped summary',
+    description: `Buzz thread: ${LINK}\n\nScoped summary`,
     body: `Buzz thread: ${LINK}`,
   });
   assert.ok(!b.calls.some(c => c.method === 'POST' || c.method === 'PATCH'));
@@ -207,7 +207,7 @@ test('promote --live creates one unassigned card (with parent & description) and
     title: 'Follow up on Buzz decision',
     parentId: PARENT.id,
     assigneeAgentId: null,
-    description: 'Short context from Warwick.',
+    description: `Buzz thread: ${LINK}\n\nShort context from Warwick.`,
   });
   assert.equal(posts[1].path, `/api/issues/${CREATED.id}/comments`);
   assert.deepEqual(posts[1].body, { body: `Buzz thread: ${LINK}` });
@@ -231,35 +231,51 @@ test('promote --live without --parent or --company resolves companyId via /api/a
     title: 'Standalone card',
     parentId: null,
     assigneeAgentId: null,
+    description: `Buzz thread: ${LINK}`,
   });
 });
 
-test('promote is idempotent across canonical, reply, reordered, uppercase hex, and &amp; links (zero POSTs)', async () => {
-  for (const existingComment of [
-    `Buzz thread: ${LINK}`,
+test('promote is idempotent on exact canonical link (zero POSTs), and non-canonical mentions do not block promote', async () => {
+  const exact = board({
+    issues: [ISSUE],
+    commentsByIssue: { [ISSUE.id]: [{ id: 'c1', body: `Buzz thread: ${LINK}` }] },
+  });
+  const rExact = await promoteThread({
+    link: `buzz://message?id=${REPLY}&thread=${ROOT}&channel=${CH}`,
+    title: 'Duplicate attempt',
+    company: COMPANY_ID,
+    key: KEY,
+    live: true,
+    fetchFn: exact.fetchFn,
+  });
+  assert.deepEqual(rExact, {
+    action: 'exists',
+    card: 'STA-7',
+    issueId: ISSUE.id,
+    body: `Buzz thread: ${LINK}`,
+  });
+  assert.ok(!exact.calls.some(c => c.method === 'POST' || c.method === 'PATCH'), 'no writes when thread is already promoted');
+
+  // Non-canonical mentions (inline prose, reply-link form, uppercase hex, &amp;) do not block promote.
+  for (const mentionComment of [
     `See [thread](buzz://message?thread=${ROOT}&channel=${CH}&id=${REPLY})`,
     `buzz://message?channel=${CH.toUpperCase()}&amp;id=${ROOT.toUpperCase()}`,
     `buzz://message?id=${REPLY.toUpperCase()}&amp;channel=${CH.toUpperCase()}&amp;thread=${ROOT.toUpperCase()}`,
   ]) {
     const b = board({
       issues: [ISSUE],
-      commentsByIssue: { [ISSUE.id]: [{ id: 'c1', body: existingComment }] },
+      commentsByIssue: { [ISSUE.id]: [{ id: 'c1', body: mentionComment }] },
     });
     const r = await promoteThread({
       link: `buzz://message?id=${REPLY}&thread=${ROOT}&channel=${CH}`,
-      title: 'Duplicate attempt',
+      title: 'Promote despite mention',
       company: COMPANY_ID,
       key: KEY,
       live: true,
       fetchFn: b.fetchFn,
     });
-    assert.deepEqual(r, {
-      action: 'exists',
-      card: 'STA-7',
-      issueId: ISSUE.id,
-      body: `Buzz thread: ${LINK}`,
-    }, existingComment);
-    assert.ok(!b.calls.some(c => c.method === 'POST' || c.method === 'PATCH'), 'no writes when thread is already promoted');
+    assert.equal(r.action, 'created', mentionComment);
+    assert.equal(b.calls.filter(c => c.method === 'POST').length, 2, mentionComment);
   }
 
   // A card mentioning a different thread root does not block promotion.

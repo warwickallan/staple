@@ -6,16 +6,18 @@
 //   buzz://message?channel=<channel UUID>&id=<root event id>&thread=<root event id>
 //
 //   node scripts/buzz-thread-link.mjs <card> (--link <buzz://message link> | --channel <UUID> --root <event id>)
-//        [--api <board URL>] [--key-file <file>] [--run-id <run id>] [--live]
+//        [--api <board URL>] [--key-file <file>] [--run-id <run id>] [--runless] [--live]
 //   node scripts/buzz-thread-link.mjs --create --title <title> (--link <buzz://message link> | --channel <UUID> --root <event id>)
 //        [--parent <card>] [--description <text>] [--company <company UUID>]
-//        [--api <board URL>] [--key-file <file>] [--run-id <run id>] [--live]
+//        [--api <board URL>] [--key-file <file>] [--run-id <run id>] [--runless] [--live]
 //
 // <card> (or --parent) is an identifier such as STA-72, or the card's UUID.
 // Dry run by default: it reads the board and says what it would do without POST/PATCH. --live executes.
-// Promote mode checks company cards first and creates nothing when a card already carries the same thread link.
+// Promote mode checks company cards first and creates nothing when a card already carries the exact canonical line
+// "Buzz thread: <canonical link>" in its description or a comment; new cards also carry that line in description.
 // The agent's own key comes from --key-file or PAPERCLIP_API_KEY and is never printed. --run-id / PAPERCLIP_RUN_ID
 // is optional: pre-authorised seats (tasks:write_without_run, #49) can write without a run id (no automatic wakes).
+// With --runless, PAPERCLIP_RUN_ID from the environment is ignored unless --run-id is passed explicitly on the CLI.
 // The board URL comes from --api or PAPERCLIP_API_URL, else http://127.0.0.1:3100.
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -59,6 +61,12 @@ export function linksInText(text) {
 
 export const commentBody = (link) => `Buzz thread: ${link}`;
 
+export function hasCanonicalThreadLine(text, canonicalLink) {
+  if (typeof text !== 'string' || !text) return false;
+  const expected = commentBody(canonicalLink);
+  return text.split(/\r?\n/).some(line => line.trim() === expected);
+}
+
 export function apiBase(url = DEFAULT_API) {
   const u = new URL(String(url));
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('--api must be an http(s) URL');
@@ -86,12 +94,15 @@ async function call(fetchFn, base, path, { method = 'GET', key, runId, body } = 
   return json;
 }
 
-async function hasThreadLink(fetchFn, base, issueId, link, { key, runId }) {
+async function hasThreadLink(fetchFn, base, issueId, link, { key, runId, exact = false }) {
+  const matches = exact
+    ? body => hasCanonicalThreadLine(body, link)
+    : body => linksInText(body).includes(link);
   for (let after = null, page = 0; page < 100; page++) {
     const q = `?order=asc&limit=${PAGE}${after ? `&after=${encodeURIComponent(after)}` : ''}`;
     const list = await call(fetchFn, base, `/issues/${issueId}/comments${q}`, { key, runId });
     if (!Array.isArray(list)) throw new Error('comments: unexpected answer from the board');
-    if (list.some(c => linksInText(c?.body).includes(link))) return true;
+    if (list.some(c => matches(c?.body))) return true;
     if (list.length < PAGE) break;
     after = list.at(-1)?.id;
     if (!after) break;
@@ -131,6 +142,7 @@ export async function promoteThread({
   fetchFn = fetch,
 }) {
   const canonicalLink = parseBuzzLink(link);
+  const body = commentBody(canonicalLink);
   const trimmedTitle = String(title ?? '').trim();
   if (!trimmedTitle) throw new Error('--title is required for --create');
   if (trimmedTitle.length > MAX_TITLE_CHARS) throw new Error(`--title must be at most ${MAX_TITLE_CHARS} characters`);
@@ -140,6 +152,10 @@ export async function promoteThread({
     if (description.length > MAX_DESCRIPTION_CHARS) throw new Error(`--description must be at most ${MAX_DESCRIPTION_CHARS} characters`);
     if (description.trim().length > 0) desc = description;
   }
+  const fullDesc = desc ? `${body}\n\n${desc}` : body;
+  if (fullDesc.length > MAX_DESCRIPTION_CHARS) {
+    throw new Error(`--description must be at most ${MAX_DESCRIPTION_CHARS} characters (including canonical thread link)`);
+  }
   if (parent !== null && parent !== undefined && !CARD.test(String(parent))) {
     throw new Error('--parent must be an identifier like STA-72, or a card UUID');
   }
@@ -148,7 +164,6 @@ export async function promoteThread({
   }
   if (!key) throw new Error('no key: use --key-file or PAPERCLIP_API_KEY (the agent\'s own key)');
   const base = apiBase(api);
-  const body = commentBody(canonicalLink);
 
   let parentId = null;
   let parentName = null;
@@ -175,7 +190,9 @@ export async function promoteThread({
   }
 
   // Idempotency check ("promote once"): search company issues matching the canonical 64-hex thread root
-  // (board search matches comments case-insensitively), then verify exact canonical thread link in comments.
+  // (board search matches descriptions & comments case-insensitively), then require the exact canonical
+  // line in a comment or in the issue description. If only the description holds it (e.g. a prior run
+  // failed to post the comment), --live recovery posts only the missing comment without creating a second card.
   const root = new URL(canonicalLink).searchParams.get('thread');
   const seenIssueIds = new Set();
   for (let page = 0; page < MAX_SEARCH_PAGES; page++) {
@@ -186,22 +203,40 @@ export async function promoteThread({
     for (const issue of issues) {
       if (!issue?.id || seenIssueIds.has(issue.id)) continue;
       seenIssueIds.add(issue.id);
-      if (await hasThreadLink(fetchFn, base, issue.id, canonicalLink, { key, runId })) {
-        return { action: 'exists', card: issue.identifier ?? issue.id, issueId: issue.id, body };
+      const cardName = issue.identifier ?? issue.id;
+      if (await hasThreadLink(fetchFn, base, issue.id, canonicalLink, { key, runId, exact: true })) {
+        return { action: 'exists', card: cardName, issueId: issue.id, body };
+      }
+      let inDescription = hasCanonicalThreadLine(issue.description, canonicalLink);
+      if (!inDescription && issue.descriptionTruncated) {
+        const fullIssue = await call(fetchFn, base, `/issues/${encodeURIComponent(issue.id)}`, { key, runId });
+        inDescription = hasCanonicalThreadLine(fullIssue?.description, canonicalLink);
+      }
+      if (inDescription) {
+        if (!live) {
+          return { action: 'exists', card: cardName, issueId: issue.id, body };
+        }
+        const posted = await call(fetchFn, base, `/issues/${issue.id}/comments`, {
+          method: 'POST',
+          key,
+          runId,
+          body: { body },
+        });
+        return { action: 'exists', card: cardName, issueId: issue.id, body, commentId: posted?.id ?? null };
       }
     }
     if (issues.length < SEARCH_PAGE) break;
   }
 
   if (!live) {
-    return { action: 'dry-run', companyId, parent: parentName, title: trimmedTitle, description: desc, body };
+    return { action: 'dry-run', companyId, parent: parentName, title: trimmedTitle, description: fullDesc, body };
   }
 
   const createBody = {
     title: trimmedTitle,
     parentId,
     assigneeAgentId: null,
-    ...(desc ? { description: desc } : {}),
+    description: fullDesc,
   };
   const created = await call(fetchFn, base, `/companies/${encodeURIComponent(companyId)}/issues`, {
     method: 'POST',
@@ -211,12 +246,21 @@ export async function promoteThread({
   });
   if (!created?.id) throw new Error('create issue: unexpected answer from the board');
   const name = created.identifier ?? created.id;
-  const posted = await call(fetchFn, base, `/issues/${created.id}/comments`, {
-    method: 'POST',
-    key,
-    runId,
-    body: { body },
-  });
+  let posted;
+  try {
+    posted = await call(fetchFn, base, `/issues/${created.id}/comments`, {
+      method: 'POST',
+      key,
+      runId,
+      body: { body },
+    });
+  } catch (e) {
+    const err = new Error(`created card ${name} (${created.id}), but failed to post thread comment: ${e.message}`);
+    err.status = e.status;
+    err.createdCard = name;
+    err.createdIssueId = created.id;
+    throw err;
+  }
   return {
     action: 'created',
     card: name,
@@ -229,12 +273,13 @@ export async function promoteThread({
 }
 
 export function parseArgs(argv, env = process.env) {
-  const a = { live: false, create: false };
+  const a = { live: false, create: false, runless: false };
   const take = (i, name) => { const v = argv[i + 1]; if (v === undefined || v.startsWith('--')) throw new Error(`${name} needs a value`); return v; };
   for (let i = 0; i < argv.length; i++) {
     const x = argv[i];
     if (x === '--live') a.live = true;
     else if (x === '--create') a.create = true;
+    else if (x === '--runless') a.runless = true;
     else if (['--link', '--channel', '--root', '--api', '--key-file', '--run-id', '--title', '--parent', '--description', '--company'].includes(x)) {
       a[x.slice(2)] = take(i, x); i++;
     }
@@ -242,7 +287,7 @@ export function parseArgs(argv, env = process.env) {
     else if (a.card) throw new Error('give one card');
     else a.card = x;
   }
-  const usage = 'usage: buzz-thread-link.mjs (<card> | --create --title <title> [--parent <card>] [--description <text>] [--company <UUID>]) (--link <buzz link> | --channel <UUID> --root <event id>) [--api URL] [--key-file FILE] [--run-id ID] [--live]';
+  const usage = 'usage: buzz-thread-link.mjs (<card> | --create --title <title> [--parent <card>] [--description <text>] [--company <UUID>]) (--link <buzz link> | --channel <UUID> --root <event id>) [--api URL] [--key-file FILE] [--run-id ID] [--runless] [--live]';
   if (a.create) {
     if (a.card) throw new Error('do not pass a card argument with --create; use --parent to attach under a parent card');
     if (!a.title?.trim()) throw new Error('--create requires --title');
@@ -259,7 +304,7 @@ export function parseArgs(argv, env = process.env) {
     link,
     api: a.api ?? env.PAPERCLIP_API_URL ?? DEFAULT_API,
     key,
-    runId: a['run-id'] ?? env.PAPERCLIP_RUN_ID ?? null,
+    runId: a['run-id'] ?? (a.runless ? null : env.PAPERCLIP_RUN_ID ?? null),
     live: a.live,
   };
   if (a.create) {
@@ -282,11 +327,13 @@ async function main() {
     keyForRedaction = opts.key || keyForRedaction;
     if (opts.create) {
       const r = await promoteThread(opts);
-      const say = {
-        exists: `${r.card}: already linked to this thread; nothing created`,
-        'dry-run': `dry run; would create unassigned card "${r.title}"${r.parent ? ` under ${r.parent}` : ''} and post (add --live to execute)`,
-        created: `${r.card}: created unassigned card and linked thread`,
-      }[r.action];
+      const say = r.action === 'exists' && 'commentId' in r
+        ? `${r.card}: already promoted; posted missing link comment`
+        : {
+          exists: `${r.card}: already linked to this thread; nothing created`,
+          'dry-run': `dry run; would create unassigned card "${r.title}"${r.parent ? ` under ${r.parent}` : ''} and post (add --live to execute)`,
+          created: `${r.card}: created unassigned card and linked thread`,
+        }[r.action];
       console.log(`${say}\n  ${r.body}`);
     } else {
       const r = await linkThread(opts);
