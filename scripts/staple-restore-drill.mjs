@@ -1,7 +1,8 @@
 // GH-23: helper for scripts/staple-restore-drill.sh (config rewrite, port picking, API comparison).
 // Read-only against any server: GET requests and one board login. Never prints secrets or config values.
 import assert from 'node:assert/strict';
-import { lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -107,8 +108,11 @@ function parseEnvStrict(raw) {
 }
 
 // Names keys only, never values.
-export function checkScratchEnv(raw, { liveInstance, home, scratch }) {
-  const entries = parseEnvStrict(raw);
+export function checkScratchEnv(raw, ctx) {
+  return checkEntries(parseEnvStrict(raw), ctx);
+}
+
+function checkEntries(entries, { liveInstance, home, scratch }) {
   for (const [key] of entries) if (FORBIDDEN_ENV_KEYS.includes(key)) throw new Error(`Archive .env sets ${key}; refusing`);
   const live = [liveInstance, `${home}/.paperclip`, '~/.paperclip'];
   for (const [key, value] of entries) {
@@ -123,6 +127,53 @@ export function checkScratchEnv(raw, { liveInstance, home, scratch }) {
     }
   }
   return true;
+}
+
+// What Paperclip actually sees: the release's own dotenv parses the scratch .env, and the denied-key and
+// path-containment checks run on its parsed keys and values. The strict grammar above stays as a second layer.
+const NO_DOTENV = "cannot load the release's dotenv to validate .env; refusing";
+
+export function checkParsedEnv(parsed, ctx) {
+  if (!parsed || typeof parsed !== 'object') throw new Error(NO_DOTENV);
+  return checkEntries(Object.entries(parsed).map(([key, value]) => [key, String(value)]), ctx);
+}
+
+// Either layer refusing refuses the file. loadDotenv is injectable; nothing is trusted by default (fail closed).
+export function validateScratchEnv(raw, ctx, { loadDotenv } = {}) {
+  checkScratchEnv(raw, ctx);
+  let dotenv;
+  try { dotenv = loadDotenv(); } catch { throw new Error(NO_DOTENV); }
+  if (!dotenv || typeof dotenv.parse !== 'function') throw new Error(NO_DOTENV);
+  let parsed;
+  try { parsed = dotenv.parse(Buffer.from(raw)); } catch { throw new Error('dotenv could not parse the archive .env; refusing'); }
+  return checkParsedEnv(parsed, ctx);
+}
+
+// Load dotenv the way the release does: resolved from its paperclipai package (app/cli/package.json:65 and
+// app/server/package.json:103 both depend on dotenv ^17.4.2), falling back to the release's server package.
+// The resolved file must lie inside the release dir, so NODE_PATH or a parent node_modules cannot substitute
+// another copy.
+export function loadReleaseDotenv(releaseDir, { requireFactory = createRequire, realpath = realpathSync } = {}) {
+  const fail = () => new Error(NO_DOTENV);
+  if (typeof releaseDir !== 'string' || !releaseDir) throw fail();
+  const within = file => {
+    const rel = relative(realpath(releaseDir), realpath(file));
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  };
+  const load = req => {
+    const file = req.resolve('dotenv');
+    if (!within(file)) return null;
+    const mod = req(file);
+    return typeof mod?.parse === 'function' ? mod : typeof mod?.default?.parse === 'function' ? mod.default : null;
+  };
+  const tryAnchor = anchor => { try { return load(requireFactory(anchor)); } catch { return null; } };
+  const cli = join(releaseDir, 'node_modules', 'paperclipai', 'package.json');
+  const found = tryAnchor(cli);
+  if (found) return found;
+  const anchors = [join(releaseDir, 'node_modules', '@paperclipai', 'server', 'package.json')];
+  try { anchors.unshift(requireFactory(cli).resolve('@paperclipai/server/package.json')); } catch { /* not resolvable from the cli package */ }
+  for (const anchor of anchors) { const mod = tryAnchor(anchor); if (mod) return mod; }
+  throw fail();
 }
 
 export function rewriteConfig(config, { liveInstance, scratch, home, dbRel, ports }) {
@@ -279,8 +330,12 @@ async function commandCompare(scratchBase, liveBase, loginPath) {
   console.log(`differences: ${diffs.length}`);
 }
 
-// prepare-config HOME LIVE_INSTANCE SCRATCH ARCHIVE_DB_REL LIVE_URL [PORTS]
-async function commandPrepare(args) {
+// prepare-config HOME LIVE_INSTANCE SCRATCH ARCHIVE_DB_REL LIVE_URL [PORTS] --release-dir DIR
+async function commandPrepare(rawArgs) {
+  const args = [...rawArgs];
+  let releaseDir = '';
+  const flag = args.indexOf('--release-dir');
+  if (flag >= 0) { releaseDir = args[flag + 1] ?? ''; args.splice(flag, 2); }
   const [home, liveInstance, scratch, dbRel, liveUrl, portsArg] = args;
   const liveConfig = JSON.parse(readFileSync(join(liveInstance, 'config.json'), 'utf8'));
   assertRegularFile(join(scratch, 'config.json'), 'Archive config.json');
@@ -288,7 +343,7 @@ async function commandPrepare(args) {
   let archived;
   try { archived = JSON.parse(readFileSync(join(scratch, 'config.json'), 'utf8')); } catch { throw new Error('Archive config.json is not valid JSON; refusing'); }
   checkScratchConfig(archived);
-  checkScratchEnv(readFileSync(join(scratch, '.env'), 'utf8'), { liveInstance, home, scratch });
+  validateScratchEnv(readFileSync(join(scratch, '.env'), 'utf8'), { liveInstance, home, scratch }, { loadDotenv: () => loadReleaseDotenv(releaseDir) });
   const excluded = excludedPorts(liveConfig, loopback(liveUrl));
   for (const value of [archived?.server?.port, archived?.database?.embeddedPostgresPort]) { const n = Number(value); if (Number.isInteger(n) && n > 0) excluded.add(n); }
   let ports;

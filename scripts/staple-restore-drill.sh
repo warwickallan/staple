@@ -178,7 +178,7 @@ if [[ -n $(find "$scratch" -type f -links +1 -print -quit) ]]; then abort 'extra
 pass 'extract: PG_VERSION present, .env mode 600, no postmaster.pid'
 
 # 4. Rewrite the scratch config
-if ! prepared=$(node "$helper" prepare-config "$home" "$instance" "$scratch" "$dbrel" "$live_url" "$ports_arg" 2>&1); then
+if ! prepared=$(node "$helper" prepare-config "$home" "$instance" "$scratch" "$dbrel" "$live_url" "$ports_arg" --release-dir "$pc" 2>&1); then
   abort "config: ${prepared:-rewrite failed}"
 fi
 read -r port pgport <<< "$prepared"
@@ -186,14 +186,59 @@ read -r port pgport <<< "$prepared"
 pass "config: paths re-pointed into scratch; scratch ports $port and $pgport"
 
 # 5. Start the installed release against scratch (same way the test copy is started: paperclipai run)
+# Pin, don't trust. Paperclip loads the scratch .env with dotenv override:false (app/cli/src/config/env.ts:61,
+# app/server/src/config.ts:40), so anything already in the process env wins over the .env, but a key that is only
+# unset is filled by the .env. Every sensitive key is therefore EXPORTED with a safe scratch value. Why each value
+# is safe (file:line under app/, all verified against the shipped source):
+#   DATABASE_URL, DATABASE_MIGRATION_URL: empty. server/src/config.ts:180,389 use ?? so "" is kept, and
+#     server/src/index.ts:543 tests it for truthiness: empty means embedded Postgres from config.json.
+#     packages/db/src/runtime-config.ts:189 and cli/src/commands/db-backup.ts:22 trim then test truthiness.
+#   PAPERCLIP_HOME: packages/shared/src/home-paths.ts:17 (trim, truthy); inside scratch HOME.
+#   PAPERCLIP_CONFIG: cli/src/commands/run.ts:63, cli/src/config/store.ts:36, packages/db/src/runtime-config.ts:58.
+#   PAPERCLIP_INSTANCE_ID: home-paths.ts:23, must match [a-zA-Z0-9_-]+; cli/src/commands/run.ts:51 sets it too.
+#   PAPERCLIP_STORAGE_LOCAL_DIR / PAPERCLIP_STORAGE_PROVIDER: server/src/storage/config.ts:22-28 use ??, so an
+#     empty dir would be used as-is: both get real scratch values (local_disk is in STORAGE_PROVIDERS).
+#   PAPERCLIP_DB_BACKUP_DIR: server/src/config.ts:295 uses ??: a real scratch path (empty would be used as-is).
+#   PAPERCLIP_DB_BACKUP_ALERT_FILE: server/src/index.ts:965 uses ||, but a real scratch path equal to the default.
+#   PAPERCLIP_SECRETS_MASTER_KEY_FILE: server/src/config.ts:435 and cli/src/config/secrets-key.ts:26 use ?? or
+#     trim: a real scratch path, the same one config.json already holds.
+#   PAPERCLIP_SECRETS_MASTER_KEY: empty. cli/src/config/secrets-key.ts:21, server/src/secrets/local-encrypted-provider.ts:136
+#     and server/src/index.ts:1696 all trim then test length/truthiness, so empty falls through to the key file.
+#   PAPERCLIP_SECRETS_PROVIDER: server/src/config.ts:168-174, an invalid or other value would change provider.
+#   PAPERCLIP_RUNNER_STATE_DIR: server/src/services/native-runtime/native-harness-backup-stamp.ts:21 and
+#     native-session-executor.ts:2651 use ??: a real scratch path.
+#   PAPERCLIP_CONTEXT: cli/src/client/context.ts:46 truthy test: a real scratch path.
+#   PAPERCLIP_PG_DUMP_PATH, PAPERCLIP_PSQL_PATH: empty. packages/db/src/backup-lib.ts:332,363 use ||, so empty
+#     falls through to the plain pg_dump / psql on PATH (never a binary named by the .env).
+#   PAPERCLIP_WORKTREES_DIR: empty. server/src/services/workspace-instance-cleanup.ts:239 uses ?.trim() ||, so
+#     empty falls through to $HOME/.paperclip-worktrees, which is inside scratch.
+# There is no env key for the log dir: it comes only from config.json (logging.logDir), which prepare-config
+# re-points into scratch. PAPERCLIP_AGENT_JWT_SECRET is deliberately not pinned: the .env must supply it, that gap
+# is what the drill exists to find. See docs/staple-restore-drill.md.
 mkdir -p -- "$scratch/h/.paperclip"
 (
   cd -- "$scratch"
-  exec env -u DATABASE_URL -u PAPERCLIP_SECRETS_MASTER_KEY -u PAPERCLIP_SECRETS_MASTER_KEY_FILE -u PAPERCLIP_AGENT_JWT_SECRET \
+  export DATABASE_URL=
+  export DATABASE_MIGRATION_URL=
+  export PAPERCLIP_HOME="$scratch/h/.paperclip"
+  export PAPERCLIP_CONFIG="$scratch/config.json"
+  export PAPERCLIP_INSTANCE_ID=default
+  export PAPERCLIP_STORAGE_LOCAL_DIR="$scratch/data/storage"
+  export PAPERCLIP_STORAGE_PROVIDER=local_disk
+  export PAPERCLIP_DB_BACKUP_DIR="$scratch/data/backups"
+  export PAPERCLIP_DB_BACKUP_ALERT_FILE="$scratch/data/health/db-backup-to-s3.failure"
+  export PAPERCLIP_SECRETS_MASTER_KEY_FILE="$scratch/secrets/master.key"
+  export PAPERCLIP_SECRETS_MASTER_KEY=
+  export PAPERCLIP_SECRETS_PROVIDER=local_encrypted
+  export PAPERCLIP_RUNNER_STATE_DIR="$scratch/h/.paperclip/instances/default/runtime/paperclip-runner"
+  export PAPERCLIP_CONTEXT="$scratch/h/.paperclip/context.json"
+  export PAPERCLIP_PG_DUMP_PATH=
+  export PAPERCLIP_PSQL_PATH=
+  export PAPERCLIP_WORKTREES_DIR=
+  exec env -u PAPERCLIP_AGENT_JWT_SECRET \
     -u PAPERCLIP_PUBLIC_URL -u PAPERCLIP_AUTH_PUBLIC_BASE_URL -u BETTER_AUTH_URL -u BETTER_AUTH_BASE_URL \
     -u PAPERCLIP_BIND_HOST -u PAPERCLIP_TAILNET_BIND_HOST -u PAPERCLIP_ALLOWED_HOSTNAMES \
-    HOME="$scratch/h" PAPERCLIP_HOME="$scratch/h/.paperclip" PAPERCLIP_INSTANCE_ID=default \
-    PAPERCLIP_CONFIG="$scratch/config.json" PAPERCLIP_SERVICE_MANAGED=1 PORT="$port" HOST=127.0.0.1 \
+    HOME="$scratch/h" PAPERCLIP_SERVICE_MANAGED=1 PORT="$port" HOST=127.0.0.1 \
     node "$server_js" run --config "$scratch/config.json" --no-repair --yes > "$scratch/drill.log" 2>&1 9>&-
 ) &
 server_pid=$!
