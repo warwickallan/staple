@@ -169,6 +169,7 @@ import { buildFixedClaudeOAuthBinding, CLAUDE_OAUTH_TOKEN_ENV_KEY } from "./envi
 import { defaultCreateValues } from "./agent-config-defaults";
 import { onboardingDraftStorage, restoreOnboardingState } from "../lib/onboarding-state";
 import { claimOnboardingOffer } from "../lib/onboarding-auto-open";
+import { startHumanLedOnboarding } from "../lib/start-human-led";
 import { selectDefaultCompanyGoalId } from "../lib/onboarding-launch";
 import { buildNewAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
 import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@paperclipai/adapter-codex-local";
@@ -2817,21 +2818,21 @@ function OnboardingWizardInner({
   // Step 3 can finish with no agent. The company is human-led until someone
   // hires a peer, invites an external agent, or commissions a managed one.
   async function handleStartHumanLed() {
-    const companyId = createdCompanyId;
-    if (!companyId || loading) return;
+    if (!createdCompanyId || loading) return;
     setLoading(true);
     setError(null);
-    try {
-      await companiesApi.update(companyId, { onboardingCompletedAt: new Date().toISOString() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
-      claimOnboardingOffer(companyId);
-      onboardingDraftStorage.clear();
-      closeOnboarding();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not finish without an agent");
-    } finally {
-      setLoading(false);
-    }
+    const result = await startHumanLedOnboarding({
+      companyId: createdCompanyId,
+      updateCompany: (companyId, patch) => companiesApi.update(companyId, patch),
+      onSaved: (companyId) => {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+        claimOnboardingOffer(companyId);
+        onboardingDraftStorage.clear();
+        closeOnboarding();
+      },
+    });
+    if (result.status === "failed") setError(result.message);
+    setLoading(false);
   }
 
 
