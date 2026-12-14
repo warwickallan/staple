@@ -20,15 +20,22 @@ export const CHECKS = Object.freeze({
 const matches = (file, rule) => (typeof rule === 'string' ? file === rule : rule.test(file));
 
 export function neededChecks(files) {
-  const list = files.map(f => f.trim()).filter(Boolean);
+  const list = files.filter(Boolean);
   return Object.fromEntries(Object.entries(CHECKS).map(([name, rules]) => [name, list.some(f => rules.some(r => matches(f, r)))]));
 }
 
+// --no-renames: a rename is listed as a delete of the old path plus an add of the new one, so moving a file out of a
+// watched path still routes the checks. -z: NUL-delimited, so no path quoting or newline splitting.
 export function changedFiles(baseRef, run = execFileSync) {
   if (!/^[\w./-]+$/.test(baseRef ?? '')) throw new Error('changes needs the base branch name');
-  const out = run('git', ['-c', 'core.quotePath=false', 'diff', '--name-only', `origin/${baseRef}...HEAD`], { encoding: 'utf8' });
-  return String(out).split('\n').filter(Boolean);
+  const out = run('git', ['diff', '--name-only', '--no-renames', '-z', `origin/${baseRef}...HEAD`], { encoding: 'utf8' });
+  return String(out).split('\0').filter(Boolean);
 }
+
+// changes.outputs come back as strings; only the exact 'true' and 'false' are trusted. Anything else (missing, empty,
+// malformed) means the routing can't be trusted, so the gate fails rather than treating it as 'not needed'.
+const FLAG = Object.freeze({ true: true, false: false });
+const flag = value => (typeof value === 'string' && Object.hasOwn(FLAG, value) ? FLAG[value] : undefined);
 
 // needs: GitHub's toJSON(needs) for the gate job. A needed check must succeed; a check that isn't needed must be
 // skipped (or succeed). Anything else (failure, cancelled, a needed check skipped) fails the gate.
@@ -41,8 +48,14 @@ export function gateVerdict(needs) {
     return { ok: false, lines: [`changes: ${changes?.result ?? 'missing'} (cannot tell which checks this PR needs)`] };
   }
   for (const name of Object.keys(CHECKS)) {
-    const needed = changes.outputs?.[name] === 'true';
+    const raw = changes.outputs?.[name];
+    const needed = flag(raw);
     const result = needs[name]?.result ?? 'missing';
+    if (needed === undefined) {
+      ok = false;
+      lines.push(`FAIL ${name}: changes output is ${JSON.stringify(raw ?? null)}, not 'true' or 'false'; ${result}`);
+      continue;
+    }
     const pass = needed ? result === 'success' : result === 'skipped' || result === 'success';
     if (!pass) ok = false;
     lines.push(`${pass ? 'ok  ' : 'FAIL'} ${name}: ${needed ? 'needed' : 'not needed'}, ${result}`);

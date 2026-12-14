@@ -61,24 +61,55 @@ test('gate fails when changes failed, or when job results are missing', () => {
   assert.equal(gateVerdict({ changes: { result: 'success', outputs: { tests: 'false', package: 'false' } } }).ok, false);
 });
 
+test('gate fails on a missing or malformed changes output, even with both checks skipped (Rook, PR 106)', () => {
+  const bad = [undefined, null, '', 'TRUE', 'True', ' true', 'false\n', 'yes', '1', true, false, 0];
+  for (const v of bad) {
+    for (const name of ['tests', 'package']) {
+      const n = needs(false, false, 'skipped', 'skipped');
+      if (v === undefined) delete n.changes.outputs[name]; else n.changes.outputs[name] = v;
+      const verdict = gateVerdict(n);
+      assert.equal(verdict.ok, false, `${name}=${JSON.stringify(v)}`);
+      assert.match(verdict.lines.join('\n'), new RegExp(`FAIL ${name}: changes output is`));
+    }
+  }
+  const noOutputs = needs(false, false, 'skipped', 'skipped');
+  delete noOutputs.changes.outputs;
+  assert.equal(gateVerdict(noOutputs).ok, false, 'no outputs at all');
+});
+
+test('changes lists paths NUL-delimited with renames split, so the routing sees both sides', () => {
+  let args;
+  const files = changedFiles('main', (cmd, a) => { args = a; return 'app/old.ts\0docs/odd\nname.md\0'; });
+  assert.ok(args.includes('--no-renames') && args.includes('-z'), args.join(' '));
+  assert.deepEqual(files, ['app/old.ts', 'docs/odd\nname.md']);
+});
+
 test('changes refuses a base ref that is not a plain branch name', () => {
   assert.throws(() => changedFiles('main; rm -rf /', () => ''), /base branch/);
   assert.throws(() => changedFiles(undefined, () => ''), /base branch/);
 });
 
 // End to end: real git repos with a docs-only PR and an app PR, run through the CLI like the workflow does.
-function repoWith(files) {
+function repoWith(files, { base = [], moves = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-gate-'));
   const origin = join(dir, 'origin');
   const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t.invalid', ...a], { cwd, encoding: 'utf8' });
   mkdirSync(origin);
   git(origin, 'init', '-q', '-b', 'main');
   writeFileSync(join(origin, 'README.md'), 'x\n');
+  for (const f of base) {
+    mkdirSync(dirname(join(origin, f)), { recursive: true });
+    writeFileSync(join(origin, f), 'a file with enough lines\nthat git sees a move\nas a rename\nnot a rewrite\n');
+  }
   git(origin, 'add', '.');
   git(origin, 'commit', '-q', '-m', 'base');
   const work = join(dir, 'work');
   git(dir, 'clone', '-q', origin, work);
   git(work, 'checkout', '-q', '-b', 'pr');
+  for (const [from, to] of moves) {
+    mkdirSync(dirname(join(work, to)), { recursive: true });
+    git(work, 'mv', from, to);
+  }
   for (const f of files) {
     mkdirSync(dirname(join(work, f)), { recursive: true });
     writeFileSync(join(work, f), 'changed\n');
@@ -88,8 +119,8 @@ function repoWith(files) {
   return { dir, work };
 }
 
-function runChanges(files) {
-  const { dir, work } = repoWith(files);
+function runChanges(files, opts) {
+  const { dir, work } = repoWith(files, opts);
   const out = join(dir, 'github_output');
   writeFileSync(out, '');
   try {
@@ -109,6 +140,18 @@ test('end to end: a docs-only PR skips both checks and the gate passes', () => {
   const r = runGate(needs(o.tests, o.package, 'skipped', 'skipped'));
   assert.equal(r.status, 0, r.stdout);
   assert.match(r.stdout, /gate: PASS/);
+});
+
+test('end to end: moving an app file out of app/ still runs both checks (rename, Rook, PR 106)', () => {
+  const o = runChanges([], { base: ['app/server/src/moved.ts'], moves: [['app/server/src/moved.ts', 'docs/moved.ts']] });
+  assert.deepEqual(o, { tests: 'true', package: 'true' });
+  const r = runGate(needs(o.tests, o.package, 'skipped', 'skipped'));
+  assert.equal(r.status, 1, r.stdout);
+});
+
+test('end to end: a docs file whose name contains a newline is not misread as an app path', () => {
+  const o = runChanges(['docs/a\napp/x.ts']);
+  assert.deepEqual(o, { tests: 'false', package: 'false' });
 });
 
 test('end to end: an app PR needs both checks; the gate passes only when both pass', () => {
