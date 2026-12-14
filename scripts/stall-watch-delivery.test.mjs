@@ -113,7 +113,7 @@ test('D5: a relay failure on the owner tier is recorded as sent:false, retried o
     assert.equal(first.deliveryNotices.length, 1);
     assert.equal(first.deliveryNotices[0].tier, 'owner');
     assert.equal(first.deliveryNotices[0].sent, false);
-    const key = `delivery|bridge-log|${WAKE}|owner`;
+    const key = `delivery|${WAKE}|owner`;
     assert.equal(state(dir)[key].notifiedAt, undefined);
     assert.equal(state(dir)[key].error, 'relay-rejected');
     const second = await go(dir, 32, { sender });
