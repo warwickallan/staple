@@ -68,6 +68,7 @@ vi.mock("drizzle-orm", () => ({
   asc: vi.fn(),
   eq: vi.fn(),
   inArray: vi.fn(),
+  isNotNull: vi.fn(),
   notInArray: vi.fn(),
 }));
 vi.mock("@paperclipai/db", () => ({
@@ -78,14 +79,18 @@ vi.mock("@paperclipai/db", () => ({
   orgTeamMembers: {},
   orgTeamObjectives: {},
   orgTeamProjects: {},
+  orgTeamResponsibilities: {},
   orgTeams: {},
   projects: {},
+  responsibilities: {},
+  responsibilityLinks: {},
 }));
 vi.mock("@paperclipai/shared", () => ({
   addOrgTeamMemberSchema: {},
   addOrgTeamObjectiveSchema: {},
   createOrgTeamSchema: {},
   linkOrgTeamProjectSchema: {},
+  linkOrgTeamResponsibilitySchema: {},
   setOrgTeamChannelSchema: {},
 }));
 vi.mock("../middleware/validate.js", () => ({
@@ -135,6 +140,12 @@ const PROJECT_B = "20000000-0000-4000-8000-000000000002";
 const PROJECT_OTHER = "20000000-0000-4000-8000-000000000099";
 const CHANNEL_A = "30000000-0000-4000-8000-000000000001";
 const CHANNEL_OTHER = "30000000-0000-4000-8000-000000000099";
+const RESP_A = "40000000-0000-4000-8000-000000000001";
+const RESP_B = "40000000-0000-4000-8000-000000000002";
+const RESP_OTHER = "40000000-0000-4000-8000-000000000099";
+const ROUTINE_A_1 = "50000000-0000-4000-8000-000000000001";
+const ROUTINE_A_2 = "50000000-0000-4000-8000-000000000002";
+const ROUTINE_B_1 = "50000000-0000-4000-8000-000000000003";
 
 function boardActor(companyIds: string[] = [COMPANY_A]): FakeActor {
   return { type: "board", userId: "warwick", source: "session", companyIds };
@@ -215,7 +226,24 @@ async function dispatch(
   throw new Error(`No matching route for ${upper} ${path}`);
 }
 
-function buildRouter(): FakeRouter {
+function buildRouter(seedOverrides?: {
+  responsibilities?: {
+    id: string;
+    companyId: string;
+    ownerUserId?: string;
+    title: string;
+    status: string;
+    metricKind?: string | null;
+    metricName?: string | null;
+    metricUnit?: string | null;
+    metricDirection?: string | null;
+    metricTarget?: number | null;
+    metricLow?: number | null;
+    metricHigh?: number | null;
+    metricCurrent?: number | null;
+    healthOverride?: string | null;
+  }[];
+}): FakeRouter {
   repoHolder.current = createMemoryOrgTeamRepository({
     agents: [
       { companyId: COMPANY_A, id: LEAD_A },
@@ -237,6 +265,47 @@ function buildRouter(): FakeRouter {
     channels: [
       { companyId: COMPANY_A, id: CHANNEL_A },
       { companyId: COMPANY_B, id: CHANNEL_OTHER },
+    ],
+    responsibilities: seedOverrides?.responsibilities ?? [
+      {
+        id: RESP_A,
+        companyId: COMPANY_A,
+        ownerUserId: "warwick",
+        title: "Platform uptime",
+        status: "active",
+        metricKind: "percentage",
+        metricName: "API uptime",
+        metricUnit: "%",
+        metricDirection: "at_least",
+        metricTarget: 99,
+        metricCurrent: 99.5,
+      },
+      {
+        id: RESP_B,
+        companyId: COMPANY_A,
+        ownerUserId: "alex",
+        title: "Release cadence",
+        status: "active",
+        metricKind: "volume",
+        metricName: "Shipped releases",
+        metricUnit: "releases",
+        metricDirection: "at_least",
+        metricTarget: 4,
+        metricCurrent: 3,
+      },
+      {
+        id: RESP_OTHER,
+        companyId: COMPANY_B,
+        ownerUserId: "other-owner",
+        title: "Other company responsibility",
+        status: "active",
+      },
+    ],
+    responsibilityLinks: [
+      { companyId: COMPANY_A, responsibilityId: RESP_A, routineId: ROUTINE_A_1 },
+      { companyId: COMPANY_A, responsibilityId: RESP_A, routineId: ROUTINE_A_2 },
+      { companyId: COMPANY_A, responsibilityId: RESP_A, projectId: PROJECT_A },
+      { companyId: COMPANY_A, responsibilityId: RESP_B, routineId: ROUTINE_B_1 },
     ],
     issues: [
       {
@@ -453,5 +522,186 @@ describe("org-teams routes", () => {
       actor: boardActor(),
       body: { channelId: CHANNEL_OTHER },
     })).status).toBe(422);
+  });
+
+  it("links and unlinks scoped team responsibilities with metric/health summary, routine count, authz, and activity logs", async () => {
+    const seededResponsibilities = [
+      {
+        id: RESP_A,
+        companyId: COMPANY_A,
+        ownerUserId: "warwick",
+        title: "Platform uptime",
+        status: "active",
+        metricKind: "percentage",
+        metricName: "API uptime",
+        metricUnit: "%",
+        metricDirection: "at_least",
+        metricTarget: 99,
+        metricCurrent: 99.5,
+      },
+      {
+        id: RESP_B,
+        companyId: COMPANY_A,
+        ownerUserId: "alex",
+        title: "Release cadence",
+        status: "active",
+        metricKind: "volume",
+        metricName: "Shipped releases",
+        metricUnit: "releases",
+        metricDirection: "at_least",
+        metricTarget: 4,
+        metricCurrent: 3,
+      },
+      {
+        id: RESP_OTHER,
+        companyId: COMPANY_B,
+        ownerUserId: "other-owner",
+        title: "Other company responsibility",
+        status: "active",
+      },
+    ];
+    const router = buildRouter({ responsibilities: seededResponsibilities });
+
+    const platform = (await dispatch(router, "POST", `/companies/${COMPANY_A}/org-teams`, {
+      actor: boardActor(),
+      body: { name: "Platform", leadAgentId: LEAD_A },
+    })).body as { id: string };
+    const product = (await dispatch(router, "POST", `/companies/${COMPANY_A}/org-teams`, {
+      actor: boardActor(),
+      body: { name: "Product", leadAgentId: LEAD_B },
+    })).body as { id: string };
+
+    await dispatch(router, "POST", `/org-teams/${platform.id}/members`, {
+      actor: agentActor(LEAD_A),
+      body: { agentId: SPECIALIST },
+    });
+    await dispatch(router, "POST", `/org-teams/${product.id}/members`, {
+      actor: agentActor(LEAD_B),
+      body: { agentId: SPECIALIST },
+    });
+    mockLogActivity.mockClear();
+
+    // 1. Lead or board links same-company responsibility (201); cross-company -> 422; duplicate -> 409
+    const linkA = await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
+      actor: agentActor(LEAD_A),
+      body: { responsibilityId: RESP_A },
+    });
+    expect(linkA.status).toBe(201);
+    expect(linkA.body).toEqual({ teamId: platform.id, responsibilityId: RESP_A });
+
+    const linkB = await dispatch(router, "POST", `/org-teams/${product.id}/responsibilities`, {
+      actor: boardActor(),
+      body: { responsibilityId: RESP_B },
+    });
+    expect(linkB.status).toBe(201);
+    expect(linkB.body).toEqual({ teamId: product.id, responsibilityId: RESP_B });
+
+    expect((await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
+      actor: boardActor(),
+      body: { responsibilityId: RESP_OTHER },
+    })).status).toBe(422);
+
+    expect((await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
+      actor: agentActor(LEAD_A),
+      body: { responsibilityId: RESP_A },
+    })).status).toBe(409);
+
+    // 2. Shared specialist reads both teams' responsibilities with metric/health summary + linkedRoutineCount,
+    //    and receives 403 trying to link/unlink on a team they do not lead
+    const platformWork = await dispatch(router, "GET", `/org-teams/${platform.id}/workload`, {
+      actor: agentActor(SPECIALIST),
+    });
+    expect(platformWork.status).toBe(200);
+    expect(platformWork.body).toMatchObject({
+      id: platform.id,
+      responsibilities: [
+        {
+          id: RESP_A,
+          title: "Platform uptime",
+          status: "active",
+          health: "on_track",
+          metricKind: "percentage",
+          metricTarget: 99,
+          metricCurrent: 99.5,
+          linkedRoutineCount: 2,
+        },
+      ],
+    });
+
+    const productWork = await dispatch(router, "GET", `/org-teams/${product.id}/workload`, {
+      actor: agentActor(SPECIALIST),
+    });
+    expect(productWork.status).toBe(200);
+    expect(productWork.body).toMatchObject({
+      id: product.id,
+      responsibilities: [
+        {
+          id: RESP_B,
+          title: "Release cadence",
+          status: "active",
+          health: "at_risk",
+          metricKind: "volume",
+          metricTarget: 4,
+          metricCurrent: 3,
+          linkedRoutineCount: 1,
+        },
+      ],
+    });
+
+    expect((await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
+      actor: agentActor(SPECIALIST),
+      body: { responsibilityId: RESP_B },
+    })).status).toBe(403);
+    expect((await dispatch(router, "DELETE", `/org-teams/${platform.id}/responsibilities/${RESP_A}`, {
+      actor: agentActor(SPECIALIST),
+    })).status).toBe(403);
+
+    // 3. Non-member agent (including another team's lead) receives 403 on reading workload and mutating links
+    expect((await dispatch(router, "GET", `/org-teams/${product.id}/workload`, {
+      actor: agentActor(LEAD_A),
+    })).status).toBe(403);
+    expect((await dispatch(router, "POST", `/org-teams/${product.id}/responsibilities`, {
+      actor: agentActor(LEAD_A),
+      body: { responsibilityId: RESP_A },
+    })).status).toBe(403);
+    expect((await dispatch(router, "DELETE", `/org-teams/${product.id}/responsibilities/${RESP_B}`, {
+      actor: agentActor(LEAD_A),
+    })).status).toBe(403);
+    expect((await dispatch(router, "GET", `/org-teams/${platform.id}/workload`, {
+      actor: agentActor(OUTSIDER),
+    })).status).toBe(403);
+    expect((await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
+      actor: agentActor(OUTSIDER),
+      body: { responsibilityId: RESP_B },
+    })).status).toBe(403);
+
+    // Cross-company caller still gets anti-oracle 404 on responsibility link routes
+    expect((await dispatch(router, "POST", `/org-teams/${platform.id}/responsibilities`, {
+      actor: agentActor(OTHER_AGENT, COMPANY_B),
+      body: { responsibilityId: RESP_OTHER },
+    })).status).toBe(404);
+
+    // Unlink returns 200; missing link returns 404
+    const unlinkA = await dispatch(router, "DELETE", `/org-teams/${platform.id}/responsibilities/${RESP_A}`, {
+      actor: agentActor(LEAD_A),
+    });
+    expect(unlinkA.status).toBe(200);
+    expect(unlinkA.body).toEqual({ teamId: platform.id, responsibilityId: RESP_A });
+
+    expect((await dispatch(router, "DELETE", `/org-teams/${platform.id}/responsibilities/${RESP_A}`, {
+      actor: agentActor(LEAD_A),
+    })).status).toBe(404);
+
+    // 4. Existing responsibility ownerUserId untouched
+    expect(seededResponsibilities[0]?.ownerUserId).toBe("warwick");
+    expect(seededResponsibilities[1]?.ownerUserId).toBe("alex");
+
+    // 5. Activity log entries emitted for link and unlink
+    const loggedActions = mockLogActivity.mock.calls.map((call) => (call[1] as { action: string; details: unknown }));
+    expect(loggedActions).toEqual([
+      expect.objectContaining({ action: "org_team.responsibility_linked", entityId: platform.id, details: { responsibilityId: RESP_A } }),
+      expect.objectContaining({ action: "org_team.responsibility_linked", entityId: product.id, details: { responsibilityId: RESP_B } }),
+      expect.objectContaining({ action: "org_team.responsibility_unlinked", entityId: platform.id, details: { responsibilityId: RESP_A } }),
+    ]);
   });
 });

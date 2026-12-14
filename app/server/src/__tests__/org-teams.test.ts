@@ -38,6 +38,47 @@ function harness() {
       { companyId, id: "channel-a" },
       { companyId: otherCompanyId, id: "channel-other" },
     ],
+    responsibilities: [
+      {
+        id: "resp-a",
+        companyId,
+        ownerUserId: "warwick",
+        title: "Platform uptime",
+        status: "active",
+        metricKind: "percentage",
+        metricName: "API uptime",
+        metricUnit: "%",
+        metricDirection: "at_least",
+        metricTarget: 99,
+        metricCurrent: 99.5,
+      },
+      {
+        id: "resp-b",
+        companyId,
+        ownerUserId: "alex",
+        title: "Release cadence",
+        status: "active",
+        metricKind: "volume",
+        metricName: "Shipped releases",
+        metricUnit: "releases",
+        metricDirection: "at_least",
+        metricTarget: 4,
+        metricCurrent: 3,
+      },
+      {
+        id: "resp-other",
+        companyId: otherCompanyId,
+        ownerUserId: "other-owner",
+        title: "Other company responsibility",
+        status: "active",
+      },
+    ],
+    responsibilityLinks: [
+      { companyId, responsibilityId: "resp-a", routineId: "routine-a-1" },
+      { companyId, responsibilityId: "resp-a", routineId: "routine-a-2" },
+      { companyId, responsibilityId: "resp-a", projectId: "project-a" },
+      { companyId, responsibilityId: "resp-b", routineId: "routine-b-1" },
+    ],
     issues: [
       {
         id: "issue-a",
@@ -194,5 +235,127 @@ describe("organizational teams", () => {
     await expect(svc.addMember(board(), platform.id, "specialist")).resolves.toBeTruthy();
     await expect(svc.addMember(board(), platform.id, "specialist")).rejects.toMatchObject({ status: 409 });
     await expect(svc.removeMember(board(), platform.id, "lead-a")).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("links and unlinks scoped team responsibilities with health/metric summary and routine count", async () => {
+    const respSeed = [
+      {
+        id: "resp-a",
+        companyId,
+        ownerUserId: "warwick",
+        title: "Platform uptime",
+        status: "active",
+        metricKind: "percentage",
+        metricName: "API uptime",
+        metricUnit: "%",
+        metricDirection: "at_least",
+        metricTarget: 99,
+        metricCurrent: 99.5,
+      },
+      {
+        id: "resp-b",
+        companyId,
+        ownerUserId: "alex",
+        title: "Release cadence",
+        status: "active",
+        metricKind: "volume",
+        metricName: "Shipped releases",
+        metricUnit: "releases",
+        metricDirection: "at_least",
+        metricTarget: 4,
+        metricCurrent: 3,
+      },
+      {
+        id: "resp-other",
+        companyId: otherCompanyId,
+        ownerUserId: "other-owner",
+        title: "Other company responsibility",
+        status: "active",
+      },
+    ];
+    const repo = createMemoryOrgTeamRepository({
+      agents: [
+        { companyId, id: "lead-a" },
+        { companyId, id: "lead-b" },
+        { companyId, id: "specialist" },
+        { companyId, id: "outsider" },
+      ],
+      goals: [],
+      projects: [],
+      channels: [],
+      responsibilities: respSeed,
+      responsibilityLinks: [
+        { companyId, responsibilityId: "resp-a", routineId: "routine-a-1" },
+        { companyId, responsibilityId: "resp-a", routineId: "routine-a-2" },
+        { companyId, responsibilityId: "resp-a", projectId: "project-a" },
+        { companyId, responsibilityId: "resp-b", routineId: "routine-b-1" },
+      ],
+      issues: [],
+    });
+    const svc = orgTeamService(repo);
+    const platform = await svc.create(board(), { companyId, name: "Platform", leadAgentId: "lead-a" });
+    const product = await svc.create(board(), { companyId, name: "Product", leadAgentId: "lead-b" });
+    await svc.addMember(board(), platform.id, "specialist");
+    await svc.addMember(board(), product.id, "specialist");
+
+    // Lead and board can link; cross-company -> 422; duplicate -> 409
+    await expect(svc.linkResponsibility(agent("lead-a"), platform.id, "resp-a")).resolves.toEqual({
+      teamId: platform.id,
+      responsibilityId: "resp-a",
+    });
+    await expect(svc.linkResponsibility(board(), product.id, "resp-b")).resolves.toEqual({
+      teamId: product.id,
+      responsibilityId: "resp-b",
+    });
+    await expect(svc.linkResponsibility(board(), platform.id, "resp-other")).rejects.toMatchObject({ status: 422 });
+    await expect(svc.linkResponsibility(agent("lead-a"), platform.id, "resp-a")).rejects.toMatchObject({ status: 409 });
+
+    // Shared specialist reads both teams' responsibilities with derived health + routine count
+    const platformWork = await svc.workload(agent("specialist"), platform.id);
+    expect(platformWork.responsibilities).toEqual([
+      expect.objectContaining({
+        id: "resp-a",
+        title: "Platform uptime",
+        status: "active",
+        health: "on_track",
+        metricKind: "percentage",
+        metricTarget: 99,
+        metricCurrent: 99.5,
+        linkedRoutineCount: 2,
+      }),
+    ]);
+
+    const productWork = await svc.workload(agent("specialist"), product.id);
+    expect(productWork.responsibilities).toEqual([
+      expect.objectContaining({
+        id: "resp-b",
+        title: "Release cadence",
+        status: "active",
+        health: "at_risk",
+        metricKind: "volume",
+        metricTarget: 4,
+        metricCurrent: 3,
+        linkedRoutineCount: 1,
+      }),
+    ]);
+
+    // Member, outsider, and another team's lead get 403 on mutations and non-member reads
+    await expect(svc.linkResponsibility(agent("specialist"), platform.id, "resp-b")).rejects.toMatchObject({ status: 403 });
+    await expect(svc.unlinkResponsibility(agent("specialist"), platform.id, "resp-a")).rejects.toMatchObject({ status: 403 });
+    await expect(svc.linkResponsibility(agent("lead-a"), product.id, "resp-a")).rejects.toMatchObject({ status: 403 });
+    await expect(svc.workload(agent("lead-a"), product.id)).rejects.toMatchObject({ status: 403 });
+    await expect(svc.workload(agent("outsider"), platform.id)).rejects.toMatchObject({ status: 403 });
+
+    // Unlink works for lead/board; missing link -> 404
+    await expect(svc.unlinkResponsibility(agent("lead-a"), platform.id, "resp-a")).resolves.toEqual({
+      teamId: platform.id,
+      responsibilityId: "resp-a",
+    });
+    await expect(svc.unlinkResponsibility(agent("lead-a"), platform.id, "resp-a")).rejects.toMatchObject({ status: 404 });
+    expect((await svc.workload(agent("specialist"), platform.id)).responsibilities).toEqual([]);
+
+    // Existing responsibility ownerUserId remains untouched
+    expect(respSeed[0]?.ownerUserId).toBe("warwick");
+    expect(respSeed[1]?.ownerUserId).toBe("alex");
   });
 });

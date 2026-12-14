@@ -6,6 +6,7 @@ import {
   addOrgTeamObjectiveSchema,
   createOrgTeamSchema,
   linkOrgTeamProjectSchema,
+  linkOrgTeamResponsibilitySchema,
   setOrgTeamChannelSchema,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
@@ -149,6 +150,44 @@ export function orgTeamRoutes(db: Db) {
       details: { projectId: req.body.projectId },
     });
     res.status(201).json(link);
+  });
+
+  router.post("/org-teams/:id/responsibilities", validate(linkOrgTeamResponsibilitySchema), async (req, res) => {
+    const team = await loadTeam(req, req.params.id as string);
+    const link = await svc.linkResponsibility(actorFor(req, team.companyId), team.id, req.body.responsibilityId);
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: team.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "org_team.responsibility_linked",
+      entityType: "org_team",
+      entityId: team.id,
+      details: { responsibilityId: req.body.responsibilityId },
+    });
+    res.status(201).json(link);
+  });
+
+  router.delete("/org-teams/:id/responsibilities/:responsibilityId", async (req, res) => {
+    const team = await loadTeam(req, req.params.id as string);
+    const removed = await svc.unlinkResponsibility(
+      actorFor(req, team.companyId),
+      team.id,
+      req.params.responsibilityId as string,
+    );
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: team.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "org_team.responsibility_unlinked",
+      entityType: "org_team",
+      entityId: team.id,
+      details: { responsibilityId: req.params.responsibilityId },
+    });
+    res.json(removed);
   });
 
   return router;

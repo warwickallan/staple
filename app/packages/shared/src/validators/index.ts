@@ -658,11 +658,13 @@ export {
   addOrgTeamMemberSchema,
   addOrgTeamObjectiveSchema,
   linkOrgTeamProjectSchema,
+  linkOrgTeamResponsibilitySchema,
   type CreateOrgTeam,
   type SetOrgTeamChannel,
   type AddOrgTeamMember,
   type AddOrgTeamObjective,
   type LinkOrgTeamProject,
+  type LinkOrgTeamResponsibility,
 } from "./org-teams.js";
 
 export {

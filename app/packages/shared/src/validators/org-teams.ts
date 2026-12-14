@@ -31,3 +31,9 @@ export const linkOrgTeamProjectSchema = z.object({
 });
 
 export type LinkOrgTeamProject = z.infer<typeof linkOrgTeamProjectSchema>;
+
+export const linkOrgTeamResponsibilitySchema = z.object({
+  responsibilityId: z.string().uuid(),
+});
+
+export type LinkOrgTeamResponsibility = z.infer<typeof linkOrgTeamResponsibilitySchema>;
