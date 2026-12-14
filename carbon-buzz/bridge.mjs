@@ -24,13 +24,32 @@ const now = () => Date.now();
 const TOKEN_TTL_MS = 24 * 3600000;
 // used: consumed tokens (24 h), never live again. inflight: a claimed reply file whose token was consumed before posting,
 // so the SAME file can retry after a failure or crash, but no other file can use that token (PR 66 review, finding 2).
-const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], wakes: [], tokens: {}, used: {}, inflight: {},
+const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], wakes: [], tokens: {}, used: {}, inflight: {}, noticed: {},
   ...(existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {}) };
-st.tokens ??= {}; st.used ??= {}; st.inflight ??= {};
+st.tokens ??= {}; st.used ??= {}; st.inflight ??= {}; st.noticed ??= {};
 const save = () => { st.seen = st.seen.slice(-1000); writeFileSync(stateFile + '.tmp', JSON.stringify(st)); renameSync(stateFile + '.tmp', stateFile); };
 const log = (o) => appendFileSync(join(cfg.dataDir, 'log.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n');
 const mention = new RegExp('@' + cfg.name + '\\b', 'i');
 let ws = null, channels = {}, sending = false, nextTry = 0, posting = false, catchingUp = true, ahead = 0;
+
+// GH-22: a capped mention used to vanish silently. Tell the sender once, in their own thread, when the next slot frees.
+// One notice per sender until that slot time passes (st.noticed[pk]), so two agents can't loop on it; the notice carries no @mention.
+// The wake that frees a slot: the oldest wake that must leave the window (and/or the day) before we are under the cap again.
+function nextSlot() {
+  const w = st.wakes, win = w.filter((t) => t > now() - cfg.wakeWindowMs);
+  return Math.max(win.length >= cfg.maxWakes ? win[win.length - cfg.maxWakes] + cfg.wakeWindowMs : 0,
+    w.length >= cfg.maxPerDay ? w[w.length - cfg.maxPerDay] + 86400000 : 0);
+}
+function tellCapped(ev, anc, channel) {
+  for (const [k, until] of Object.entries(st.noticed)) if (until <= now()) delete st.noticed[k];
+  if (!channel || Object.hasOwn(st.noticed, ev.pubkey) || !ws || ws.readyState !== 1) return false;
+  const slot = nextSlot(); st.noticed[ev.pubkey] = slot;
+  const to = anc ? anc[1] : ev.id, tags = [['h', channel]]; if (/^[0-9a-f]{64}$/.test(to)) tags.push(['e', to, '', 'reply']);
+  const text = `${cfg.name}'s wake cap is reached, so your message was not delivered. The next slot frees at ${new Date(slot).toISOString().slice(0, 16).replace('T', ' ')} UTC; please resend then. This notice is sent once per sender per window.`;
+  publish(ws, id, { kind: 9, content: text, tags, created_at: Math.floor(now() / 1000) })
+    .then((r) => { if (!r.ok) log({ ev: 'notice-failed', id: ev.id, msg: r.msg }); }).catch((e) => log({ ev: 'notice-failed', id: ev.id, msg: String(e.message).slice(0, 200) }));
+  return true;
+}
 
 function onEvent(ev) {
   if (!ev) return;
@@ -46,7 +65,9 @@ function onEvent(ev) {
     // Buzz threads are flat: a reply to a message inside a thread must point at the thread root, or the relay rejects it
     // ("root tag does not match thread ancestry", Mack 13 Dec). Same rule as buzz-bell/say.mjs.
     const anc = ev.tags.find((t) => t[0] === 'e' && t[3] === 'root') || ev.tags.find((t) => t[0] === 'e' && t[3] === 'reply');
-    if (st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length >= cfg.maxWakes || st.wakes.length >= cfg.maxPerDay) log({ ev: 'capped', id: ev.id });
+    if (st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length >= cfg.maxWakes || st.wakes.length >= cfg.maxPerDay) {
+      const notice = tellCapped(ev, anc, tag('h')); log({ ev: 'capped', id: ev.id, notice });
+    }
     else { st.wakes.push(now()); st.pending.push({ id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') }); }
   }
   save();
