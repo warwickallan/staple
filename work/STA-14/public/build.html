@@ -20,8 +20,23 @@ const safeUrl = (u) => {
   try { const p = new URL(u, location.origin); return (p.protocol === 'https:' || p.protocol === 'http:') ? p.href : null; }
   catch { return null; }
 };
-const link = (href, text) => {
-  const safe = safeUrl(href);
+// BEGIN safeGithubUrl
+const safeGithubUrl = (u) => {
+  if (typeof u !== 'string') return null;
+  const raw = u.trim();
+  const m = /^https:\/\/github\.com\/([^?#]*)([?#].*)?$/i.exec(raw);
+  if (!m || /[\\\u0000-\u001f\u007f]/.test(raw)) return null;
+  const segs = m[1].split('/');
+  if (segs.length < 2 || !/^[A-Za-z0-9-]+$/.test(segs[0]) || !/^[A-Za-z0-9._-]+$/.test(segs[1]) || segs[1] === '.' || segs[1] === '..') return null;
+  if (segs.some((s) => /^(?:\.|%2e){1,2}$/i.test(s))) return null;
+  try {
+    const p = new URL(raw);
+    return (p.protocol === 'https:' && p.hostname === 'github.com' && !p.username && !p.password && !p.port) ? p.href : null;
+  } catch { return null; }
+};
+// END safeGithubUrl
+const link = (href, text, check = safeUrl) => {
+  const safe = check(href);
   if (!safe) return el('span', text);
   const a = el('a', text); a.href = safe; a.rel = 'noopener noreferrer'; return a;
 };
@@ -60,12 +75,12 @@ function renderTraceSection(host, t) {
   }
   const issue = t.issue || {};
   const issueP = el('p');
-  issueP.append(link(issue.url, '#' + issue.number), ' ' + (issue.title || '') + ' ', el('span', issue.state || '', 's'));
+  issueP.append(link(issue.url, '#' + issue.number, safeGithubUrl), ' ' + (issue.title || '') + ' ', el('span', issue.state || '', 's'));
   host.append(issueP);
   if (Array.isArray(issue.decisions) && issue.decisions.length) {
     const dl = el('ul');
     for (const d of issue.decisions) {
-      const li = el('li'); li.append(link(d.url, d.line)); dl.append(li);
+      const li = el('li'); li.append(link(d.url, d.line, safeGithubUrl)); dl.append(li);
     }
     host.append(dl);
   }
@@ -78,7 +93,7 @@ function renderTraceSection(host, t) {
   for (const pr of prs) {
     const li = el('li', '', 'trace-pr');
     const head = el('div');
-    head.append(link(pr.url, 'PR #' + pr.number), ' ' + (pr.title || '') + ' ', el('span', pr.state || '', 's'));
+    head.append(link(pr.url, 'PR #' + pr.number, safeGithubUrl), ' ' + (pr.title || '') + ' ', el('span', pr.state || '', 's'));
     li.append(head);
     li.append(renderTraceField('Decision', pr.trace && pr.trace.decision));
     li.append(renderTraceField('Built by', pr.trace && pr.trace.builtBy));
@@ -92,7 +107,7 @@ function renderTraceSection(host, t) {
       for (const v of verdicts) {
         const vli = el('li');
         const label = v.verdict + (v.recheck ? ' (re-check)' : '');
-        vli.append(link(v.url, label));
+        vli.append(link(v.url, label, safeGithubUrl));
         if (v.sha) vli.append(' at ' + v.sha);
         if (v.stale === true) vli.append(' ', el('span', 'STALE', 's stale'));
         else if (v.stale === false) vli.append(' ', el('span', 'current', 's'));
@@ -109,13 +124,13 @@ function renderTraceSection(host, t) {
     const ciCls = ci.status === 'PASS' ? 's ci-pass' : ci.status === 'FAIL' ? 's ci-fail' : ci.status === 'PENDING' ? 's ci-pending' : 's';
     const ciText = ci.name ? (ci.status + ' (' + ci.name + ')') : ci.status;
     const ciBadge = el('span', '', ciCls);
-    ciBadge.append(link(ci.url, ciText));
+    ciBadge.append(link(ci.url, ciText, safeGithubUrl));
     ciDiv.append(ciBadge);
     li.append(ciDiv);
     if (!ci.name && Array.isArray(ci.runs) && ci.runs.length) {
       const rul = el('ul');
       for (const r of ci.runs) {
-        const rli = el('li'); rli.append(el('span', r.status, 's'), ' ', link(r.url, r.name)); rul.append(rli);
+        const rli = el('li'); rli.append(el('span', r.status, 's'), ' ', link(r.url, r.name, safeGithubUrl)); rul.append(rli);
       }
       li.append(rul);
     }
@@ -128,7 +143,7 @@ fetch('/api/build/' + encodeURIComponent(id)).then(r => r.json().then(b => ({ r,
   if (!r.ok) { app.append(el('p', 'Not a build, or the board did not answer.')); return; }
   app.append(el('h1', b.identifier + ' ' + b.title));
   app.append(el('p', b.progress.label));
-  const p = el('p'); p.append(link(b.githubIssueUrl, 'GitHub issue'), ' · ', link(b.url, 'Card'), ' · ', link(b.evidenceUrl, 'Evidence'));
+  const p = el('p'); p.append(link(b.githubIssueUrl, 'GitHub issue', safeGithubUrl), ' · ', link(b.url, 'Card'), ' · ', link(b.evidenceUrl, 'Evidence'));
   app.append(p);
   section(app, 'Happening now', b.current);
   section(app, 'Stuck', b.blocked);

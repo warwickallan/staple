@@ -1,14 +1,16 @@
+import { isGithubOwnerRepo } from './github-url.mjs';
 import { DEFAULT_BOARD_UI_BASE, effectiveIssueStatus, sanitizeUiBase, truncateText } from './board-view.mjs';
 
 // A "build" is a parent card (no parentId) whose description links a GitHub issue,
 // the same rule scripts/github-card-sync.mjs uses. Sub-cards act as the steps/milestones.
-const GH_ISSUE_RE = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+(?!\d)/;
+const GH_ISSUE_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/\d+(?!\d)/;
 const GH_PR_RE = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+(?!\d)/;
 
 const isClosed = (s) => s === 'done' || s === 'cancelled';
 
 function githubIssueUrl(card) {
-  return String(card?.description ?? '').match(GH_ISSUE_RE)?.[0] ?? null;
+  const m = String(card?.description ?? '').match(GH_ISSUE_RE);
+  return m && isGithubOwnerRepo(m[1], m[2]) ? m[0] : null;
 }
 
 function isBuild(card) {

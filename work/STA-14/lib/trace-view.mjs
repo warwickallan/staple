@@ -1,17 +1,21 @@
 import { trace } from '../../../scripts/trace.mjs';
 import { redactSecret } from './paperclip-client.mjs';
+import { isGithubOwnerRepo, safeGithubUrl } from './github-url.mjs';
 
 export const DEFAULT_TRACE_TTL_MS = 5 * 60 * 1000;
 export const DEFAULT_TRACE_MAX_ENTRIES = 100;
 export const DEFAULT_TRACE_TIMEOUT_MS = 8000;
+// A failed trace (error, non-2xx, rate limit) is remembered this long so a broken issue cannot hammer GitHub.
+export const TRACE_FAILURE_TTL_MS = 30_000;
 
-const GH_ISSUE_URL_RE = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)(?!\d)/;
+const GH_ISSUE_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/(\d+)(?!\d)/;
 
 export function parseGithubIssueUrl(url) {
   const m = String(url ?? '').match(GH_ISSUE_URL_RE);
   if (!m) return null;
-  const repo = m[1];
-  const issue = Number(m[2]);
+  if (!isGithubOwnerRepo(m[1], m[2])) return null;
+  const repo = `${m[1]}/${m[2]}`;
+  const issue = Number(m[3]);
   if (!Number.isInteger(issue) || issue <= 0) return null;
   return {
     repo,
@@ -21,16 +25,7 @@ export function parseGithubIssueUrl(url) {
 }
 
 export function safeExternalUrl(url) {
-  if (typeof url !== 'string' || !url.trim()) return null;
-  try {
-    const parsed = new URL(url.trim());
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.href;
-    }
-  } catch {
-    // invalid URL
-  }
-  return null;
+  return safeGithubUrl(url);
 }
 
 export function escapeHtml(value) {
@@ -139,6 +134,8 @@ export function createTraceLoader(options = {}) {
   const ttlMs = Number(options.ttlMs ?? DEFAULT_TRACE_TTL_MS);
   const maxEntries = Math.max(1, Number(options.maxEntries ?? DEFAULT_TRACE_MAX_ENTRIES));
   const timeoutMs = Number(options.timeoutMs ?? DEFAULT_TRACE_TIMEOUT_MS);
+  // Opt-in (server turns it on): 0 keeps the loader's older "errors are never cached" behaviour.
+  const failureTtlMs = Number(options.failureTtlMs ?? 0);
   const fetchImpl = options.fetchImpl || fetch;
   const env = options.env || process.env;
   const nowFn = options.nowFn || (() => Date.now());
@@ -146,6 +143,7 @@ export function createTraceLoader(options = {}) {
 
   const cache = new Map();
   const inFlight = new Map();
+  const failures = new Map();
 
   async function loadTrace(githubIssueUrl) {
     const nowMs = toEpochMs(nowFn());
@@ -170,6 +168,13 @@ export function createTraceLoader(options = {}) {
         cache.delete(key);
       }
     }
+    if (failureTtlMs > 0) {
+      const bad = failures.get(key);
+      if (bad && nowMs - bad.failedAtMs < failureTtlMs) {
+        return { ...bad.data, cached: true };
+      }
+      if (bad) failures.delete(key);
+    }
 
     if (inFlight.has(key)) {
       return inFlight.get(key);
@@ -189,6 +194,7 @@ export function createTraceLoader(options = {}) {
         );
         const doneMs = toEpochMs(nowFn());
         const normalized = normalizeTrace(raw, new Date(doneMs).toISOString());
+        failures.delete(key);
         if (ttlMs > 0) {
           if (cache.size >= maxEntries && !cache.has(key)) {
             const oldestKey = cache.keys().next().value;
@@ -199,7 +205,7 @@ export function createTraceLoader(options = {}) {
         return normalized;
       } catch (err) {
         const failMs = toEpochMs(nowFn());
-        return {
+        const failed = {
           ok: false,
           status: err?.code === 2 ? 'rate_limited' : 'error',
           repo: parsed.repo,
@@ -209,6 +215,14 @@ export function createTraceLoader(options = {}) {
           fetchedAt: new Date(failMs).toISOString(),
           cached: false,
         };
+        if (failureTtlMs > 0) {
+          if (failures.size >= maxEntries && !failures.has(key)) {
+            const oldestKey = failures.keys().next().value;
+            if (oldestKey !== undefined) failures.delete(oldestKey);
+          }
+          failures.set(key, { failedAtMs: failMs, data: failed });
+        }
+        return failed;
       } finally {
         inFlight.delete(key);
       }
@@ -218,7 +232,7 @@ export function createTraceLoader(options = {}) {
     return pending;
   }
 
-  loadTrace.clearCache = () => cache.clear();
+  loadTrace.clearCache = () => { cache.clear(); failures.clear(); };
   loadTrace.cacheSize = () => cache.size;
   return loadTrace;
 }
