@@ -9,11 +9,14 @@ h2{margin-top:1.5rem}li{margin:.45rem 0}
 .ci-pass{border-color:#166534;color:#166534;background:#dcfce7}
 .ci-fail{border-color:#991b1b;color:#991b1b;background:#fee2e2}
 .ci-pending{border-color:#92400e;color:#92400e;background:#fef3c7}
+.chg{border-color:#1d4ed8;color:#1e3a8a;background:#dbeafe;font-weight:600}
+.chg-summary button{margin-left:.5rem;font:inherit}
 .trace-pr{border:1px solid #ddd;border-radius:6px;padding:.5rem .7rem;list-style:none;margin:.6rem 0}
 .trace-prs{padding-left:0}.trace-line{margin:.2rem 0;font-size:.93rem}.muted{color:#555;font-size:.9rem}</style></head>
 <body><p><a href="/">&larr; Status screen</a></p><div id="app">Loading&hellip;</div>
-<script>
-const id = decodeURIComponent(location.pathname.split('/').pop());
+<script type="module">
+import { diffSince, loadSeen, saveSeen, snapshotOf } from '/changed-since-view.mjs';
+const id =decodeURIComponent(location.pathname.split('/').pop());
 const el = (t, x, cls) => { const e = document.createElement(t); if (x !== undefined && x !== null) e.textContent = x; if (cls) e.className = cls; return e; };
 const safeUrl = (u) => {
   if (typeof u !== 'string') return null;
@@ -52,12 +55,44 @@ const link = (href, text, check = safeUrl) => {
   if (!safe) return el('span', text);
   const a = el('a', text); a.href = safe; a.rel = 'noopener noreferrer'; return a;
 };
+// BEGIN changed-since-view
+// Badge words come from the fixed KINDS list; step ids and text only ever go through textContent.
+let changeMarks = {};
+const changeBadges = [];
+const browserStorage = () => { try { return window.localStorage; } catch { return null; } };
+function changeBadge(stepId) {
+  const kind = Object.prototype.hasOwnProperty.call(changeMarks, stepId) ? changeMarks[stepId] : null;
+  if (!kind) return null;
+  const b = el('span', kind, 's chg chg-' + kind);
+  changeBadges.push(b);
+  return b;
+}
+function renderChangeSummary(host, view, diff) {
+  host.textContent = '';
+  if (diff.firstVisit) return;
+  const c = diff.counts;
+  const parts = ['new', 'done', 'blocked', 'unblocked'].filter((k) => c[k] > 0).map((k) => c[k] + ' ' + k);
+  if (!parts.length) { host.append(el('p', 'No changes since your last visit (' + new Date(diff.since).toLocaleString() + ').', 'muted')); return; }
+  const p = el('p', 'Changed since your last visit (' + new Date(diff.since).toLocaleString() + '): ' + parts.join(', ') + ' ', 'chg-summary');
+  const btn = el('button', 'Mark all seen');
+  btn.type = 'button';
+  btn.addEventListener('click', () => {
+    saveSeen(browserStorage(), id, snapshotOf(view));
+    for (const b of changeBadges) b.remove();
+    changeBadges.length = 0;
+    host.textContent = '';
+  });
+  p.append(btn);
+  host.append(p);
+}
+// END changed-since-view
 function section(app, title, steps) {
   app.append(el('h2', title));
   if (!steps.length) { app.append(el('p', 'None.')); return; }
   const ul = el('ul');
   for (const s of steps) {
     const li = el('li'); li.append(link(s.url, s.identifier), ' ' + s.title + ' ', el('span', s.status, 's'));
+    const cb = changeBadge(s.identifier); if (cb) li.append(' ', cb);
     if (s.waitingOn.length) li.append(' waiting on ' + s.waitingOn.map(w => (w.identifier || '?') + ' ' + w.title).join(', '));
     li.append(' ', link(s.evidenceUrl, 'evidence'));
     ul.append(li);
@@ -157,6 +192,15 @@ fetch('/api/build/' + encodeURIComponent(id)).then(r => r.json().then(b => ({ r,
   app.append(el('p', b.progress.label));
   const p = el('p'); p.append(link(b.githubIssueUrl, 'GitHub issue', safeGithubUrl), ' · ', link(b.url, 'Card'), ' · ', link(b.evidenceUrl, 'Evidence'));
   app.append(p);
+  // Compare with what this browser last saw. First visit: save silently so the next visit can diff.
+  // Later visits never auto-save; only "Mark all seen" does, so changes stay visible until acknowledged.
+  const storage = browserStorage();
+  const prev = loadSeen(storage, id);
+  const diff = diffSince(prev, b);
+  changeMarks = diff.marks;
+  if (diff.firstVisit) saveSeen(storage, id, snapshotOf(b));
+  const changeHost = el('div'); app.append(changeHost);
+  renderChangeSummary(changeHost, b, diff);
   section(app, 'Happening now', b.current);
   section(app, 'Stuck', b.blocked);
   section(app, 'All steps', b.steps);
