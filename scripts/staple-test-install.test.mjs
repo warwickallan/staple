@@ -281,3 +281,18 @@ test('the installer verifies a private backup before changing pc, and restarts o
   assert.match(script, /backup_stage_dir=\$\(mktemp -d/);
   assert.match(script, /--backup-done\) usage; exit 2/);
 });
+
+test('the installer validates retention and free disk space before stopping, and prunes only after backup verification', () => {
+  const script = readFileSync(new URL('./staple-test-install.sh', import.meta.url), 'utf8');
+  const keepCheck = script.indexOf('STAPLE_BACKUP_KEEP');
+  const preflightSpace = script.indexOf('check_backup_space false');
+  const preStopSpace = script.indexOf('check_backup_space true');
+  const stop = script.indexOf('backup_stopped=true');
+  const finalMove = script.indexOf('mv -- "$backup_partial" "$backup_file"');
+  const pruneCall = script.indexOf('prune_old_backups "$backup_dir" "$backup_file" "$backup_keep"');
+  const switchStart = script.lastIndexOf('switch_started=true');
+  assert.ok(keepCheck >= 0 && preflightSpace > keepCheck && preStopSpace > preflightSpace && stop > preStopSpace);
+  assert.ok(finalMove > stop && pruneCall > finalMove && switchStart > pruneCall);
+  assert.match(script, /-name 'staple-pre-\*\.tgz'/);
+  assert.match(dryRunPlan(sha, false).join('\n'), /STAPLE_BACKUP_KEEP.*free disk space.*prune older pre-install archives/s);
+});

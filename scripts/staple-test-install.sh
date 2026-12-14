@@ -16,12 +16,14 @@ switch_started=false
 backup_stopped=false
 backup_file=
 backup_stage_dir=
+archive_listing=
 
 on_exit() {
   local status=$?
   trap - EXIT
   trap '' INT TERM HUP PIPE
   set +e
+  if [[ -n "$archive_listing" && -f "$archive_listing" && ! -L "$archive_listing" ]]; then rm -f -- "$archive_listing"; fi
   if [[ -n "$backup_stage_dir" && -d "$backup_stage_dir" && ! -L "$backup_stage_dir" ]]; then rm -rf -- "$backup_stage_dir"; fi
   if ((status != 0)) && $switch_started; then restore_old || true
   elif ((status != 0)) && $backup_stopped; then restart_old || true
@@ -58,6 +60,14 @@ fi
 if [[ -n "$artifact_dir" && -z "$requested_sha" ]]; then
   echo '--artifact-dir requires a full lowercase 40-character main commit SHA.' >&2; exit 2
 fi
+if [[ -n ${STAPLE_BACKUP_KEEP+x} ]]; then
+  backup_keep=$STAPLE_BACKUP_KEEP
+else
+  backup_keep=5
+fi
+if [[ ! $backup_keep =~ ^[1-9][0-9]*$ ]] || ((${#backup_keep} > 6)); then
+  echo "Invalid STAPLE_BACKUP_KEEP='$backup_keep'; expected an integer >= 1." >&2; exit 2
+fi
 if [[ $(id -un) != staple-test || $HOME != "$home" ]]; then
   echo 'Run as staple-test with HOME=/home/staple-test.' >&2; exit 2
 fi
@@ -68,7 +78,7 @@ if $dry_run; then
   exit 0
 fi
 
-required_commands=(npm node readlink tar gzip flock)
+required_commands=(npm node readlink tar gzip flock df du awk sort)
 if [[ -z "$artifact_dir" ]]; then required_commands+=(gh); fi
 for command in "${required_commands[@]}"; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
 for file in "$home/start-test.sh" "$home/stop-test.sh"; do
@@ -131,6 +141,123 @@ if [[ -e "$instance/data/storage" || -L "$instance/data/storage" ]]; then
 else
   include_storage=false
 fi
+
+human_mb_from_kb() {
+  awk -v kb="$1" 'BEGIN { printf "%.1f", kb / 1024 }'
+}
+
+nearest_existing_dir() {
+  local probe=$1 next
+  while [[ ! -e "$probe" && ! -L "$probe" ]]; do
+    next=$(dirname -- "$probe")
+    if [[ "$next" == "$probe" ]]; then
+      break
+    fi
+    probe=$next
+  done
+  [[ -d "$probe" ]] || { echo "Backup destination ancestor is not a directory: $probe" >&2; return 1; }
+  printf '%s\n' "$probe"
+}
+
+check_backup_space() {
+  local log_pass=${1:-false}
+  local -a payload_paths=("$instance/.env" "$instance/config.json" "$database_dir")
+  local du_output estimated_kb required_kb probe_dir df_output available_kb
+  local estimated_mb required_mb available_mb
+
+  if $include_secrets; then
+    payload_paths+=("$instance/secrets")
+  fi
+  if $include_storage; then
+    payload_paths+=("$instance/data/storage")
+  fi
+
+  du_output=$(LC_ALL=C du -sk -- "${payload_paths[@]}") || {
+    echo 'Failed to estimate backup payload size with du.' >&2
+    return 1
+  }
+  estimated_kb=$(awk '{ if ($1 !~ /^[0-9]+$/) exit 1; sum += $1 } END { print sum + 0 }' <<< "$du_output") || {
+    echo 'Could not parse backup payload size from du output.' >&2
+    return 1
+  }
+  required_kb=$((estimated_kb * 2))
+
+  probe_dir=$(nearest_existing_dir "$backup_dir") || return 1
+  df_output=$(LC_ALL=C df -Pk -- "$probe_dir") || {
+    echo "Failed to check free disk space for $probe_dir." >&2
+    return 1
+  }
+  available_kb=$(awk '
+    NR == 2 {
+      for (i = NF; i >= 4; i--) {
+        if ($i ~ /^[0-9]+%$/) {
+          print $(i - 1)
+          found = 1
+          exit
+        }
+      }
+      if (NF >= 4) {
+        print $4
+        found = 1
+      }
+    }
+    END { if (!found) exit 1 }
+  ' <<< "$df_output") || {
+    echo "Could not parse available disk space from df -Pk output for $probe_dir." >&2
+    return 1
+  }
+  if [[ ! $available_kb =~ ^[0-9]+$ ]]; then
+    echo "Unexpected available disk space value '$available_kb' from df -Pk for $probe_dir." >&2
+    return 1
+  fi
+
+  estimated_mb=$(human_mb_from_kb "$estimated_kb")
+  required_mb=$(human_mb_from_kb "$required_kb")
+  available_mb=$(human_mb_from_kb "$available_kb")
+
+  if ((available_kb < required_kb || available_kb == 0)); then
+    echo "Insufficient free disk space for pre-install backup in $backup_dir (checked $probe_dir): estimated ${estimated_kb} KB (${estimated_mb} MB), required ${required_kb} KB (~2x, ${required_mb} MB), available ${available_kb} KB (${available_mb} MB); refusing before stopping service or switching." >&2
+    return 1
+  fi
+
+  if [[ "$log_pass" == true ]]; then
+    echo "Backup free-space check passed ($probe_dir): estimated ${estimated_kb} KB (${estimated_mb} MB), required ${required_kb} KB (~2x, ${required_mb} MB), available ${available_kb} KB (${available_mb} MB)."
+  fi
+}
+
+prune_old_backups() {
+  local dir=$1 current_backup=$2 keep=$3
+  local current_base keep_others kept=0 entry name candidate
+  local -a entries=()
+  [[ ! -L "$dir" && -d "$dir" ]] || { echo "Backup directory is invalid: $dir" >&2; return 1; }
+  current_base=$(basename -- "$current_backup")
+  keep_others=$((keep - 1))
+  while IFS= read -r -d '' entry; do
+    entries+=("$entry")
+  done < <(LC_ALL=C find "$dir" -maxdepth 1 -type f -name 'staple-pre-*.tgz' -printf '%T@\t%f\0' | LC_ALL=C sort -z -t $'\t' -k1,1nr -k2,2r)
+  if ((${#entries[@]} == 0)); then
+    return 0
+  fi
+  for entry in "${entries[@]}"; do
+    name=${entry#*$'\t'}
+    [[ -n "$name" ]] || continue
+    if [[ "$name" == "$current_base" ]]; then
+      continue
+    fi
+    if ((kept < keep_others)); then
+      kept=$((kept + 1))
+      continue
+    fi
+    candidate="$dir/$name"
+    rm -- "$candidate"
+    echo "Pruned old pre-install backup: $candidate"
+  done
+}
+
+backup_dir="$home/backups"
+[[ ! -L "$backup_dir" ]] || { echo 'Backups folder must not be a symlink.' >&2; exit 2; }
+[[ ! -e "$backup_dir" || -d "$backup_dir" ]] || { echo 'Backups path exists and is not a directory.' >&2; exit 2; }
+check_backup_space false || exit 2
 mkdir -p -- "$installs"
 
 run_id=
@@ -245,8 +372,9 @@ restart_old() {
   fi
 }
 
-backup_dir="$home/backups"
 [[ ! -L "$backup_dir" ]] || { echo 'Backups folder must not be a symlink.' >&2; exit 1; }
+[[ ! -e "$backup_dir" || -d "$backup_dir" ]] || { echo 'Backups path exists and is not a directory.' >&2; exit 1; }
+check_backup_space true || exit 1
 mkdir -p -m 700 -- "$backup_dir"
 chmod 700 -- "$backup_dir"
 backup_file="$backup_dir/staple-pre-$sha-$(date -u +%Y%m%dT%H%M%SZ)-$$.tgz"
@@ -299,10 +427,12 @@ for entry in "${required_archive_entries[@]}"; do
 done
 if $include_storage; then grep -Fxq 'data/storage/' "$archive_listing" || { echo 'Backup archive is missing configured local storage.' >&2; exit 1; }; fi
 rm -- "$archive_listing"
+archive_listing=
 rm -rf -- "$backup_stage_dir"
 backup_stage_dir=
 mv -- "$backup_partial" "$backup_file"
 echo "Verified private pre-install backup: $backup_file"
+prune_old_backups "$backup_dir" "$backup_file" "$backup_keep"
 
 switch_started=true
 backup_stopped=false
