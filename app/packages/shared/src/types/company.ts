@@ -42,6 +42,12 @@ export interface Company {
    * Placement only, like {@link defaultDecisionOwnerUserId}.
    */
   budgetOwnerUserId: string | null;
+  /**
+   * When set, onboarding is finished even if the company has no agents.
+   * A human-led company is a real company; an empty agent list is not a
+   * reason to open the first-agent step again.
+   */
+  onboardingCompletedAt: Date | null;
   requireBoardApprovalForNewAgents: boolean;
   interactionResolverGovernance: InteractionResolverGovernance;
   feedbackDataSharingEnabled: boolean;

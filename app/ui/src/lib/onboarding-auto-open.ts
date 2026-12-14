@@ -6,7 +6,9 @@ export function dashboardOnboardingOptions(
   companyId: string,
   agents: Pick<Agent, "id" | "companyId" | "pauseReason" | "status">[] | undefined,
   rawDraft: string | null,
+  options?: { humanLed?: boolean },
 ): { companyId: string; initialStep: 3 | 4 } | null {
+  if (options?.humanLed) return null;
   if (!agents) return null;
   if (agents.length === 0) return { companyId, initialStep: ONBOARDING_AGENT_STEP };
   if (agents.some(agent => agent.pauseReason !== "setup" || agent.status === "terminated")) return null;

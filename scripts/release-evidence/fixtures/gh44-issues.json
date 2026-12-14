@@ -1,0 +1,7 @@
+[
+  { "number": 9001, "title": "Demo: open issue", "state": "open", "state_reason": null, "labels": [{ "name": "demo" }], "body": "open, expect a backlog card" },
+  { "number": 9002, "title": "Demo: closed as not planned", "state": "closed", "state_reason": "not_planned", "labels": [{ "name": "demo" }], "body": "expect a cancelled card" },
+  { "number": 9003, "title": "Demo: closed as completed", "state": "closed", "state_reason": "completed", "labels": [{ "name": "demo" }], "body": "expect a done card" },
+  { "number": 9004, "title": "Demo: only a sub-card links it", "state": "open", "state_reason": null, "labels": [{ "name": "demo" }], "body": "a child card links this; it must not be matched" },
+  { "number": 9005, "title": "Demo: only a cancelled card links it", "state": "open", "state_reason": null, "labels": [{ "name": "demo" }], "body": "a cancelled card links this; it must not be matched" }
+]

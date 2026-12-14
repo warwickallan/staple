@@ -2,6 +2,7 @@ import { lstat } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
 import { caseEvents, caseHandoffs, cases, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { conflict } from "../../errors.js";
@@ -115,6 +116,7 @@ async function recoverLegacyCaseHandoffCleanup(db: Db, run: typeof heartbeatRuns
 
 /** Kept independent of the handoff application service to avoid an issues/service cycle. */
 export async function pendingCaseHandoffForRun(db: Db, runId: string, companyId?: string) {
+  if (!isUuidLike(runId)) return null;
   const scope = companyId ?? await db.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, runId)).limit(1).then(rows => rows[0]?.companyId);
   if (!scope) return null;

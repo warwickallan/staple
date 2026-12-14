@@ -180,4 +180,16 @@ describe("issueWriteDenialResponse", () => {
     expect(issueWriteDenialResponse("issue_write_attribution_spoof_rejected").status).toBe(422);
     expect(issueWriteDenialResponse("issue_write_not_visible").status).toBe(403);
   });
+
+  it("describes the daily runless write cap when scope is daily", () => {
+    const { status, body } = issueWriteDenialResponse("cross_issue_influence_cap_exceeded", {
+      cap: 20,
+      count: 21,
+      scope: "daily",
+    });
+    expect(status).toBe(429);
+    expect(body.details.boundary).toContain("Daily runless write cap of 20 writes");
+    expect(body.error).toContain("24-hour");
+    expect(body.error).toContain("Who can act:");
+  });
 });

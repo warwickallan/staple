@@ -18,6 +18,7 @@ const companySnapshotSchema: z.ZodType<Company> = z.object({
   defaultResponsibleUserId: z.string().nullable(),
   defaultDecisionOwnerUserId: z.string().nullable().default(null),
   budgetOwnerUserId: z.string().nullable().default(null),
+  onboardingCompletedAt: z.coerce.date().nullable().default(null),
   requireBoardApprovalForNewAgents: z.boolean(),
   interactionResolverGovernance: interactionResolverGovernanceSchema,
   feedbackDataSharingEnabled: z.boolean(),

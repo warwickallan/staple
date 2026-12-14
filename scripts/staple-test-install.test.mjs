@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkHealthVersion, checkNoLoginRefused, copyArtifactFolder, dryRunPlan, parseLoginPassword, requireArtifactSha, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
+import { checkHealthVersion, checkInstanceEnv, checkNoLoginRefused, copyArtifactFolder, dryRunPlan, parseLoginPassword, requireArtifactSha, resolveBackupPaths, verifyArtifact, verifyInstall } from './staple-test-install.mjs';
 
 const sha = '0123456789abcdef0123456789abcdef01234567';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -104,6 +104,55 @@ test('a local artifact folder requires an explicit full SHA, including for dry-r
   assert.match(dryRunPlan(sha, false, '/mnt/c/artifacts').join('\n'), /local artifact folder.*copy.*Verify/s);
 });
 
+test('installer backup resolves the configured embedded database and rejects unsupported modes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'staple-backup-config-'));
+  const instance = join(root, 'instance');
+  const configPath = join(instance, 'config.json');
+  mkdirSync(join(instance, 'db'), { recursive: true });
+  try {
+    writeFileSync(configPath, JSON.stringify({ database: {} }));
+    assert.deepEqual(resolveBackupPaths(configPath, instance, { HOME: root }), {
+      databaseDir: join(instance, 'db'), databaseArchivePath: 'db', external: false,
+    });
+    const externalDb = join(root, 'external-db');
+    writeFileSync(configPath, JSON.stringify({ database: { embeddedPostgresDataDir: externalDb } }));
+    assert.deepEqual(resolveBackupPaths(configPath, instance, { HOME: root }), {
+      databaseDir: externalDb, databaseArchivePath: 'external-db', external: true,
+    });
+    writeFileSync(configPath, JSON.stringify({ database: { embeddedPostgresDataDir: 'relative-db' } }));
+    assert.throws(() => resolveBackupPaths(configPath, instance, { HOME: root }), /Relative embedded database path is ambiguous/);
+    writeFileSync(configPath, JSON.stringify({ database: { embeddedPostgresDataDir: join(instance, 'secrets', 'db') } }));
+    assert.throws(() => resolveBackupPaths(configPath, instance, { HOME: root }), /conflicts with instance archive paths/);
+    writeFileSync(configPath, JSON.stringify({ database: { embeddedPostgresDataDir: join(instance, '-unsafe', 'db') } }));
+    assert.throws(() => resolveBackupPaths(configPath, instance, { HOME: root }), /unsafe tar operand/);
+    writeFileSync(configPath, JSON.stringify({ database: { mode: 'postgres' } }));
+    assert.throws(() => resolveBackupPaths(configPath, instance, { HOME: root }), /external PostgreSQL/);
+    writeFileSync(configPath, JSON.stringify({ database: {} }));
+    assert.throws(() => resolveBackupPaths(configPath, instance, { HOME: root, DATABASE_URL: 'postgres://fake' }), /DATABASE_URL is set/);
+    assert.throws(() => resolveBackupPaths(configPath, instance, { HOME: root, PAPERCLIP_CONFIG: '/elsewhere/config.json' }), /PAPERCLIP_CONFIG is set/);
+    writeFileSync(configPath, JSON.stringify({ database: {}, secrets: { localEncrypted: { keyFilePath: join(root, 'elsewhere', 'master.key') } } }));
+    assert.throws(() => resolveBackupPaths(configPath, instance, { HOME: root }), /outside the instance secrets folder/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('installer backup rejects instance env overrides without echoing values', () => {
+  const root = mkdtempSync(join(tmpdir(), 'staple-backup-env-'));
+  const envPath = join(root, '.env');
+  const home = join(root, 'home');
+  try {
+    writeFileSync(envPath, 'PAPERCLIP_INSTANCE_ID=default\nPAPERCLIP_HOME=~/.paperclip\n');
+    assert.equal(checkInstanceEnv(envPath, join(home, '.paperclip'), 'default', { HOME: home }), true);
+    writeFileSync(envPath, 'DATABASE_URL: postgres://fake\n');
+    assert.throws(() => checkInstanceEnv(envPath, join(home, '.paperclip'), 'default', { HOME: home }), /unsupported override syntax/);
+    writeFileSync(envPath, 'PAPERCLIP_HOME=/tmp/other\n');
+    assert.throws(() => checkInstanceEnv(envPath, join(home, '.paperclip'), 'default', { HOME: home }), /PAPERCLIP_HOME/);
+    writeFileSync(envPath, 'PAPERCLIP_CONFIG=/tmp/config.json\n');
+    assert.throws(() => checkInstanceEnv(envPath, join(home, '.paperclip'), 'default', { HOME: home }), /PAPERCLIP_CONFIG/);
+    writeFileSync(envPath, 'PAPERCLIP_SECRETS_MASTER_KEY_FILE=/tmp/key\n');
+    assert.throws(() => checkInstanceEnv(envPath, join(home, '.paperclip'), 'default', { HOME: home }), /secrets key file/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('installed Staple packages must resolve to local tarballs', () => {
   const { dir, manifest, tarball } = fixture();
   try {
@@ -197,7 +246,7 @@ test('the installer probes no-login after health, while rollback is still armed'
 
 test('dry-run plan includes every stage and optional repro without touching files', () => {
   const before = dryRunPlan(sha, false);
-  assert.match(before.join('\n'), /Download.*Verify.*Install.*stop-test.*health.*unauthenticated GET \/api\/companies.*restore/s);
+  assert.match(before.join('\n'), /Download.*Verify.*Install.*Stop the old service.*After backup passes.*health.*unauthenticated GET \/api\/companies.*restore/s);
   assert.ok(!before.join('\n').includes('GH-7'));
   assert.match(dryRunPlan(undefined, true).join('\n'), /newest successful.*GH-7.*GH-9/s);
 });
@@ -211,4 +260,24 @@ test('the installer links embedded Postgres libraries before it switches, and st
   assert.ok(install >= 0 && hydrate > install && linkCheck > hydrate && switchStart > linkCheck);
   assert.equal((script.match(/npm install /g) || []).length, 1);
   assert.ok(!/npm (rebuild|run)/.test(script));
+});
+
+test('the installer verifies a private backup before changing pc, and restarts old on backup failure', () => {
+  const script = readFileSync(new URL('./staple-test-install.sh', import.meta.url), 'utf8');
+  const lock = script.indexOf('flock -n 9');
+  const stop = script.indexOf('backup_stopped=true');
+  const archive = script.indexOf('tar --dereference -czf "$backup_partial"');
+  const gzipCheck = script.indexOf('gzip -t -- "$backup_partial"');
+  const compare = script.indexOf('tar --dereference -dzf "$backup_partial"');
+  const verify = script.indexOf('Verified private pre-install backup');
+  const switchOffset = script.lastIndexOf('switch_started=true');
+  const linkChange = script.indexOf('rm -- "$pc"', switchOffset);
+  assert.ok(lock >= 0 && stop > lock && archive > stop && gzipCheck > archive && compare > gzipCheck && verify > compare && switchOffset > verify && linkChange > switchOffset);
+  assert.match(script, /elif \(\(status != 0\)\) && \$backup_stopped; then restart_old/);
+  assert.match(script, /postmaster\.pid/);
+  assert.match(script, /chmod 700 -- "\$backup_dir"/);
+  assert.match(script, /chmod 600 -- "\$backup_partial"/);
+  assert.match(script, /unset TAR_OPTIONS/);
+  assert.match(script, /backup_stage_dir=\$\(mktemp -d/);
+  assert.match(script, /--backup-done\) usage; exit 2/);
 });

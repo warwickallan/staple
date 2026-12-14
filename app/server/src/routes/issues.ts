@@ -321,6 +321,7 @@ import {
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 import {
+  assertAuthenticated,
   assertBoard,
   assertCompanyAccess,
   getAccessibleResource,
@@ -399,6 +400,8 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { readBuzzThreadsForComments, type BuzzReadOptions } from "../services/buzz-thread.js";
+import { executeIssueBuzzThreadRoute } from "./buzz-thread-handler.js";
 import {
   deliverNativeQuestionResponse,
   requestNativeQuestionRunCancellation,
@@ -3755,6 +3758,8 @@ export function issueRoutes(
       proposalId: string;
       actor: { agentId?: string | null; userId?: string | null };
     }) => Promise<unknown>;
+    readBuzzThreads?: typeof readBuzzThreadsForComments;
+    buzzReadOptions?: BuzzReadOptions;
   } = {},
 ) {
   const router = Router();
@@ -3944,8 +3949,12 @@ export function issueRoutes(
 
   const issueDetailEtag = privateJsonEtag();
   router.use((req, res, next) => {
-    // The chat bootstrap is `no-store`: always a fresh body, never a 304.
-    if (/^\/issues\/[^/]+(?:\/|$)/.test(req.path) && !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(req.path)) {
+    // The chat bootstrap and live Buzz thread read are `no-store`: always fresh, never a 304.
+    if (
+      /^\/issues\/[^/]+(?:\/|$)/.test(req.path) &&
+      !/^\/issues\/[^/]+\/chat-bootstrap\/?$/.test(req.path) &&
+      !/^\/issues\/[^/]+\/buzz-thread\/?$/.test(req.path)
+    ) {
       issueDetailEtag(req, res, next);
       return;
     }
@@ -4018,27 +4027,138 @@ export function issueRoutes(
     return resolveActorSourceTrustForIssue({ db, issue, actor });
   }
 
+  function hasAgentRunHeader(req: Request) {
+    const raw =
+      typeof req.header === "function"
+        ? req.header("x-paperclip-run-id")
+        : typeof req.headers?.["x-paperclip-run-id"] === "string"
+          ? req.headers["x-paperclip-run-id"]
+          : undefined;
+    return Boolean(
+      req.actor.runId || (typeof raw === "string" && raw.trim().length > 0),
+    );
+  }
+
+  // Granted agent-key card writes have no run. They must not dispatch the
+  // ordinary comment/update wakes. A run-backed write still has actor.runId.
+  function isRunlessAgentCardWrite(actor: ReturnType<typeof getActorInfo>) {
+    return (
+      actor.actorType === "agent" &&
+      actor.actorSource === "agent_key" &&
+      !actor.runId
+    );
+  }
+
+  async function canAgentWriteWithoutRun(
+    req: Request,
+    issue: {
+      id: string;
+      companyId: string;
+      projectId?: string | null;
+      parentId?: string | null;
+      assigneeAgentId?: string | null;
+      assigneeUserId?: string | null;
+      originKind?: string | null;
+      originId?: string | null;
+      status?: string | null;
+      conversationAgentId?: string | null;
+    },
+  ) {
+    if (
+      req.actor.type !== "agent" ||
+      !req.actor.agentId ||
+      req.actor.source !== "agent_key" ||
+      hasAgentRunHeader(req) ||
+      issue.conversationAgentId
+    ) {
+      return false;
+    }
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "tasks:write_without_run",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId ?? null,
+        parentIssueId: issue.parentId ?? null,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
+        assigneeUserId: issue.assigneeUserId ?? null,
+        originKind: issue.originKind ?? null,
+        originId: issue.originId ?? null,
+        status: issue.status ?? null,
+      },
+      scope: {
+        issueId: issue.id,
+        projectId: issue.projectId ?? null,
+        parentIssueId: issue.parentId ?? null,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
+        assigneeUserId: issue.assigneeUserId ?? null,
+      },
+    });
+    return Boolean(
+      decision.allowed &&
+      decision.grant?.permissionKey === "tasks:write_without_run",
+    );
+  }
+
   async function assertCrossIssueInfluenceWithinRunCap(
     req: Request,
     res: Response,
-    issue: { id: string; identifier?: string | null; companyId: string },
+    issue: {
+      id: string;
+      identifier?: string | null;
+      companyId: string;
+      projectId?: string | null;
+      parentId?: string | null;
+      assigneeAgentId?: string | null;
+      assigneeUserId?: string | null;
+      originKind?: string | null;
+      originId?: string | null;
+      status?: string | null;
+      conversationAgentId?: string | null;
+    },
     kind: CrossIssueInfluenceKind,
   ) {
     if (req.actor.type !== "agent") return true;
-    if (!req.actor.agentId || !req.actor.runId)
-      throw crossIssueInfluenceRunContextError();
+    if (!req.actor.agentId) throw crossIssueInfluenceRunContextError();
+
+    let allowWithoutRun = false;
+    if (!req.actor.runId) {
+      if (kind !== "comment" && kind !== "update") {
+        throw crossIssueInfluenceRunContextError();
+      }
+      allowWithoutRun = await canAgentWriteWithoutRun(req, issue);
+      if (!allowWithoutRun) {
+        throw crossIssueInfluenceRunContextError();
+      }
+    }
 
     // The counter transaction locks and validates the persisted run before it
     // derives the source issue. Never trust the API-key run header by itself.
-    const decision = await observeCrossIssueInfluence(db, {
-      companyId: issue.companyId,
-      runId: req.actor.runId,
-      agentId: req.actor.agentId,
-      responsibleUserId: req.actor.onBehalfOfUserId ?? null,
-      targetIssueId: issue.id,
-      targetIssueIdentifier: issue.identifier ?? null,
-      kind,
-    });
+    const decision = await observeCrossIssueInfluence(
+      db,
+      allowWithoutRun
+        ? {
+            companyId: issue.companyId,
+            runId: null,
+            allowWithoutRun: true,
+            agentId: req.actor.agentId,
+            responsibleUserId: req.actor.onBehalfOfUserId ?? null,
+            targetIssueId: issue.id,
+            targetIssueIdentifier: issue.identifier ?? null,
+            kind,
+          }
+        : {
+            companyId: issue.companyId,
+            runId: req.actor.runId!,
+            agentId: req.actor.agentId,
+            responsibleUserId: req.actor.onBehalfOfUserId ?? null,
+            targetIssueId: issue.id,
+            targetIssueIdentifier: issue.identifier ?? null,
+            kind,
+          },
+    );
     if (!decision || decision.allowed) return true;
 
     const labels = await issueWriteDenialLabels(req, {
@@ -4084,7 +4204,12 @@ export function issueRoutes(
     companyId: string,
     actor: ReturnType<typeof getActorInfo>,
   ): Promise<string | null> {
-    if (actor.actorType !== "agent" || !actor.agentId || !actor.runId)
+    if (
+      actor.actorType !== "agent" ||
+      !actor.agentId ||
+      !actor.runId ||
+      !isUuidLike(actor.runId)
+    )
       return null;
     const run = await db
       .select({
@@ -6047,11 +6172,14 @@ export function issueRoutes(
       status: string;
       assigneeAgentId: string | null;
       assigneeUserId: string | null;
+      originKind?: string | null;
+      originId?: string | null;
+      conversationAgentId?: string | null;
       reviewPolicy?: IssueReviewPolicy | null;
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: { allowVisibleIssueWrite?: boolean; allowWriteWithoutRun?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6159,6 +6287,25 @@ export function issueRoutes(
       return true;
     }
     if (issue.status !== "in_progress") {
+      return true;
+    }
+    if (options.allowWriteWithoutRun && (await canAgentWriteWithoutRun(req, issue))) {
+      const ownership = await svc.assertCheckoutOwner(
+        issue.id,
+        actorAgentId,
+        null,
+      );
+      if (ownership.executionRunId) {
+        throw conflict("Issue run ownership conflict", {
+          issueId: issue.id,
+          status: issue.status,
+          assigneeAgentId: issue.assigneeAgentId,
+          checkoutRunId: ownership.checkoutRunId,
+          executionRunId: ownership.executionRunId,
+          actorAgentId,
+          actorRunId: null,
+        });
+      }
       return true;
     }
     const runId = requireAgentRunId(req, res);
@@ -7158,7 +7305,7 @@ export function issueRoutes(
   async function loadActorRunContext(req: Request, companyId: string) {
     if (req.actor.type !== "agent") return null;
     const runId = req.actor.runId?.trim();
-    if (!runId) return null;
+    if (!runId || !isUuidLike(runId)) return null;
     const run = await db
       .select({
         id: heartbeatRuns.id,
@@ -15186,7 +15333,7 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true },
+        { allowVisibleIssueWrite: true, allowWriteWithoutRun: true },
       );
       if (!issueMutationAccess) return;
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -17705,6 +17852,7 @@ export function issueRoutes(
           }
         }
 
+        if (!isRunlessAgentCardWrite(actor)) {
         for (const { agentId, wakeup } of wakeups.values()) {
           heartbeat
             .wakeup(agentId, wakeup)
@@ -17748,6 +17896,7 @@ export function issueRoutes(
                 "failed to wake agent on issue update",
               ),
             );
+        }
         }
       })();
 
@@ -18117,6 +18266,26 @@ export function issueRoutes(
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
     res.json(await readRecentComments(issue));
+  });
+
+  router.get("/issues/:id/buzz-thread", async (req, res) => {
+    assertAuthenticated(req);
+    const id = req.params.id as string;
+    const issue = await getAccessibleResource(
+      req,
+      res,
+      getIssueById(req, id),
+      "Issue not found",
+      issueNotFoundBody(req),
+    );
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue, { finalForAgents: true }))) return;
+    await executeIssueBuzzThreadRoute(issue, res, {
+      listComments: (issueId, query) => svc.listComments(issueId, query),
+      redactComments: (companyId, issueId, comments) =>
+        runRedactions.redactForIssue(companyId, issueId, comments),
+      readBuzzThreads: opts.readBuzzThreads,
+      buzzReadOptions: opts.buzzReadOptions,
+    });
   });
 
   router.get("/issues/:id/comments", async (req, res) => {
@@ -21163,6 +21332,7 @@ export function issueRoutes(
           }
         }
 
+        if (!isRunlessAgentCardWrite(actor)) {
         for (const { agentId, wakeup } of wakeups.values()) {
           heartbeat
             .wakeup(agentId, wakeup)
@@ -21206,6 +21376,7 @@ export function issueRoutes(
                 "failed to wake agent on issue comment",
               ),
             );
+        }
         }
       })();
 

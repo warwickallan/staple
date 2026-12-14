@@ -40,15 +40,22 @@ function nextSlot() {
   return Math.max(win.length >= cfg.maxWakes ? win[win.length - cfg.maxWakes] + cfg.wakeWindowMs : 0,
     w.length >= cfg.maxPerDay ? w[w.length - cfg.maxPerDay] + 86400000 : 0);
 }
-function tellCapped(ev, anc, channel) {
+function tellCapped(m) {   // m: a capped mention that will NOT be delivered (a held item replaced by a newer one)
   for (const [k, until] of Object.entries(st.noticed)) if (until <= now()) delete st.noticed[k];
-  if (!channel || Object.hasOwn(st.noticed, ev.pubkey) || !ws || ws.readyState !== 1) return false;
-  const slot = Math.ceil(nextSlot() / 60000) * 60000; st.noticed[ev.pubkey] = slot; // rounded UP to the minute shown, so a retry at the told time is not dropped
-  const to = anc ? anc[1] : ev.id, tags = [['h', channel]]; if (/^[0-9a-f]{64}$/.test(to)) tags.push(['e', to, '', 'reply']);
+  if (!m.channel || Object.hasOwn(st.noticed, m.from) || !ws || ws.readyState !== 1) return false;
+  const slot = Math.ceil(nextSlot() / 60000) * 60000; st.noticed[m.from] = slot; // rounded UP to the minute shown, so a retry at the told time is not dropped
+  const to = m.root || m.id, tags = [['h', m.channel]]; if (/^[0-9a-f]{64}$/.test(to)) tags.push(['e', to, '', 'reply']);
   const text = `${cfg.name}'s wake cap is reached, so your message was not delivered. The next slot frees at ${new Date(slot).toISOString().slice(0, 16).replace('T', ' ')} UTC; please resend then. This notice is sent once per sender per window.`;
   publish(ws, id, { kind: 9, content: text, tags, created_at: Math.floor(now() / 1000) })
-    .then((r) => { if (!r.ok) log({ ev: 'notice-failed', id: ev.id, msg: r.msg }); }).catch((e) => log({ ev: 'notice-failed', id: ev.id, msg: String(e.message).slice(0, 200) }));
+    .then((r) => { if (!r.ok) log({ ev: 'notice-failed', id: m.id, msg: r.msg }); }).catch((e) => log({ ev: 'notice-failed', id: m.id, msg: String(e.message).slice(0, 200) }));
   return true;
+}
+
+// True when another wake is allowed. A mention that arrives while this is false is not dropped:
+// it is already marked seen, so the newest one is held and sent from pump once a slot frees (GH-22).
+function wakeRoom() {
+  st.wakes = st.wakes.filter((t) => t > now() - 86400000);
+  return st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length < cfg.maxWakes && st.wakes.length < cfg.maxPerDay;
 }
 
 function onEvent(ev) {
@@ -61,14 +68,16 @@ function onEvent(ev) {
   if (!catchingUp) st.cursor = Math.max(st.cursor, ahead);
   if (ev.tags.some((t) => t[0] === 'p' && t[1] === id.pk) || mention.test(ev.content)) {
     // Loop-breaker and quota guard: agents answering each other can't run away with the allowance.
-    st.wakes = st.wakes.filter((t) => t > now() - 86400000);
     // Buzz threads are flat: a reply to a message inside a thread must point at the thread root, or the relay rejects it
     // ("root tag does not match thread ancestry", Mack 13 Dec). Same rule as buzz-bell/say.mjs.
     const anc = ev.tags.find((t) => t[0] === 'e' && t[3] === 'root') || ev.tags.find((t) => t[0] === 'e' && t[3] === 'reply');
-    if (st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length >= cfg.maxWakes || st.wakes.length >= cfg.maxPerDay) {
-      const notice = tellCapped(ev, anc, tag('h')); log({ ev: 'capped', id: ev.id, notice });
+    const item = { id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') };
+    if (!wakeRoom()) {
+      // One held slot, newest wins. The held mention will be delivered, so it gets no notice; the older one it replaces is dropped, so its sender is told (GH-22).
+      const dropped = st.held; st.held = item;
+      const notice = dropped ? tellCapped(dropped) : false; log({ ev: 'capped', id: ev.id, held: true, ...(dropped ? { dropped: dropped.id } : {}), notice });
     }
-    else { st.wakes.push(now()); st.pending.push({ id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') }); }
+    else { st.wakes.push(now()); st.pending.push(item); }
   }
   save();
 }
@@ -106,6 +115,7 @@ const agentapi = (args) => new Promise((ok, no) => execFile(cfg.agentExe, [...cf
   { timeout: 300000, windowsHide: true, env: process.env }, (e, out, err) => (e ? no(new Error(String(err || e.message).slice(0, 300))) : ok(out))));
 
 async function pump() {   // one wake at a time, oldest first, kept on disk until delivered
+  if (st.held && wakeRoom()) { const m = st.held; st.held = null; st.wakes.push(now()); st.pending.push(m); save(); }
   if (sending || !st.pending.length || now() < nextTry) return;
   sending = true; const m = st.pending[0];
   await learnName(m.from);   // at most one 3 s lookup per sender per run; a failure just leaves "unrecognised member"
