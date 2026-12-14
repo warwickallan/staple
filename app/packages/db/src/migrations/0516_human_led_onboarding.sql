@@ -1,1 +1,0 @@
-ALTER TABLE "companies" ADD COLUMN "onboarding_completed_at" timestamp with time zone;
