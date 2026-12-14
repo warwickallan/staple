@@ -51,7 +51,7 @@
 //   --bridge-config FILE            the bridge's config.json; only its static "names" map is read (pubkey -> name), no lookups
 // A row is open until a posted reply (replyTo = its id) appears in the bridge log, or a later TAKEN for its id. Age is now minus
 // the woke time (wokeAt on the UNANSWERED line; else that line's own time minus its window), or now minus the NOT-TAKEN time.
-// Each tier is notified once, tracked in <out>.notified.json under delivery|<source>|<id>|owner and ...|warwick; a failed send
+// Each tier is notified once, tracked in <out>.notified.json under delivery|<id>|owner and ...|warwick; a failed send
 // is retried each run while the row is open. The DM never holds message text, full ids or keys:
 //   "Staple delivery for owner: <agent|unknown> has not <answered|taken> a message for <age> (channel <8>, from <name|8>, wake <8>)."
 // The printed count line is the same with or without --notify-buzz. Tests use --now as the clock.
@@ -836,10 +836,10 @@ function deliveryRows(delivery) {
     const woke = parseTime(item.wokeAt);
     const logged = parseTime(item.at);
     const start = woke ?? (logged != null && typeof item.minutes === 'number' ? logged - item.minutes * MINUTE : null);
-    rows.push({ source: item.source, id: item.id, start, verb: 'answered', agent: item.agent, channel: item.channel, from: item.from });
+    rows.push({ id: item.id, start, verb: 'answered', agent: item.agent, channel: item.channel, from: item.from });
   }
   for (const item of delivery?.notTaken ?? []) {
-    rows.push({ source: item.source, id: item.id, start: parseTime(item.at), verb: 'taken', agent: item.agent });
+    rows.push({ id: item.id, start: parseTime(item.at), verb: 'taken', agent: item.agent });
   }
   return rows.filter(row => typeof row.id === 'string' && row.id && row.start != null);
 }
@@ -851,8 +851,24 @@ function deliveryText(row, tier, age, names, config) {
   return `Staple delivery for ${who}: ${agent} has not ${row.verb} a message for ${age} (channel ${short(row.channel)}, from ${senderName(row.from, names)}, wake ${short(row.id)}).`;
 }
 
-// One DM per tier per open row. notifiedAt is set only on relay OK; a failure is kept (failedAt, error, attempts) and retried
-// on the next run while the row is still open. Answered or taken rows are not in `delivery`, so they never send again.
+function deliveryKey(id, tier) {
+  return `delivery|${id}|${tier}`;
+}
+
+function legacyDeliveryKeys(state, id, tier) {
+  const prefix = 'delivery|';
+  const suffix = `|${id}|${tier}`;
+  return Object.keys(state).filter(key => {
+    if (key.length <= prefix.length + suffix.length) return false;
+    if (!key.startsWith(prefix) || !key.endsWith(suffix)) return false;
+    const source = key.slice(prefix.length, key.length - suffix.length);
+    return !source.includes('|');
+  });
+}
+
+// One DM per tier per open row, keyed on id + tier (not source) so adding a second source does not re-alert.
+// Legacy delivery|<source>|<id>|<tier> entries in notified.json are still recognized for (id, tier) dedupe and retry counts.
+// notifiedAt is set only on relay OK; a failure is kept (failedAt, error, attempts) and retried while the row is still open.
 async function notifyDelivery({ delivery, now, config, notify, sender, statePath, names }) {
   const notices = [];
   const nowMs = now.getTime();
@@ -865,13 +881,17 @@ async function notifyDelivery({ delivery, now, config, notify, sender, statePath
     for (const { tier, minutes, recipientPubkey } of tiers) {
       if (!recipientPubkey || nowMs - row.start < minutes * MINUTE) continue;
       state ??= readNotified(statePath);
-      const key = `delivery|${row.source}|${row.id}|${tier}`;
-      if (state[key]?.notifiedAt) continue;
+      const key = deliveryKey(row.id, tier);
+      const legacyKeys = legacyDeliveryKeys(state, row.id, tier);
+      if (state[key]?.notifiedAt || legacyKeys.some(legacyKey => state[legacyKey]?.notifiedAt)) continue;
+      const priorAttempts = [state[key], ...legacyKeys.map(legacyKey => state[legacyKey])]
+        .reduce((max, entry) => Math.max(max, typeof entry?.attempts === 'number' ? entry.attempts : 0), 0);
       const text = deliveryText(row, tier, ageFromMs(row.start, nowMs), names, config);
       const result = await attempt(sender, { ...notify, recipientPubkey }, text);
       state[key] = result.ok
         ? { notifiedAt: now.toISOString() }
-        : { failedAt: now.toISOString(), error: result.error, attempts: (state[key]?.attempts ?? 0) + 1 };
+        : { failedAt: now.toISOString(), error: result.error, attempts: priorAttempts + 1 };
+      for (const legacyKey of legacyKeys) delete state[legacyKey];
       writeNotified(statePath, state);
       notices.push(result.ok ? { key, tier, sent: true } : { key, tier, sent: false, error: result.error });
     }
