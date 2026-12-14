@@ -96,7 +96,13 @@ instance="$home/.paperclip/instances/default"
 [[ ! -L "$instance" && -d "$instance" ]] || { echo 'Expected test instance folder is missing or a symlink.' >&2; exit 2; }
 [[ ! -L "$instance/.env" && -f "$instance/.env" ]] || { echo 'Instance .env is missing or not a regular file; refusing to switch.' >&2; exit 2; }
 [[ ! -L "$instance/config.json" && -f "$instance/config.json" ]] || { echo 'Instance config.json is missing or not a regular file; refusing to switch.' >&2; exit 2; }
-[[ ! -L "$instance/secrets" && -d "$instance/secrets" && ! -L "$instance/secrets/master.key" && -f "$instance/secrets/master.key" ]] || { echo 'Instance secrets/master.key is missing or not a regular file; refusing to switch.' >&2; exit 2; }
+if [[ -e "$instance/secrets" || -L "$instance/secrets" ]]; then
+  [[ ! -L "$instance/secrets" && -d "$instance/secrets" && ! -L "$instance/secrets/master.key" && -f "$instance/secrets/master.key" ]] || { echo 'Instance secrets/master.key is missing or not a regular file; refusing to switch.' >&2; exit 2; }
+  include_secrets=true
+else
+  echo 'WARNING: instance secrets/ is absent and is NOT included in this backup; continuing.' >&2
+  include_secrets=false
+fi
 if grep -Eq '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL[[:space:]]*=' "$instance/.env"; then
   echo 'Instance .env configures DATABASE_URL; refusing an ambiguous database backup.' >&2; exit 2
 fi
@@ -115,7 +121,9 @@ case "$database_archive_path" in
 esac
 [[ ! -L "$database_dir" && -d "$database_dir" && ! -L "$database_dir/PG_VERSION" && -f "$database_dir/PG_VERSION" ]] || { echo 'Configured embedded database is missing or not a real directory; refusing to switch.' >&2; exit 2; }
 [[ -z $(find "$database_dir" ! -type d ! -type f -print -quit) ]] || { echo 'Configured embedded database contains symlinks or special files; refusing to switch.' >&2; exit 2; }
-[[ -z $(find "$instance/secrets" ! -type d ! -type f -print -quit) ]] || { echo 'Instance secrets contain symlinks or special files; refusing to switch.' >&2; exit 2; }
+if $include_secrets; then
+  [[ -z $(find "$instance/secrets" ! -type d ! -type f -print -quit) ]] || { echo 'Instance secrets contain symlinks or special files; refusing to switch.' >&2; exit 2; }
+fi
 if [[ -e "$instance/data/storage" || -L "$instance/data/storage" ]]; then
   [[ ! -L "$instance/data" && -d "$instance/data" && ! -L "$instance/data/storage" && -d "$instance/data/storage" ]] || { echo 'Optional instance data/storage is not a real directory; refusing to switch.' >&2; exit 2; }
   [[ -z $(find "$instance/data/storage" ! -type d ! -type f -print -quit) ]] || { echo 'Optional instance data/storage contains symlinks or special files; refusing to switch.' >&2; exit 2; }
@@ -254,8 +262,13 @@ backup_stage_dir=$(mktemp -d "$backup_dir/.stage-$sha-XXXXXX")
 chmod 700 -- "$backup_stage_dir"
 ln -sT -- "$instance/.env" "$backup_stage_dir/.env"
 ln -sT -- "$instance/config.json" "$backup_stage_dir/config.json"
-ln -sT -- "$instance/secrets" "$backup_stage_dir/secrets"
-archive_paths=(.env config.json secrets)
+archive_paths=(.env config.json)
+if $include_secrets; then
+  ln -sT -- "$instance/secrets" "$backup_stage_dir/secrets"
+  archive_paths+=(secrets)
+else
+  echo 'WARNING: instance secrets/ is absent and is NOT included in this backup.'
+fi
 if [[ "$database_external" == true ]]; then
   ln -sT -- "$database_dir" "$backup_stage_dir/external-db"
   archive_paths+=(external-db)
@@ -277,7 +290,8 @@ tar --dereference -dzf "$backup_partial" -C "$backup_stage_dir" "${archive_paths
 archive_listing="$backup_partial.entries"
 tar -tzf "$backup_partial" > "$archive_listing"
 chmod 600 -- "$archive_listing"
-required_archive_entries=(.env config.json secrets/master.key)
+required_archive_entries=(.env config.json)
+if $include_secrets; then required_archive_entries+=(secrets/master.key); fi
 if [[ "$database_external" == true ]]; then required_archive_entries+=(external-db/PG_VERSION)
 else required_archive_entries+=("$database_archive_path/PG_VERSION"); fi
 for entry in "${required_archive_entries[@]}"; do
