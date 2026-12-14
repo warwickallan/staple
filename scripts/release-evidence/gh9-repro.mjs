@@ -5,6 +5,11 @@
 //   edit of an unassigned card = 0     blocked card created+assigned = 0     marking A done <= 1
 //   total <= 3, and no wake reason repeats within a step.
 //
+// The Worker is a stub that behaves like a healthy assignee (lib.mjs WORKER_STUB_SOURCE: comments on each assigned
+// card from its own run, then moves it to backlog). A silent /bin/true agent would itself trigger
+// missing_issue_comment and issue_disposition_repair_retry wakes on current main and fail every count. Those
+// repair wakes are NOT excluded from the counts: any extra wake of any reason still fails a step.
+//
 // Env: STAPLE_URL (default http://localhost:3200), STAPLE_BOARD_KEY. A throwaway company and agent are created
 // and archived (--live only). Dry-run (default) reads GET /api/companies and prints the plan.
 // Usage: node gh9-repro.mjs [--wait 45] [--live]
@@ -42,7 +47,7 @@ export async function run(opts, { fetcher = fetch, log = console.log, sleep = re
   const board = createClient({ url: cfg.url, key: cfg.boardKey, fetcher, secrets });
   try { r.pass('preflight read', `${await preflight(board)} companies visible`); } catch (e) { r.fail('preflight read', mask(e.message, secrets)); return false; }
   if (!opts.live) {
-    r.plan('--live: create a throwaway company and agent "Worker" (wakeOnDemand on, timer off)');
+    r.plan('--live: create a throwaway company and agent "Worker" (wakeOnDemand on, timer off; stub comments on and parks each assigned card, so no repair wakes)');
     for (const s of EXPECTED) r.plan(`--live step "${s.name}": expect ${'exact' in s ? `exactly ${s.exact}` : `at most ${s.max}`} run(s) after ${opts.wait}s`);
     r.plan(`--live: total at most ${TOTAL_MAX}; no repeated wake reason in a step; archive company`);
     return r.allOk();
@@ -50,7 +55,7 @@ export async function run(opts, { fetcher = fetch, log = console.log, sleep = re
 
   let sandbox = null;
   try {
-    sandbox = await createSandbox(board, `GH-9 repro ${new Date().toISOString().slice(11, 19)}`, [{ name: 'Worker', heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } }]);
+    sandbox = await createSandbox(board, `GH-9 repro ${new Date().toISOString().slice(11, 19)}`, [{ name: 'Worker', worker: true, heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } }]);
     const ag = sandbox.agents[0], co = sandbox.company.id;
     const card = async (o) => must(await board.post(`/api/companies/${co}/issues`, { status: 'todo', ...o }), 'create card');
     const seen = new Set();

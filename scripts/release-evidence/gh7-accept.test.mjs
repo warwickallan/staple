@@ -114,3 +114,12 @@ test('no env and server down fail as FAIL lines', async () => {
   assert.equal(await run(o([]), { fetcher: async () => { throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }); }, log: log2 }), false);
   assert.match(log2.lines[0], /^FAIL preflight read: .*ECONNREFUSED/);
 });
+
+test('--mode normal is a baseline contrast: where assignment wakes the agent it FAILs "assigning and commenting start nothing"', async () => {
+  const { f } = board({ assignWakes: true }); const log = collect();
+  assert.equal(await run(o(['--live', '--mode', 'normal', '--pr-url', PR, '--watch', '0']), deps(f, log)), false);
+  assert.ok(log.lines.some((l) => l.startsWith('FAIL assigning and commenting start nothing')));
+  const agent = f.calls.find((c) => c.path === '/api/companies/co7/agents' && c.body.name === 'Outside');
+  assert.equal(agent.body.runtimeConfig.heartbeat.wakeOnDemand, true);
+  assert.equal('selfWakeOnly' in agent.body.runtimeConfig.heartbeat, false);
+});

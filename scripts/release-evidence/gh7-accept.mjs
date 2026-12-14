@@ -1,8 +1,10 @@
 #!/usr/bin/env node
-// GH-7 release evidence: an agent with selfWakeOnly (or, with --mode normal, today's wakeOnDemand workaround)
-// is never woken by assignment or comments, cannot be woken by another agent, can wake itself, writes only
+// GH-7 release evidence: an agent with selfWakeOnly is never woken by assignment or comments, cannot be woken by another agent, can wake itself, writes only
 // inside its own run, finishes its card with a comment that carries the PR link as evidence, and is held to
-// the 20-writes-per-run limit.
+// the 20-writes-per-run limit. The /bin/true stub is fine here: with selfWakeOnly the server queues no
+// missing_issue_comment retry (run-lifecycle.ts:2560) and skips any non-self wake, including a disposition repair
+// (queue.ts:2931). --mode normal (wakeOnDemand on, no selfWakeOnly) is an EXPECTED-FAIL baseline contrast: assignment
+// and comments do wake the agent there, so "assigning and commenting start nothing" must FAIL.
 //
 // Env: STAPLE_URL (default http://localhost:3200), STAPLE_BOARD_KEY. No company or agent id is needed: the
 // script builds a throwaway company with two agents and archives it at the end. Keys are never printed.

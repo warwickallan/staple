@@ -114,6 +114,34 @@ export async function runMain(fn, secrets = []) {
 
 export const sleep = (s) => new Promise((ok) => setTimeout(ok, s * 1000));
 
+// Source of the "worker" stub agent (run as: node -e <source>). A silent /bin/true agent is NOT a healthy worker on
+// origin/main, so the stub does what a real assignee does on each run: for every card assigned to it that is still
+// todo/in_progress it (1) posts a comment from its own run (Authorization: the run token PAPERCLIP_API_KEY,
+// X-Paperclip-Run-Id: PAPERCLIP_RUN_ID) and (2) records a disposition by moving the card to "backlog".
+// Why each step is needed (all file:line on origin/main, app/server/src):
+//   (1) services/heartbeat/run-lifecycle.ts:2847-2870 (finalizeIssueCommentPolicy -> findRunIssueComment, :2433 matches
+//       createdByRunId = this run) else :2895/:2924 queue a "missing_issue_comment" wake, for wakeReason issue_assigned
+//       (services/heartbeat/queue.ts:311-323). Called from run-completion.ts:1085.
+//   (2) run-completion.ts:1105 -> recovery/service.ts:4331 scheduleDispositionRepairAttempt queues
+//       "issue_disposition_repair_retry" when the run succeeded and the card is still todo/in_progress
+//       (recovery/legacy-continuation.ts:71 skips any other status as "recorded_disposition").
+// "backlog" (not done) keeps the card unresolved, so a card blocked by it stays blocked and a later board "done" still
+// fires issue_blockers_resolved (routes/issues.ts, becameDone -> listWakeableBlockedDependents).
+// The process adapter injects PAPERCLIP_API_URL / _AGENT_ID / _COMPANY_ID (adapter-utils server-utils.ts buildPaperclipEnv),
+// PAPERCLIP_RUN_ID and the run token PAPERCLIP_API_KEY (adapters/process/execute.ts:55-60); it does not set PAPERCLIP_TASK_ID,
+// so the stub finds its cards by listing the issues assigned to it. It never prints the token.
+export const WORKER_STUB_SOURCE = [
+  "const e=process.env,base=(e.PAPERCLIP_API_URL||'').replace(/\\/+$/,'').replace(/\\/api$/,'');",
+  "const h={authorization:'Bearer '+e.PAPERCLIP_API_KEY,'content-type':'application/json','x-paperclip-run-id':e.PAPERCLIP_RUN_ID};",
+  "const call=async(m,p,b)=>{const r=await fetch(base+p,{method:m,headers:h,body:b?JSON.stringify(b):undefined});if(!r.ok)throw new Error(m+' '+p.split('?')[0]+' -> HTTP '+r.status);return r.json()};",
+  "(async()=>{",
+  "const l=await call('GET','/api/companies/'+e.PAPERCLIP_COMPANY_ID+'/issues?assigneeAgentId='+e.PAPERCLIP_AGENT_ID+'&limit=100');",
+  "for(const i of (Array.isArray(l)?l:(l.data||l.issues||[])).filter(x=>x.status==='todo'||x.status==='in_progress')){",
+  "await call('POST','/api/issues/'+i.id+'/comments',{body:'Worker stub: picked up '+i.title});",
+  "await call('PATCH','/api/issues/'+i.id,{status:'backlog'});}",
+  "})().catch(x=>{console.error(String(x&&x.message||x));process.exit(1)});",
+].join('\n');
+
 // Throwaway company with agents, for the GH-7 / GH-9 scripts (test copy only; --live only).
 // POST /api/companies (routes/companies.ts:1212), POST /api/companies/:companyId/agents (routes/agents.ts:4984),
 // POST /api/agents/:id/keys (routes/agents.ts:6300, needs an unscoped board key; returns { token }).
@@ -122,7 +150,8 @@ export async function createSandbox(board, name, agents) {
   const made = [];
   for (const a of agents) {
     const agent = must(await board.post(`/api/companies/${company.id}/agents`, {
-      name: a.name, role: 'engineer', adapterType: 'process', adapterConfig: { command: '/bin/true', args: [] },
+      name: a.name, role: 'engineer', adapterType: 'process',
+      adapterConfig: a.worker ? { command: 'node', args: ['-e', WORKER_STUB_SOURCE] } : { command: '/bin/true', args: [] },
       ...(a.heartbeat ? { runtimeConfig: { heartbeat: a.heartbeat } } : {}),
     }), `create agent ${a.name}`);
     const token = a.withKey ? must(await board.post(`/api/agents/${agent.id}/keys`, { name: 'release-evidence' }), `create key ${a.name}`).token : null;
