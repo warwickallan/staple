@@ -73,8 +73,40 @@ export function plan({ flags, config = {}, scriptsDir = HERE }) {
   }));
 }
 
-function tail(text) {
-  const t = String(text ?? '').trim().replace(/\s+/g, ' ');
+// Secrets never reach the log or the console. redact() runs on the WHOLE output before tail() cuts it, so a token
+// split at the tail boundary can't leave a usable piece (Carbon, PR 143).
+// 1. The value of any env var whose name holds KEY, TOKEN, SECRET, PASSWORD or PASSWD (6+ characters).
+// 2. Known shapes: Bearer/Basic credentials, GitHub ghp_/gho_/ghs_/ghu_/ghr_/github_pat_, sk-…, pcp_…, nsec1…,
+//    xox?-… (Slack), AKIA… (AWS), JWTs, key=value or "key": "value" for secret-sounding keys, 32+ hex runs, and
+//    40+ base64-ish runs that mix upper case, lower case and digits (plain paths and words don't).
+const SECRET_ENV_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD/i;
+const SECRET_PATTERNS = [
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]'],
+  [/\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{16,}\b/g, '[REDACTED]'],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED]'],
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
+  [/\bpcp_[A-Za-z0-9_-]{8,}/g, '[REDACTED]'],
+  [/\bnsec1[02-9ac-hj-np-z]{20,}/g, '[REDACTED]'],
+  [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED]'],
+  [/(["']?\b[\w-]*(?:api[_-]?key|token|secret|password|passwd|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{6,}/gi, '$1[REDACTED]'],
+  [/\b[0-9a-fA-F]{32,}\b/g, '[REDACTED]'],
+  [/[A-Za-z0-9+/_-]{40,}={0,2}/g, (m) => (/[A-Z]/.test(m) && /[a-z]/.test(m) && /\d/.test(m) ? '[REDACTED]' : m)],
+];
+
+export function redact(text, env = {}) {
+  let t = String(text ?? '');
+  const values = Object.entries(env)
+    .filter(([name, value]) => SECRET_ENV_NAME.test(name) && typeof value === 'string' && value.length >= 6)
+    .sort((a, b) => b[1].length - a[1].length);
+  for (const [name, value] of values) t = t.split(value).join(`[REDACTED:${name}]`);
+  for (const [re, to] of SECRET_PATTERNS) t = t.replace(re, to);
+  return t;
+}
+
+function tail(text, env) {
+  const t = redact(text, env).trim().replace(/\s+/g, ' ');
   return t.length > TAIL_CHARS ? `…${t.slice(-TAIL_CHARS)}` : t;
 }
 
@@ -121,9 +153,10 @@ export function run(argv, {
     const ok = r.code === 0 && !r.error;
     steps.push({ name: step.name, skipped: false, code: r.code ?? null, error: r.error ?? null, ok });
     const secs = ((Date.now() - t0) / 1000).toFixed(1);
-    const out = tail(r.stdout);
-    const errText = ok ? '' : tail(r.stderr);
-    write(`${now().toISOString()} ${step.name} exit=${r.code ?? 'none'}${r.error ? ` error=${r.error}` : ''} ${secs}s${out ? ` | ${out}` : ''}${errText ? ` | stderr: ${errText}` : ''}`);
+    const out = tail(r.stdout, env);
+    const errText = ok ? '' : tail(r.stderr, env);
+    const errLabel = r.error ? ` error=${tail(r.error, env)}` : '';   // a thrown message can carry a secret too
+    write(`${now().toISOString()} ${step.name} exit=${r.code ?? 'none'}${errLabel} ${secs}s${out ? ` | ${out}` : ''}${errText ? ` | stderr: ${errText}` : ''}`);
   }
   const failed = steps.filter(s => !s.skipped && !s.ok).map(s => s.name);
   const code = failed.length ? 1 : 0;

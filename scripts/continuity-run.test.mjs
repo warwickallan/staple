@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { STEPS, parseArgs, plan, run } from './continuity-run.mjs';
+import { STEPS, parseArgs, plan, redact, run } from './continuity-run.mjs';
 
 // Stubs only: an injected runner, or stub step scripts in a temp dir. No real reader, board, Buzz or model is touched.
 const script = fileURLToPath(new URL('./continuity-run.mjs', import.meta.url));
@@ -168,6 +168,96 @@ test('CLI: real child processes, exit 0 when all pass, exit 1 when one fails, an
   const usage = spawnSync(process.execPath, [script, '--bogus'], { encoding: 'utf8', env });
   assert.equal(usage.status, 2);
   rmSync(root, { recursive: true, force: true });
+});
+
+// Carbon, PR 143: step output tails went to the log and console unredacted. Every secret below is built at runtime
+// (fake values, never real) so the repo holds no literal token.
+const rep = (s, n) => s.repeat(Math.ceil(n / s.length)).slice(0, n);
+const FAKE = {
+  bearer: `Authorization: Bearer ${rep('aB3', 40)}`,
+  ghp: `gh${'p'}_${rep('Zq9', 36)}`,
+  gho: `gh${'o'}_${rep('Xw7', 36)}`,
+  ghs: `gh${'s'}_${rep('Mn4', 36)}`,
+  githubPat: `github_${'pat'}_${rep('Ab1_', 60)}`,
+  sk: `s${'k'}-${rep('proj9Q', 40)}`,
+  skAnt: `s${'k'}-ant-${rep('api03x', 40)}`,
+  pcp: `pc${'p'}_agent_${rep('f00d', 32)}`,
+  nsec: `nse${'c'}1${rep('qpzry9x8gf2tvdw0s3jn54khce6mua7l', 58)}`,
+  hex: rep('9f3e', 64),
+  base64: rep('QmFzZTY0U2VjcmV0', 48),
+  jwt: `ey${'J'}${rep('hbGciOi', 20)}.ey${'J'}${rep('zdWIiOi', 20)}.${rep('SflKxw', 30)}`,
+  kv: `"api_key": "${rep('kv-Secret-9', 24)}"`,
+  aws: `AKIA${rep('Q7ZR', 16)}`,
+};
+const ENV_SECRETS = {
+  STAPLE_API_KEY: 'plain-words-but-secret',     // a value no pattern would catch: only the env-name rule does
+  BUZZ_TOKEN: 'short-tok-1234',
+  MY_CLIENT_SECRET: 'cl!ent$ecret#value',
+  DB_PASSWORD: 'correct horse battery',
+  HOME: '/home/someone',                        // not secret-named: left alone
+};
+const secretPieces = (s) => [s.slice(0, 12), s.slice(-12)];   // any usable chunk of the value
+
+test('secrets in step stdout, stderr and errors never reach the log or the console', () => {
+  const dir = tmp();
+  try {
+    const planted = [...Object.values(FAKE), ...Object.entries(ENV_SECRETS).filter(([k]) => k !== 'HOME').map(([, v]) => v)];
+    const body = planted.map((s, i) => `line ${i}: ${s}`).join('\n');
+    const runner = (args) => {
+      const name = STEPS.find(s => args[0].endsWith(s.script.at(-1))).name;
+      if (name === 'usage') return { code: 1, stdout: body, stderr: body };
+      if (name === 'stall') return { code: null, error: `spawn failed ${FAKE.ghp} ${ENV_SECRETS.STAPLE_API_KEY}` };
+      throw new Error(`boom ${FAKE.bearer}`);
+    };
+    const res = runQuiet(['--log-dir', dir], { runner, env: ENV_SECRETS });
+    const logText = readFileSync(res.logFile, 'utf8');
+    for (const where of [logText, res.lines.join('\n')]) {
+      for (const s of planted) {
+        for (const piece of secretPieces(s.replace(/^.*?(Bearer |": ")/, ''))) assert.ok(!where.includes(piece), `leaked: ${piece}`);
+      }
+      assert.match(where, /\[REDACTED/);
+      assert.match(where, /\[REDACTED:STAPLE_API_KEY\]/);
+    }
+    assert.match(logText, /HOME|line/, 'ordinary text still shows');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('redaction happens before the tail is cut: a token straddling the 400-character boundary leaves no piece', () => {
+  const dir = tmp();
+  try {
+    const token = FAKE.ghp;   // 40 chars
+    for (const offset of [5, 20, 35]) {   // the boundary falls inside the token at several points
+      // tail keeps the last 400 characters; put the boundary `offset` characters into the token.
+      const after = ' '.concat('z '.repeat(Math.ceil((400 - (token.length - offset) - 1) / 2))).slice(0, 400 - (token.length - offset));
+      const stdout = `${'x '.repeat(300)}${token}${after}`;
+      const runner = () => ({ code: 0, stdout, stderr: '' });
+      const res = runQuiet(['--log-dir', dir, '--skip-stall', '--skip-memory'], { runner });
+      const text = readFileSync(res.logFile, 'utf8');
+      assert.ok(!text.includes(token.slice(offset)), `tail kept ${token.slice(offset)}`);
+      assert.ok(!/gh[po]_[A-Za-z0-9]{4,}/.test(text) && !/Zq9Zq9/.test(text), 'no fragment of the token');
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('redact masks each planted secret on its own, by pattern or by env-var name', () => {
+  for (const [kind, s] of Object.entries(FAKE)) {
+    const out = redact(`before ${s} after`);
+    assert.match(out, /\[REDACTED\]/, kind);
+    for (const piece of secretPieces(s.replace(/^.*?(Bearer |": ")/, ''))) assert.ok(!out.includes(piece), `${kind} leaked ${piece}: ${out}`);
+    assert.match(out, /^before .*after$/, `${kind}: surrounding text kept`);
+  }
+  for (const [name, value] of Object.entries(ENV_SECRETS)) {
+    const out = redact(`x ${value} y`, ENV_SECRETS);
+    if (name === 'HOME') assert.equal(out, `x ${value} y`);
+    else assert.equal(out, `x [REDACTED:${name}] y`);
+  }
+  assert.equal(redact('abc', { API_KEY: 'abc' }), 'abc', 'values under 6 characters are not masked (too common to be safe)');
+});
+
+test('redact keeps ordinary output readable', () => {
+  const plain = 'anthropic £40.18 left, 153.14h (87%, fresh); openai unknown; /home/hermes/work/staple/work/continuity exit=0 tokens: 12';
+  assert.equal(redact(plain, { HOME: '/home/hermes' }), plain);
+  assert.equal(redact('commit abc1234 and short ids stay'), 'commit abc1234 and short ids stay');
 });
 
 test('the default log folder is git-ignored', (t) => {
