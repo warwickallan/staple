@@ -13,8 +13,8 @@
 //
 // <card> (or --parent) is an identifier such as STA-72, or the card's UUID.
 // Dry run by default: it reads the board and says what it would do without POST/PATCH. --live executes.
-// Promote mode checks company cards first and creates nothing when a card already carries the exact canonical line
-// "Buzz thread: <canonical link>" in its description or a comment; new cards also carry that line in description.
+// Promote mode checks company cards first and creates nothing when a card already carries a dedicated thread-link
+// line for that canonical thread in its description or a comment; new cards also carry that line in description.
 // The agent's own key comes from --key-file or PAPERCLIP_API_KEY and is never printed. --run-id / PAPERCLIP_RUN_ID
 // is optional: pre-authorised seats (tasks:write_without_run, #49) can write without a run id (no automatic wakes).
 // With --runless, PAPERCLIP_RUN_ID from the environment is ignored unless --run-id is passed explicitly on the CLI.
@@ -48,13 +48,24 @@ export function parseBuzzLink(link) {
   return threadLink(channel, u.searchParams.get('thread') || u.searchParams.get('id'));
 }
 
+const BUZZ_LINK_RE = /buzz:\/\/message\?[^\s)<>\]"'`]+/gi;
+
+function normalizeBuzzLinkMatch(raw) {
+  try { return parseBuzzLink(raw.replace(/&amp;/g, '&')); } catch { return null; }
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 // Every Buzz message link in a comment, as thread links, so the same thread written another way still counts
 // (parameters in another order, a reply's link that names the thread, upper-case hex).
 export function linksInText(text) {
   if (typeof text !== 'string') return [];
   const out = [];
-  for (const m of text.matchAll(/buzz:\/\/message\?[^\s)<>\]"'`]+/gi)) {
-    try { out.push(parseBuzzLink(m[0].replace(/&amp;/g, '&'))); } catch { /* not a usable link */ }
+  for (const m of text.matchAll(BUZZ_LINK_RE)) {
+    const normalized = normalizeBuzzLinkMatch(m[0]);
+    if (normalized) out.push(normalized);
   }
   return out;
 }
@@ -63,8 +74,12 @@ export const commentBody = (link) => `Buzz thread: ${link}`;
 
 export function hasCanonicalThreadLine(text, canonicalLink) {
   if (typeof text !== 'string' || !text) return false;
-  const expected = commentBody(canonicalLink);
-  return text.split(/\r?\n/).some(line => line.trim() === expected);
+  const escaped = escapeRegExp(canonicalLink);
+  const dedicatedLine = new RegExp(`^(?:Buzz thread:\\s*|See\\s+)?(?:\\[[^\\]]+\\]\\(${escaped}\\)|${escaped})$`);
+  return text.split(/\r?\n/).some((line) => {
+    const normalized = line.replace(BUZZ_LINK_RE, m => normalizeBuzzLinkMatch(m) ?? m).trim();
+    return dedicatedLine.test(normalized);
+  });
 }
 
 export function apiBase(url = DEFAULT_API) {

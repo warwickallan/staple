@@ -367,72 +367,139 @@ test('--runless ignores PAPERCLIP_RUN_ID unless --run-id is explicitly passed, w
   assert.ok(b5.calls.every(c => c.headers['x-paperclip-run-id'] === 'run-explicit'));
 });
 
-test('already promoted check requires exact canonical line in description or comment and rejects mentions, substrings, non-canonical links, and other threads', async () => {
+test('already promoted check matches normalized dedicated thread-link lines and rejects prose mentions, substrings, raw hex, and other threads', async () => {
   assert.equal(hasCanonicalThreadLine(CANONICAL_LINE, LINK), true);
   assert.equal(hasCanonicalThreadLine(`  ${CANONICAL_LINE}  \r\nMore text`, LINK), true);
   assert.equal(hasCanonicalThreadLine(null, LINK), false);
   assert.equal(hasCanonicalThreadLine('', LINK), false);
 
-  // Positive: exact canonical line in description (single or multi-line) or comment (page 1 or page 2).
-  for (const setup of [
-    { description: CANONICAL_LINE, comments: [] },
-    { description: `Intro\r\n  ${CANONICAL_LINE}  \r\nOutro`, comments: [] },
-    { description: 'Unrelated description', comments: [{ id: 'c1', body: CANONICAL_LINE }] },
-    { description: null, comments: [{ id: 'c1', body: `Summary\n${CANONICAL_LINE}\nDetails` }] },
-    {
-      description: null,
-      comments: Array.from({ length: 501 }, (_, i) => ({
-        id: `c${i}`,
-        body: i === 500 ? CANONICAL_LINE : `note ${ROOT}`,
-      })),
-    },
-  ]) {
-    const existing = {
-      id: '00000000-0000-0000-0000-000000000001',
-      identifier: 'STA-1',
-      title: 'Existing',
-      description: setup.description,
-      companyId: COMPANY_ID,
-    };
-    const b = statefulBoard({
-      issues: [existing],
-      commentsByIssue: { [existing.id]: setup.comments },
+  const normalizedLines = [
+    CANONICAL_LINE,
+    LINK,
+    `[thread](${LINK})`,
+    `See [thread](${LINK})`,
+    `See [thread](buzz://message?thread=${ROOT}&channel=${CH}&id=${REPLY})`,
+    `buzz://message?channel=${CH.toUpperCase()}&amp;id=${ROOT.toUpperCase()}`,
+    `buzz://message?id=${REPLY.toUpperCase()}&amp;channel=${CH.toUpperCase()}&amp;thread=${ROOT.toUpperCase()}`,
+    `Buzz thread: buzz://message?channel=${CH}&id=${REPLY}&thread=${ROOT}`,
+    `Buzz thread: buzz://message?thread=${ROOT}&channel=${CH}&id=${ROOT}`,
+  ];
+
+  for (const line of normalizedLines) {
+    assert.equal(hasCanonicalThreadLine(line, LINK), true, `line should normalize and match: ${line}`);
+
+    // In comment (page 1 or multi-line): 0 duplicate cards, 0 POSTs even in --live.
+    const cId = '00000000-0000-0000-0000-000000000001';
+    const bComment = statefulBoard({
+      issues: [{
+        id: cId,
+        identifier: 'STA-1',
+        title: 'Existing comment',
+        description: 'Unrelated description',
+        companyId: COMPANY_ID,
+      }],
+      commentsByIssue: { [cId]: [{ id: 'c1', body: `Summary\r\n  ${line}  \r\nDetails` }] },
     });
-    const r = await promoteThread({
+    const rComment = await promoteThread({
+      link: `buzz://message?id=${REPLY}&thread=${ROOT}&channel=${CH}`,
+      title: 'Do not duplicate',
+      company: COMPANY_ID,
+      key: KEY,
+      live: true,
+      fetchFn: bComment.fetchFn,
+    });
+    assert.deepEqual(rComment, {
+      action: 'exists',
+      card: 'STA-1',
+      issueId: cId,
+      body: CANONICAL_LINE,
+    }, line);
+    assert.ok(!bComment.calls.some(c => c.method === 'POST' || c.method === 'PATCH'), line);
+
+    // In description only: 0 duplicate cards; dry-run makes 0 POSTs and --live backfills only missing comment.
+    const dId = '00000000-0000-0000-0000-000000000011';
+    const bDesc = statefulBoard({
+      issues: [{
+        id: dId,
+        identifier: 'STA-11',
+        title: 'Existing description',
+        description: `Intro\r\n${line}\r\nOutro`,
+        companyId: COMPANY_ID,
+      }],
+    });
+    const rDescDry = await promoteThread({
       link: LINK,
       title: 'Do not duplicate',
       company: COMPANY_ID,
       key: KEY,
       live: false,
-      fetchFn: b.fetchFn,
+      fetchFn: bDesc.fetchFn,
     });
-    assert.equal(r.action, 'exists');
-    assert.equal(r.card, 'STA-1');
-    assert.ok(!b.calls.some(c => c.method === 'POST' || c.method === 'PATCH'));
+    assert.equal(rDescDry.action, 'exists', line);
+    assert.equal(rDescDry.card, 'STA-11', line);
+    assert.ok(!bDesc.calls.some(c => c.method === 'POST' || c.method === 'PATCH'), line);
+
+    const rDescLive = await promoteThread({
+      link: LINK,
+      title: 'Do not duplicate',
+      company: COMPANY_ID,
+      key: KEY,
+      live: true,
+      fetchFn: bDesc.fetchFn,
+    });
+    assert.deepEqual(rDescLive, {
+      action: 'exists',
+      card: 'STA-11',
+      issueId: dId,
+      body: CANONICAL_LINE,
+      commentId: 'c-1',
+    }, line);
+    assert.equal(bDesc.storedIssues.length, 1, line);
+    assert.equal(bDesc.calls.filter(c => c.method === 'POST').length, 1, line);
   }
 
-  // Negative: mere mentions, bare URLs without line prefix, prefixes/suffixes/substrings,
-  // reply-link forms, reordered params, missing thread param, uppercase hex, &amp;, and other threads/channels.
-  const nonCanonicalBodies = [
+  // Paginated comment match (page 2).
+  const pId = '00000000-0000-0000-0000-000000000012';
+  const bPaged = statefulBoard({
+    issues: [{ id: pId, identifier: 'STA-12', title: 'Paged', description: null, companyId: COMPANY_ID }],
+    commentsByIssue: {
+      [pId]: Array.from({ length: 501 }, (_, i) => ({
+        id: `c${i}`,
+        body: i === 500 ? `See [thread](buzz://message?thread=${ROOT}&channel=${CH}&id=${REPLY})` : `note ${ROOT}`,
+      })),
+    },
+  });
+  const rPaged = await promoteThread({
+    link: LINK,
+    title: 'Do not duplicate paged',
+    company: COMPANY_ID,
+    key: KEY,
+    live: true,
+    fetchFn: bPaged.fetchFn,
+  });
+  assert.equal(rPaged.action, 'exists');
+  assert.ok(!bPaged.calls.some(c => c.method === 'POST' || c.method === 'PATCH'));
+
+  // Negative: mere prose mentions, prefixes/suffixes/substrings, malformed parens, raw hex, and other threads/channels.
+  const proseAndNonMatches = [
     `Discussed in ${LINK} yesterday.`,
-    LINK,
+    `See ${LINK} for context`,
+    `See buzz://message?channel=${CH.toUpperCase()}&amp;id=${ROOT.toUpperCase()} for context`,
     `Note: ${CANONICAL_LINE}`,
     `> ${CANONICAL_LINE}`,
     `${CANONICAL_LINE} (context)`,
     `${CANONICAL_LINE}0`,
-    `${CANONICAL_LINE}&extra=1`,
-    `See [thread](${LINK})`,
-    `See [thread](buzz://message?thread=${ROOT}&channel=${CH}&id=${REPLY})`,
-    `Buzz thread: buzz://message?channel=${CH}&id=${REPLY}&thread=${ROOT}`,
-    `Buzz thread: buzz://message?thread=${ROOT}&channel=${CH}&id=${ROOT}`,
-    `Buzz thread: buzz://message?channel=${CH}&id=${ROOT}`,
-    `Buzz thread: buzz://message?channel=${CH.toUpperCase()}&id=${ROOT.toUpperCase()}&thread=${ROOT.toUpperCase()}`,
-    `Buzz thread: buzz://message?channel=${CH}&amp;id=${ROOT}&amp;thread=${ROOT}`,
+    `prefix-${CANONICAL_LINE}`,
+    `${LINK}0`,
+    `[thread](${LINK}`,
+    `${LINK})`,
+    `(${LINK})`,
+    `Thread root ${ROOT} discussed here`,
     `Buzz thread: ${threadLink(CH, REPLY)}`,
     `Buzz thread: ${threadLink(OTHER_CH, ROOT)}`,
   ];
 
-  for (const text of nonCanonicalBodies) {
+  for (const text of proseAndNonMatches) {
     // Reject when placed in description.
     const bDesc = statefulBoard({
       issues: [{

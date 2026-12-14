@@ -235,47 +235,32 @@ test('promote --live without --parent or --company resolves companyId via /api/a
   });
 });
 
-test('promote is idempotent on exact canonical link (zero POSTs), and non-canonical mentions do not block promote', async () => {
-  const exact = board({
-    issues: [ISSUE],
-    commentsByIssue: { [ISSUE.id]: [{ id: 'c1', body: `Buzz thread: ${LINK}` }] },
-  });
-  const rExact = await promoteThread({
-    link: `buzz://message?id=${REPLY}&thread=${ROOT}&channel=${CH}`,
-    title: 'Duplicate attempt',
-    company: COMPANY_ID,
-    key: KEY,
-    live: true,
-    fetchFn: exact.fetchFn,
-  });
-  assert.deepEqual(rExact, {
-    action: 'exists',
-    card: 'STA-7',
-    issueId: ISSUE.id,
-    body: `Buzz thread: ${LINK}`,
-  });
-  assert.ok(!exact.calls.some(c => c.method === 'POST' || c.method === 'PATCH'), 'no writes when thread is already promoted');
-
-  // Non-canonical mentions (inline prose, reply-link form, uppercase hex, &amp;) do not block promote.
-  for (const mentionComment of [
+test('promote is idempotent across canonical, reply, reordered, uppercase hex, and &amp; links (zero POSTs)', async () => {
+  for (const existingComment of [
+    `Buzz thread: ${LINK}`,
     `See [thread](buzz://message?thread=${ROOT}&channel=${CH}&id=${REPLY})`,
     `buzz://message?channel=${CH.toUpperCase()}&amp;id=${ROOT.toUpperCase()}`,
     `buzz://message?id=${REPLY.toUpperCase()}&amp;channel=${CH.toUpperCase()}&amp;thread=${ROOT.toUpperCase()}`,
   ]) {
     const b = board({
       issues: [ISSUE],
-      commentsByIssue: { [ISSUE.id]: [{ id: 'c1', body: mentionComment }] },
+      commentsByIssue: { [ISSUE.id]: [{ id: 'c1', body: existingComment }] },
     });
     const r = await promoteThread({
       link: `buzz://message?id=${REPLY}&thread=${ROOT}&channel=${CH}`,
-      title: 'Promote despite mention',
+      title: 'Duplicate attempt',
       company: COMPANY_ID,
       key: KEY,
       live: true,
       fetchFn: b.fetchFn,
     });
-    assert.equal(r.action, 'created', mentionComment);
-    assert.equal(b.calls.filter(c => c.method === 'POST').length, 2, mentionComment);
+    assert.deepEqual(r, {
+      action: 'exists',
+      card: 'STA-7',
+      issueId: ISSUE.id,
+      body: `Buzz thread: ${LINK}`,
+    }, existingComment);
+    assert.ok(!b.calls.some(c => c.method === 'POST' || c.method === 'PATCH'), 'no writes when thread is already promoted');
   }
 
   // A card mentioning a different thread root does not block promotion.
