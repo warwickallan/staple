@@ -13,3 +13,4 @@ server/src/__tests__/agent-write-without-run-routes.test.ts
 server/src/__tests__/heartbeat-follow-up-limit.test.ts
 server/src/__tests__/legacy-continuation-authority.test.ts
 server/src/services/heartbeat/run-completion.test.ts
+server/src/__tests__/issue-backlog-close-wake.test.ts
