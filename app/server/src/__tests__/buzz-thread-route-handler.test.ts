@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -294,5 +295,68 @@ describe("executeIssueBuzzThreadRoute (channel allowlist and redaction)", () => 
     expect(body?.status).toBe("error");
     expect(body?.message).toBeTruthy();
     expect(JSON.stringify(body)).not.toContain(secretRelayHost);
+  });
+
+  it("writes JSON directly via res.end with private no-store headers and no ETag even when res.json would emit a weak ETag", async () => {
+    const jsonSpy = vi.fn();
+    const server = createServer((_req, rawRes) => {
+      const expressLikeRes = rawRes as ServerResponse & {
+        json: (body: IssueBuzzThreadRouteResponse) => ServerResponse;
+      };
+      // Simulate Express's default weak ETag behavior if res.json() were called,
+      // plus an upstream ETag header already attached to the response.
+      expressLikeRes.setHeader("ETag", 'W/"upstream-etag"');
+      expressLikeRes.json = (body: IssueBuzzThreadRouteResponse) => {
+        jsonSpy(body);
+        const text = JSON.stringify(body);
+        expressLikeRes.setHeader("ETag", `W/"${Buffer.byteLength(text)}-express"`);
+        expressLikeRes.setHeader("Content-Type", "application/json; charset=utf-8");
+        expressLikeRes.end(text);
+        return expressLikeRes;
+      };
+
+      void executeIssueBuzzThreadRoute(ISSUE, expressLikeRes, {
+        listComments: async () => [],
+        redactComments: async (_c, _i, comments) => comments,
+        readBuzzThreads: async () => ({
+          configured: true,
+          status: "ok",
+          readOnly: true,
+          links: [],
+          threads: [],
+          message: null,
+          fetchedAt: "2026-12-14T03:00:00.000Z",
+        }),
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Expected numeric server port");
+      }
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/issues/${ISSUE.id}/buzz-thread`, {
+        headers: { "If-None-Match": "*" },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
+      expect(response.headers.get("etag")).toBeNull();
+      expect(jsonSpy).not.toHaveBeenCalled();
+      const parsed = (await response.json()) as IssueBuzzThreadRouteResponse;
+      expect(parsed).toEqual({
+        issueId: ISSUE.id,
+        configured: true,
+        status: "ok",
+        readOnly: true,
+        links: [],
+        threads: [],
+        message: null,
+        fetchedAt: "2026-12-14T03:00:00.000Z",
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

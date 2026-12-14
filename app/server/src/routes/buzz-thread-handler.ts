@@ -23,12 +23,16 @@ export interface IssueBuzzThreadRouteResponse extends BuzzThreadsReadResult {
   issueId: string;
 }
 
+export interface IssueBuzzThreadRouteResponseWriter {
+  setHeader(name: string, value: string): unknown;
+  removeHeader?(name: string): unknown;
+  end?(chunk: string): unknown;
+  json?(body: IssueBuzzThreadRouteResponse): unknown;
+}
+
 export async function executeIssueBuzzThreadRoute<TComment extends BuzzCommentLike = BuzzCommentLike>(
   issue: { id: string; companyId: string },
-  res: {
-    setHeader(name: string, value: string): unknown;
-    json(body: IssueBuzzThreadRouteResponse): unknown;
-  },
+  res: IssueBuzzThreadRouteResponseWriter,
   deps: IssueBuzzThreadRouteDeps<TComment>,
 ): Promise<IssueBuzzThreadRouteResponse> {
   res.setHeader("Cache-Control", "private, no-store");
@@ -43,6 +47,16 @@ export async function executeIssueBuzzThreadRoute<TComment extends BuzzCommentLi
     issueId: issue.id,
     ...result,
   };
-  res.json(payload);
+  res.removeHeader?.("ETag");
+  if (typeof res.end === "function") {
+    // Write JSON directly via res.end() to bypass Express res.json()/res.send()
+    // default weak ETag generation and 304 freshness checks on this no-store route.
+    const serialized = JSON.stringify(payload);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Length", String(Buffer.byteLength(serialized, "utf8")));
+    res.end(serialized);
+  } else {
+    res.json?.(payload);
+  }
   return payload;
 }
