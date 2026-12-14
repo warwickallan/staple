@@ -1,5 +1,4 @@
-// GH-22 (PR 112 reconcile with PR 107). A capped mention that 107 HOLDS (st.held) gets no notice, because it will be
-// delivered; only a mention 107 DROPS (an older held one replaced by a newer one) gets 112's notice, once per sender per window.
+// GH-22: capped mentions are queued FIFO instead of dropped, with one short "queued, N ahead" notice per sender.
 // Temp dirs and a pretend Buzz library, like cooldown-overlap.test.mjs. Run: node --test carbon-buzz/capped-notice-held.test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -155,7 +154,7 @@ function start({ maxWakes, wakeWindowMs }) {
     stderr: () => err,
     say(text, from = A) { const m = mention(text, from); writeFileSync(join(inject, String(++seq).padStart(4, '0') + '-' + text + '.json')  /* name order = arrival order */, JSON.stringify(m)); return m.id; },
     posts: () => existsSync(posts) ? readFileSync(posts, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [],
-    notices() { return this.posts().filter((p) => /wake cap/i.test(p.content)); },
+    notices() { return this.posts().filter((p) => /queued,\s*\d+\s*ahead/i.test(p.content)); },
     wakes: () => existsSync(woke) ? readFileSync(woke, 'utf8') : '',
     starts: () => existsSync(started) ? readFileSync(started, 'utf8').trim().split('\n').filter(Boolean).length : 0,
     async listening() {
@@ -168,61 +167,72 @@ function start({ maxWakes, wakeWindowMs }) {
 }
 
 
-test('a single capped mention is held: no notice, and it is delivered once a slot frees', () => capped(async (b) => {
+test('a single capped mention is queued with one "queued, 0 ahead" notice, and delivered once a slot frees', () => capped(async (b) => {
   b.say('only-one', A);
-  await pause(700);
-  assert.equal(b.notices().length, 0, 'a held mention will be delivered, so it gets no notice');
+  await waitFor(() => b.notices().length === 1);
+  assert.ok(/queued,\s*0 ahead/i.test(b.notices()[0].content));
+  assert.equal(replyTo(b.notices()[0]), idOf('only-one'));
+  assert.equal(/@/.test(b.notices()[0].content), false);
   assert.equal(b.wakes().includes('only-one'), false);
   await waitFor(() => b.wakes().includes('only-one'), 7000);
   await pause(300);
   assert.equal(b.wakes().split('only-one').length - 1, 1);
-  assert.equal(b.notices().length, 0);
+  assert.equal(b.notices().length, 1);
 }));
 
-test('A1 then A2: A1 is dropped so A gets exactly one notice, A2 is held with none and delivered', () => capped(async (b) => {
+test('A1 then A2: both queued FIFO, A gets exactly one notice, A1 delivers before A2', () => capped(async (b) => {
   b.say('a-one', A); b.say('a-two', A);
   await waitFor(() => b.notices().length >= 1);
   await pause(500);
   assert.equal(b.notices().length, 1);
-  assert.equal(replyTo(b.notices()[0]), idOf('a-one'), 'the notice goes in the dropped mention\'s thread');
+  assert.equal(replyTo(b.notices()[0]), idOf('a-one'), 'the notice goes in A1 thread');
+  assert.ok(/queued,\s*0 ahead/i.test(b.notices()[0].content));
   assert.ok(b.notices()[0].tags.some((t) => t[0] === 'h' && t[1] === ROOM));
   assert.equal(/@/.test(b.notices()[0].content), false);
+  await waitFor(() => b.wakes().includes('a-one'), 7000);
+  assert.equal(b.wakes().includes('a-two'), false, 'A1 delivers before A2');
   await waitFor(() => b.wakes().includes('a-two'), 7000);
-  assert.equal(b.wakes().includes('a-one'), false, 'the dropped mention is never delivered');
   assert.equal(b.notices().length, 1);
 }));
 
-test('A1 then B1: A1 is dropped so A is told, B1 is held and B is not', () => capped(async (b) => {
+test('A1 then B1: both queued FIFO, A gets "0 ahead", B gets "1 ahead", A1 delivers before B1', () => capped(async (b) => {
   b.say('a-one', A); b.say('b-one', B);
-  await waitFor(() => b.notices().length >= 1);
+  await waitFor(() => b.notices().length >= 2);
   await pause(500);
-  assert.equal(b.notices().length, 1);
+  assert.equal(b.notices().length, 2);
   assert.equal(replyTo(b.notices()[0]), idOf('a-one'));
+  assert.ok(/queued,\s*0 ahead/i.test(b.notices()[0].content));
+  assert.equal(replyTo(b.notices()[1]), idOf('b-one'));
+  assert.ok(/queued,\s*1 ahead/i.test(b.notices()[1].content));
+  await waitFor(() => b.wakes().includes('a-one'), 7000);
   await waitFor(() => b.wakes().includes('b-one'), 7000);
-  assert.equal(b.notices().length, 1);
+  assert.ok(b.wakes().indexOf('a-one') < b.wakes().indexOf('b-one'));
 }));
 
-test('A, then B, then A3 in one window: A1 and B1 are each dropped and noticed once; A3 is held, no notice', () => capped(async (b) => {
+test('A, then B, then A3 while queued: A gets one notice, B gets one notice, all three deliver FIFO', () => capped(async (b) => {
   b.say('a-one', A); b.say('b-one', B); b.say('a-three', A);
   await waitFor(() => b.notices().length >= 2);
   await pause(500);
-  assert.deepEqual(b.notices().map(replyTo).sort(), [idOf('a-one'), idOf('b-one')].sort());
-  await waitFor(() => b.wakes().includes('a-three'), 7000);
   assert.equal(b.notices().length, 2);
+  assert.deepEqual(b.notices().map(replyTo), [idOf('a-one'), idOf('b-one')]);
+  await waitFor(() => b.wakes().includes('a-one'), 7000);
+  await waitFor(() => b.wakes().includes('b-one'), 7000);
+  await waitFor(() => b.wakes().includes('a-three'), 7000);
+  assert.ok(b.wakes().indexOf('a-one') < b.wakes().indexOf('b-one'));
+  assert.ok(b.wakes().indexOf('b-one') < b.wakes().indexOf('a-three'));
 }));
 
-test('A1, A2, A3: A2 is dropped too but A was already told this window, so no second notice', () => capped(async (b) => {
+test('A1, A2, A3: A gets only one notice while queued', () => capped(async (b) => {
   b.say('a-one', A); b.say('a-two', A); b.say('a-three', A);
   await waitFor(() => b.notices().length >= 1);
   await pause(700);
   assert.equal(b.notices().length, 1);
   assert.equal(replyTo(b.notices()[0]), idOf('a-one'));
-  await waitFor(() => b.wakes().includes('a-three'), 7000);
-  assert.equal(b.wakes().includes('a-two'), false);
+  await waitFor(() => b.wakes().includes('a-one'), 7000);
   assert.equal(b.notices().length, 1);
 }));
 
-test('loop-breaker unchanged: only maxWakes wake inside the window, the newest is held and not woken', async () => {
+test('loop-breaker unchanged: only maxWakes wake inside the window, remaining stay queued', async () => {
   const b = start({ maxWakes: 2, wakeWindowMs: 600000 });
   try {
     await b.listening();
@@ -231,7 +241,7 @@ test('loop-breaker unchanged: only maxWakes wake inside the window, the newest i
     await pause(900);
     const w = b.wakes().split('[BUZZ MESSAGE').length - 1;
     assert.equal(w, 2, 'wakes stop at the cap');
-    assert.equal(b.wakes().includes('loop-5'), false, 'the held mention is not woken inside the window');
-    assert.equal(b.notices().length, 1, 'one notice for the dropped ones, once per sender per window');
+    assert.equal(b.wakes().includes('loop-2'), false, 'queued mentions are not woken inside the window');
+    assert.equal(b.notices().length, 1, 'one queued notice per sender');
   } catch (error) { error.message += '\n' + b.stderr(); throw error; } finally { await b.stop(); }
 });
