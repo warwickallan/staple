@@ -1,6 +1,9 @@
-## What changed and why
+## Outcome
+<!-- The meaningful, testable outcome this work package delivers. Write Closes only when the issue's acceptance is proven; otherwise Part of. Ops with no issue: say so. -->
+Requirement: Part of #
+Card: STA-
 
-Closes #
+## What changed and why
 
 ## How it was proved
 
