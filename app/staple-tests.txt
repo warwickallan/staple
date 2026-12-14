@@ -19,6 +19,7 @@ server/src/__tests__/project-goal-validation.test.ts
 server/src/__tests__/goal-parent-company-validation.test.ts
 ui/src/components/ProjectAndGoalOwnership.test.tsx
 ui/src/lib/projectFieldSaveQueue.test.ts
+server/src/__tests__/issue-backlog-close-wake.test.ts
 server/src/__tests__/buzz-thread.test.ts
 server/src/__tests__/buzz-thread-route-handler.test.ts
 server/src/__tests__/buzz-thread-routes.test.ts

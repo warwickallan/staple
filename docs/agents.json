@@ -1,0 +1,16 @@
+{
+  "agents": [
+    { "name": "Marley", "type": "collaborator", "family": "claude", "checker": null, "boardAgentName": "Marley", "wakeRoute": null },
+    { "name": "Mack", "type": "collaborator", "family": "claude", "checker": "Elon", "boardAgentName": "Mack", "wakeRoute": null },
+    { "name": "Pax", "type": "collaborator", "family": "claude", "checker": null, "boardAgentName": "Pax", "wakeRoute": null },
+    { "name": "Crumpet", "type": "collaborator", "family": "meta", "checker": null, "boardAgentName": "Crumpet", "wakeRoute": "gateway" },
+    { "name": "Booboo", "type": "collaborator", "family": "gpt", "checker": "Elon", "boardAgentName": "Booboo", "wakeRoute": null },
+    { "name": "Elon", "type": "worker", "family": "grok", "checker": null, "boardAgentName": "Elon", "wakeRoute": null },
+    { "name": "Rook", "type": "worker", "family": "gpt", "checker": null, "boardAgentName": "Rook", "wakeRoute": "gateway" },
+    { "name": "Carbon", "type": "worker", "family": "antigravity", "checker": null, "boardAgentName": "Carbon", "wakeRoute": "bridge" },
+    { "name": "Keel", "type": "worker", "family": "claude", "checker": null, "boardAgentName": "Keel", "wakeRoute": null },
+    { "name": "Hermes", "type": "collaborator", "family": "claude", "checker": null, "boardAgentName": "Hermes", "wakeRoute": null },
+    { "name": "Gravity", "type": "worker", "family": "antigravity", "checker": null, "boardAgentName": "Gravity", "wakeRoute": "bridge" },
+    { "name": "Kimbal", "type": null, "family": null, "checker": null, "boardAgentName": null, "wakeRoute": null }
+  ]
+}

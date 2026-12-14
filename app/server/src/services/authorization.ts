@@ -1454,6 +1454,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "company:manage_settings" ||
       // Agent creation is company-wide and stays outside low-trust execution.
       input.action === "agents:create" ||
+      input.action === "users:manage_permissions" ||
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
