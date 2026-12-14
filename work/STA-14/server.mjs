@@ -16,6 +16,11 @@ import {
   buildBoardView,
 } from './lib/board-view.mjs';
 import { buildBuildView } from './lib/build-view.mjs';
+import {
+  DEFAULT_TRACE_TIMEOUT_MS,
+  DEFAULT_TRACE_TTL_MS,
+  createTraceLoader,
+} from './lib/trace-view.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML = readFileSync(join(__dirname, 'public', 'index.html'), 'utf8');
@@ -72,6 +77,15 @@ export function createStapleServer(options = {}) {
   const timeoutMs = Number(options.timeoutMs ?? 4000);
   const loadSnapshot = options.loadSnapshot || loadStapleBoardSnapshot;
   const nowFn = options.nowFn || (() => new Date());
+  const traceTtlMs = Number(options.traceTtlMs ?? process.env.TRACE_CACHE_TTL_MS ?? DEFAULT_TRACE_TTL_MS);
+  const traceTimeoutMs = Number(options.traceTimeoutMs ?? DEFAULT_TRACE_TIMEOUT_MS);
+  const loadTrace = options.loadTrace || createTraceLoader({
+    ttlMs: Number.isFinite(traceTtlMs) ? traceTtlMs : DEFAULT_TRACE_TTL_MS,
+    timeoutMs: Number.isFinite(traceTimeoutMs) ? traceTimeoutMs : DEFAULT_TRACE_TIMEOUT_MS,
+    fetchImpl: options.traceFetch || fetch,
+    env: options.traceEnv || process.env,
+    nowFn,
+  });
 
   let lastGood = null;
 
@@ -97,6 +111,42 @@ export function createStapleServer(options = {}) {
 
       if (/^\/build\/[^/]+$/.test(url.pathname)) {
         return sendHtml(res, BUILD_HTML, headOnly);
+      }
+
+      const buildTraceMatch = url.pathname.match(/^\/api\/build\/([^/]+)\/trace$/);
+      if (buildTraceMatch) {
+        const now = nowFn();
+        try {
+          let identifier = '';
+          try { identifier = decodeURIComponent(buildTraceMatch[1]); } catch { /* not a build */ }
+          const snapshot = await loadSnapshot({
+            apiBase,
+            keyFile,
+            companyId: STAPLE_COMPANY_ID,
+            timeoutMs,
+            now,
+            fetchImpl: options.fetchImpl,
+            readFile: options.readFile,
+            buildIdentifier: identifier,
+          });
+          if (snapshot?.availability && snapshot.availability.issues === false) {
+            return sendJson(res, 503, {
+              ok: false,
+              status: 'offline',
+              error: redactSecret((snapshot.warnings || []).join(' ') || 'Paperclip cards could not be loaded.'),
+            }, headOnly);
+          }
+          const view = buildBuildView(snapshot, identifier, { boardUiBaseUrl });
+          if (!view) return sendJson(res, 404, { ok: false, error: 'Not a build.' }, headOnly);
+          const traceData = await loadTrace(view.githubIssueUrl);
+          return sendJson(res, 200, traceData, headOnly);
+        } catch (err) {
+          return sendJson(res, 503, {
+            ok: false,
+            status: 'offline',
+            error: redactSecret(err?.message || 'Paperclip did not answer.'),
+          }, headOnly);
+        }
       }
 
       const buildMatch = url.pathname.match(/^\/api\/build\/([^/]+)$/);
@@ -125,6 +175,9 @@ export function createStapleServer(options = {}) {
           }
           const view = buildBuildView(snapshot, identifier, { boardUiBaseUrl });
           if (!view) return sendJson(res, 404, { ok: false, error: 'Not a build.' }, headOnly);
+          if (url.searchParams.get('include') === 'trace') {
+            view.trace = await loadTrace(view.githubIssueUrl);
+          }
           return sendJson(res, 200, view, headOnly);
         } catch (err) {
           return sendJson(res, 503, {
