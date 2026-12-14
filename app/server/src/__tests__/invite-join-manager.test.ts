@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { resolveJoinRequestAgentManagerId } from "../routes/access.js";
 
 describe("resolveJoinRequestAgentManagerId", () => {
+  it("approves an external join with no manager when the company has no chief executive", async () => {
+    const managerId = await resolveJoinRequestAgentManagerId([], async () => true);
+    expect(managerId).toBeNull();
+  });
+
   it("returns null when no available agent has an invite grant", async () => {
     const managerId = await resolveJoinRequestAgentManagerId([
       { id: "without-grant", status: "idle", reportsTo: null },
