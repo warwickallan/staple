@@ -6,6 +6,7 @@ import {
   MAX_WINDOW_WEEKS,
   recoveryObservabilityService,
 } from "../services/recovery-observability.js";
+import { approvalReadSqlCondition, issueReadSqlCondition } from "../services/authorization.js";
 import { assertCompanyAccess } from "./authz.js";
 
 function parsePositiveNumber(
@@ -27,7 +28,10 @@ export function dashboardRoutes(db: Db) {
   router.get("/companies/:companyId/dashboard", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const summary = await svc.summary(companyId);
+    const summary = await svc.summary(companyId, {
+      issue: await issueReadSqlCondition(db, req.actor),
+      approval: await approvalReadSqlCondition(db, req.actor),
+    });
     res.json(summary);
   });
 

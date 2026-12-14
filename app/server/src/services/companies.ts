@@ -13,7 +13,7 @@ import { deleteCompany } from "./company-deletion.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
-import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companies,
@@ -556,7 +556,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     remove: (id: string) => deleteCompany(db, id),
 
-    stats: () =>
+    stats: (issueReadCondition?: SQL<boolean>) =>
       Promise.all([
         db
           .select({ companyId: agents.companyId, count: count() })
@@ -565,6 +565,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         db
           .select({ companyId: issues.companyId, count: count() })
           .from(issues)
+          .where(issueReadCondition)
           .groupBy(issues.companyId),
       ]).then(([agentRows, issueRows]) => {
         const result: Record<string, { agentCount: number; issueCount: number }> = {};
