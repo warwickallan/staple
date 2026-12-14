@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -14,7 +14,7 @@ import {
   redactSecrets,
   run,
 } from './benchmark.mjs';
-import { PRICES_GBP_PER_MONTH, WEEKS_PER_MONTH } from './usage-snapshot.mjs';
+import { PRICES_GBP_PER_MONTH, WEEKS_PER_MONTH, runSnapshot } from './usage-snapshot.mjs';
 
 const REPO = 'warwickallan/staple';
 
@@ -428,4 +428,95 @@ test('T11: live GitHub fetch uses strictly GET and handles 403/429 with exit 2 w
   });
   assert.equal(rLimit.code, 2);
   assert.doesNotMatch(rLimit.stdout + rLimit.stderr, /SUPERSECRET/);
+});
+
+test('T12: end-to-end usage-snapshot history feeds benchmark Measure 5 across runs, CRLF/corrupt lines, and resets', async () => {
+  await withTempDir(async (dir) => {
+    const usageDir = join(dir, 'usage');
+    const historyPath = join(dir, 'history', 'usage-history.jsonl');
+    const fixturePath = join(dir, 'fixture.json');
+
+    mkdirSync(usageDir, { recursive: true });
+    mkdirSync(join(dir, 'history'), { recursive: true });
+
+    // Seed pre-existing CRLF line + corrupt line without trailing newline to verify append-only + parser resilience.
+    const seed = `${JSON.stringify({ timestamp: '2026-12-11T12:00:00.000Z', pools: [{ pool: 'openai', usedPercent: 5, window: 'seven_day', resetsAt: '2026-12-18T00:00:00.000Z' }] })}\r\n{corrupt-line`;
+    writeFileSync(historyPath, seed);
+
+    writeFileSync(fixturePath, JSON.stringify({
+      now: '2026-12-14T00:00:00Z',
+      repo: REPO,
+      prs: [
+        {
+          number: 401, title: 'PR 401', state: 'closed', merged_at: '2026-12-12T18:00:00Z', closed_at: '2026-12-12T18:00:00Z',
+          additions: 20, deletions: 10, body: 'Built by: Carbon / Antigravity / claude-opus-5-5',
+          head: { sha: 'ccc1' }, commits: [], firstCommitCheckRuns: [], comments: [],
+        },
+        {
+          number: 402, title: 'PR 402', state: 'closed', merged_at: '2026-12-13T18:00:00Z', closed_at: '2026-12-13T18:00:00Z',
+          additions: 30, deletions: 10, body: 'Built by: Rook / Codex / gpt-5.2',
+          head: { sha: 'ddd1' }, commits: [], firstCommitCheckRuns: [], comments: [],
+        },
+      ],
+    }));
+
+    const writeSources = (at, anthropicUsed, openaiUsed, anthropicReset = '2026-12-13T00:00:00.000Z') => {
+      writeFileSync(join(usageDir, 'anthropic.json'), JSON.stringify({
+        pool: 'anthropic',
+        source: 'claude-code-rate-limits',
+        confidence: 'provider-reported',
+        fetchedAt: at,
+        windows: [{ kind: 'seven_day', usedPercent: anthropicUsed, remainingPercent: 100 - anthropicUsed, resetsAt: anthropicReset }],
+      }));
+      writeFileSync(join(usageDir, 'openai.json'), JSON.stringify({
+        pool: 'openai',
+        source: 'codex-app-server',
+        confidence: 'provider-reported',
+        fetchedAt: at,
+        windows: [{ kind: 'seven_day', usedPercent: openaiUsed, remainingPercent: 100 - openaiUsed, resetsAt: '2026-12-18T00:00:00.000Z' }],
+      }));
+    };
+
+    const t1 = new Date('2026-12-12T10:00:00.000Z');
+    const t2 = new Date('2026-12-12T20:00:00.000Z');
+    const t3 = new Date('2026-12-13T10:00:00.000Z');
+    const t4 = new Date('2026-12-13T20:00:00.000Z');
+
+    writeSources(t1.toISOString(), 10, 5);
+    runSnapshot(['--dir', usageDir, '--usage-history', historyPath], { now: t1, log: () => {} });
+
+    writeSources(t2.toISOString(), 25, 15);
+    runSnapshot(['--dir', usageDir, '--usage-history', historyPath], { now: t2, log: () => {} });
+
+    // Anthropic resets at 2026-12-13T00:00Z -> new reset window; delta across reset must be ignored.
+    writeSources(t3.toISOString(), 4, 15, '2026-12-20T00:00:00.000Z');
+    runSnapshot(['--dir', usageDir, '--usage-history', historyPath], { now: t3, log: () => {} });
+
+    writeSources(t4.toISOString(), 9, 20, '2026-12-20T00:00:00.000Z');
+    runSnapshot(['--dir', usageDir, '--usage-history', historyPath], { now: t4, log: () => {} });
+
+    const historyText = readFileSync(historyPath, 'utf8');
+    assert.equal(historyText.startsWith(seed), true, 'seed bytes must remain intact');
+
+    const jsonRes = await run(['--fixture', fixturePath, '--usage-history', historyPath, '--json'], { env: {} });
+    assert.equal(jsonRes.code, 0, jsonRes.stderr);
+    const out = JSON.parse(jsonRes.stdout);
+    assert.equal(out.usage.available, true);
+    assert.equal(out.usage.status, 'ok');
+
+    const opus = out.usage.byModel.find(m => m.model === 'claude-opus-5-5');
+    assert.equal(opus.totalPercentUsed, 20);
+    assert.equal(opus.sharePercentPerMergedPr, 20);
+    assert.equal(opus.gbpPerMergedPr, Math.round(((PRICES_GBP_PER_MONTH.anthropic / WEEKS_PER_MONTH) * 0.20) * 100) / 100);
+
+    const gpt = out.usage.byModel.find(m => m.model === 'gpt-5.2');
+    assert.equal(gpt.totalPercentUsed, 15);
+    assert.equal(gpt.sharePercentPerMergedPr, 15);
+    assert.equal(gpt.gbpPerMergedPr, Math.round(((PRICES_GBP_PER_MONTH.openai / WEEKS_PER_MONTH) * 0.15) * 100) / 100);
+
+    const mdRes = await run(['--fixture', fixturePath, '--usage-history', historyPath], { env: {} });
+    assert.equal(mdRes.code, 0, mdRes.stderr);
+    assert.match(mdRes.stdout, /Allowance source: ok/);
+    assert.match(mdRes.stdout, /## Allowance Share & Amortised Cost \(by model\)/);
+  });
 });

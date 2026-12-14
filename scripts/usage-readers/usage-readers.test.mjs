@@ -5,12 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { buildSnapshot } from '../usage-snapshot.mjs';
+import { buildSnapshot, USAGE_HISTORY_FILENAME } from '../usage-snapshot.mjs';
 import { CONFIDENCE_AGY, fromAgyUsage, readAntigravity } from './antigravity.mjs';
 import { ALLOWED_METHODS, fromAppServer, fromSessionEvent, newestSessionEvent, readAppServer, readOpenAI } from './codex.mjs';
 import { fromGrokUsage, readGrok } from './grok.mjs';
 import { reading, windowFrom, writeReading } from './lib.mjs';
-import { OPTIONAL_READERS, READERS, readAll } from './read-all.mjs';
+import { OPTIONAL_READERS, READERS, readAll, runReadAll } from './read-all.mjs';
 
 // ---- sample outputs, captured on the HP on 12 Dec 2026 (shapes unchanged; no account data) ----------------------------
 const APP_SERVER_RESULT = {
@@ -329,5 +329,42 @@ test('snapshot: a reader file beats manual.json, and untrusted pools stay out of
     const order = snap.pools.map(r => r.pool);
     assert.ok(order.indexOf('openai') < order.indexOf('google-thirdparty'), 'untrusted pool ranks after a trusted one');
     assert.match(snap.summary, /google-thirdparty .*fresh, untrusted/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('runReadAll writes snapshot.json, appends usage-history.jsonl per run, and honors --no-history / --dry-run', async () => {
+  const dir = tmp();
+  try {
+    const t1 = new Date('2026-12-12T22:00:00.000Z');
+    const t2 = new Date('2026-12-12T23:00:00.000Z');
+    let grokUsed = 40;
+    const readers = [
+      ['openai', async () => fromAppServer(APP_SERVER_RESULT, t1.toISOString())],
+      ['grok', async () => fromGrokUsage({ ...GROK_USAGE, usedPercent: grokUsed }, t1.toISOString())],
+    ];
+    const r1 = await runReadAll(['--dir', dir], { readers, now: t1, log: () => {} });
+    assert.equal(r1.exitCode, 0);
+    assert.equal(r1.written, true);
+    grokUsed = 55;
+    const r2 = await runReadAll(['--dir', dir], { readers, now: t2, log: () => {} });
+    assert.equal(r2.exitCode, 0);
+    const historyFile = join(dir, USAGE_HISTORY_FILENAME);
+    const rows = readFileSync(historyFile, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].pools.find(p => p.pool === 'grok').usedPercent, 40);
+    assert.equal(rows[1].pools.find(p => p.pool === 'grok').usedPercent, 55);
+
+    const beforeNoHist = readFileSync(historyFile, 'utf8');
+    await runReadAll(['--dir', dir, '--no-history'], { readers, now: t2, log: () => {} });
+    assert.equal(readFileSync(historyFile, 'utf8'), beforeNoHist);
+
+    const dryDir = tmp();
+    try {
+      const dryRes = await runReadAll(['--dir', dryDir, '--dry-run'], { readers, now: t1, log: () => {} });
+      assert.equal(dryRes.written, false);
+      assert.throws(() => readFileSync(join(dryDir, 'openai.json')));
+      assert.throws(() => readFileSync(join(dryDir, 'snapshot.json')));
+      assert.throws(() => readFileSync(join(dryDir, USAGE_HISTORY_FILENAME)));
+    } finally { rmSync(dryDir, { recursive: true, force: true }); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

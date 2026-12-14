@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Read-only fuel gauge. Local JSON only: no model calls and no network.
-// Writes snapshot.json beside its sources and prints one summary line.
+// Writes snapshot.json beside its sources, appends one line to usage-history.jsonl, and prints one summary line.
 //
 // anthropic.json is the cache-gauge file: windows[].usedPercent, remainingPercent, resetsAt.
 // manual.json is what Warwick types from his apps:
@@ -23,11 +23,15 @@
 // Summary order: soonest reset first, then the most money left.
 // A free pool keeps its percent and a £0 value, and never ranks above a paid pool that is about to expire.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_USAGE_DIR = 'C:\\ClaudeStuff\\Shared\\usage';
+export const USAGE_HISTORY_FILENAME = 'usage-history.jsonl';
+export const DEFAULT_USAGE_HISTORY = join(DEFAULT_USAGE_DIR, USAGE_HISTORY_FILENAME);
 export const POOLS = Object.freeze([
   'anthropic', 'openai', 'grok', 'google-gemini', 'google-thirdparty', 'meta-muse',
 ]);
@@ -62,6 +66,44 @@ export function usageDir(argv, fallback = DEFAULT_USAGE_DIR) {
     dir = value;
   }
   return dir ?? fallback;
+}
+
+export function parseSnapshotArgs(argv, fallbackDir = DEFAULT_USAGE_DIR) {
+  let dir = null;
+  let historyPath = null;
+  let dryRun = false;
+  let appendHistory = true;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (arg === '--no-history') {
+      appendHistory = false;
+      continue;
+    }
+    if (arg === '--dir' || arg === '--usage-history') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error(`${arg} needs a path`);
+      if (arg === '--dir') {
+        if (dir) throw new Error('--dir was given twice');
+        dir = value;
+      } else {
+        if (historyPath) throw new Error('--usage-history was given twice');
+        historyPath = value;
+      }
+      continue;
+    }
+    throw new Error('Invalid command-line arguments');
+  }
+  const resolvedDir = dir ?? fallbackDir;
+  return {
+    dir: resolvedDir,
+    historyPath: historyPath ?? join(resolvedDir, USAGE_HISTORY_FILENAME),
+    dryRun,
+    appendHistory,
+  };
 }
 
 function isObject(value) {
@@ -376,13 +418,120 @@ export function buildSnapshot({ dir, now }) {
   return snapshot;
 }
 
+function roundPercent(value) {
+  return Math.round(value * 10000) / 10000;
+}
+
+export function buildHistoryEntry(snapshot) {
+  if (!isObject(snapshot)) throw new Error('snapshot must be an object');
+  const rawTs = typeof snapshot.generatedAt === 'string' && snapshot.generatedAt
+    ? snapshot.generatedAt
+    : (typeof snapshot.timestamp === 'string' && snapshot.timestamp ? snapshot.timestamp : null);
+  const tsMs = instant(rawTs);
+  if (tsMs === null) throw new Error('snapshot must have a valid timestamp');
+  const timestamp = new Date(tsMs).toISOString();
+  const sourcePools = Array.isArray(snapshot.pools) ? snapshot.pools : [];
+  const pools = [];
+  for (const item of sourcePools) {
+    if (!isObject(item) || typeof item.pool !== 'string' || !POOLS.includes(item.pool)) continue;
+    const remaining = finite(item.remainingPercent);
+    const used = finite(item.usedPercent);
+    let remainingPercent = null;
+    let usedPercent = null;
+    if (remaining !== null && remaining >= 0 && remaining <= 100) {
+      remainingPercent = roundPercent(remaining);
+      usedPercent = used !== null && used >= 0 && used <= 100 && Math.abs(used + remaining - 100) <= 0.05
+        ? roundPercent(used)
+        : roundPercent(100 - remainingPercent);
+    } else if (used !== null && used >= 0 && used <= 100) {
+      usedPercent = roundPercent(used);
+      remainingPercent = roundPercent(100 - usedPercent);
+    }
+    if (usedPercent === null) continue;
+    const window = typeof item.window === 'string' && item.window !== '' ? item.window : 'unknown';
+    const resetMs = typeof item.resetsAt === 'number' ? item.resetsAt : instant(item.resetsAt);
+    pools.push({
+      pool: item.pool,
+      usedPercent,
+      remainingPercent,
+      window,
+      resetsAt: resetMs === null ? null : new Date(resetMs).toISOString(),
+    });
+  }
+  return { timestamp, pools };
+}
+
+function needsLeadingNewline(filePath) {
+  let fd;
+  try {
+    const st = statSync(filePath);
+    if (st.isDirectory()) throw new Error(`Cannot append usage history: ${filePath} is a directory`);
+    if (st.size === 0) return false;
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(1);
+    readSync(fd, buf, 0, 1, st.size - 1);
+    return buf[0] !== 0x0a;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function appendUsageHistory(historyPath, snapshot) {
+  if (typeof historyPath !== 'string' || historyPath.trim() === '') {
+    throw new Error('historyPath is required');
+  }
+  const entry = buildHistoryEntry(snapshot);
+  const line = JSON.stringify(entry);
+  mkdirSync(dirname(historyPath), { recursive: true });
+  const prefix = needsLeadingNewline(historyPath) ? '\n' : '';
+  appendFileSync(historyPath, `${prefix}${line}\n`, { encoding: 'utf8', flag: 'a' });
+  return entry;
+}
+
+export function writeSnapshot({
+  dir,
+  snapshot,
+  historyPath = join(dir, USAGE_HISTORY_FILENAME),
+  appendHistory = true,
+  dryRun = false,
+}) {
+  if (typeof dir !== 'string' || dir === '') throw new Error('dir is required');
+  const resolvedHistory = appendHistory ? historyPath : null;
+  const entry = appendHistory ? buildHistoryEntry(snapshot) : null;
+  if (dryRun) {
+    return {
+      snapshotPath: join(dir, 'snapshot.json'),
+      historyPath: resolvedHistory,
+      entry,
+      written: false,
+    };
+  }
+  mkdirSync(dir, { recursive: true });
+  const snapshotPath = join(dir, 'snapshot.json');
+  writeFileSync(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`);
+  if (appendHistory) appendUsageHistory(resolvedHistory, snapshot);
+  return {
+    snapshotPath,
+    historyPath: resolvedHistory,
+    entry,
+    written: true,
+  };
+}
+
+export function runSnapshot(argv, { now = new Date(), log = console.log } = {}) {
+  const { dir, historyPath, dryRun, appendHistory } = parseSnapshotArgs(argv);
+  const snapshot = buildSnapshot({ dir, now });
+  const writeResult = writeSnapshot({ dir, snapshot, historyPath, appendHistory, dryRun });
+  log(snapshot.summary);
+  return { snapshot, ...writeResult };
+}
+
 function main() {
   try {
-    const dir = usageDir(process.argv.slice(2));
-    const snapshot = buildSnapshot({ dir, now: new Date() });
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'snapshot.json'), `${JSON.stringify(snapshot, null, 2)}\n`);
-    console.log(snapshot.summary);
+    runSnapshot(process.argv.slice(2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Usage snapshot failed');
     process.exitCode = 1;

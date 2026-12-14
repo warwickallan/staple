@@ -3,6 +3,7 @@
 carbon-buzz/data*/
 *.log
 *.jsonl
+usage-history.jsonl
 node_modules/
 # never commit keys
 *identity.txt

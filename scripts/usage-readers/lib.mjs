@@ -74,11 +74,17 @@ export function runJson(exe, args, { timeoutMs = 30000, execFileFn = execFile } 
   });
 }
 
-export function parseArgs(argv, known) {
+export function parseArgs(argv, known, booleanFlags = []) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
     const name = argv[i].replace(/^--/, '');
-    if (!argv[i].startsWith('--') || !known.includes(name)) throw new Error(`unknown argument ${argv[i]}`);
+    const isKnown = known.includes(name);
+    const isBool = booleanFlags.includes(name);
+    if (!argv[i].startsWith('--') || (!isKnown && !isBool)) throw new Error(`unknown argument ${argv[i]}`);
+    if (isBool) {
+      out[name] = true;
+      continue;
+    }
     const value = argv[++i];
     if (!value || value.startsWith('--')) throw new Error(`--${name} needs a value`);
     out[name] = value;

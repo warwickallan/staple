@@ -10,12 +10,12 @@
 // Exit 0 ok, 1 runtime/API error, 2 invalid CLI arguments or GitHub rate-limit/refusal.
 
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { traceLine, parseVerdict, summariseCi } from './trace.mjs';
 import {
   DEFAULT_USAGE_DIR,
+  DEFAULT_USAGE_HISTORY,
   POOLS,
   PRICES_GBP_PER_MONTH,
   WEEKS_PER_MONTH,
@@ -24,7 +24,6 @@ import {
 const DEFAULT_REPO = 'warwickallan/staple';
 const DEFAULT_DAYS = 28;
 const DEFAULT_BOARD = 'http://127.0.0.1:3100';
-const DEFAULT_USAGE_HISTORY = join(DEFAULT_USAGE_DIR, 'usage-history.jsonl');
 const MAX_PR_PAGES = 10;
 const MAX_COMMENT_PAGES = 3;
 const MAX_COMMIT_PAGES = 3;
