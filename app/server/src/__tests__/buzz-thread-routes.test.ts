@@ -9,6 +9,7 @@ import {
   computeNostrEventId,
   getPublicKeyHex,
   signBip340,
+  type BuzzCommentLike,
   type BuzzReadOptions,
   type BuzzRelaySocket,
   type BuzzThreadsReadResult,
@@ -240,9 +241,14 @@ function makeIssue(overrides: Record<string, unknown> = {}) {
   };
 }
 
+type ReadBuzzThreadsFn = (
+  comments: readonly BuzzCommentLike[],
+  options?: BuzzReadOptions,
+) => Promise<BuzzThreadsReadResult>;
+
 async function createApp(
   actor: Record<string, unknown>,
-  readBuzzThreads?: ReturnType<typeof vi.fn>,
+  readBuzzThreads?: ReadBuzzThreadsFn,
   buzzReadOptions?: BuzzReadOptions,
 ) {
   const [{ errorHandler }, { issueRoutes }] = await Promise.all([
@@ -293,7 +299,7 @@ describe("GET /api/issues/:id/buzz-thread", () => {
   });
 
   it("rejects unauthenticated callers with 401 before touching comments or Buzz", async () => {
-    const readBuzzThreads = vi.fn();
+    const readBuzzThreads = vi.fn<ReadBuzzThreadsFn>();
     const { app } = await createApp({ type: "none" }, readBuzzThreads);
     const res = await request(app).get(`/api/issues/${ISSUE_ID}/buzz-thread`);
     expect(res.status).toBe(401);
@@ -303,7 +309,7 @@ describe("GET /api/issues/:id/buzz-thread", () => {
 
   it("returns 404 for missing or cross-company issues without existence leak", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue({ companyId: "company-other" }));
-    const readBuzzThreads = vi.fn();
+    const readBuzzThreads = vi.fn<ReadBuzzThreadsFn>();
     const { app } = await createApp(
       { type: "board", userId: "u1", source: "session", companyIds: ["company-1"] },
       readBuzzThreads,
@@ -314,7 +320,7 @@ describe("GET /api/issues/:id/buzz-thread", () => {
   });
 
   it("returns 403 for scoped board API keys lacking unrestricted company scope", async () => {
-    const readBuzzThreads = vi.fn();
+    const readBuzzThreads = vi.fn<ReadBuzzThreadsFn>();
     const { app } = await createApp(
       {
         type: "board",
@@ -338,7 +344,7 @@ describe("GET /api/issues/:id/buzz-thread", () => {
       reason: "deny_issue_private",
       explanation: "Private issue.",
     });
-    const readBuzzThreads = vi.fn();
+    const readBuzzThreads = vi.fn<ReadBuzzThreadsFn>();
     const { app } = await createApp(
       { type: "board", userId: "u2", source: "session", companyIds: ["company-1"] },
       readBuzzThreads,
@@ -380,7 +386,7 @@ describe("GET /api/issues/:id/buzz-thread", () => {
       message: null,
       fetchedAt: "2026-12-13T20:05:00.000Z",
     };
-    const readBuzzThreads = vi.fn(async () => livePayload);
+    const readBuzzThreads = vi.fn<ReadBuzzThreadsFn>(async () => livePayload);
     const { app } = await createApp(
       { type: "board", userId: "board-user-1", source: "local_implicit", companyIds: ["company-1"] },
       readBuzzThreads,
