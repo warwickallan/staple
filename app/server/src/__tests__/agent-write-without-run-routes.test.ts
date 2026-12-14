@@ -555,7 +555,7 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
         .where(eq(agentWakeupRequests.companyId, companyAId)),
     ).toHaveLength(0);
 
-    // 4. Comment on peer's todo card (wakeOnDemand: false) and on a done card.
+    // 4. Comment on peer's todo card and on a done card. Neither dispatches a wake.
     const peerComment = await requestJson(
       "POST",
       `/issues/${peerOpenIssueId}/comments`,
@@ -607,42 +607,25 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
       responsibleUserId: boardUserId,
     });
 
-    // No auto-wake checks: zero runs started, zero non-skipped wake requests,
-    // and peer's wakeOnDemand:false comment is strictly recorded as skipped.
-    const waitForWakeRequests = async (minCount: number) => {
-      const deadline = Date.now() + 2_000;
-      while (Date.now() < deadline) {
-        const rows = await db
-          .select()
-          .from(agentWakeupRequests)
-          .where(eq(agentWakeupRequests.companyId, companyAId));
-        if (rows.length >= minCount) return rows;
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      return db
+    // Runless writes do not dispatch, so a peer with wakes off records no request.
+    const wakeDeadline = Date.now() + 2_000;
+    let wakeRequests = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.companyId, companyAId));
+    while (Date.now() < wakeDeadline && wakeRequests.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      wakeRequests = await db
         .select()
         .from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.companyId, companyAId));
-    };
-    const wakeRequests = await waitForWakeRequests(1);
+    }
     const extraRuns = await db
       .select()
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyAId), ne(heartbeatRuns.id, activeRunId)));
     expect(extraRuns).toHaveLength(0);
-    expect(wakeRequests.filter((row) => row.status !== "skipped")).toHaveLength(0);
-    expect(wakeRequests).toHaveLength(1);
-    expect(wakeRequests[0]).toMatchObject({
-      agentId: peerId,
-      status: "skipped",
-      reason: "heartbeat.wakeOnDemand.disabled",
-      payload: expect.objectContaining({
-        issueId: peerOpenIssueId,
-        executionWait: expect.objectContaining({
-          wakeOnDemand: false,
-        }),
-      }),
-    });
+    expect(wakeRequests).toHaveLength(0);
     expect(startedRuns).toHaveLength(0);
 
     // Live run checkout lock on in_progress card still protects active runs.
@@ -745,12 +728,13 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     )).status).toBe(403);
 
     // Low-trust preset refused even if board granted tasks:write_without_run.
-    await requestJson(
+    const lowTrustGrant = await requestJson(
       "PATCH",
       `/agents/${lowTrustId}/permission-grants`,
       boardToken,
       { permissionKey: "tasks:write_without_run", enabled: true },
     );
+    expect(lowTrustGrant.status, lowTrustGrant.text).toBe(200);
     expect((await requestJson(
       "POST",
       `/issues/${ownOpenIssueId}/comments`,
@@ -921,15 +905,124 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     expect(runCapLogs).toHaveLength(1);
     expect(runCapLogs[0]?.details).toMatchObject({ count: 1, cap: 20, kind: "comment" });
 
-    // Let the background issue_commented wake check finish before afterAll closes Postgres.
+    // Let the run-backed issue_commented wake check finish before later cases.
     const wakeSettleDeadline = Date.now() + 2_000;
     while (Date.now() < wakeSettleDeadline) {
       const wakeRows = await db
         .select({ id: agentWakeupRequests.id })
         .from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.companyId, companyAId));
-      if (wakeRows.length >= 2) break;
+      if (wakeRows.length >= 1) break;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
+  }, 60_000);
+
+  it("creates no wake for a runless write when the peer's wakes are on, and still wakes for a run-backed write", async () => {
+    const grant = await requestJson(
+      "PATCH",
+      `/agents/${writerId}/permission-grants`,
+      boardToken,
+      { permissionKey: "tasks:write_without_run", enabled: true },
+    );
+    expect(grant.status, grant.text).toBe(200);
+
+    await db.delete(activityLog).where(and(
+      eq(activityLog.companyId, companyAId),
+      eq(activityLog.agentId, writerId),
+      isNull(activityLog.runId),
+      eq(activityLog.action, "issue.cross_issue_influence_observed"),
+    ));
+
+    await db.update(agents).set({
+      runtimeConfig: {
+        heartbeat: {
+          enabled: false,
+          wakeOnDemand: true,
+          wakeOnAssignment: true,
+          intervalSec: 0,
+          maxConcurrentRuns: 1,
+        },
+      },
+    }).where(eq(agents.id, peerId));
+
+    const commentIdOf = (row: { payload: unknown }) => {
+      if (!row.payload || typeof row.payload !== "object") return null;
+      const commentId = (row.payload as { commentId?: unknown }).commentId;
+      return typeof commentId === "string" ? commentId : null;
+    };
+    const listWakes = () => db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.companyId, companyAId));
+    const beforeIds = new Set((await listWakes()).map((row) => row.id));
+    const freshWakes = async () => (await listWakes()).filter((row) => !beforeIds.has(row.id));
+
+    const runlessComment = await requestJson(
+      "POST",
+      `/issues/${peerOpenIssueId}/comments`,
+      writerToken,
+      { body: "Runless note to a wake-enabled peer" },
+    );
+    expect(runlessComment.status, runlessComment.text).toBe(201);
+    const runlessCommentId = runlessComment.body?.id;
+    expect(typeof runlessCommentId).toBe("string");
+
+    const runlessPatch = await requestJson(
+      "PATCH",
+      `/issues/${peerOpenIssueId}`,
+      writerToken,
+      { comment: "Runless patch note to a wake-enabled peer" },
+    );
+    expect(runlessPatch.status, runlessPatch.text).toBe(200);
+    const patchComment = runlessPatch.body?.comment as { id?: unknown } | null | undefined;
+    const runlessPatchCommentId = patchComment?.id;
+    expect(typeof runlessPatchCommentId).toBe("string");
+
+    const absenceDeadline = Date.now() + 2_000;
+    let runlessWakes = await freshWakes();
+    while (Date.now() < absenceDeadline && runlessWakes.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      runlessWakes = await freshWakes();
+    }
+    expect(runlessWakes).toHaveLength(0);
+
+    const runBacked = await requestJson(
+      "POST",
+      `/issues/${peerOpenIssueId}/comments`,
+      writerToken,
+      { body: "Run-backed note to a wake-enabled peer" },
+      { "x-paperclip-run-id": activeRunId },
+    );
+    expect(runBacked.status, runBacked.text).toBe(201);
+    expect(runBacked.body).toMatchObject({
+      authorAgentId: writerId,
+      createdByRunId: activeRunId,
+    });
+    const runBackedCommentId = runBacked.body?.id;
+    expect(typeof runBackedCommentId).toBe("string");
+
+    const wakeDeadline = Date.now() + 2_000;
+    let admitted = (await freshWakes()).filter((row) => (
+      row.agentId === peerId &&
+      row.reason === "issue_commented" &&
+      commentIdOf(row) === runBackedCommentId
+    ));
+    while (Date.now() < wakeDeadline && admitted.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      admitted = (await freshWakes()).filter((row) => (
+        row.agentId === peerId &&
+        row.reason === "issue_commented" &&
+        commentIdOf(row) === runBackedCommentId
+      ));
+    }
+    expect(admitted.length).toBeGreaterThan(0);
+    expect(admitted[0]?.runId).toEqual(expect.any(String));
+    const wakes = await freshWakes();
+    expect(wakes.filter((row) => commentIdOf(row) === runlessCommentId)).toHaveLength(0);
+    expect(wakes.filter((row) => commentIdOf(row) === runlessPatchCommentId)).toHaveLength(0);
+
+    await db.update(agents).set({
+      runtimeConfig: { heartbeat: HEARTBEAT },
+    }).where(eq(agents.id, peerId));
   }, 60_000);
 });

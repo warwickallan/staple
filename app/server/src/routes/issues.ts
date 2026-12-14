@@ -4030,6 +4030,16 @@ export function issueRoutes(
     );
   }
 
+  // Granted agent-key card writes have no run. They must not dispatch the
+  // ordinary comment/update wakes. A run-backed write still has actor.runId.
+  function isRunlessAgentCardWrite(actor: ReturnType<typeof getActorInfo>) {
+    return (
+      actor.actorType === "agent" &&
+      actor.actorSource === "agent_key" &&
+      !actor.runId
+    );
+  }
+
   async function canAgentWriteWithoutRun(
     req: Request,
     issue: {
@@ -17833,6 +17843,7 @@ export function issueRoutes(
           }
         }
 
+        if (!isRunlessAgentCardWrite(actor)) {
         for (const { agentId, wakeup } of wakeups.values()) {
           heartbeat
             .wakeup(agentId, wakeup)
@@ -17876,6 +17887,7 @@ export function issueRoutes(
                 "failed to wake agent on issue update",
               ),
             );
+        }
         }
       })();
 
@@ -21291,6 +21303,7 @@ export function issueRoutes(
           }
         }
 
+        if (!isRunlessAgentCardWrite(actor)) {
         for (const { agentId, wakeup } of wakeups.values()) {
           heartbeat
             .wakeup(agentId, wakeup)
@@ -21334,6 +21347,7 @@ export function issueRoutes(
                 "failed to wake agent on issue comment",
               ),
             );
+        }
         }
       })();
 
