@@ -14,6 +14,7 @@ export const CONFIDENCE = Object.freeze({
   provider: 'provider-reported',       // the provider's own rate-limit data, passed through unchanged
   cli: 'cli-reported',                 // the provider's CLI, not yet checked against the provider's app
   cliUntrusted: 'cli-reported-untrusted', // a CLI known to disagree with the app at least once
+  cliAppChecked: 'cli-reported-app-checked', // a CLI whose numbers Warwick compared with the provider's app, and they matched
 });
 const KIND_BY_MINUTES = new Map([[300, 'five_hour'], [1440, 'one_day'], [10080, 'seven_day']]);
 
