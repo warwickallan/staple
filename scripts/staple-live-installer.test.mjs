@@ -12,8 +12,15 @@ const KEY = 'pcp_test_keyfile_0000000000000001';   // synthetic, never a real ke
 
 test('live never signs in with a password and never falls back to the test user (Kimbal, PR 159)', async () => {
   assert.throws(() => refuseLivePassword('live'), /board key file/);
-  assert.doesNotThrow(() => refuseLivePassword('test'));
-  assert.doesNotThrow(() => refuseLivePassword(undefined));
+  assert.doesNotThrow(() => refuseLivePassword('test', 'http://127.0.0.1:3200'));
+  assert.doesNotThrow(() => refuseLivePassword(undefined, 'http://127.0.0.1:3200'));
+  // port 3100 is live whatever the env says
+  assert.throws(() => refuseLivePassword(undefined, 'http://127.0.0.1:3100'), /board key file/);
+  assert.throws(() => refuseLivePassword('test', 'http://127.0.0.1:3100'), /board key file/);
+  const viaCli = spawnSync(process.execPath, [new URL('./staple-test-install.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'), 'login-check', '/nonexistent'],
+    { env: { ...process.env, STAPLE_INSTALL_BASE: 'http://127.0.0.1:3100', STAPLE_INSTALL_TARGET: '', STAPLE_BOARD_AUTH: '' }, encoding: 'utf8' });
+  assert.notEqual(viaCli.status, 0);
+  assert.match(viaCli.stderr + viaCli.stdout, /board key file/);
   const before = process.env.STAPLE_INSTALL_TARGET;
   process.env.STAPLE_INSTALL_TARGET = 'live';
   try {

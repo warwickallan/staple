@@ -220,8 +220,9 @@ export function parseLoginEmail(contents) {
 }
 
 // GH-36 (Kimbal, PR 159): live never signs in with a password and never falls back to the test user.
-export function refuseLivePassword(target = process.env.STAPLE_INSTALL_TARGET) {
-  if (target === 'live') throw new Error('live board checks need a board key file (--key-file); a password sign-in is refused on live');
+// Belt and braces (Kimbal, PR 159): port 3100 is live, so the password path is refused there whatever the env says.
+export function refuseLivePassword(target = process.env.STAPLE_INSTALL_TARGET, base = BASE) {
+  if (target === 'live' || /:3100$/.test(base)) throw new Error('live board checks need a board key file (--key-file); a password sign-in is refused on live');
 }
 
 async function boardCookie(loginPath, fetchImpl, readPassword = readLoginPassword) {
