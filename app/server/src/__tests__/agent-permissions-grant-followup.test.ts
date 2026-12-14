@@ -94,9 +94,9 @@ describe("users:manage_permissions follow-ups", () => {
     });
   });
 
-  describe("0517 legacy CEO users:manage_permissions backfill", () => {
+  describe("0518 legacy CEO users:manage_permissions backfill", () => {
     const migrationUrl = new URL(
-      "../../../packages/db/src/migrations/0517_legacy_ceo_manage_permissions_grant.sql",
+      "../../../packages/db/src/migrations/0518_legacy_ceo_manage_permissions_grant.sql",
       import.meta.url,
     );
 
