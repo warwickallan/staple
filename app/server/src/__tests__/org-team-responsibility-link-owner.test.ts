@@ -139,9 +139,12 @@ describe("migration 0521 backfills the linker from the responsibility owner", ()
     const journal = JSON.parse(readFileSync(resolve(migrations, "meta/_journal.json"), "utf8")) as {
       entries: { idx: number; tag: string; when: number }[];
     };
-    const entry = journal.entries.at(-1)!;
+    // Find 0521 by tag: later migrations (0522+) append after it, so it need not be the last entry.
+    const at = journal.entries.findIndex((e) => e.tag === "0521_org_team_responsibility_linker");
+    expect(at).toBeGreaterThan(0);
+    const entry = journal.entries[at];
     expect(entry).toMatchObject({ idx: 521, tag: "0521_org_team_responsibility_linker" });
-    expect(entry.when).toBeGreaterThan(journal.entries.at(-2)!.when);
+    expect(entry.when).toBeGreaterThan(journal.entries[at - 1].when);
     const prev = JSON.parse(readFileSync(resolve(migrations, "meta/0520_snapshot.json"), "utf8"));
     const next = JSON.parse(readFileSync(resolve(migrations, "meta/0521_snapshot.json"), "utf8"));
     expect(next.prevId).toBe(prev.id);
