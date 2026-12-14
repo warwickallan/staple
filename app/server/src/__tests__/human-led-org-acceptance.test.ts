@@ -29,6 +29,7 @@ import { assertCanManageProjectWorkspaceRuntimeServices } from "../routes/worksp
 import { accessService } from "../services/access.js";
 import { attentionService } from "../services/attention.js";
 import { builtInAgentService } from "../services/built-in-agents.js";
+import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { agentJoinGrantsFromDefaults } from "../services/invite-grants.js";
 
 // GH #16 acceptance, reproduced on main:
@@ -165,7 +166,15 @@ describeEmbeddedPostgres("#16 human-led org acceptance", () => {
       .send({});
     expect(approved.status, JSON.stringify(approved.body)).toBe(200);
     expect(approved.body.createdAgentId).toBeTruthy();
-    return approved.body.createdAgentId as string;
+    const agentId = approved.body.createdAgentId as string;
+    // A hire is stored "preparing"/"paused" with lifecycle work queued (agent-lifecycle records.ts).
+    // In production the lifecycle worker prepares it in the background and it ends "ready"/"idle",
+    // with no human step. Drive that worker here, as budget-enforcement-scoping.test.ts does.
+    const worker = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [], runHost: async () => "complete", runPlugin: async () => "complete",
+    });
+    try { await worker.process(agentId); } finally { await worker.stop(); }
+    return agentId;
   }
 
   async function buildWorld(): Promise<World> {
@@ -250,8 +259,8 @@ describeEmbeddedPostgres("#16 human-led org acceptance", () => {
     for (const row of rows) {
       expect(row.role).toBe("general");
       expect(row.reportsTo).toBeNull();
-      expect(row.status).not.toBe("pending_approval");
-      expect(row.status).not.toBe("terminated");
+      // Joined peers are usable without any human step once the lifecycle worker has prepared them.
+      expect(row.status).toBe("idle");
     }
 
     const access = accessService(db);
