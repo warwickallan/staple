@@ -3188,20 +3188,26 @@ export function buildHostServices(
       async create(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        return (await goals.create(companyId, {
-          title: params.title,
-          description: params.description,
-          level: params.level as any,
-          status: params.status as any,
-          parentId: params.parentId,
-          ownerAgentId: params.ownerAgentId,
-        })) as Goal;
+        const rawOwnerUserId = (params as Record<string, unknown>).ownerUserId;
+        return (await goals.create(
+          companyId,
+          {
+            title: params.title,
+            description: params.description,
+            level: params.level as any,
+            status: params.status as any,
+            parentId: params.parentId,
+            ownerAgentId: params.ownerAgentId,
+            ...(rawOwnerUserId !== undefined ? { ownerUserId: rawOwnerUserId as string | null } : {}),
+          },
+          { actorType: "plugin" },
+        )) as Goal;
       },
       async update(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         requireInCompany("Goal", await goals.getById(params.goalId), companyId);
-        return (await goals.update(params.goalId, params.patch as any)) as Goal;
+        return (await goals.update(params.goalId, params.patch as any, { actorType: "plugin" })) as Goal;
       },
     },
 

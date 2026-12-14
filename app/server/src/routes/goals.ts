@@ -5,7 +5,7 @@ import { trackGoalCreated } from "@paperclipai/shared/telemetry";
 import { validateGoalMutationBody } from "../middleware/validate.js";
 import { goalService, logActivity } from "../services/index.js";
 import { accessService } from "../services/access.js";
-import { forbidden, unprocessable } from "../errors.js";
+import { forbidden } from "../errors.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { getTelemetryClient } from "../telemetry.js";
@@ -22,35 +22,6 @@ export function goalRoutes(db: Db) {
       resource: { type: "company", companyId },
     });
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
-  }
-
-  /**
-   * Human goal ownership (`ownerUserId`) is board-only and must name an active
-   * company member. Agents may update non-human-owned goals' `ownerAgentId`,
-   * but cannot set, clear, or replace an existing `ownerUserId`.
-   */
-  async function assertGoalOwnerUser(
-    req: Request,
-    companyId: string,
-    ownerUserId: unknown,
-    ownerAgentId: unknown = undefined,
-    currentOwnerUserId: string | null = null,
-  ) {
-    if (req.actor.type !== "board") {
-      if (ownerUserId !== undefined) {
-        throw forbidden("Only board users can set or clear a goal's human owner");
-      }
-      if (currentOwnerUserId && ownerAgentId !== undefined && ownerAgentId !== null) {
-        throw forbidden("Only board users can replace a goal's human owner");
-      }
-      return;
-    }
-    if (ownerUserId === undefined || ownerUserId === currentOwnerUserId) return;
-    if (typeof ownerUserId !== "string") return;
-    const membership = await accessService(db).getMembership(companyId, "user", ownerUserId);
-    if (membership?.status !== "active") {
-      throw unprocessable("Goal owner user must be an active member of this company");
-    }
   }
 
   router.get("/companies/:companyId/goals", async (req, res) => {
@@ -71,8 +42,9 @@ export function goalRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     await assertAgentCanMutateGoal(req, companyId);
-    await assertGoalOwnerUser(req, companyId, req.body.ownerUserId, req.body.ownerAgentId);
-    const goal = await svc.create(companyId, req.body);
+    const goal = await svc.create(companyId, req.body, {
+      actorType: req.actor.type === "board" ? "board" : "agent",
+    });
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId,
@@ -96,14 +68,9 @@ export function goalRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Goal not found");
     if (!existing) return;
     await assertAgentCanMutateGoal(req, existing.companyId);
-    await assertGoalOwnerUser(
-      req,
-      existing.companyId,
-      req.body.ownerUserId,
-      req.body.ownerAgentId,
-      existing.ownerUserId ?? null,
-    );
-    const goal = await svc.update(id, req.body);
+    const goal = await svc.update(id, req.body, {
+      actorType: req.actor.type === "board" ? "board" : "agent",
+    });
     if (!goal) {
       res.status(404).json({ error: "Goal not found" });
       return;
