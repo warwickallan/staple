@@ -11,7 +11,7 @@ import { readAntigravity } from './antigravity.mjs';
 import { readOpenAI } from './codex.mjs';
 import { readGrok } from './grok.mjs';
 import { HERMES_SOURCE, readHermes } from './hermes.mjs';
-import { DEFAULT_USAGE_DIR, parseArgs, writeReading } from './lib.mjs';
+import { DEFAULT_USAGE_DIR, parseArgs, windowFrom, writeReading } from './lib.mjs';
 
 // Antigravity is NOT in the default set (PR 65 review, finding 1). The reader's "no model turn" check runs on agy's output,
 // after `agy usage` has already run, so it can't stop a billable call. It stays out until someone proves that the
@@ -29,16 +29,23 @@ export const FALLBACK_READERS = Object.freeze([
 ]);
 
 // The main anthropic.json is usable when it parses, isn't our own Hermes fallback, is no older than the snapshot's stale
-// limit, and its seven_day window hasn't reset yet.
+// limit, and has a valid seven_day window (a usable percentage and a parseable resetsAt) that hasn't reset yet.
+// A fresh fetchedAt alone isn't enough: missing or malformed windows mean Hermes stands in.
 export function mainAnthropicUsable(dir, now = new Date()) {
   let doc;
   try { doc = JSON.parse(readFileSync(join(dir, 'anthropic.json'), 'utf8')); } catch { return false; }
   if (!doc || doc.source === HERMES_SOURCE) return false;
   const fetchedMs = Date.parse(doc.fetchedAt);
   if (!Number.isFinite(fetchedMs) || now.getTime() - fetchedMs > STALE_AFTER_MS) return false;
-  const week = Array.isArray(doc.windows) ? doc.windows.find(w => w?.kind === 'seven_day') : null;
-  const resetMs = Date.parse(week?.resetsAt);
-  return !(Number.isFinite(resetMs) && resetMs <= now.getTime());
+  const week = Array.isArray(doc.windows) ? doc.windows.find(w => w && typeof w === 'object' && w.kind === 'seven_day') : null;
+  if (!week || !windowFrom(week)) return false;
+  const resetMs = typeof week.resetsAt === 'string' ? Date.parse(week.resetsAt) : NaN;
+  return Number.isFinite(resetMs) && resetMs > now.getTime();
+}
+
+// Exit 0 only when at least one reader really ran and succeeded. A skipped fallback isn't a success.
+export function exitCodeFor(results) {
+  return results.some(r => r.ok && !r.skipped) ? 0 : 1;
 }
 
 export async function readAll(dir, readers = READERS, { fallbacks = FALLBACK_READERS, now = () => new Date() } = {}) {
@@ -70,6 +77,6 @@ async function main() {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'snapshot.json'), `${JSON.stringify(snapshot, null, 2)}\n`);
   console.log(snapshot.summary);
-  process.exitCode = results.some(r => r.ok) ? 0 : 1;
+  process.exitCode = exitCodeFor(results);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

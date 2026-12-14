@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -11,7 +12,7 @@ import { ALLOWED_METHODS, fromAppServer, fromSessionEvent, newestSessionEvent, r
 import { fromGrokUsage, readGrok } from './grok.mjs';
 import { extraUsageFrom, fromHermesUsage, hermesCommand, readHermes } from './hermes.mjs';
 import { reading, windowFrom, writeReading } from './lib.mjs';
-import { FALLBACK_READERS, mainAnthropicUsable, OPTIONAL_READERS, READERS, readAll } from './read-all.mjs';
+import { exitCodeFor, FALLBACK_READERS, mainAnthropicUsable, OPTIONAL_READERS, READERS, readAll } from './read-all.mjs';
 
 // ---- sample outputs, captured on the HP on 12 Dec 2026 (shapes unchanged; no account data) ----------------------------
 const APP_SERVER_RESULT = {
@@ -210,8 +211,8 @@ test('hermes reader runs `hermes usage --json` in the configured WSL distro, or 
   await readHermes({ distro: 'other', hermes: '/opt/hermes/bin/hermes', wsl: 'C:\\Windows\\System32\\wsl.exe', execFileFn });
   await readHermes({ distro: 'none', hermes: 'hermes', execFileFn });
   assert.deepEqual(calls, [
-    ['wsl.exe', ['-d', 'hermes', '--', 'hermes', 'usage', '--json']],
-    ['C:\\Windows\\System32\\wsl.exe', ['-d', 'other', '--', '/opt/hermes/bin/hermes', 'usage', '--json']],
+    ['wsl.exe', ['-d', 'hermes', '--', 'sh', '-lc', 'exec "$@"', 'sh', 'hermes', 'usage', '--json']],
+    ['C:\\Windows\\System32\\wsl.exe', ['-d', 'other', '--', 'sh', '-lc', 'exec "$@"', 'sh', '/opt/hermes/bin/hermes', 'usage', '--json']],
     ['hermes', ['usage', '--json']]]);
   assert.deepEqual(hermesCommand({ distro: '' }), { exe: 'hermes', args: ['usage', '--json'] });
 });
@@ -260,6 +261,64 @@ test('no window is ever guessed: bad percents are dropped, and a reading with no
   assert.equal(windowFrom({ kind: 'seven_day', usedPercent: 120 }), null);
   assert.equal(windowFrom({ kind: 'seven_day', usedPercent: 'lots' }), null);
   assert.throws(() => reading({ pool: 'grok', source: 's', confidence: 'cli-reported', windows: [null] }), /no usable window/);
+});
+
+// Gravity, PR 93: the login shell runs the command from its positional args, so spaces and quotes stay literal.
+test('the WSL login-shell wrapper execs its positional args unchanged', () => {
+  const { args } = hermesCommand({ distro: 'hermes', hermes: 'printf' });
+  const shellArgs = args.slice(args.indexOf('--') + 1);
+  assert.deepEqual(shellArgs.slice(0, 4), ['sh', '-lc', 'exec "$@"', 'sh']);
+  const [sh, ...rest] = [...shellArgs.slice(0, 5), '%s|', 'a b', '"q"; echo pwned'];
+  const r = spawnSync(sh, rest, { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'a b|"q"; echo pwned|');
+});
+
+// Gravity, PR 93: a fresh fetchedAt isn't enough; the main reading's seven_day window must be valid.
+test('a fresh main anthropic.json with missing or invalid windows is not usable', () => {
+  const dir = tmp();
+  try {
+    const now = new Date('2026-12-13T17:00:00.000Z');
+    const fresh = '2026-12-13T16:30:00.000Z';
+    const write = (windows) => writeFileSync(join(dir, 'anthropic.json'), JSON.stringify({
+      pool: 'anthropic', source: 'claude-code-rate-limits', confidence: 'provider-reported', fetchedAt: fresh,
+      ...(windows === undefined ? {} : { windows }) }));
+    const good = { kind: 'seven_day', usedPercent: 40, remainingPercent: 60, resetsAt: '2026-12-20T16:00:00.000Z' };
+    write([good]);
+    assert.equal(mainAnthropicUsable(dir, now), true, 'a valid reading is usable');
+    const bad = {
+      'no windows': undefined,
+      'windows not a list': { seven_day: good },
+      'empty windows': [],
+      'no seven_day window': [{ ...good, kind: 'five_hour' }],
+      'null window': [null],
+      'no percentages': [{ kind: 'seven_day', resetsAt: good.resetsAt }],
+      'percentage out of range': [{ ...good, usedPercent: 140, remainingPercent: null }],
+      'percentage not a number': [{ ...good, usedPercent: 'lots', remainingPercent: null }],
+      'no resetsAt': [{ ...good, resetsAt: undefined }],
+      'resetsAt unparseable': [{ ...good, resetsAt: 'next week' }],
+      'resetsAt not a string': [{ ...good, resetsAt: 12345 }],
+    };
+    for (const [why, windows] of Object.entries(bad)) {
+      write(windows);
+      assert.equal(mainAnthropicUsable(dir, now), false, why);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Gravity, PR 93: a skipped fallback is not a success, so all real readers failing exits 1.
+test('read-all exits 1 when every real reader failed, even if a fallback was skipped', async () => {
+  const dir = tmp();
+  try {
+    const results = await readAll(dir, [
+      ['openai', async () => { throw new Error('codex missing'); }],
+      ['grok', async () => { throw new Error('grok missing'); }],
+    ], { fallbacks: [['hermes', async () => { throw new Error('should not run'); }, () => false]] });
+    assert.deepEqual(results.map(r => [r.name, r.ok, Boolean(r.skipped)]), [['openai', false, false], ['grok', false, false], ['hermes', true, true]]);
+    assert.equal(exitCodeFor(results), 1);
+    assert.equal(exitCodeFor([...results, { name: 'grok', pool: 'grok', ok: true }]), 0, 'one real success exits 0');
+    assert.equal(exitCodeFor([]), 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('read-all keeps going when one reader fails, and writes nothing for it', async () => {

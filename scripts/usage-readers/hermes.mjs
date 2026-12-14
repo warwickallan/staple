@@ -53,10 +53,14 @@ export function fromHermesUsage(doc, fetchedAt) {
 }
 
 // The exe and args that run `hermes usage --json`, inside WSL unless distro is 'none' or empty.
+// In WSL the command runs through a login shell: `wsl.exe -d <distro> -- hermes` gets a non-login PATH without
+// ~/.local/bin, where hermes is installed. The command and its arguments are passed as positional args to
+// `exec "$@"`, so nothing is pasted into shell text.
+export const LOGIN_SHELL = Object.freeze(['sh', '-lc', 'exec "$@"', 'sh']);
 export function hermesCommand({ distro = DEFAULT_DISTRO, hermes = DEFAULT_HERMES, wsl = DEFAULT_WSL } = {}) {
   const usage = ['usage', '--json'];
   if (!distro || distro === 'none') return { exe: hermes, args: usage };
-  return { exe: wsl, args: ['-d', distro, '--', hermes, ...usage] };
+  return { exe: wsl, args: ['-d', distro, '--', ...LOGIN_SHELL, hermes, ...usage] };
 }
 
 export async function readHermes({ distro, hermes, wsl, execFileFn } = {}) {
