@@ -12,10 +12,10 @@ Other flags: `--live-url URL` (loopback only, default `http://127.0.0.1:3200`), 
 
 ## What it does
 
-1. Picks the archive, prints its name and sha256, and checks gzip integrity and the required entries (`.env`, `config.json`, `secrets/master.key` when `secrets/` is present, `<db>/PG_VERSION`). A bad or missing archive fails before anything is extracted.
+1. Takes the installer's lock first (see step 2), then picks the archive, prints its name and sha256, and checks gzip integrity and the required entries (`.env`, `config.json`, `secrets/master.key` when `secrets/` is present, `<db>/PG_VERSION`). A bad or missing archive, or one with a symlink or hardlink entry, fails before anything is extracted; scratch is re-checked for links after extraction.
 2. Takes the installer's lock (`~/.staple-test-install.lock`, non-blocking). If an install is running it refuses.
 3. Extracts into `~/restore-drill-XXXXXX` (mode 700). Needs free space of at least 3 times the archive size. Confirms the archive's sha256 is unchanged, `PG_VERSION` exists, `.env` is mode 600 and there is no `postmaster.pid`.
-4. Rewrites the scratch `config.json`: every path into the live instance dir is re-pointed into scratch, the database, log, storage, backup and secrets-key paths are made explicit, and `server.port` and `database.embeddedPostgresPort` get free ports that are not live or reserved. It refuses if any string still contains the live instance dir.
+4. Rewrites the scratch `config.json`: every path into the live instance dir is re-pointed into scratch, the database, log, storage, backup and secrets-key paths are made explicit, and `server.port` and `database.embeddedPostgresPort` get free ports that are not live or reserved. It refuses if any string still contains the live instance dir. Before the rewrite it also refuses an archive config that is not `embedded-postgres` or has a `connectionString`, and an archive `.env` that sets `DATABASE_URL`, `PAPERCLIP_CONFIG`, `PAPERCLIP_HOME`, `PAPERCLIP_INSTANCE_ID` or `PAPERCLIP_SECRETS_MASTER_KEY_FILE`, or any value naming the live instance or live `.paperclip` (messages name the key, never the value).
 5. Starts the installed release (`node ~/pc/node_modules/paperclipai/dist/index.js run --config <scratch>/config.json --no-repair --yes`) with `PAPERCLIP_CONFIG`, `PORT`, `HOST=127.0.0.1` and `HOME`/`PAPERCLIP_HOME` inside scratch, logging to `<scratch>/drill.log`. `--no-repair` matters: with repair on, a missing `.env` JWT secret would be quietly regenerated and hide the very gap the drill exists to find.
 6. Hard checks (FAIL): healthy within the timeout; no startup-doctor error in `drill.log` (missing JWT secret, missing or invalid secrets key, "Doctor found blocking issues"); an unauthenticated `GET /api/companies` returns 401 or 403; at least one company. Then it compares scratch with live through read-only GETs after a board login: company count, per-company issue counts and 3 sample cards each (id, identifier, title, status). Differences are reported as `DIFF` lines; with `--expect-equal` they fail.
 7. Always tears down (EXIT, INT, TERM): stops the scratch server; stops scratch Postgres only if `<db>/postmaster.pid` names a process whose `-D` data dir is inside scratch; confirms both scratch ports are closed; removes the scratch dir (path-guarded).
@@ -31,6 +31,8 @@ The live rollback and roll-forward (#23 checklist steps 7-8) stay manual and War
 ```sh
 bash scripts/staple-restore-drill.test.sh          # WSL or Linux (needs flock and /proc); /tmp fixtures only
 node --test scripts/staple-restore-drill.test.mjs  # config rewrite, port picking, comparison
+bash scripts/staple-restore-drill-safety.test.sh   # refusals: external DB, risky .env, archive links
+node --test scripts/staple-restore-drill-safety.test.mjs
 ```
 
 The shell test uses a synthetic home, a tar-built archive and a fake HTTP server in place of Paperclip, so it proves the drill's own logic, not the real embedded Postgres, the real `paperclipai` start or the real board login. Those are proven by the first real run (#23 R7).

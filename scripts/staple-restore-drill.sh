@@ -64,8 +64,9 @@ pg_data_dir() {
   local args=() i
   [[ -r "/proc/$1/cmdline" ]] || return 0
   mapfile -d '' args < "/proc/$1/cmdline" || true
-  for ((i = 0; i < ${#args[@]} - 1; i++)); do
-    if [[ ${args[i]} == -D ]]; then printf '%s\n' "${args[i + 1]}"; return 0; fi
+  for ((i = 0; i < ${#args[@]}; i++)); do
+    if [[ ${args[i]} == -D && -n ${args[i + 1]:-} ]]; then printf '%s\n' "${args[i + 1]}"; return 0; fi
+    if [[ ${args[i]} == -D?* ]]; then printf '%s\n' "${args[i]:2}"; return 0; fi
   done
 }
 
@@ -84,9 +85,9 @@ teardown() {
   fi
   if [[ -n "$dbrel" && -f "$scratch/$dbrel/postmaster.pid" ]]; then
     pgpid=$(head -n 1 "$scratch/$dbrel/postmaster.pid" 2>/dev/null || true)
-    if [[ $pgpid =~ ^[0-9]+$ ]] && kill -0 "$pgpid" 2>/dev/null; then
+    if [[ $pgpid =~ ^[0-9]+$ ]] && ((pgpid > 1)) && kill -0 "$pgpid" 2>/dev/null; then
       pgdir=$(pg_data_dir "$pgpid")
-      if [[ -n "$pgdir" && $(readlink -f -- "$pgdir") == "$scratch"/* ]]; then
+      if [[ -n "$pgdir" && $(readlink -f -- "$pgdir") == "$(readlink -f -- "$scratch")"/* ]]; then
         stop_pid "$pgpid" INT 20 || stop_pid "$pgpid" KILL 5 || true
         echo 'PASS teardown: scratch Postgres stopped'
       else
@@ -128,7 +129,12 @@ abort() { echo "FAIL $1"; fails=$((fails + 1)); exit 1; }
 started=true
 umask 077
 
-# 1. Archive
+# 1. Installer lock (non-blocking), taken before anything else is looked at
+exec 9>"$lock_file"
+flock -n 9 || abort 'lock: install in progress (installer lock is held); refusing'
+pass 'lock: installer lock taken'
+
+# 2. Archive
 if [[ -z "$archive" ]]; then
   archive=$(find "$home/backups" -maxdepth 1 -type f -name 'staple-pre-*.tgz' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-)
   [[ -n "$archive" ]] || abort "archive: no staple-pre-*.tgz found in $home/backups"
@@ -140,6 +146,8 @@ echo "Archive: $(basename -- "$archive") sha256 $archive_sha"
 gzip -t -- "$archive" 2>/dev/null || abort 'archive: gzip integrity check failed'
 listing=$(tar -tzf "$archive" 2>/dev/null) || abort 'archive: cannot list entries'
 if grep -Eq '(^|/)\.\.(/|$)|^/' <<< "$listing"; then abort 'archive: unsafe entry path'; fi
+verbose=$(tar -tvzf "$archive" 2>/dev/null) || abort 'archive: cannot list entry types'
+if grep -Eq '^[lh]' <<< "$verbose"; then abort 'archive: contains a symlink or hardlink entry; refusing'; fi
 cfg_db=$(tar -xzOf "$archive" config.json 2>/dev/null | node "$helper" db-rel "$home" "$instance" 2>&1) || abort 'archive: config.json missing or unusable'
 dbrel=$cfg_db
 [[ $dbrel =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] || abort 'archive: unsafe database path'
@@ -149,11 +157,6 @@ for entry in "${required[@]}"; do
   grep -Fxq -- "$entry" <<< "$listing" || abort "archive: required entry missing ($entry)"
 done
 pass "archive: $(basename -- "$archive") has ${#required[@]} required entries"
-
-# 2. Installer lock (non-blocking)
-exec 9>"$lock_file"
-flock -n 9 || abort 'lock: install in progress (installer lock is held); refusing'
-pass 'lock: installer lock taken'
 
 # 3. Scratch
 scratch=$(mktemp -d "$home/restore-drill-XXXXXX")
@@ -170,6 +173,8 @@ pass 'archive unchanged after extraction: sha256 matches'
 [[ -f "$scratch/$dbrel/PG_VERSION" ]] || abort 'extract: database PG_VERSION missing after extraction'
 [[ -f "$scratch/.env" && $(stat -c %a -- "$scratch/.env") == 600 ]] || abort 'extract: .env is missing or not mode 600'
 if [[ -n $(find "$scratch" -name postmaster.pid -print -quit) ]]; then abort 'extract: archive contains a postmaster.pid'; fi
+if [[ -n $(find "$scratch" -type l -print -quit) ]]; then abort 'extract: scratch contains a symlink; refusing'; fi
+if [[ -n $(find "$scratch" -type f -links +1 -print -quit) ]]; then abort 'extract: scratch contains a hardlinked file; refusing'; fi
 pass 'extract: PG_VERSION present, .env mode 600, no postmaster.pid'
 
 # 4. Rewrite the scratch config

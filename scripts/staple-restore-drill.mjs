@@ -1,13 +1,15 @@
 // GH-23: helper for scripts/staple-restore-drill.sh (config rewrite, port picking, API comparison).
 // Read-only against any server: GET requests and one board login. Never prints secrets or config values.
 import assert from 'node:assert/strict';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseEnv } from 'node:util';
 
 const DEFAULT_LIVE_URL = 'http://127.0.0.1:3200';
-const ALWAYS_EXCLUDED = [3200, 3100];
+const ALWAYS_EXCLUDED = [3200, 3100, 5432, 54329];
+const FORBIDDEN_ENV_KEYS = ['DATABASE_URL', 'PAPERCLIP_CONFIG', 'PAPERCLIP_HOME', 'PAPERCLIP_INSTANCE_ID', 'PAPERCLIP_SECRETS_MASTER_KEY_FILE'];
 const PAGE = 1000;
 const MAX_PAGES = 200;
 
@@ -54,6 +56,37 @@ function repoint(node, { liveInstance, scratch, home }) {
   if (Array.isArray(node)) return node.map(v => repoint(v, { liveInstance, scratch, home }));
   if (node && typeof node === 'object') return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, repoint(v, { liveInstance, scratch, home })]));
   return node;
+}
+
+// Archive files are untrusted: never follow a symlink, never accept a non-regular file.
+export function assertRegularFile(path, label) {
+  let st;
+  try { st = lstatSync(path); } catch { throw new Error(`${label} is missing; refusing`); }
+  assert.ok(st.isFile() && !st.isSymbolicLink(), `${label} is not a regular file; refusing`);
+}
+
+// Mirrors the installer's checks (staple-test-install.mjs resolveBackupPaths / checkInstanceEnv).
+export function checkScratchConfig(config) {
+  assert.ok(config && typeof config === 'object' && !Array.isArray(config), 'Archive config.json is invalid; refusing');
+  assert.ok(!config.database?.mode || config.database.mode === 'embedded-postgres', 'Archive config uses external PostgreSQL; refusing');
+  assert.ok(!config.database?.connectionString, 'Archive config has a database connection string; refusing');
+  return true;
+}
+
+// Names keys only, never values.
+export function checkScratchEnv(raw, { liveInstance, home }) {
+  const keyPattern = FORBIDDEN_ENV_KEYS.join('|');
+  const odd = raw.match(new RegExp(`^\\s*(?:export\\s+)?(${keyPattern})\\s*:`, 'm'));
+  if (odd) throw new Error(`Archive .env uses unsupported override syntax for ${odd[1]}; refusing`);
+  let values;
+  try { values = parseEnv(raw); } catch { throw new Error('Archive .env is invalid; refusing'); }
+  for (const key of FORBIDDEN_ENV_KEYS) if (key in values) throw new Error(`Archive .env sets ${key}; refusing`);
+  const live = [liveInstance, `${home}/.paperclip`, '~/.paperclip'];
+  for (const [key, value] of Object.entries(values)) {
+    const text = String(value);
+    if (live.some(path => text.includes(path)) || posix.normalize(expandHome(text, home)).includes(liveInstance)) throw new Error(`Archive .env value for ${key} references the live instance; refusing`);
+  }
+  return true;
 }
 
 export function rewriteConfig(config, { liveInstance, scratch, home, dbRel, ports }) {
@@ -214,7 +247,12 @@ async function commandCompare(scratchBase, liveBase, loginPath) {
 async function commandPrepare(args) {
   const [home, liveInstance, scratch, dbRel, liveUrl, portsArg] = args;
   const liveConfig = JSON.parse(readFileSync(join(liveInstance, 'config.json'), 'utf8'));
-  const archived = JSON.parse(readFileSync(join(scratch, 'config.json'), 'utf8'));
+  assertRegularFile(join(scratch, 'config.json'), 'Archive config.json');
+  assertRegularFile(join(scratch, '.env'), 'Archive .env');
+  let archived;
+  try { archived = JSON.parse(readFileSync(join(scratch, 'config.json'), 'utf8')); } catch { throw new Error('Archive config.json is not valid JSON; refusing'); }
+  checkScratchConfig(archived);
+  checkScratchEnv(readFileSync(join(scratch, '.env'), 'utf8'), { liveInstance, home });
   const excluded = excludedPorts(liveConfig, loopback(liveUrl));
   for (const value of [archived?.server?.port, archived?.database?.embeddedPostgresPort]) { const n = Number(value); if (Number.isInteger(n) && n > 0) excluded.add(n); }
   let ports;
