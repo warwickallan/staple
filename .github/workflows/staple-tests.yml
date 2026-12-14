@@ -1,13 +1,10 @@
 name: Staple tests
 # Runs on GitHub's machines so the HP's disk isn't needed. Only the tests a change touches, plus the list below.
+# Called by staple-gate.yml when a PR needs it (scripts/ci-gate.mjs has the paths); the gate holds the concurrency group.
 on:
-  pull_request:
-    paths: ['app/**', '.github/workflows/staple-tests.yml']
+  workflow_call:
 permissions:
   contents: read
-concurrency:
-  group: staple-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   tests:
     runs-on: ubuntu-24.04
