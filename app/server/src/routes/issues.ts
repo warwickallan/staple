@@ -17422,6 +17422,7 @@ export function issueRoutes(
       const statusChangedFromBacklog =
         existing.status === "backlog" &&
         issue.status !== "backlog" &&
+        !isClosedIssueStatus(issue.status) &&
         req.body.status !== undefined;
       const statusChangedFromClosedToTodo =
         isClosedIssueStatus(existing.status) &&
