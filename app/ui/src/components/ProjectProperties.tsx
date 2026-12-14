@@ -299,10 +299,13 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   // GH-14: the lead can be a person (an active member) or an agent, never both; the same picker shape as a goal's owner.
   const leadUserOptions = decisionOwnerOptions;
   const selectedLeadValue = project.leadUserId ? `user:${project.leadUserId}` : project.leadAgentId ?? "";
+  // Send the other kind's `null` only when it is set (the server clears it too), as GoalProperties does for owners.
   function leadPatch(value: string) {
-    if (value === "") return { leadAgentId: null, leadUserId: null };
-    if (value.startsWith("user:")) return { leadUserId: value.slice("user:".length), leadAgentId: null };
-    return { leadAgentId: value, leadUserId: null };
+    if (value === "") return { leadAgentId: null, ...(project.leadUserId ? { leadUserId: null } : {}) };
+    if (value.startsWith("user:")) {
+      return { leadUserId: value.slice("user:".length), ...(project.leadAgentId ? { leadAgentId: null } : {}) };
+    }
+    return { leadAgentId: value, ...(project.leadUserId ? { leadUserId: null } : {}) };
   }
   const projectGoalIds = useMemo(
     () => (project.goalIds?.length ? project.goalIds : project.goalId ? [project.goalId] : []),
