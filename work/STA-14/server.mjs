@@ -26,6 +26,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML = readFileSync(join(__dirname, 'public', 'index.html'), 'utf8');
 const BUILD_HTML = readFileSync(join(__dirname, 'public', 'build.html'), 'utf8');
+const CHANGED_SINCE_VIEW_JS = readFileSync(join(__dirname, 'public', 'changed-since-view.mjs'), 'utf8');
 
 export const DEFAULT_PORT = 3210;
 export const LOOPBACK_HOST = '127.0.0.1';
@@ -55,10 +56,21 @@ function sendHtml(res, html, headOnly = false) {
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-Frame-Options': 'SAMEORIGIN',
-    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'",
   });
   if (headOnly) return res.end();
   res.end(html);
+}
+
+function sendJs(res, js, headOnly = false) {
+  res.writeHead(200, {
+    'Content-Type': 'text/javascript; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  });
+  if (headOnly) return res.end();
+  res.end(js);
 }
 
 export function createStapleServer(options = {}) {
@@ -109,6 +121,10 @@ export function createStapleServer(options = {}) {
 
       if (url.pathname === '/' || url.pathname === '/index.html') {
         return sendHtml(res, INDEX_HTML, headOnly);
+      }
+
+      if (url.pathname === '/changed-since-view.mjs') {
+        return sendJs(res, CHANGED_SINCE_VIEW_JS, headOnly);
       }
 
       if (/^\/build\/[^/]+$/.test(url.pathname)) {
