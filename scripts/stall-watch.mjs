@@ -43,6 +43,18 @@
 // code (relay-rejected, timeout, send-threw) and the next run retries while the same stall is still open.
 // If any of the three required settings is missing the run stops at once with a non-zero exit.
 // Without --notify-buzz nothing is sent and the output and log are unchanged.
+//
+// Delivery alerts in two tiers (GH-21, same --notify-buzz and the same settings, only with --bridge-log and/or --gateway-log):
+//   --owner-pubkey HEX|npub1...     (env STAPLE_OWNER_PUBKEY)     tier 1 recipient; unset = tier 1 is skipped, never sent to Crumpet instead
+//   --delivery-owner-minutes N      default 30    an UNANSWERED/NOT-TAKEN row still open this long: ONE DM to the owner
+//   --delivery-warwick-minutes N    default 120   still open this long: ONE DM to the Crumpet pubkey above
+//   --bridge-config FILE            the bridge's config.json; only its static "names" map is read (pubkey -> name), no lookups
+// A row is open until a posted reply (replyTo = its id) appears in the bridge log, or a later TAKEN for its id. Age is now minus
+// the woke time (wokeAt on the UNANSWERED line; else that line's own time minus its window), or now minus the NOT-TAKEN time.
+// Each tier is notified once, tracked in <out>.notified.json under delivery|<source>|<id>|owner and ...|warwick; a failed send
+// is retried each run while the row is open. The DM never holds message text, full ids or keys:
+//   "Staple delivery for owner: <agent|unknown> has not <answered|taken> a message for <age> (channel <8>, from <name|8>, wake <8>)."
+// The printed count line is the same with or without --notify-buzz. Tests use --now as the clock.
 
 import { readFileSync, appendFileSync, existsSync, writeFileSync, renameSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -457,6 +469,10 @@ export function options(argv) {
     '--buzz-identity': 'buzzIdentity',
     '--buzz-dir': 'buzzDir',
     '--board-url': 'boardUrl',
+    '--owner-pubkey': 'ownerPubkey',
+    '--delivery-owner-minutes': 'deliveryOwnerMinutes',
+    '--delivery-warwick-minutes': 'deliveryWarwickMinutes',
+    '--bridge-config': 'bridgeConfig',
   };
   const result = { paperclip: 'http://127.0.0.1:3100', out: 'shadow-log.jsonl' };
   for (let i = 0; i < argv.length; i++) {
@@ -589,9 +605,11 @@ export function collectDelivery({ bridgeLog = '', gatewayLog = '', deliveryStatu
     if (event.ev === 'posted' && typeof event.replyTo === 'string') answered.add(event.replyTo);
     if (event.ev === 'UNANSWERED' && typeof event.id === 'string' && !seenUnanswered.has(event.id)) {
       seenUnanswered.add(event.id);
+      const who = Object.fromEntries(['agent', 'channel', 'root', 'from', 'wokeAt'].filter(k => textField(event[k])).map(k => [k, event[k]]));
       unanswered.push({
         source: 'bridge-log',
         id: event.id,
+        ...who,
         at: textField(event.at),
         minutes: typeof event.minutes === 'number' ? event.minutes : null,
       });
@@ -686,8 +704,15 @@ export function notifyConfig(opts, env = process.env) {
   if (!/^[0-9a-f]{64}$/i.test(recipientPubkey) && !/^npub1[0-9a-z]+$/.test(recipientPubkey)) {
     throw new Error('The Crumpet pubkey must be 64 hex characters or an npub1... key');
   }
+  const ownerPubkey = pick('ownerPubkey', 'STAPLE_OWNER_PUBKEY');
+  if (ownerPubkey && !/^[0-9a-f]{64}$/i.test(ownerPubkey) && !/^npub1[0-9a-z]+$/.test(ownerPubkey)) {
+    throw new Error('The owner pubkey must be 64 hex characters or an npub1... key');
+  }
   return {
     recipientPubkey,
+    ownerPubkey,
+    deliveryOwnerMinutes: numberOption(opts.deliveryOwnerMinutes ?? 30, '--delivery-owner-minutes'),
+    deliveryWarwickMinutes: numberOption(opts.deliveryWarwickMinutes ?? 120, '--delivery-warwick-minutes'),
     identityFile: pick('buzzIdentity', 'STAPLE_BUZZ_IDENTITY'),
     buzzDir: pick('buzzDir', 'STAPLE_BUZZ_DIR'),
     boardUrl: pick('boardUrl', 'STAPLE_BOARD_URL'),
@@ -718,7 +743,10 @@ function writeNotified(file, state) {
 }
 
 function ageOf(fromIso, nowMs) {
-  const from = parseTime(fromIso);
+  return ageFromMs(parseTime(fromIso), nowMs);
+}
+
+function ageFromMs(from, nowMs) {
   if (from == null || from > nowMs) return null;
   const minutes = Math.floor((nowMs - from) / MINUTE);
   if (minutes < 60) return `${minutes}m`;
@@ -786,6 +814,71 @@ async function notifyWarwick({ alerts, cards, promises, now, config, notify, sen
   return { sent, extraLines };
 }
 
+// --- Delivery alerts in two tiers (GH-21) ------------------------------------------------------------------------
+
+// The bridge's static names map only (pubkey -> name), as bridge.mjs senderLine reads cfg.names. No profile lookups.
+function bridgeNames(file) {
+  if (!file) return {};
+  const body = readJson(file);
+  const names = body && typeof body === 'object' ? body.names : null;
+  return names && typeof names === 'object' && !Array.isArray(names) ? names : {};
+}
+
+function senderName(from, names) {
+  if (typeof from !== 'string' || !from) return 'unknown';
+  const known = Object.hasOwn(names, from) && typeof names[from] === 'string' ? names[from].replace(/[\r\n]+/g, ' ').trim().slice(0, 32) : '';
+  return known || from.slice(0, 8);
+}
+
+function deliveryRows(delivery) {
+  const rows = [];
+  for (const item of delivery?.unanswered ?? []) {
+    const woke = parseTime(item.wokeAt);
+    const logged = parseTime(item.at);
+    const start = woke ?? (logged != null && typeof item.minutes === 'number' ? logged - item.minutes * MINUTE : null);
+    rows.push({ source: item.source, id: item.id, start, verb: 'answered', agent: item.agent, channel: item.channel, from: item.from });
+  }
+  for (const item of delivery?.notTaken ?? []) {
+    rows.push({ source: item.source, id: item.id, start: parseTime(item.at), verb: 'taken', agent: item.agent });
+  }
+  return rows.filter(row => typeof row.id === 'string' && row.id && row.start != null);
+}
+
+function deliveryText(row, tier, age, names, config) {
+  const short = value => (typeof value === 'string' && value ? value.slice(0, 8) : 'unknown');
+  const who = tier === 'owner' ? 'owner' : config.warwick;
+  const agent = typeof row.agent === 'string' && row.agent ? row.agent.replace(/\s+/g, ' ').trim().slice(0, 32) : 'unknown';
+  return `Staple delivery for ${who}: ${agent} has not ${row.verb} a message for ${age} (channel ${short(row.channel)}, from ${senderName(row.from, names)}, wake ${short(row.id)}).`;
+}
+
+// One DM per tier per open row. notifiedAt is set only on relay OK; a failure is kept (failedAt, error, attempts) and retried
+// on the next run while the row is still open. Answered or taken rows are not in `delivery`, so they never send again.
+async function notifyDelivery({ delivery, now, config, notify, sender, statePath, names }) {
+  const notices = [];
+  const nowMs = now.getTime();
+  const tiers = [
+    { tier: 'owner', minutes: notify.deliveryOwnerMinutes, recipientPubkey: notify.ownerPubkey },
+    { tier: 'warwick', minutes: notify.deliveryWarwickMinutes, recipientPubkey: notify.recipientPubkey },
+  ];
+  let state = null;
+  for (const row of deliveryRows(delivery)) {
+    for (const { tier, minutes, recipientPubkey } of tiers) {
+      if (!recipientPubkey || nowMs - row.start < minutes * MINUTE) continue;
+      state ??= readNotified(statePath);
+      const key = `delivery|${row.source}|${row.id}|${tier}`;
+      if (state[key]?.notifiedAt) continue;
+      const text = deliveryText(row, tier, ageFromMs(row.start, nowMs), names, config);
+      const result = await attempt(sender, { ...notify, recipientPubkey }, text);
+      state[key] = result.ok
+        ? { notifiedAt: now.toISOString() }
+        : { failedAt: now.toISOString(), error: result.error, attempts: (state[key]?.attempts ?? 0) + 1 };
+      writeNotified(statePath, state);
+      notices.push(result.ok ? { key, tier, sent: true } : { key, tier, sent: false, error: result.error });
+    }
+  }
+  return notices;
+}
+
 export async function run(argv, { fetcher = fetch, log = console.log, cwd = process.cwd(), sender = defaultSender, env = process.env } = {}) {
   const opts = options(argv);
   const notify = opts.notifyBuzz ? notifyConfig(opts, env) : null;
@@ -802,10 +895,13 @@ export async function run(argv, { fetcher = fetch, log = console.log, cwd = proc
   if (notify) notified = await notifyWarwick({ alerts, cards, promises, now, config, notify, sender, statePath: `${out}.notified.json` });
   appendLog(out, notified ? [...alerts, ...notified.extraLines] : alerts);
   const delivery = deliveryFromOpts(opts);
+  const deliveryNotices = notify && delivery
+    ? await notifyDelivery({ delivery, now, config, notify, sender, statePath: `${out}.notified.json`, names: bridgeNames(opts.bridgeConfig) })
+    : [];
   const base = notified ? summarise(alerts, notified.sent) : summarise(alerts);
   const summary = delivery ? `${base}; ${summariseDelivery(delivery)}` : base;
   log(summary);
-  return notified ? { alerts, summary, delivery, notified: notified.sent } : { alerts, summary, delivery };
+  return notified ? { alerts, summary, delivery, notified: notified.sent, deliveryNotices } : { alerts, summary, delivery };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

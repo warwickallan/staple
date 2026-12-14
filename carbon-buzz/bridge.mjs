@@ -126,7 +126,8 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
   if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now() }; save(); }
   try {
     await agentapi(['send-message', '--title=Buzz message', cfg.conversationId, wakeText(m)]); st.pending.shift();
-    log({ ev: 'woke', id: m.id });
+    // Who/where only, never the text (GH-21): stall-watch uses these to say who has not answered what.
+    log({ ev: 'woke', id: m.id, agent: cfg.name, channel: m.channel, root: m.root || m.id, from: m.from, wokeAt: new Date().toISOString() });
   }
   catch (e) {
     m.tries += 1; nextTry = now() + Math.min(cfg.maxRetryMs, cfg.retryMs * 2 ** Math.min(m.tries - 1, 10)); log({ ev: 'wake-failed', id: m.id, tries: m.tries, err: e.message });
