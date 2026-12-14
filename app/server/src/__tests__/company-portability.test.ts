@@ -1884,52 +1884,56 @@ describe("company portability", () => {
     accessSvc.ensureMembership.mockResolvedValue(undefined);
     const portability = companyPortabilityService({} as any);
 
-    await portability.importBundle({
-      source: {
-        type: "inline",
-        files: {
-          "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/claudecoder/AGENTS.md\n  - agents/chief/AGENTS.md\n---\n",
-          "agents/claudecoder/AGENTS.md": "---\nname: ClaudeCoder\nslug: claudecoder\nkind: agent\n---\n\n# ClaudeCoder\n",
-          "agents/chief/AGENTS.md": "---\nname: Chief\nslug: chief\nkind: agent\n---\n\n# Chief\n",
-          ".paperclip.yaml": [
-            "schema: paperclip/v1",
-            "agents:",
-            "  claudecoder:",
-            "    role: engineer",
-            "    adapter:",
-            "      type: process",
-            "      config: {}",
-            "    permissions:",
-            "      canCreateAgents: false",
-            "      canAssignTasks: false",
-            "    permissionGrants:",
-            "      - permissionKey: agents:create",
-            "      - permissionKey: agents:read",
-            "  chief:",
-            "    role: ceo",
-            "    adapter:",
-            "      type: process",
-            "      config: {}",
-            "    permissions:",
-            "      canCreateAgents: false",
-            "",
-          ].join("\n"),
+    try {
+      await portability.importBundle({
+        source: {
+          type: "inline",
+          files: {
+            "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/claudecoder/AGENTS.md\n  - agents/chief/AGENTS.md\n---\n",
+            "agents/claudecoder/AGENTS.md": "---\nname: ClaudeCoder\nslug: claudecoder\nkind: agent\n---\n\n# ClaudeCoder\n",
+            "agents/chief/AGENTS.md": "---\nname: Chief\nslug: chief\nkind: agent\n---\n\n# Chief\n",
+            ".paperclip.yaml": [
+              "schema: paperclip/v1",
+              "agents:",
+              "  claudecoder:",
+              "    role: engineer",
+              "    adapter:",
+              "      type: process",
+              "      config: {}",
+              "    permissions:",
+              "      canCreateAgents: false",
+              "      canAssignTasks: false",
+              "    permissionGrants:",
+              "      - permissionKey: agents:create",
+              "      - permissionKey: agents:read",
+              "  chief:",
+              "    role: ceo",
+              "    adapter:",
+              "      type: process",
+              "      config: {}",
+              "    permissions:",
+              "      canCreateAgents: false",
+              "",
+            ].join("\n"),
+          },
         },
-      },
-      include: { company: false, agents: true, projects: false, issues: false },
-      target: { mode: "existing_company", companyId: "company-1" },
-      agents: "all",
-      collisionStrategy: "replace",
-    }, "user-1");
+        include: { company: false, agents: true, projects: false, issues: false },
+        target: { mode: "existing_company", companyId: "company-1" },
+        agents: "all",
+        collisionStrategy: "replace",
+      }, "user-1");
 
-    expect(agentSvc.create).not.toHaveBeenCalled();
-    expect(agentSvc.updatePermissions).not.toHaveBeenCalled();
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:create", false, null);
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "tasks:assign", false, null);
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:read", true, "user-1", null);
-    expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:create", true, expect.anything(), expect.anything());
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-2", "agents:create", false, null);
-    expect(accessSvc.setPrincipalPermission.mock.calls.filter(([, , id, key]) => id === "agent-2" && key === "tasks:assign")).toEqual([]);
+      expect(agentSvc.create).not.toHaveBeenCalled();
+      expect(agentSvc.updatePermissions).not.toHaveBeenCalled();
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:create", false, null);
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "tasks:assign", false, null);
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:read", true, "user-1", null);
+      expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:create", true, expect.anything(), expect.anything());
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-2", "agents:create", false, null);
+      expect(accessSvc.setPrincipalPermission.mock.calls.filter(([, , id, key]) => id === "agent-2" && key === "tasks:assign")).toEqual([]);
+    } finally {
+      agentSvc.update.mockReset();
+    }
   });
 
   it("leaves existing grants untouched on update import when the package omits them", async () => {
@@ -1940,36 +1944,40 @@ describe("company portability", () => {
     accessSvc.ensureMembership.mockResolvedValue(undefined);
     const portability = companyPortabilityService({} as any);
 
-    await portability.importBundle({
-      source: {
-        type: "inline",
-        files: {
-          "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/claudecoder/AGENTS.md\n---\n",
-          "agents/claudecoder/AGENTS.md": "---\nname: ClaudeCoder\nslug: claudecoder\nkind: agent\n---\n\n# ClaudeCoder\n",
-          ".paperclip.yaml": [
-            "schema: paperclip/v1",
-            "agents:",
-            "  claudecoder:",
-            "    role: engineer",
-            "    adapter:",
-            "      type: process",
-            "      config: {}",
-            "    permissions:",
-            "      canCreateSkills: false",
-            "    permissionGrants:",
-            "      - permissionKey: agents:suggest-changes",
-            "",
-          ].join("\n"),
+    try {
+      await portability.importBundle({
+        source: {
+          type: "inline",
+          files: {
+            "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/claudecoder/AGENTS.md\n---\n",
+            "agents/claudecoder/AGENTS.md": "---\nname: ClaudeCoder\nslug: claudecoder\nkind: agent\n---\n\n# ClaudeCoder\n",
+            ".paperclip.yaml": [
+              "schema: paperclip/v1",
+              "agents:",
+              "  claudecoder:",
+              "    role: engineer",
+              "    adapter:",
+              "      type: process",
+              "      config: {}",
+              "    permissions:",
+              "      canCreateSkills: false",
+              "    permissionGrants:",
+              "      - permissionKey: agents:suggest-changes",
+              "",
+            ].join("\n"),
+          },
         },
-      },
-      include: { company: false, agents: true, projects: false, issues: false },
-      target: { mode: "existing_company", companyId: "company-1" },
-      agents: "all",
-      collisionStrategy: "replace",
-    }, "user-1");
+        include: { company: false, agents: true, projects: false, issues: false },
+        target: { mode: "existing_company", companyId: "company-1" },
+        agents: "all",
+        collisionStrategy: "replace",
+      }, "user-1");
 
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledTimes(1);
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:suggest-changes", true, "user-1", null);
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledTimes(1);
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:suggest-changes", true, "user-1", null);
+    } finally {
+      agentSvc.update.mockReset();
+    }
   });
 
   it("treats legacy true flags as no-ops on update import and applies only explicit permissionGrants", async () => {
@@ -1986,59 +1994,63 @@ describe("company portability", () => {
     accessSvc.ensureMembership.mockResolvedValue(undefined);
     const portability = companyPortabilityService({} as any);
 
-    await portability.importBundle({
-      source: {
-        type: "inline",
-        files: {
-          "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/claudecoder/AGENTS.md\n  - agents/cmo/AGENTS.md\n  - agents/lowtrust/AGENTS.md\n---\n",
-          "agents/claudecoder/AGENTS.md": "---\nname: ClaudeCoder\nslug: claudecoder\nkind: agent\n---\n\n# ClaudeCoder\n",
-          "agents/cmo/AGENTS.md": "---\nname: CMO\nslug: cmo\nkind: agent\n---\n\n# CMO\n",
-          "agents/lowtrust/AGENTS.md": "---\nname: LowTrust\nslug: lowtrust\nkind: agent\n---\n\n# LowTrust\n",
-          ".paperclip.yaml": [
-            "schema: paperclip/v1",
-            "agents:",
-            "  claudecoder:",
-            "    role: engineer",
-            "    adapter:",
-            "      type: process",
-            "      config: {}",
-            "    permissions:",
-            "      canCreateAgents: true",
-            "      canAssignTasks: true",
-            "  cmo:",
-            "    role: cmo",
-            "    adapter:",
-            "      type: process",
-            "      config: {}",
-            "    permissions:",
-            "      canCreateAgents: true",
-            "      canAssignTasks: true",
-            "    permissionGrants:",
-            "      - permissionKey: agents:create",
-            "        scope:",
-            "          subtreeRootAgentId: agent-2",
-            "  lowtrust:",
-            "    role: engineer",
-            "    adapter:",
-            "      type: process",
-            "      config: {}",
-            "    permissions:",
-            "      trustPreset: low_trust_review",
-            "      canCreateAgents: true",
-            "      canAssignTasks: true",
-            "",
-          ].join("\n"),
+    try {
+      await portability.importBundle({
+        source: {
+          type: "inline",
+          files: {
+            "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/claudecoder/AGENTS.md\n  - agents/cmo/AGENTS.md\n  - agents/lowtrust/AGENTS.md\n---\n",
+            "agents/claudecoder/AGENTS.md": "---\nname: ClaudeCoder\nslug: claudecoder\nkind: agent\n---\n\n# ClaudeCoder\n",
+            "agents/cmo/AGENTS.md": "---\nname: CMO\nslug: cmo\nkind: agent\n---\n\n# CMO\n",
+            "agents/lowtrust/AGENTS.md": "---\nname: LowTrust\nslug: lowtrust\nkind: agent\n---\n\n# LowTrust\n",
+            ".paperclip.yaml": [
+              "schema: paperclip/v1",
+              "agents:",
+              "  claudecoder:",
+              "    role: engineer",
+              "    adapter:",
+              "      type: process",
+              "      config: {}",
+              "    permissions:",
+              "      canCreateAgents: true",
+              "      canAssignTasks: true",
+              "  cmo:",
+              "    role: cmo",
+              "    adapter:",
+              "      type: process",
+              "      config: {}",
+              "    permissions:",
+              "      canCreateAgents: true",
+              "      canAssignTasks: true",
+              "    permissionGrants:",
+              "      - permissionKey: agents:create",
+              "        scope:",
+              "          subtreeRootAgentId: agent-2",
+              "  lowtrust:",
+              "    role: engineer",
+              "    adapter:",
+              "      type: process",
+              "      config: {}",
+              "    permissions:",
+              "      trustPreset: low_trust_review",
+              "      canCreateAgents: true",
+              "      canAssignTasks: true",
+              "",
+            ].join("\n"),
+          },
         },
-      },
-      include: { company: false, agents: true, projects: false, issues: false },
-      target: { mode: "existing_company", companyId: "company-1" },
-      agents: "all",
-      collisionStrategy: "replace",
-    }, "user-1");
+        include: { company: false, agents: true, projects: false, issues: false },
+        target: { mode: "existing_company", companyId: "company-1" },
+        agents: "all",
+        collisionStrategy: "replace",
+      }, "user-1");
 
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledTimes(1);
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-2", "agents:create", true, "user-1", { subtreeRootAgentId: "agent-2" });
-    expect(accessSvc.setPrincipalPermission.mock.calls.filter(([, , id]) => id === "agent-1" || id === "agent-3")).toEqual([]);
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledTimes(1);
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-2", "agents:create", true, "user-1", { subtreeRootAgentId: "agent-2" });
+      expect(accessSvc.setPrincipalPermission.mock.calls.filter(([, , id]) => id === "agent-1" || id === "agent-3")).toEqual([]);
+    } finally {
+      agentSvc.update.mockReset();
+    }
   });
 
   it("preserves create import behavior when permissions state boolean flags without permissionGrants", async () => {
@@ -2056,44 +2068,48 @@ describe("company portability", () => {
     accessSvc.ensureMembership.mockResolvedValue(undefined);
     const portability = companyPortabilityService({} as any);
 
-    await portability.importBundle({
-      source: {
-        type: "inline",
-        files: {
-          "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/legacy-hirer/AGENTS.md\n  - agents/restricted/AGENTS.md\n---\n",
-          "agents/legacy-hirer/AGENTS.md": "---\nname: LegacyHirer\nslug: legacy-hirer\nkind: agent\n---\n\n# LegacyHirer\n",
-          "agents/restricted/AGENTS.md": "---\nname: Restricted\nslug: restricted\nkind: agent\n---\n\n# Restricted\n",
-          ".paperclip.yaml": [
-            "schema: paperclip/v1",
-            "agents:",
-            "  legacy-hirer:",
-            "    role: engineer",
-            "    adapter:",
-            "      type: process",
-            "      config: {}",
-            "    permissions:",
-            "      canCreateAgents: true",
-            "  restricted:",
-            "    role: engineer",
-            "    adapter:",
-            "      type: process",
-            "      config: {}",
-            "    permissions:",
-            "      canCreateAgents: false",
-            "      canAssignTasks: false",
-            "",
-          ].join("\n"),
+    try {
+      await portability.importBundle({
+        source: {
+          type: "inline",
+          files: {
+            "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/legacy-hirer/AGENTS.md\n  - agents/restricted/AGENTS.md\n---\n",
+            "agents/legacy-hirer/AGENTS.md": "---\nname: LegacyHirer\nslug: legacy-hirer\nkind: agent\n---\n\n# LegacyHirer\n",
+            "agents/restricted/AGENTS.md": "---\nname: Restricted\nslug: restricted\nkind: agent\n---\n\n# Restricted\n",
+            ".paperclip.yaml": [
+              "schema: paperclip/v1",
+              "agents:",
+              "  legacy-hirer:",
+              "    role: engineer",
+              "    adapter:",
+              "      type: process",
+              "      config: {}",
+              "    permissions:",
+              "      canCreateAgents: true",
+              "  restricted:",
+              "    role: engineer",
+              "    adapter:",
+              "      type: process",
+              "      config: {}",
+              "    permissions:",
+              "      canCreateAgents: false",
+              "      canAssignTasks: false",
+              "",
+            ].join("\n"),
+          },
         },
-      },
-      include: { company: false, agents: true, projects: false, issues: false },
-      target: { mode: "existing_company", companyId: "company-1" },
-      collisionStrategy: "rename",
-    }, "user-1");
+        include: { company: false, agents: true, projects: false, issues: false },
+        target: { mode: "existing_company", companyId: "company-1" },
+        collisionStrategy: "rename",
+      }, "user-1");
 
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "imported-legacyhirer", "tasks:assign", true, "user-1");
-    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "imported-restricted", "tasks:assign", true, "user-1");
-    expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith("company-1", "agent", "imported-legacyhirer", "agents:create", expect.anything(), expect.anything(), expect.anything());
-    expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith("company-1", "agent", "imported-restricted", "agents:create", expect.anything(), expect.anything());
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "imported-legacyhirer", "tasks:assign", true, "user-1");
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "imported-restricted", "tasks:assign", true, "user-1");
+      expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith("company-1", "agent", "imported-legacyhirer", "agents:create", expect.anything(), expect.anything(), expect.anything());
+      expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith("company-1", "agent", "imported-restricted", "agents:create", expect.anything(), expect.anything());
+    } finally {
+      agentSvc.create.mockReset();
+    }
   });
 
   it("reads env inputs back from .paperclip.yaml during preview import", async () => {
