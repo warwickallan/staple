@@ -181,7 +181,7 @@ recover_rc() {
   fi
   mv -- "$post" "$instance" || { echo "Cannot move $post back to $instance; it is untouched." >&2; return 1; }
   ln -sfn -- "$new" "$pc" || { echo "Cannot relink $pc to $new." >&2; return 1; }
-  if [[ -n $plugin_dir ]] && ! plugin_sdk_link "$new"; then echo "Plugin SDK not relinked to the RC: disable the plugin in $plugin_dir." >&2; fi
+  if [[ -n $plugin_dir ]] && ! plugin_sdk_link "$new"; then rm -f -- "$plugin_dir/node_modules/@paperclipai/plugin-sdk"; echo "Plugin SDK not relinked to the RC: removed the stale link; disable the plugin in $plugin_dir." >&2; fi
   "$start_script" 9>&- || { echo 'Starting the RC failed.' >&2; return 1; }
   wait_version "$new_version" || return 1
   echo "Back on the RC: $new ($new_version)" >&2
