@@ -1,4 +1,4 @@
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, gt, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns } from "@paperclipai/db";
 import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
@@ -6,22 +6,25 @@ import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 
 export const CROSS_ISSUE_INFLUENCE_LIMIT = 20;
+export const CROSS_ISSUE_INFLUENCE_DAILY_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const CROSS_ISSUE_INFLUENCE_ENFORCE_AT = new Date("2026-08-11T00:00:00.000Z");
 
 const CROSS_ISSUE_INFLUENCE_ACTIVITY = "issue.cross_issue_influence_observed";
 const CROSS_ISSUE_INFLUENCE_REJECTED_ACTIVITY = "issue.cross_issue_influence_cap_rejected";
 
 /**
- * Every kind shares one per-run counter. `interaction_resolution` covers the
- * issue-thread accept/reject/respond/verdict routes: an open `anyone` resolver
- * audience is not a licence to resolve, wake, and spawn suggested tasks across
- * the whole company from one run.
+ * Every kind shares one per-run counter (or per-agent rolling 24-hour counter
+ * for runless writes authorized via tasks:write_without_run). `interaction_resolution`
+ * covers the issue-thread accept/reject/respond/verdict routes: an open `anyone`
+ * resolver audience is not a licence to resolve, wake, and spawn suggested tasks
+ * across the whole company from one run.
  */
 export type CrossIssueInfluenceKind = "comment" | "update" | "interaction_resolution";
 
 export type CrossIssueInfluenceDecision = {
   allowed: boolean;
   mode: "log_only" | "enforce";
+  scope?: "run" | "daily";
   count: number;
   cap: number;
   enforceAt: string;
@@ -71,7 +74,8 @@ export async function observeCrossIssueInfluence(
   db: Db,
   input: {
     companyId: string;
-    runId: string;
+    runId?: string | null;
+    allowWithoutRun?: boolean;
     agentId: string;
     responsibleUserId?: string | null;
     targetIssueId: string;
@@ -80,9 +84,89 @@ export async function observeCrossIssueInfluence(
     now?: Date;
   },
 ): Promise<CrossIssueInfluenceDecision | null> {
+  if (input.runId === undefined || input.runId === null) {
+    if (!input.allowWithoutRun) throw crossIssueInfluenceRunContextError();
+    const now = input.now ?? new Date();
+    const windowStart = new Date(now.getTime() - CROSS_ISSUE_INFLUENCE_DAILY_WINDOW_MS);
+
+    return db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`cross-issue-influence-daily:${input.companyId}:${input.agentId}`}, 0))`,
+      );
+
+      const priorCount = await tx
+        .select({ count: count() })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.companyId, input.companyId),
+          eq(activityLog.agentId, input.agentId),
+          isNull(activityLog.runId),
+          eq(activityLog.action, CROSS_ISSUE_INFLUENCE_ACTIVITY),
+          gt(activityLog.createdAt, windowStart),
+        ))
+        .then((rows) => Number(rows[0]?.count ?? 0));
+      const decision: CrossIssueInfluenceDecision = {
+        ...evaluateCrossIssueInfluenceLimit({ priorCount, now }),
+        scope: "daily",
+      };
+
+      await tx.insert(activityLog).values({
+        companyId: input.companyId,
+        actorType: "agent",
+        actorId: input.agentId,
+        agentId: input.agentId,
+        runId: null,
+        responsibleUserId: input.responsibleUserId ?? null,
+        action: decision.allowed
+          ? CROSS_ISSUE_INFLUENCE_ACTIVITY
+          : CROSS_ISSUE_INFLUENCE_REJECTED_ACTIVITY,
+        entityType: "issue",
+        entityId: input.targetIssueId,
+        ...(input.now ? { createdAt: input.now } : {}),
+        details: {
+          kind: input.kind,
+          scope: "daily",
+          withoutRun: true,
+          sourceIssueId: null,
+          targetIssueId: input.targetIssueId,
+          targetIssueIdentifier: input.targetIssueIdentifier ?? null,
+          count: decision.count,
+          cap: decision.cap,
+          mode: decision.mode,
+          enforceAt: decision.enforceAt,
+          allowed: decision.allowed,
+        },
+      });
+
+      const logContext = {
+        event: "cross_issue_influence_cap",
+        scope: "daily",
+        companyId: input.companyId,
+        runId: null,
+        agentId: input.agentId,
+        sourceIssueId: null,
+        targetIssueId: input.targetIssueId,
+        kind: input.kind,
+        count: decision.count,
+        cap: decision.cap,
+        mode: decision.mode,
+        enforceAt: decision.enforceAt,
+        allowed: decision.allowed,
+      };
+      if (decision.allowed) {
+        logger.info(logContext, "runless issue write observed");
+      } else {
+        logger.warn(logContext, "runless issue write daily cap exceeded");
+      }
+
+      return decision;
+    });
+  }
+
   // API-key callers control the run header. Reject malformed UUIDs before the
   // database can turn an untrusted identifier into a PostgreSQL cast error.
   if (!isUuidLike(input.runId)) throw crossIssueInfluenceRunContextError();
+  const runId = input.runId;
 
   return db.transaction(async (tx) => {
     const run = await tx
@@ -95,7 +179,7 @@ export async function observeCrossIssueInfluence(
       })
       .from(heartbeatRuns)
       .where(and(
-        eq(heartbeatRuns.id, input.runId),
+        eq(heartbeatRuns.id, runId),
         eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, input.agentId),
       ))
@@ -128,7 +212,7 @@ export async function observeCrossIssueInfluence(
       .from(activityLog)
       .where(and(
         eq(activityLog.companyId, input.companyId),
-        eq(activityLog.runId, input.runId),
+        eq(activityLog.runId, runId),
         eq(activityLog.action, CROSS_ISSUE_INFLUENCE_ACTIVITY),
       ))
       .then((rows) => Number(rows[0]?.count ?? 0));
@@ -139,13 +223,14 @@ export async function observeCrossIssueInfluence(
       actorType: "agent",
       actorId: input.agentId,
       agentId: input.agentId,
-      runId: input.runId,
+      runId,
       responsibleUserId: input.responsibleUserId ?? run.responsibleUserId ?? null,
       action: decision.allowed
         ? CROSS_ISSUE_INFLUENCE_ACTIVITY
         : CROSS_ISSUE_INFLUENCE_REJECTED_ACTIVITY,
       entityType: "issue",
       entityId: input.targetIssueId,
+      ...(input.now ? { createdAt: input.now } : {}),
       details: {
         kind: input.kind,
         sourceIssueId,
@@ -162,7 +247,7 @@ export async function observeCrossIssueInfluence(
     const logContext = {
       event: "cross_issue_influence_cap",
       companyId: input.companyId,
-      runId: input.runId,
+      runId,
       agentId: input.agentId,
       sourceIssueId,
       targetIssueId: input.targetIssueId,
@@ -188,10 +273,11 @@ export function crossIssueInfluenceLimitError(
   context: { actorLabel?: string | null; assigneeLabel?: string | null; issueIdentifier?: string | null } = {},
 ) {
   // The cap is a rate backstop, not a permission decision — the shared copy
-  // contract says so explicitly, and names the next run as the way forward.
+  // contract says so explicitly, and names the next run (or daily window) as the way forward.
   const { body } = issueWriteDenialResponse("cross_issue_influence_cap_exceeded", {
     ...context,
     cap: decision.cap,
+    scope: decision.scope ?? "run",
     count: decision.count,
     enforceAt: decision.enforceAt,
   });
@@ -200,6 +286,7 @@ export function crossIssueInfluenceLimitError(
     details: {
       ...body.details,
       cap: decision.cap,
+      ...(decision.scope ? { scope: decision.scope } : {}),
       count: decision.count,
       mode: decision.mode,
       enforceAt: decision.enforceAt,

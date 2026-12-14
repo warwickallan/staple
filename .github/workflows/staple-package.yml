@@ -2,8 +2,8 @@ name: Staple package
 on:
   push:
     branches: [main]
-  pull_request:
-    paths: ['app/**', '.github/workflows/staple-package.yml', 'scripts/staple-package*.mjs']
+  # Pull requests: called by staple-gate.yml when needed (scripts/ci-gate.mjs has the paths).
+  workflow_call:
   workflow_dispatch:
 
 permissions:

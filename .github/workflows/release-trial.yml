@@ -20,6 +20,7 @@ jobs:
       issues: read
     outputs:
       tag: ${{ steps.select.outputs.tag }}
+      security: ${{ steps.select.outputs.security }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,6 +39,13 @@ jobs:
     if: needs.prepare.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      merge: ${{ steps.merge.outcome }}
+      conflicts: ${{ steps.merge.outputs.conflicts }}
+      install: ${{ steps.install.outcome }}
+      typecheck: ${{ steps.typecheck.outcome }}
+      tests: ${{ steps.tests.outcome }}
+      failed_tests: ${{ steps.tests.outputs.failed_tests }}
     permissions:
       contents: read
     steps:
@@ -51,17 +59,27 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: app/.nvmrc
-      - name: Merge and check release
+      - name: Merge release and capture the required tests
+        id: merge
         env:
           TRIAL_TAG: ${{ needs.prepare.outputs.tag }}
-        run: node scripts/release-trial.mjs run "$TRIAL_TAG" https://github.com/paperclipai/paperclip.git
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: trial-result
-          path: trial-result.json
-          if-no-files-found: ignore
-          retention-days: 1
+        run: node scripts/release-trial.mjs merge "$TRIAL_TAG" https://github.com/paperclipai/paperclip.git
+      - name: Install and prepare dependencies
+        id: install
+        if: steps.merge.outcome == 'success' && steps.merge.outputs.conflicts == '[]'
+        run: node scripts/release-trial.mjs install
+      - name: Typecheck server
+        id: typecheck
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        run: node scripts/release-trial.mjs typecheck
+      - name: Run Staple tests
+        id: tests
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        env:
+          TRIAL_TEST_FILES: ${{ steps.merge.outputs.tests }}
+        run: node scripts/release-trial.mjs tests
   post:
     needs: [prepare, trial]
     if: always() && needs.prepare.outputs.tag != ''
@@ -76,15 +94,25 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: trial-result
-          path: trial-artifact
+      # Publish the verdict from a fresh checkout using the runner's step outcomes.
       - name: Post validated result
-        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           TRIAL_TAG: ${{ needs.prepare.outputs.tag }}
+          TRIAL_SECURITY: ${{ needs.prepare.outputs.security }}
           TRIAL_JOB_RESULT: ${{ needs.trial.result }}
+          TRIAL_MERGE_OUTCOME: ${{ needs.trial.outputs.merge }}
+          TRIAL_CONFLICTS: ${{ needs.trial.outputs.conflicts }}
+          TRIAL_INSTALL_OUTCOME: ${{ needs.trial.outputs.install }}
+          TRIAL_TYPECHECK_OUTCOME: ${{ needs.trial.outputs.typecheck }}
+          TRIAL_TESTS_OUTCOME: ${{ needs.trial.outputs.tests }}
+          TRIAL_FAILED_TESTS: ${{ needs.trial.outputs.failed_tests }}
         run: node scripts/release-trial.mjs post
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trial-result
+          path: trial-result.json
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
