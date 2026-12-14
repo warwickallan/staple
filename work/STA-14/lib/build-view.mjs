@@ -4,7 +4,15 @@ import { DEFAULT_BOARD_UI_BASE, effectiveIssueStatus, sanitizeUiBase, truncateTe
 // A "build" is a parent card (no parentId) whose description links a GitHub issue,
 // the same rule scripts/github-card-sync.mjs uses. Sub-cards act as the steps/milestones.
 const GH_ISSUE_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/\d+(?!\d)/;
-const GH_PR_RE = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+(?!\d)/;
+const GH_PR_RE = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/\d+(?!\d)/g;
+
+// First PR URL in the text whose owner/repo pass the same strict check as issue links.
+function matchPrUrl(text) {
+  for (const m of String(text ?? '').matchAll(GH_PR_RE)) {
+    if (isGithubOwnerRepo(m[1], m[2])) return m[0];
+  }
+  return null;
+}
 
 const isClosed = (s) => s === 'done' || s === 'cancelled';
 
@@ -18,13 +26,13 @@ function isBuild(card) {
 }
 
 function firstPrUrl(card, comments) {
-  const fromText = `${card?.title ?? ''}\n${card?.description ?? ''}`.match(GH_PR_RE);
-  if (fromText) return fromText[0];
+  const fromText = matchPrUrl(`${card?.title ?? ''}\n${card?.description ?? ''}`);
+  if (fromText) return fromText;
   const sorted = [...(Array.isArray(comments) ? comments : [])]
     .sort((a, b) => Date.parse(a?.createdAt || 0) - Date.parse(b?.createdAt || 0));
   for (const c of sorted) {
-    const m = String(c?.body ?? '').match(GH_PR_RE);
-    if (m) return m[0];
+    const m = matchPrUrl(c?.body);
+    if (m) return m;
   }
   return null;
 }
