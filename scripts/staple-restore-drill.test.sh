@@ -181,8 +181,26 @@ expect_fail() { # NAME PATTERN
 }
 never_started() { ! grep -q '^start ' "$rec"; }
 
+# Stand-in dotenv for the fixture release: dotenv 17's LINE regex and quote handling.
+add_dotenv() {
+  mkdir -p "$home/pc/node_modules/dotenv"
+  printf '{"name":"paperclipai","version":"0.0.0"}\n' > "$home/pc/node_modules/paperclipai/package.json"
+  printf '{"name":"dotenv","version":"17.4.2","main":"index.js"}\n' > "$home/pc/node_modules/dotenv/package.json"
+  cat > "$home/pc/node_modules/dotenv/index.js" <<'JS'
+const LINE = /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/mg;
+exports.parse = src => {
+  const obj = {}; const lines = src.toString().replace(/\r\n?/mg, '\n'); LINE.lastIndex = 0; let m;
+  while ((m = LINE.exec(lines)) != null) {
+    let v = (m[2] || '').trim(); const q = v[0]; v = v.replace(/^(['"`])([\s\S]*)\1$/mg, '$2');
+    if (q === '"') v = v.replace(/\\n/g, '\n').replace(/\\r/g, '\r'); obj[m[1]] = v;
+  }
+  return obj;
+};
+JS
+}
+
 # ---- R1 happy path
-new_home r1; make_archive staple-pre-old.tgz; touch -d '2 days ago' "$archive"; make_archive "staple-pre-new.tgz"; newest=$archive
+new_home r1; add_dotenv; make_archive staple-pre-old.tgz; touch -d '2 days ago' "$archive"; make_archive "staple-pre-new.tgz"; newest=$archive
 before=$(live_hash); sum=$(sha256sum "$newest" | cut -d' ' -f1)
 run_drill r1 -- 
 [[ $status == 0 ]] || fail "R1: expected exit 0, got $status ($(tr '\n' '|' < "$base/out" | head -c 900) $(head -c 300 "$base/err"))"
@@ -201,7 +219,7 @@ kill -0 "${live_pids[-1]}" || fail 'R1: live fake server was stopped'
 ok 'R1 happy path: PASS, sha unchanged, scratch gone, no leftover process, live untouched'
 
 # ---- explicit --archive
-new_home r1b; make_archive staple-pre-a.tgz; a=$archive; make_archive staple-pre-b.tgz; touch -d '1 day ago' "$a"
+new_home r1b; add_dotenv; make_archive staple-pre-a.tgz; a=$archive; make_archive staple-pre-b.tgz; touch -d '1 day ago' "$a"
 run_drill r1b -- --archive "$a"
 [[ $status == 0 ]] && out_has staple-pre-a.tgz || fail 'R1b: --archive not honoured'
 ok 'R1b --archive PATH is honoured'
@@ -221,43 +239,43 @@ expect_fail 'R2 none' 'FAIL archive'
 ok 'R2 no archive: FAIL'
 
 # ---- R3 refusals before start
-new_home r3-3200; make_archive staple-pre-x.tgz
+new_home r3-3200; add_dotenv; make_archive staple-pre-x.tgz
 run_drill r3-3200 -- --ports 3200,41999
 expect_fail 'R3 3200' 'FAIL config'; never_started || fail 'R3 3200: started'
 ok 'R3 port 3200 refused before start'
-new_home r3-pg; make_archive staple-pre-x.tgz
+new_home r3-pg; add_dotenv; make_archive staple-pre-x.tgz
 run_drill r3-pg -- --ports 41999,54329
 expect_fail 'R3 pg' 'FAIL config'; never_started || fail 'R3 pg: started'
 ok 'R3 live PG port refused before start'
-new_home r3-live; sed -i "s|^{|{\"note\":\"see file://$instance/db\",|" "$instance/config.json"; make_archive staple-pre-x.tgz
+new_home r3-live; add_dotenv; sed -i "s|^{|{\"note\":\"see file://$instance/db\",|" "$instance/config.json"; make_archive staple-pre-x.tgz
 run_drill r3-live --
 expect_fail 'R3 leftover path' 'FAIL config'; never_started || fail 'R3 leftover: started'
 ok 'R3 leftover live path in config refused before start'
 
 # ---- R4 never healthy
-new_home r4; make_archive staple-pre-x.tgz
+new_home r4; add_dotenv; make_archive staple-pre-x.tgz
 run_drill r4 FAKE_NEVER_HEALTHY=1 -- --health-timeout-seconds 3
 expect_fail 'R4' 'FAIL healthy'; grep -q '^pg ' "$rec" || fail 'R4: pg never started'
 out_has 'PASS ports closed' || fail 'R4: ports not confirmed closed'
 ok 'R4 never healthy: FAIL, scratch removed, no process left'
 
 # ---- R5 unauthenticated accepted
-new_home r5; make_archive staple-pre-x.tgz
+new_home r5; add_dotenv; make_archive staple-pre-x.tgz
 run_drill r5 FAKE_ACCEPT_UNAUTH=1 --
 expect_fail 'R5' 'FAIL unauthenticated'
 ok 'R5 unauthenticated request accepted: FAIL'
 
 # ---- startup doctor error
-new_home doc; make_archive staple-pre-x.tgz
+new_home doc; add_dotenv; make_archive staple-pre-x.tgz
 run_drill doc FAKE_DOCTOR_ERROR=1 -- --health-timeout-seconds 5
 expect_fail 'doctor' 'FAIL startup doctor'
 ok 'startup doctor error detected: FAIL'
 
 # ---- R6 secret never printed (leaky server + doctor error + happy path)
-new_home r6; make_archive staple-pre-x.tgz
+new_home r6; add_dotenv; make_archive staple-pre-x.tgz
 run_drill r6 FAKE_LEAK=1 FAKE_DOCTOR_ERROR=1 -- --health-timeout-seconds 5
 expect_fail 'R6' 'FAIL startup doctor'
-new_home r6b; make_archive staple-pre-x.tgz
+new_home r6b; add_dotenv; make_archive staple-pre-x.tgz
 run_drill r6b FAKE_LEAK=1 --
 [[ $status == 0 ]] || fail 'R6b: leaky happy run did not pass'
 ! grep -rF -- "$planted" "$scratch/all-output" || fail 'R6: planted secret appeared in drill output'
@@ -265,11 +283,11 @@ run_drill r6b FAKE_LEAK=1 --
 ok 'R6 planted secret never in stdout/stderr'
 
 # ---- compare differences
-new_home cmp; make_archive staple-pre-x.tgz
+new_home cmp; add_dotenv; make_archive staple-pre-x.tgz
 run_drill cmp FAKE_ISSUES=6 -- --expect-equal
 expect_fail 'expect-equal' 'DIFF'
 ok '--expect-equal with a count difference: FAIL'
-new_home cmp2; make_archive staple-pre-x.tgz
+new_home cmp2; add_dotenv; make_archive staple-pre-x.tgz
 run_drill cmp2 FAKE_ISSUES=6 --
 [[ $status == 0 ]] && out_has 'DIFF' && out_has 'RESTORE DRILL: PASS' || fail 'without --expect-equal: expected PASS with DIFF reported'
 ok 'without --expect-equal: PASS, difference reported'
@@ -285,7 +303,7 @@ no_scratch_left || fail 'held flock: scratch created'
 ok 'held installer flock: refused'
 
 # ---- postmaster.pid pointing outside scratch is never touched
-new_home decoy; make_archive staple-pre-x.tgz
+new_home decoy; add_dotenv; make_archive staple-pre-x.tgz
 node -e 'setInterval(()=>{},1e6)' -- -D "$base/elsewhere" >/dev/null 2>&1 &
 decoy=$!
 run_drill decoy FAKE_DECOY_PID="$decoy" --

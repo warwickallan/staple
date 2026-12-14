@@ -28,6 +28,24 @@ done
 # The attached form "-D<dir>": same fake, different argument shape.
 write_fake_attached() { write_fake "$1"; sed -i "s|'--', '-D', db\]|'--', '-D' + db]|" "$1"; grep -q "'-D' + db" "$1" || fail 'could not build the -D<dir> fake'; }
 
+# Stand-in dotenv for the fixture release: dotenv 17's LINE regex and quote handling.
+add_dotenv() {
+  mkdir -p "$home/pc/node_modules/dotenv"
+  printf '{"name":"paperclipai","version":"0.0.0"}\n' > "$home/pc/node_modules/paperclipai/package.json"
+  printf '{"name":"dotenv","version":"17.4.2","main":"index.js"}\n' > "$home/pc/node_modules/dotenv/package.json"
+  cat > "$home/pc/node_modules/dotenv/index.js" <<'JS'
+const LINE = /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/mg;
+exports.parse = src => {
+  const obj = {}; const lines = src.toString().replace(/\r\n?/mg, '\n'); LINE.lastIndex = 0; let m;
+  while ((m = LINE.exec(lines)) != null) {
+    let v = (m[2] || '').trim(); const q = v[0]; v = v.replace(/^(['"`])([\s\S]*)\1$/mg, '$2');
+    if (q === '"') v = v.replace(/\\n/g, '\n').replace(/\\r/g, '\r'); obj[m[1]] = v;
+  }
+  return obj;
+};
+JS
+}
+
 refused() { # NAME PATTERN: refused before start, no scratch, no leak
   expect_fail "$1" "$2"; never_started || fail "$1: server was started"
   ! grep -rF -- "$planted" "$base/out" "$base/err" || fail "$1: planted value was printed"
@@ -67,7 +85,7 @@ run_drill x --; kill "$locker" 2>/dev/null || true
 [[ $status != 0 ]] && out_has 'install in progress' || fail 'lock-first: expected the lock refusal even with no archive'
 ok 'S5 installer lock checked before archive discovery'
 # S6 "-D<dir>" postmaster command line is recognised and the scratch Postgres stopped
-new_home attached; write_fake_attached "$home/pc/node_modules/paperclipai/dist/index.js"; make_archive staple-pre-x.tgz
+new_home attached; add_dotenv; write_fake_attached "$home/pc/node_modules/paperclipai/dist/index.js"; make_archive staple-pre-x.tgz
 run_drill x --
 [[ $status == 0 ]] || fail "attached -D: expected PASS, got $status ($(tr '\n' '|' < "$base/out" | head -c 700))"
 out_has 'scratch Postgres stopped' || fail 'attached -D: Postgres not stopped'
