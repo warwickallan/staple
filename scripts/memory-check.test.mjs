@@ -142,6 +142,31 @@ test('type may sit under metadata:, as Claude Code memory writes it; a missing t
   assert.match(parseFrontmatter('---\nmetadata:\n  type: a\n  type: b\n---\n').reason, /metadata\.type" appears twice/);
 });
 
+// Gravity, PR 99: name and description go through fieldOf, so a nested map never crashes the checker or matches.
+test('a name written as a nested map is a missing name, not a crash; a name under metadata: still counts for duplicates', () => {
+  const dir = tmp({
+    'MEMORY.md': '- [A](a.md) [D](d.md) [E](e.md)\n',
+    // name: with nested lines is a map. Before the fix: TypeError (name.trim is not a function).
+    'a.md': '---\nname:\n  first: Alpha\ndescription: The first sample fact about apples\ntype: user\n---\nText.\n',
+    // the name under metadata: is still the fact's name, so a clash with it is a real duplicate.
+    'd.md': '---\ndescription: Notes about deployment windows\ntype: project\nmetadata:\n  name: Shared\n---\nText.\n',
+    'e.md': '---\nname: shared\ndescription: Something unrelated about lunch\ntype: user\n---\nText.\n',
+  });
+  try { assert.deepEqual(rules(checkMemory(dir, { today: TODAY })), ['error a.md frontmatter', 'error e.md duplicate']); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('descriptions written as nested maps are missing, not compared as near-duplicates', () => {
+  const dir = tmp({
+    'MEMORY.md': '- [B](b.md) [C](c.md)\n',
+    // Before the fix: both maps were compared as objects and reported as near-duplicates.
+    'b.md': '---\nname: B\ndescription:\n  short: one thing\ntype: user\n---\nText.\n',
+    'c.md': '---\nname: C\ndescription:\n  short: something else entirely\ntype: user\n---\nText.\n',
+  });
+  try { assert.deepEqual(rules(checkMemory(dir, { today: TODAY })), ['error b.md frontmatter', 'error c.md frontmatter']); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 // Marley's pilot, 13 Dec, finding 2: a line that opens with the date and a colon is provenance.
 test('a line that opens with a date and a colon is provenance; a date later in the line is not', () => {
   const live = todayPatterns(TODAY);

@@ -142,16 +142,18 @@ export function checkMemory(dir, { today = new Date().toISOString().slice(0, 10)
     if (missing.length) add('error', f, 1, 'frontmatter', `missing ${missing.join(', ')}`);
     const type = fieldOf(fm.fields, 'type');
     if (type && !TYPES.includes(type.toLowerCase())) add('warn', f, 1, 'type', `type "${type}" is not one of ${TYPES.join(', ')}`);
-    if (fm.fields.name) {
-      const key = fm.fields.name.trim().toLowerCase();
+    // fieldOf, never the raw field: 'name:' or 'description:' with nested lines is a map, not text.
+    const name = fieldOf(fm.fields, 'name');
+    if (name) {
+      const key = name.trim().toLowerCase();
       if (names.has(key)) add('error', f, 1, 'duplicate', `same name as ${relative(root, names.get(key)).split(sep).join('/')}`);
       else names.set(key, f);
     }
-    parsed.push({ file: f, fields: fm.fields });
+    parsed.push({ file: f, description: fieldOf(fm.fields, 'description') });
   }
   for (let i = 0; i < parsed.length; i++) {
     for (let j = i + 1; j < parsed.length; j++) {
-      const a = parsed[i].fields.description, b = parsed[j].fields.description;
+      const a = parsed[i].description, b = parsed[j].description;
       if (a && b && similarity(a, b) >= NEAR_DUPLICATE) add('warn', parsed[j].file, 1, 'duplicate', `description nearly the same as ${relative(root, parsed[i].file).split(sep).join('/')}`);
     }
   }
