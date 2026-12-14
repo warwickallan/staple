@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Builds</title>
+<style>body{font:16px system-ui,sans-serif;max-width:44rem;margin:1rem auto;padding:0 1rem;line-height:1.45}
+li{margin:.7rem 0}ul{padding-left:0;list-style:none}
+.s{font-size:.8rem;border:1px solid #999;border-radius:4px;padding:0 .35rem;display:inline-block}
+.h-blocked{border-color:#991b1b;color:#991b1b;background:#fee2e2;font-weight:600}
+.h-stalled{border-color:#b45309;color:#92400e;background:#fef3c7;font-weight:600}
+.h-moving{border-color:#1d4ed8;color:#1e3a8a;background:#dbeafe}
+.h-done{border-color:#166534;color:#166534;background:#dcfce7}
+.muted{color:#555;font-size:.9rem}</style></head>
+<body><p><a href="/">&larr; Status screen</a></p><h1>Builds</h1><div id="app">Loading&hellip;</div>
+<script type="module">
+const el = (t, x, cls) => { const e = document.createElement(t); if (x !== undefined && x !== null) e.textContent = x; if (cls) e.className = cls; return e; };
+// BEGIN safeGithubUrl
+const RESERVED_GITHUB_OWNERS = new Set([
+  'login', 'logout', 'sessions', 'session', 'settings', 'signup', 'join',
+  'account', 'auth', 'oauth', 'password_reset', 'orgs', 'organizations',
+  'marketplace', 'sponsors', 'explore', 'notifications', 'pulls', 'issues',
+  'new', 'codespaces', 'copilot', 'features', 'pricing', 'enterprise',
+  'security', 'about', 'contact', 'site', 'topics', 'trending',
+  'collections', 'events', 'apps', 'users', 'search', 'stars',
+  'watching', 'dashboard',
+]);
+const GH_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const GH_REPO_RE = /^[A-Za-z0-9._-]+$/;
+const safeGithubUrl = (u) => {
+  if (typeof u !== 'string') return null;
+  const raw = u.trim();
+  const m = /^https:\/\/github\.com\/([^?#]*)([?#].*)?$/i.exec(raw);
+  if (!m || /[\\\u0000-\u001f\u007f]/.test(raw)) return null;
+  if (/%(?:2f|5c|0[0-9a-f]|1[0-9a-f]|7f)/i.test(m[1])) return null;
+  const segs = m[1].split('/');
+  if (segs.length < 2 || !GH_OWNER_RE.test(segs[0]) || RESERVED_GITHUB_OWNERS.has(segs[0].toLowerCase()) || !GH_REPO_RE.test(segs[1]) || segs[1] === '.' || segs[1] === '..') return null;
+  if (segs.some((s) => /^(?:\.|%2e){1,2}$/i.test(s))) return null;
+  try {
+    const p = new URL(raw);
+    return (p.protocol === 'https:' && p.hostname === 'github.com' && !p.username && !p.password && !p.port) ? p.href : null;
+  } catch { return null; }
+};
+// END safeGithubUrl
+const ID_RE = /^STA-[1-9][0-9]{0,8}$/;
+const HEALTHS = ['blocked', 'stalled', 'moving', 'not started', 'done'];
+const link = (href, text, check) => {
+  const safe = check(href);
+  if (!safe) return el('span', text);
+  const a = el('a', text); a.href = safe; a.rel = 'noopener noreferrer'; return a;
+};
+const buildHref = (id) => (typeof id === 'string' && ID_RE.test(id) ? '/build/' + id : null);
+function span(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null;
+  const m = Math.floor(ms / 60000), h = Math.floor(ms / 3600000), d = Math.floor(ms / 86400000);
+  return d >= 1 ? d + 'd' : h >= 1 ? h + 'h' : m + 'm';
+}
+function render(app, data) {
+  app.textContent = '';
+  const builds = Array.isArray(data.builds) ? data.builds : [];
+  if (!builds.length) { app.append(el('p', 'No builds yet.', 'muted')); return; }
+  const now = Date.parse(data.fetchedAt || '') || Date.now();
+  const ul = el('ul');
+  for (const b of builds) {
+    const li = el('li');
+    const title = (b.identifier || '?') + ' ' + (b.title || '');
+    const href = buildHref(b.identifier);
+    const head = el('div');
+    if (href) { const a = el('a', title); a.href = href; head.append(a); } else head.append(el('span', title));
+    head.append(' ', link(b.githubIssueUrl, 'GitHub issue', safeGithubUrl));
+    li.append(head);
+    const health = HEALTHS.includes(b.health) ? b.health : 'stalled';
+    const line = el('div');
+    line.append(el('span', (b.progress && b.progress.label) || '', 'muted'), ' ', el('span', health, 's h-' + health.replace(' ', '-')));
+    if (health === 'blocked') {
+      const f = span(b.blockedFor);
+      line.append(' ' + (f ? 'blocked ' + f : 'blocked'));
+    }
+    li.append(line);
+    if (health === 'blocked' && Array.isArray(b.waitingOn) && b.waitingOn.length) {
+      li.append(el('div', 'waiting on ' + b.waitingOn.map((w) => (w.identifier || '?') + ' ' + (w.title || '')).join(', '), 'muted'));
+    }
+    const t = Date.parse(b.lastOutcomeAt || '');
+    const ago = Number.isFinite(t) ? span(now - t) : null;
+    li.append(el('div', 'last outcome: ' + (Number.isFinite(t) ? (ago === '0m' ? 'just now' : (ago || 'just now') + (ago ? ' ago' : '')) : 'none yet'), 'muted'));
+    ul.append(li);
+  }
+  app.append(ul);
+}
+fetch('/api/builds').then((r) => r.json().then((b) => ({ r, b }))).then(({ r, b }) => {
+  const app = document.getElementById('app');
+  if (!r.ok || !b.ok) { app.textContent = 'The board did not answer.'; return; }
+  render(app, b);
+}).catch(() => { document.getElementById('app').textContent = 'Could not load.'; });
+</script></body></html>

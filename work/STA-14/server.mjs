@@ -15,7 +15,7 @@ import {
   DEFAULT_STALE_HOURS,
   buildBoardView,
 } from './lib/board-view.mjs';
-import { buildBuildView } from './lib/build-view.mjs';
+import { buildBuildView, summarizeBuilds } from './lib/build-view.mjs';
 import {
   DEFAULT_TRACE_TIMEOUT_MS,
   DEFAULT_TRACE_TTL_MS,
@@ -26,6 +26,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML = readFileSync(join(__dirname, 'public', 'index.html'), 'utf8');
 const BUILD_HTML = readFileSync(join(__dirname, 'public', 'build.html'), 'utf8');
+const BUILDS_HTML = readFileSync(join(__dirname, 'public', 'builds.html'), 'utf8');
 const CHANGED_SINCE_VIEW_JS = readFileSync(join(__dirname, 'public', 'changed-since-view.mjs'), 'utf8');
 
 export const DEFAULT_PORT = 3210;
@@ -127,8 +128,45 @@ export function createStapleServer(options = {}) {
         return sendJs(res, CHANGED_SINCE_VIEW_JS, headOnly);
       }
 
+      if (url.pathname === '/builds') {
+        return sendHtml(res, BUILDS_HTML, headOnly);
+      }
+
       if (/^\/build\/[^/]+$/.test(url.pathname)) {
         return sendHtml(res, BUILD_HTML, headOnly);
+      }
+
+      if (url.pathname === '/api/builds') {
+        const now = nowFn();
+        try {
+          // Same loader as /api/build, unscoped. Comments are not needed to judge health, so skip them.
+          // Like /api/build there is no last-good cache: a board failure is a 503.
+          const snapshot = await loadSnapshot({
+            apiBase,
+            keyFile,
+            companyId: STAPLE_COMPANY_ID,
+            timeoutMs,
+            now,
+            fetchImpl: options.fetchImpl,
+            readFile: options.readFile,
+            commentLimit: 0,
+          });
+          if (snapshot?.availability && snapshot.availability.issues === false) {
+            return sendJson(res, 503, {
+              ok: false,
+              status: 'offline',
+              error: redactSecret((snapshot.warnings || []).join(' ') || 'Paperclip cards could not be loaded.'),
+            }, headOnly);
+          }
+          const builds = summarizeBuilds(snapshot, { now, boardUiBaseUrl });
+          return sendJson(res, 200, { ok: true, builds, fetchedAt: snapshot?.fetchedAt || null }, headOnly);
+        } catch (err) {
+          return sendJson(res, 503, {
+            ok: false,
+            status: 'offline',
+            error: redactSecret(err?.message || 'Paperclip did not answer.'),
+          }, headOnly);
+        }
       }
 
       const buildTraceMatch = url.pathname.match(/^\/api\/build\/([^/]+)\/trace$/);

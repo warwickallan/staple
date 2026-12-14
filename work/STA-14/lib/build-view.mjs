@@ -73,6 +73,27 @@ export function listBuilds(snapshot) {
   return issues.filter(isBuild).map((c) => ({ identifier: c.identifier, title: truncateText(c.title, 160), githubIssueUrl: githubIssueUrl(c) }));
 }
 
+// Non-cancelled sub-cards of a build are its steps. The raw card travels with each step so the
+// summary can read times; buildBuildView only ever exposes the step part.
+function stepCards(parent, issues, byId, comments, cardUrl) {
+  return issues
+    .filter((c) => c?.parentId === parent.id && c.status !== 'cancelled')
+    .map((c) => {
+      const status = effectiveIssueStatus(c);
+      return {
+        card: c,
+        step: {
+          identifier: c.identifier,
+          title: truncateText(c.title, 160),
+          status,
+          url: cardUrl(c),
+          evidenceUrl: firstPrUrl(c, comments[c.id]) || cardUrl(c),
+          waitingOn: status === 'blocked' ? waitingOn(c, byId) : [],
+        },
+      };
+    });
+}
+
 export function buildBuildView(snapshot, identifier, options = {}) {
   const ui = sanitizeUiBase(options.boardUiBaseUrl || DEFAULT_BOARD_UI_BASE);
   const issues = Array.isArray(snapshot?.issues) ? snapshot.issues : [];
@@ -83,19 +104,7 @@ export function buildBuildView(snapshot, identifier, options = {}) {
   const comments = snapshot?.commentsByIssueId || {};
   const cardUrl = (c) => `${ui}/STA/issues/${encodeURIComponent(c.identifier)}`;
 
-  const steps = issues
-    .filter((c) => c?.parentId === parent.id && c.status !== 'cancelled')
-    .map((c) => {
-      const status = effectiveIssueStatus(c);
-      return {
-        identifier: c.identifier,
-        title: truncateText(c.title, 160),
-        status,
-        url: cardUrl(c),
-        evidenceUrl: firstPrUrl(c, comments[c.id]) || cardUrl(c),
-        waitingOn: status === 'blocked' ? waitingOn(c, byId) : [],
-      };
-    });
+  const steps = stepCards(parent, issues, byId, comments, cardUrl).map((x) => x.step);
 
   const done = steps.filter((s) => s.status === 'done').length;
   return {
@@ -112,4 +121,75 @@ export function buildBuildView(snapshot, identifier, options = {}) {
     steps,
     fetchedAt: snapshot?.fetchedAt || null,
   };
+}
+
+// A build with no completed step in this window, and nothing blocked, is "stalled".
+export const BUILD_STALL_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+
+const HEALTH_RANK = { blocked: 0, stalled: 1, moving: 2, 'not started': 3, done: 4 };
+
+function timeMs(value) {
+  const t = Date.parse(value ?? '');
+  return Number.isFinite(t) ? t : null;
+}
+
+// When a DONE step finished: completedAt if the board gave one, else updatedAt. The updatedAt
+// fallback is for done steps only; an open step's updatedAt is activity, never an outcome.
+function doneAtMs(card) {
+  return timeMs(card.completedAt) ?? timeMs(card.updatedAt);
+}
+
+// Outcome-based delivery health. Only done times and blocked status count: comments, heartbeats
+// and updatedAt on open steps are activity and never change the health.
+export function summarizeBuilds(snapshot, options = {}) {
+  const nowMs = options.now === undefined ? Date.now() : new Date(options.now).getTime();
+  const ui = sanitizeUiBase(options.boardUiBaseUrl || DEFAULT_BOARD_UI_BASE);
+  const issues = Array.isArray(snapshot?.issues) ? snapshot.issues : [];
+  const byId = new Map(issues.filter((c) => c?.id).map((c) => [c.id, c]));
+  const comments = snapshot?.commentsByIssueId || {};
+  const cardUrl = (c) => `${ui}/STA/issues/${encodeURIComponent(c.identifier)}`;
+
+  const rows = issues.filter(isBuild).map((parent) => {
+    const steps = stepCards(parent, issues, byId, comments, cardUrl);
+    const done = steps.filter((x) => x.step.status === 'done');
+    const total = steps.length;
+    const doneTimes = done.map((x) => doneAtMs(x.card)).filter((t) => t !== null);
+    const lastOutcomeMs = doneTimes.length ? Math.max(...doneTimes) : null;
+
+    const row = {
+      identifier: parent.identifier,
+      title: truncateText(parent.title, 160),
+      url: `/build/${encodeURIComponent(parent.identifier)}`,
+      githubIssueUrl: githubIssueUrl(parent),
+      progress: { done: done.length, total, label: `${done.length} of ${total} steps done` },
+      health: 'stalled',
+      lastOutcomeAt: lastOutcomeMs === null ? null : new Date(lastOutcomeMs).toISOString(),
+    };
+
+    const blocked = steps.filter((x) => x.step.status === 'blocked');
+    if (total === 0) {
+      row.health = 'not started';
+    } else if (done.length === total) {
+      row.health = 'done';
+    } else if (blocked.length > 0) {
+      row.health = 'blocked';
+      // "Blocked since" is updatedAt: the board gives no status-change time. The oldest blocked
+      // step sets how long the build has been blocked; a step with no usable time sorts last.
+      const dated = blocked
+        .map((x) => ({ x, since: timeMs(x.card.updatedAt) }))
+        .sort((a, b) => (a.since ?? Infinity) - (b.since ?? Infinity) || String(a.x.step.identifier).localeCompare(String(b.x.step.identifier), 'en', { numeric: true }));
+      const oldest = dated[0];
+      row.blockedFor = oldest.since === null ? null : Math.max(0, nowMs - oldest.since);
+      row.waitingOn = oldest.x.step.waitingOn;
+    } else if (lastOutcomeMs !== null && nowMs - lastOutcomeMs <= BUILD_STALL_WINDOW_MS) {
+      row.health = 'moving';
+    }
+    return row;
+  });
+
+  const ident = (r) => String(r.identifier);
+  return rows.sort((a, b) =>
+    HEALTH_RANK[a.health] - HEALTH_RANK[b.health]
+    || (a.health === 'blocked' ? (b.blockedFor ?? -1) - (a.blockedFor ?? -1) : 0)
+    || ident(a).localeCompare(ident(b), 'en', { numeric: true }));
 }
