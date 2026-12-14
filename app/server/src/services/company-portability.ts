@@ -124,6 +124,12 @@ import {
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, permissionsImplyLowTrust } from "../lib/agent-permissions.js";
 import { resolveUpdatedAgentGrants, type ResolvedUpdatedAgentGrantChange } from "../lib/portability-agent-grants.js";
+import { stableJson } from "./managed-resource-drift.js";
+
+type AppliedAgentGrantChange = ResolvedUpdatedAgentGrantChange & {
+  kind: "granted" | "scope_changed" | "revoked";
+  previousScope?: Record<string, unknown> | null;
+};
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
@@ -3608,12 +3614,43 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     agentId: string,
     grantChanges: readonly ResolvedUpdatedAgentGrantChange[],
     grantedByUserId: string | null,
-  ) {
-    if (grantChanges.length === 0) return;
+    trackChanges = false,
+  ): Promise<AppliedAgentGrantChange[]> {
+    const applied: AppliedAgentGrantChange[] = [];
+    if (grantChanges.length === 0) return applied;
+    // Only read existing rows when the caller will audit; mock-db unit tests skip this.
+    const existingByKey = new Map<string, Record<string, unknown> | null>();
+    if (trackChanges) {
+      const rows = await db
+        .select({
+          permissionKey: principalPermissionGrants.permissionKey,
+          scope: principalPermissionGrants.scope,
+        })
+        .from(principalPermissionGrants)
+        .where(and(
+          eq(principalPermissionGrants.companyId, companyId),
+          eq(principalPermissionGrants.principalType, "agent"),
+          eq(principalPermissionGrants.principalId, agentId),
+          inArray(principalPermissionGrants.permissionKey, grantChanges.map((change) => change.permissionKey)),
+        ));
+      for (const row of rows) existingByKey.set(row.permissionKey, (row.scope as Record<string, unknown> | null) ?? null);
+    }
     if (grantChanges.some((change) => change.enabled)) {
       await access.ensureMembership(companyId, "agent", agentId, "member", "active");
     }
     for (const change of grantChanges) {
+      if (trackChanges) {
+        const existed = existingByKey.has(change.permissionKey);
+        const previousScope = existingByKey.get(change.permissionKey) ?? null;
+        const nextScope = change.scope ?? null;
+        if (change.enabled && !existed) {
+          applied.push({ ...change, kind: "granted" });
+        } else if (change.enabled && stableJson(previousScope) !== stableJson(nextScope)) {
+          applied.push({ ...change, kind: "scope_changed", previousScope });
+        } else if (!change.enabled && existed) {
+          applied.push({ ...change, kind: "revoked" });
+        }
+      }
       if (change.enabled) {
         await access.setPrincipalPermission(
           companyId,
@@ -3635,6 +3672,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         );
       }
     }
+    return applied;
   }
 
   function assertKnownImportAdapterType(type: string | null | undefined): string {
@@ -5331,19 +5369,41 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const updated = await agents.updatePermissions(agent.id, { canCreateAgents: false, [CEO_HIRING_DENIAL_KEY]: {
         actorType: "user", actorId: actorUserId ?? null, at: new Date().toISOString(),
       } }) as T | null;
+      const hadCreateGrant = canLogGrantChanges ? await hasAgentGrant(companyId, agent.id, "agents:create") : false;
       await access.setPrincipalPermission(companyId, "agent", agent.id, "agents:create", false, null);
+      if (hadCreateGrant) {
+        await logImportedAgentGrantChanges(
+          companyId,
+          agent.id,
+          [{ permissionKey: "agents:create", enabled: false, scope: null, kind: "revoked" }],
+          actorUserId ?? null,
+        );
+      }
       return updated;
     };
     const importedGrants = (agent: { role: string }, manifestAgent: { permissions?: unknown; permissionGrants?: PortableAgentPermissionGrant[] }) =>
       (manifestAgent.permissionGrants ?? []).filter(grant =>
         !(agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)));
+    // Exists only so mock-db unit tests (db = {}) can skip the audit; real dbs always log.
     const canLogGrantChanges =
       typeof (db as { select?: unknown }).select === "function"
       && typeof (db as { insert?: unknown }).insert === "function";
+    const hasAgentGrant = async (companyId: string, agentId: string, permissionKey: string) => {
+      const rows = await db
+        .select({ permissionKey: principalPermissionGrants.permissionKey })
+        .from(principalPermissionGrants)
+        .where(and(
+          eq(principalPermissionGrants.companyId, companyId),
+          eq(principalPermissionGrants.principalType, "agent"),
+          eq(principalPermissionGrants.principalId, agentId),
+          eq(principalPermissionGrants.permissionKey, permissionKey),
+        ));
+      return rows.length > 0;
+    };
     const logImportedAgentGrantChanges = async (
       companyId: string,
       agentId: string,
-      grantChanges: readonly ResolvedUpdatedAgentGrantChange[],
+      grantChanges: readonly AppliedAgentGrantChange[],
       grantedByUserId: string | null,
     ) => {
       if (!canLogGrantChanges || grantChanges.length === 0) return;
@@ -5364,6 +5424,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             enabled: change.enabled,
             source: "company_import",
             ...(change.enabled && change.scope ? { scope: change.scope } : {}),
+            ...(change.kind === "scope_changed"
+              ? { changeKind: "scope_changed", previousScope: change.previousScope ?? null }
+              : {}),
           },
         })),
         options?.interactionPublications,
@@ -5872,19 +5935,20 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               ceoHiringDenied,
               lowTrust: permissionsImplyLowTrust(manifestAgent.permissions) || permissionsImplyLowTrust(updated.permissions),
             });
-            const unappliedGrantChanges = grantChanges.filter(
+            const grantChangesToApply = grantChanges.filter(
               (change) => !(ceoHiringDenied && change.permissionKey === "agents:create" && !change.enabled),
             );
-            await applyImportedAgentPermissionGrants(
+            const appliedGrantChanges = await applyImportedAgentPermissionGrants(
               targetCompany.id,
               updated.id,
-              unappliedGrantChanges,
+              grantChangesToApply,
               actorUserId ?? null,
+              canLogGrantChanges,
             );
             await logImportedAgentGrantChanges(
               targetCompany.id,
               updated.id,
-              grantChanges,
+              appliedGrantChanges,
               actorUserId ?? null,
             );
             agentStatusById.set(updated.id, updated.status ?? agentStatusById.get(updated.id) ?? null);
@@ -5938,16 +6002,17 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             enabled: true,
             scope: grant.scope ?? null,
           }));
-          await applyImportedAgentPermissionGrants(
+          const appliedCreatedGrantChanges = await applyImportedAgentPermissionGrants(
             targetCompany.id,
             created.id,
             createdGrantChanges,
             actorUserId ?? null,
+            canLogGrantChanges,
           );
           await logImportedAgentGrantChanges(
             targetCompany.id,
             created.id,
-            createdGrantChanges,
+            appliedCreatedGrantChanges,
             actorUserId ?? null,
           );
           agentStatusById.set(created.id, created.status ?? (pauseAutomations ? "paused" : "idle"));
