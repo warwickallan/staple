@@ -61,10 +61,14 @@ export interface BuzzThreadsReadResult {
   fetchedAt: string;
 }
 
+const ALLOWED_PLAINTEXT_WS_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const EVENT_SIG_PATTERN = /^[0-9a-f]{128}$/i;
+
 export interface BuzzReaderConfig {
   configured: boolean;
   relayUrl: string | null;
   identityFile: string | null;
+  allowedChannels: string[];
 }
 
 export interface RawNostrEvent {
@@ -89,6 +93,7 @@ export interface BuzzRelaySocket {
 export interface BuzzReadOptions {
   relayUrl?: string | null;
   identityFile?: string | null;
+  allowedChannels?: readonly string[] | string | null;
   env?: Record<string, string | undefined>;
   connectTimeoutMs?: number;
   authGraceMs?: number;
@@ -184,16 +189,57 @@ export function sanitizeBuzzText(raw: unknown): string {
   return `${normalized.slice(0, MAX_MESSAGE_TEXT_LENGTH - 1)}…`;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function relayRedactionStrings(relayUrl: string | null | undefined): string[] {
+  if (typeof relayUrl !== "string") return [];
+  const trimmed = relayUrl.trim();
+  if (!trimmed) return [];
+  const out = new Set<string>([trimmed]);
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.origin && parsed.origin !== "null") out.add(parsed.origin);
+    if (parsed.host) out.add(parsed.host);
+    if (parsed.hostname) out.add(parsed.hostname);
+    const unbracketed = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (unbracketed) out.add(unbracketed);
+  } catch {
+    // Not a valid URL; still redact the raw string.
+  }
+  return Array.from(out).sort((a, b) => b.length - a.length);
+}
+
+export function parseAllowedBuzzChannels(
+  raw: readonly string[] | string | null | undefined,
+): string[] {
+  if (raw == null) return [];
+  const parts = Array.isArray(raw) ? raw : String(raw).split(",");
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    if (typeof part !== "string") continue;
+    const trimmed = part.trim().toLowerCase();
+    if (!UUID_PATTERN.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export function redactBuzzSecrets(
   input: unknown,
   extraSecrets: readonly (string | null | undefined)[] = [],
 ): string {
   let out = input instanceof Error ? input.message : String(input ?? "");
   out = out.replace(/nsec1[0-9a-z]+/gi, "[redacted-nsec]");
-  for (const secret of extraSecrets) {
-    if (typeof secret === "string" && secret.trim().length > 0) {
-      out = out.split(secret).join("[redacted]");
-    }
+  out = out.replace(/\bwss?:\/\/[^\s"'<>]+/gi, "[redacted-relay]");
+  const sortedSecrets = extraSecrets
+    .filter((secret): secret is string => typeof secret === "string" && secret.trim().length > 0)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of sortedSecrets) {
+    out = out.replace(new RegExp(escapeRegExp(secret), "gi"), "[redacted]");
   }
   return out;
 }
@@ -520,7 +566,11 @@ export function loadBuzzIdentityFromFile(filePath: string): BuzzIdentity {
 
 export function resolveBuzzReaderConfig(
   env: Record<string, string | undefined> = process.env,
-  overrides?: { relayUrl?: string | null; identityFile?: string | null },
+  overrides?: {
+    relayUrl?: string | null;
+    identityFile?: string | null;
+    allowedChannels?: readonly string[] | string | null;
+  },
 ): BuzzReaderConfig {
   const relayRaw =
     overrides?.relayUrl !== undefined
@@ -536,15 +586,27 @@ export function resolveBuzzReaderConfig(
     if (parsedRelay.protocol !== "ws:" && parsedRelay.protocol !== "wss:") {
       throw new Error("Buzz relay URL must use ws:// or wss://");
     }
+    if (
+      parsedRelay.protocol === "ws:"
+      && !ALLOWED_PLAINTEXT_WS_HOSTS.has(parsedRelay.hostname.toLowerCase())
+    ) {
+      throw new Error("Buzz relay URL must use wss:// (ws:// is only allowed for localhost)");
+    }
   }
   const identityRaw =
     overrides?.identityFile !== undefined
       ? overrides.identityFile?.trim() || null
       : env.STAPLE_BUZZ_IDENTITY_FILE?.trim() || null;
+  const allowedChannels = parseAllowedBuzzChannels(
+    overrides?.allowedChannels !== undefined
+      ? overrides.allowedChannels
+      : env.STAPLE_BUZZ_CHANNELS,
+  );
   return {
-    configured: Boolean(relayRaw && identityRaw),
+    configured: Boolean(relayRaw && identityRaw && allowedChannels.length > 0),
     relayUrl: relayRaw,
     identityFile: identityRaw,
+    allowedChannels,
   };
 }
 
@@ -568,6 +630,10 @@ export async function connectReadOnlyBuzz(
 ): Promise<ReadOnlyBuzzConnection> {
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const authGraceMs = options.authGraceMs ?? DEFAULT_AUTH_GRACE_MS;
+  const secretStrings = [
+    ...(options.secretStrings ?? []),
+    ...relayRedactionStrings(options.relayUrl),
+  ];
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as BuzzRelaySocket);
   const ws = wsFactory(options.relayUrl);
 
@@ -598,7 +664,7 @@ export async function connectReadOnlyBuzz(
         if (msg[0] === "OK" && msg[1] === authEvent.id) {
           cleanup();
           if (msg[2] === true) resolve();
-          else reject(new Error(`Buzz relay auth refused: ${redactBuzzSecrets(msg[3] ?? "rejected", options.secretStrings)}`));
+          else reject(new Error(`Buzz relay auth refused: ${redactBuzzSecrets(msg[3] ?? "rejected", secretStrings)}`));
         }
       };
       const onClose = () => {
@@ -607,7 +673,7 @@ export async function connectReadOnlyBuzz(
       };
       const onError = (err: unknown) => {
         cleanup();
-        reject(new Error(`Buzz relay error: ${redactBuzzSecrets(err, options.secretStrings)}`));
+        reject(new Error(`Buzz relay error: ${redactBuzzSecrets(err, secretStrings)}`));
       };
       const cleanup = () => {
         if (settled) return;
@@ -651,7 +717,7 @@ export async function connectReadOnlyBuzz(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err instanceof Error ? err : new Error(redactBuzzSecrets(err, options.secretStrings)));
+      reject(err instanceof Error ? err : new Error(redactBuzzSecrets(err, secretStrings)));
     };
 
     const startGrace = () => {
@@ -694,7 +760,7 @@ export async function connectReadOnlyBuzz(
     };
 
     const onError = (err: unknown) => {
-      finishErr(new Error(`Buzz relay error: ${redactBuzzSecrets(err, options.secretStrings)}`));
+      finishErr(new Error(`Buzz relay error: ${redactBuzzSecrets(err, secretStrings)}`));
     };
 
     const onClose = () => {
@@ -764,8 +830,8 @@ export async function connectReadOnlyBuzz(
             return;
           }
           if (!Array.isArray(msg) || msg[1] !== subId) return;
-          if (msg[0] === "EVENT" && msg[2] && typeof msg[2] === "object") {
-            events.push(msg[2] as RawNostrEvent);
+          if (msg[0] === "EVENT" && verifyNostrEvent(msg[2])) {
+            events.push(msg[2]);
           } else if (msg[0] === "EOSE") {
             finish(true);
           } else if (msg[0] === "CLOSED") {
@@ -776,14 +842,14 @@ export async function connectReadOnlyBuzz(
               return;
             }
             if (/auth-required|restricted/i.test(reason)) {
-              finish(false, new Error(`Buzz relay subscription closed: ${redactBuzzSecrets(reason, options.secretStrings)}`));
+              finish(false, new Error(`Buzz relay subscription closed: ${redactBuzzSecrets(reason, secretStrings)}`));
             } else {
               finish(false);
             }
           }
         };
         const onError = (err: unknown) => {
-          finish(false, new Error(`Buzz relay query failed: ${redactBuzzSecrets(err, options.secretStrings)}`));
+          finish(false, new Error(`Buzz relay query failed: ${redactBuzzSecrets(err, secretStrings)}`));
         };
         const onClose = () => {
           finish(false);
@@ -825,7 +891,26 @@ function isValidEventShape(ev: unknown): ev is RawNostrEvent {
     && Number.isFinite(row.created_at)
     && typeof row.kind === "number"
     && Array.isArray(row.tags)
+    && row.tags.every((tag) => Array.isArray(tag) && tag.every((item) => typeof item === "string"))
     && typeof row.content === "string"
+  );
+}
+
+export function verifyNostrEvent(ev: unknown): ev is RawNostrEvent & { sig: string } {
+  if (!isValidEventShape(ev)) return false;
+  if (typeof ev.sig !== "string" || !EVENT_SIG_PATTERN.test(ev.sig)) return false;
+  const expectedId = computeNostrEventId({
+    pubkey: ev.pubkey,
+    created_at: ev.created_at,
+    kind: ev.kind,
+    tags: ev.tags,
+    content: ev.content,
+  });
+  if (ev.id.toLowerCase() !== expectedId) return false;
+  return verifyBip340(
+    Buffer.from(expectedId, "hex"),
+    ev.pubkey.toLowerCase(),
+    ev.sig.toLowerCase(),
   );
 }
 
@@ -877,7 +962,7 @@ export function filterBuzzThreadEvents(
 
   const deduped = new Map<string, RawNostrEvent>();
   for (const ev of events) {
-    if (!isValidEventShape(ev) || ev.kind !== 9) continue;
+    if (!verifyNostrEvent(ev) || ev.kind !== 9) continue;
     if (eventChannelTag(ev) !== normalizedChannel) continue;
     const id = ev.id.toLowerCase();
     if (!deduped.has(id)) {
@@ -917,7 +1002,7 @@ export function filterBuzzThreadEvents(
 function resolveProfileNames(events: readonly RawNostrEvent[]): Map<string, string> {
   const latestByPk = new Map<string, RawNostrEvent>();
   for (const ev of events) {
-    if (!isValidEventShape(ev) || ev.kind !== 0) continue;
+    if (!verifyNostrEvent(ev) || ev.kind !== 0) continue;
     const pk = ev.pubkey.toLowerCase();
     const prev = latestByPk.get(pk);
     if (!prev || ev.created_at >= prev.created_at) {
@@ -950,15 +1035,21 @@ export async function readBuzzThreadsForComments(
     config = resolveBuzzReaderConfig(options.env, {
       relayUrl: options.relayUrl,
       identityFile: options.identityFile,
+      allowedChannels: options.allowedChannels,
     });
   } catch (err) {
+    const rawRelayCandidates = [
+      ...relayRedactionStrings(options.relayUrl),
+      ...relayRedactionStrings(options.env?.STAPLE_BUZZ_RELAY),
+      ...relayRedactionStrings(options.env?.BUZZ_RELAY),
+    ];
     return {
       configured: false,
       status: "error",
       readOnly: true,
       links,
       threads: [],
-      message: redactBuzzSecrets(err),
+      message: redactBuzzSecrets(err, rawRelayCandidates),
       fetchedAt,
     };
   }
@@ -975,22 +1066,36 @@ export async function readBuzzThreadsForComments(
     };
   }
 
-  if (!config.relayUrl || !config.identityFile) {
+  if (!config.relayUrl || !config.identityFile || config.allowedChannels.length === 0) {
     const missing: string[] = [];
     if (!config.relayUrl) missing.push("STAPLE_BUZZ_RELAY");
     if (!config.identityFile) missing.push("STAPLE_BUZZ_IDENTITY_FILE");
+    if (config.allowedChannels.length === 0) missing.push("STAPLE_BUZZ_CHANNELS");
     return {
       configured: false,
       status: "unconfigured",
       readOnly: true,
       links,
       threads: [],
-      message: `Live Buzz thread preview is not configured (set ${missing.join(" and ")} on the server).`,
+      message: `Live Buzz thread preview is not configured (set ${missing.join(", ")} on the server).`,
       fetchedAt,
     };
   }
 
-  const secretStrings = [config.identityFile];
+  const allowedChannelSet = new Set(config.allowedChannels);
+  if (links.some((link) => !allowedChannelSet.has(link.channel))) {
+    return {
+      configured: true,
+      status: "error",
+      readOnly: true,
+      links: [],
+      threads: [],
+      message: "Buzz channel not allowed.",
+      fetchedAt,
+    };
+  }
+
+  const secretStrings = [config.identityFile, ...relayRedactionStrings(config.relayUrl)];
   let identity: BuzzIdentity;
   try {
     identity = loadBuzzIdentityFromFile(config.identityFile);
@@ -1037,7 +1142,7 @@ export async function readBuzzThreadsForComments(
 
       const combined = [...channelEvents];
       const hasRootInChannelBatch = combined.some(
-        (ev) => isValidEventShape(ev) && ev.id.toLowerCase() === link.threadRoot,
+        (ev) => verifyNostrEvent(ev) && ev.id.toLowerCase() === link.threadRoot,
       );
       if (!hasRootInChannelBatch) {
         const [rootEvents, replyEvents] = await Promise.all([

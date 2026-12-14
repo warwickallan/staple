@@ -401,6 +401,7 @@ import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { readBuzzThreadsForComments, type BuzzReadOptions } from "../services/buzz-thread.js";
+import { executeIssueBuzzThreadRoute } from "./buzz-thread-handler.js";
 import {
   deliverNativeQuestionResponse,
   requestNativeQuestionRunCancellation,
@@ -18278,17 +18279,12 @@ export function issueRoutes(
       issueNotFoundBody(req),
     );
     if (!issue || !(await assertIssueReadAllowed(req, res, issue, { finalForAgents: true }))) return;
-    res.setHeader("Cache-Control", "private, no-store");
-    const rawComments = await svc.listComments(issue.id, {
-      companyId: issue.companyId,
-      order: "asc",
-    });
-    const comments = await runRedactions.redactForIssue(issue.companyId, issue.id, rawComments);
-    const readBuzz = opts.readBuzzThreads ?? readBuzzThreadsForComments;
-    const result = await readBuzz(comments, opts.buzzReadOptions);
-    res.json({
-      issueId: issue.id,
-      ...result,
+    await executeIssueBuzzThreadRoute(issue, res, {
+      listComments: (issueId, query) => svc.listComments(issueId, query),
+      redactComments: (companyId, issueId, comments) =>
+        runRedactions.redactForIssue(companyId, issueId, comments),
+      readBuzzThreads: opts.readBuzzThreads,
+      buzzReadOptions: opts.buzzReadOptions,
     });
   });
 

@@ -11,6 +11,7 @@ import {
   filterBuzzThreadEvents,
   getPublicKeyHex,
   loadBuzzIdentityFromFile,
+  parseAllowedBuzzChannels,
   parseBuzzLink,
   readBuzzThreadsForComments,
   redactBuzzSecrets,
@@ -19,6 +20,7 @@ import {
   sanitizeBuzzText,
   signBip340,
   verifyBip340,
+  verifyNostrEvent,
   type BuzzRelaySocket,
   type RawNostrEvent,
 } from "../services/buzz-thread.js";
@@ -67,14 +69,38 @@ function encodeBech32(hrp: string, dataBytes: Uint8Array): string {
 const TEST_SK_HEX = "11".repeat(32);
 const TEST_SK_BYTES = Uint8Array.from(Buffer.from(TEST_SK_HEX, "hex"));
 const TEST_NSEC = encodeBech32("nsec", TEST_SK_BYTES);
+const TEST_AUTHOR_SK_A = Uint8Array.from(Buffer.from("22".repeat(32), "hex"));
+const TEST_AUTHOR_SK_B = Uint8Array.from(Buffer.from("33".repeat(32), "hex"));
+const TEST_AUTHOR_PK_A = getPublicKeyHex(TEST_AUTHOR_SK_A);
+const TEST_AUTHOR_PK_B = getPublicKeyHex(TEST_AUTHOR_SK_B);
 const TEST_CHANNEL_A = "11111111-2222-3333-4444-555555555555";
 const TEST_CHANNEL_B = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 const TEST_ROOT_ID = "a".repeat(64);
 const TEST_REPLY_1_ID = "b".repeat(64);
 const TEST_REPLY_2_ID = "c".repeat(64);
 const TEST_ALT_ROOT_ID = "d".repeat(64);
-const TEST_AUTHOR_PK_A = "1".repeat(64);
-const TEST_AUTHOR_PK_B = "2".repeat(64);
+
+function makeSignedEvent(
+  skBytes: Uint8Array,
+  input: {
+    kind: number;
+    created_at: number;
+    tags: string[][];
+    content: string;
+  },
+): RawNostrEvent & { sig: string } {
+  const pubkey = getPublicKeyHex(skBytes);
+  const base = {
+    pubkey,
+    created_at: input.created_at,
+    kind: input.kind,
+    tags: input.tags,
+    content: input.content,
+  };
+  const id = computeNostrEventId(base);
+  const { sigHex } = signBip340(Buffer.from(id, "hex"), skBytes);
+  return { ...base, id, sig: sigHex };
+}
 
 class MockBuzzSocket extends EventEmitter implements BuzzRelaySocket {
   readyState = 0;
@@ -416,38 +442,78 @@ describe("buzz-thread crypto, identity, and config", () => {
     }
   });
 
-  it("resolves config fail-closed when relay or identity is unset/blank and rejects non-websocket relay URLs", () => {
+  it("resolves config fail-closed when relay, identity, or channels are unset/blank and validates relay URLs", () => {
     expect(resolveBuzzReaderConfig({})).toEqual({
       configured: false,
       relayUrl: null,
       identityFile: null,
+      allowedChannels: [],
     });
     expect(resolveBuzzReaderConfig({ STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt" })).toEqual({
       configured: false,
       relayUrl: null,
       identityFile: "/etc/buzz/id.txt",
+      allowedChannels: [],
     });
-    expect(resolveBuzzReaderConfig({ STAPLE_BUZZ_RELAY: "", STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt" })).toEqual({
+    expect(resolveBuzzReaderConfig({ STAPLE_BUZZ_RELAY: "", STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt", STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A })).toEqual({
       configured: false,
       relayUrl: null,
       identityFile: "/etc/buzz/id.txt",
+      allowedChannels: [TEST_CHANNEL_A],
     });
-    expect(resolveBuzzReaderConfig({ STAPLE_BUZZ_RELAY: "   \t ", STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt" })).toEqual({
+    expect(resolveBuzzReaderConfig({ STAPLE_BUZZ_RELAY: "   \t ", STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt", STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A })).toEqual({
       configured: false,
       relayUrl: null,
       identityFile: "/etc/buzz/id.txt",
+      allowedChannels: [TEST_CHANNEL_A],
     });
+    // Relay + identity without STAPLE_BUZZ_CHANNELS must still be unconfigured (fail closed).
     expect(resolveBuzzReaderConfig({ STAPLE_BUZZ_RELAY: "wss://relay.example.com:8443", STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt" })).toEqual({
+      configured: false,
+      relayUrl: "wss://relay.example.com:8443",
+      identityFile: "/etc/buzz/id.txt",
+      allowedChannels: [],
+    });
+    expect(resolveBuzzReaderConfig({
+      STAPLE_BUZZ_RELAY: "wss://relay.example.com:8443",
+      STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt",
+      STAPLE_BUZZ_CHANNELS: ` ${TEST_CHANNEL_A.toUpperCase()} , invalid-uuid , ${TEST_CHANNEL_B} , ${TEST_CHANNEL_A} `,
+    })).toEqual({
       configured: true,
       relayUrl: "wss://relay.example.com:8443",
       identityFile: "/etc/buzz/id.txt",
+      allowedChannels: [TEST_CHANNEL_A, TEST_CHANNEL_B],
     });
-    expect(resolveBuzzReaderConfig({ BUZZ_RELAY: "wss://relay.example.com:8443", STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt" })).toEqual({
+    expect(resolveBuzzReaderConfig({
+      BUZZ_RELAY: "wss://relay.example.com:8443",
+      STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt",
+      STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A,
+    })).toEqual({
       configured: true,
       relayUrl: "wss://relay.example.com:8443",
       identityFile: "/etc/buzz/id.txt",
+      allowedChannels: [TEST_CHANNEL_A],
     });
+    expect(parseAllowedBuzzChannels("not-a-uuid, , 1234")).toEqual([]);
+
+    // Non-websocket schemes are rejected.
     expect(() => resolveBuzzReaderConfig({ STAPLE_BUZZ_RELAY: "https://relay.example.com" })).toThrow(/ws:\/\/ or wss:\/\//);
+
+    // Plaintext ws:// is rejected for non-localhost hosts and allowed only for loopback.
+    expect(() => resolveBuzzReaderConfig({ STAPLE_BUZZ_RELAY: "ws://example.com:8080" })).toThrow(/ws:\/\/ is only allowed for localhost/);
+    expect(() => resolveBuzzReaderConfig({ STAPLE_BUZZ_RELAY: "ws://10.0.0.5:8080" })).toThrow(/ws:\/\/ is only allowed for localhost/);
+    for (const localWs of ["ws://localhost:8080", "ws://127.0.0.1:8080", "ws://[::1]:8080"]) {
+      expect(resolveBuzzReaderConfig({
+        STAPLE_BUZZ_RELAY: localWs,
+        STAPLE_BUZZ_IDENTITY_FILE: "/etc/buzz/id.txt",
+        STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A,
+      })).toEqual({
+        configured: true,
+        relayUrl: localWs,
+        identityFile: "/etc/buzz/id.txt",
+        allowedChannels: [TEST_CHANNEL_A],
+      });
+    }
   });
 
   it("loads identity file in labeled or bare nsec format and redacts errors", () => {
@@ -472,55 +538,77 @@ describe("buzz-thread crypto, identity, and config", () => {
 });
 
 describe("filterBuzzThreadEvents and live read-only query", () => {
-  it("filters direct and transitive thread replies within the target channel chronologically", () => {
+  it("filters direct and transitive thread replies within the target channel chronologically and drops tampered events", () => {
+    const rootEv = makeSignedEvent(TEST_AUTHOR_SK_A, {
+      created_at: 100,
+      kind: 9,
+      tags: [["h", TEST_CHANNEL_A]],
+      content: "Thread root",
+    });
+    const reply1Ev = makeSignedEvent(TEST_AUTHOR_SK_B, {
+      created_at: 200,
+      kind: 9,
+      tags: [["h", TEST_CHANNEL_A], ["e", rootEv.id]],
+      content: "First reply",
+    });
+    const reply2Ev = makeSignedEvent(TEST_AUTHOR_SK_B, {
+      created_at: 300,
+      kind: 9,
+      tags: [["h", TEST_CHANNEL_A], ["e", rootEv.id, "", "root"], ["e", reply1Ev.id, "", "reply"]],
+      content: "Second reply",
+    });
+    const wrongChannelEv = makeSignedEvent(TEST_AUTHOR_SK_A, {
+      created_at: 250,
+      kind: 9,
+      tags: [["h", TEST_CHANNEL_B], ["e", rootEv.id, "", "root"]],
+      content: "Wrong channel",
+    });
+    const unrelatedEv = makeSignedEvent(TEST_AUTHOR_SK_A, {
+      created_at: 150,
+      kind: 9,
+      tags: [["h", TEST_CHANNEL_A]],
+      content: "Unrelated message in same channel",
+    });
+    const tamperedIdEv: RawNostrEvent = {
+      ...makeSignedEvent(TEST_AUTHOR_SK_B, {
+        created_at: 210,
+        kind: 9,
+        tags: [["h", TEST_CHANNEL_A], ["e", rootEv.id, "", "root"]],
+        content: "Tampered id reply",
+      }),
+      id: "f".repeat(64),
+    };
+    const validForSigTamper = makeSignedEvent(TEST_AUTHOR_SK_B, {
+      created_at: 220,
+      kind: 9,
+      tags: [["h", TEST_CHANNEL_A], ["e", rootEv.id, "", "root"]],
+      content: "Tampered sig reply",
+    });
+    const tamperedSigEv: RawNostrEvent = {
+      ...validForSigTamper,
+      sig: `${validForSigTamper.sig.slice(0, -1)}${validForSigTamper.sig.endsWith("0") ? "1" : "0"}`,
+    };
+
+    expect(verifyNostrEvent(rootEv)).toBe(true);
+    expect(verifyNostrEvent(tamperedIdEv)).toBe(false);
+    expect(verifyNostrEvent(tamperedSigEv)).toBe(false);
+    expect(verifyNostrEvent({ ...rootEv, content: "mutated" })).toBe(false);
+
     const events: RawNostrEvent[] = [
-      {
-        id: TEST_REPLY_2_ID,
-        pubkey: TEST_AUTHOR_PK_B,
-        created_at: 300,
-        kind: 9,
-        tags: [["h", TEST_CHANNEL_A], ["e", TEST_ROOT_ID, "", "root"], ["e", TEST_REPLY_1_ID, "", "reply"]],
-        content: "Second reply",
-      },
-      {
-        id: "f".repeat(64),
-        pubkey: TEST_AUTHOR_PK_A,
-        created_at: 250,
-        kind: 9,
-        tags: [["h", TEST_CHANNEL_B], ["e", TEST_ROOT_ID, "", "root"]],
-        content: "Wrong channel",
-      },
-      {
-        id: TEST_ROOT_ID,
-        pubkey: TEST_AUTHOR_PK_A,
-        created_at: 100,
-        kind: 9,
-        tags: [["h", TEST_CHANNEL_A]],
-        content: "Thread root",
-      },
-      {
-        id: TEST_REPLY_1_ID,
-        pubkey: TEST_AUTHOR_PK_B,
-        created_at: 200,
-        kind: 9,
-        tags: [["h", TEST_CHANNEL_A], ["e", TEST_ROOT_ID]],
-        content: "First reply",
-      },
-      {
-        id: "e".repeat(64),
-        pubkey: TEST_AUTHOR_PK_A,
-        created_at: 150,
-        kind: 9,
-        tags: [["h", TEST_CHANNEL_A]],
-        content: "Unrelated message in same channel",
-      },
+      reply2Ev,
+      wrongChannelEv,
+      tamperedIdEv,
+      tamperedSigEv,
+      rootEv,
+      reply1Ev,
+      unrelatedEv,
     ];
 
-    const filtered = filterBuzzThreadEvents(events, TEST_CHANNEL_A, TEST_ROOT_ID);
+    const filtered = filterBuzzThreadEvents(events, TEST_CHANNEL_A, rootEv.id);
     expect(filtered.map((ev) => ev.id)).toEqual([
-      TEST_ROOT_ID,
-      TEST_REPLY_1_ID,
-      TEST_REPLY_2_ID,
+      rootEv.id,
+      reply1Ev.id,
+      reply2Ev.id,
     ]);
   });
 
@@ -535,7 +623,7 @@ describe("filterBuzzThreadEvents and live read-only query", () => {
     });
   });
 
-  it("fails closed with unconfigured status when buzz:// links exist without relay or identity file", async () => {
+  it("fails closed with unconfigured status when relay, identity file, or STAPLE_BUZZ_CHANNELS is missing", async () => {
     const uri = `buzz://message?channel=${TEST_CHANNEL_A}&id=${TEST_ROOT_ID}&thread=${TEST_ROOT_ID}`;
     const result = await readBuzzThreadsForComments([{ body: `Thread: ${uri}` }], { env: {} });
     expect(result.configured).toBe(false);
@@ -545,12 +633,13 @@ describe("filterBuzzThreadEvents and live read-only query", () => {
     expect(result.threads).toEqual([]);
     expect(result.message).toContain("STAPLE_BUZZ_RELAY");
     expect(result.message).toContain("STAPLE_BUZZ_IDENTITY_FILE");
+    expect(result.message).toContain("STAPLE_BUZZ_CHANNELS");
 
     const identityFile = createTempIdentityFile(`nsec: ${TEST_NSEC}\n`);
     for (const relayEnv of [{}, { STAPLE_BUZZ_RELAY: "" }, { STAPLE_BUZZ_RELAY: "   " }]) {
       let dialed = false;
       const missingRelayResult = await readBuzzThreadsForComments([{ body: `Thread: ${uri}` }], {
-        env: { STAPLE_BUZZ_IDENTITY_FILE: identityFile, ...relayEnv },
+        env: { STAPLE_BUZZ_IDENTITY_FILE: identityFile, STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A, ...relayEnv },
         createWebSocket: () => {
           dialed = true;
           throw new Error("should not dial when relay is unconfigured");
@@ -564,42 +653,144 @@ describe("filterBuzzThreadEvents and live read-only query", () => {
       expect(missingRelayResult.threads).toEqual([]);
       expect(missingRelayResult.message).toContain("STAPLE_BUZZ_RELAY");
     }
+
+    for (const channelsEnv of [{}, { STAPLE_BUZZ_CHANNELS: "" }, { STAPLE_BUZZ_CHANNELS: "  , not-a-uuid " }]) {
+      let dialed = false;
+      const missingChannelsResult = await readBuzzThreadsForComments([{ body: `Thread: ${uri}` }], {
+        env: {
+          STAPLE_BUZZ_IDENTITY_FILE: identityFile,
+          STAPLE_BUZZ_RELAY: "wss://relay.example.test",
+          ...channelsEnv,
+        },
+        createWebSocket: () => {
+          dialed = true;
+          throw new Error("should not dial when STAPLE_BUZZ_CHANNELS is unconfigured");
+        },
+      });
+      expect(dialed).toBe(false);
+      expect(missingChannelsResult.configured).toBe(false);
+      expect(missingChannelsResult.status).toBe("unconfigured");
+      expect(missingChannelsResult.threads).toEqual([]);
+      expect(missingChannelsResult.message).toContain("STAPLE_BUZZ_CHANNELS");
+    }
   });
 
-  it("performs NIP-42 AUTH, queries kind 9 + fallback + kind 0 profiles, and enforces strict read-only frames", async () => {
+  it("fails closed with 'channel not allowed' and zero channel info leaked when a linked channel is not in STAPLE_BUZZ_CHANNELS", async () => {
     const identityFile = createTempIdentityFile(`nsec: ${TEST_NSEC}\n`);
-    const rootEvent: RawNostrEvent = {
-      id: TEST_ROOT_ID,
-      pubkey: TEST_AUTHOR_PK_A,
+    const disallowedUri = `buzz://message?channel=${TEST_CHANNEL_B}&id=${TEST_ALT_ROOT_ID}&thread=${TEST_ALT_ROOT_ID}`;
+    const allowedUri = `buzz://message?channel=${TEST_CHANNEL_A}&id=${TEST_ROOT_ID}&thread=${TEST_ROOT_ID}`;
+
+    for (const comments of [
+      [{ body: `Private thread: ${disallowedUri}` }],
+      [{ body: `Allowed: ${allowedUri}` }, { body: `Disallowed: ${disallowedUri}` }],
+    ]) {
+      let dialed = false;
+      const result = await readBuzzThreadsForComments(comments, {
+        env: {
+          STAPLE_BUZZ_IDENTITY_FILE: identityFile,
+          STAPLE_BUZZ_RELAY: "wss://relay.example.test",
+          STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A,
+        },
+        createWebSocket: () => {
+          dialed = true;
+          throw new Error("should not dial for disallowed channel");
+        },
+      });
+      expect(dialed).toBe(false);
+      expect(result.status).toBe("error");
+      expect(result.configured).toBe(true);
+      expect(result.links).toEqual([]);
+      expect(result.threads).toEqual([]);
+      expect(result.message?.toLowerCase()).toContain("channel not allowed");
+      expect(JSON.stringify(result)).not.toContain(TEST_CHANNEL_B);
+      expect(JSON.stringify(result)).not.toContain(TEST_ALT_ROOT_ID);
+    }
+  });
+
+  it("rejects non-localhost ws:// relay URLs fail-closed without dialing or leaking the relay host", async () => {
+    const identityFile = createTempIdentityFile(`nsec: ${TEST_NSEC}\n`);
+    const uri = `buzz://message?channel=${TEST_CHANNEL_A}&id=${TEST_ROOT_ID}&thread=${TEST_ROOT_ID}`;
+    let dialed = false;
+
+    const result = await readBuzzThreadsForComments([{ body: uri }], {
+      env: {
+        STAPLE_BUZZ_IDENTITY_FILE: identityFile,
+        STAPLE_BUZZ_RELAY: "ws://example.com:8080",
+        STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A,
+      },
+      createWebSocket: () => {
+        dialed = true;
+        throw new Error("should not dial non-localhost ws://");
+      },
+    });
+
+    expect(dialed).toBe(false);
+    expect(result.configured).toBe(false);
+    expect(result.status).toBe("error");
+    expect(result.threads).toEqual([]);
+    expect(result.message).toContain("wss://");
+    expect(result.message).not.toContain("example.com");
+  });
+
+  it("performs NIP-42 AUTH, verifies event id+sig, drops tampered events, and enforces strict read-only frames", async () => {
+    const identityFile = createTempIdentityFile(`nsec: ${TEST_NSEC}\n`);
+    const rootEvent = makeSignedEvent(TEST_AUTHOR_SK_A, {
       created_at: 1_700_000_000,
       kind: 9,
       tags: [["h", TEST_CHANNEL_A]],
       content: "Root message\u0000!",
-    };
-    const replyEvent: RawNostrEvent = {
-      id: TEST_REPLY_1_ID,
-      pubkey: TEST_AUTHOR_PK_B,
+    });
+    const replyEvent = makeSignedEvent(TEST_AUTHOR_SK_B, {
       created_at: 1_700_000_060,
       kind: 9,
-      tags: [["h", TEST_CHANNEL_A], ["e", TEST_ROOT_ID, "", "root"]],
+      tags: [["h", TEST_CHANNEL_A], ["e", rootEvent.id, "", "root"]],
       content: "Reply from peer",
+    });
+    const tamperedSigReply: RawNostrEvent = {
+      ...makeSignedEvent(TEST_AUTHOR_SK_B, {
+        created_at: 1_700_000_090,
+        kind: 9,
+        tags: [["h", TEST_CHANNEL_A], ["e", rootEvent.id, "", "root"]],
+        content: "Injected forged reply",
+      }),
+      sig: "0".repeat(128),
     };
-    const profileA: RawNostrEvent = {
-      id: "9".repeat(64),
-      pubkey: TEST_AUTHOR_PK_A,
+    const tamperedIdReply: RawNostrEvent = {
+      ...makeSignedEvent(TEST_AUTHOR_SK_B, {
+        created_at: 1_700_000_095,
+        kind: 9,
+        tags: [["h", TEST_CHANNEL_A], ["e", rootEvent.id, "", "root"]],
+        content: "Injected bad id reply",
+      }),
+      id: "e".repeat(64),
+    };
+    const profileA = makeSignedEvent(TEST_AUTHOR_SK_A, {
       created_at: 1_700_000_010,
       kind: 0,
       tags: [],
       content: JSON.stringify({ display_name: "Mack" }),
+    });
+    const forgedProfileB: RawNostrEvent = {
+      ...makeSignedEvent(TEST_AUTHOR_SK_B, {
+        created_at: 1_700_000_015,
+        kind: 0,
+        tags: [],
+        content: JSON.stringify({ display_name: "ForgedName" }),
+      }),
+      sig: "1".repeat(128),
     };
 
     let authed = false;
     let socketInstance: MockBuzzSocket | null = null;
     const challenge = "challenge-xyz";
-    const uri = `buzz://message?channel=${TEST_CHANNEL_A}&id=${TEST_REPLY_1_ID}&thread=${TEST_ROOT_ID}`;
+    const uri = `buzz://message?channel=${TEST_CHANNEL_A}&id=${replyEvent.id}&thread=${rootEvent.id}`;
 
     const result = await readBuzzThreadsForComments([{ body: `See ${uri}` }], {
-      env: { STAPLE_BUZZ_IDENTITY_FILE: identityFile, BUZZ_RELAY: "wss://relay.example.test" },
+      env: {
+        STAPLE_BUZZ_IDENTITY_FILE: identityFile,
+        BUZZ_RELAY: "wss://relay.example.test",
+        STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A,
+      },
       createWebSocket: () => {
         socketInstance = new MockBuzzSocket((frame, sock) => {
           const [verb, arg1, arg2] = frame;
@@ -631,12 +822,15 @@ describe("filterBuzzThreadEvents and live read-only query", () => {
             if (Array.isArray(kinds) && kinds.includes(9) && !("#e" in filter)) {
               // Omit root from first channel batch to exercise fallback { ids } + { #e } query.
               sock.emit("message", JSON.stringify(["EVENT", subId, replyEvent]));
-            } else if (Array.isArray(filter.ids) && filter.ids.includes(TEST_ROOT_ID)) {
+              sock.emit("message", JSON.stringify(["EVENT", subId, tamperedSigReply]));
+              sock.emit("message", JSON.stringify(["EVENT", subId, tamperedIdReply]));
+            } else if (Array.isArray(filter.ids) && filter.ids.includes(rootEvent.id)) {
               sock.emit("message", JSON.stringify(["EVENT", subId, rootEvent]));
             } else if (Array.isArray(kinds) && kinds.includes(9) && "#e" in filter) {
               sock.emit("message", JSON.stringify(["EVENT", subId, replyEvent]));
             } else if (Array.isArray(kinds) && kinds.includes(0)) {
               sock.emit("message", JSON.stringify(["EVENT", subId, profileA]));
+              sock.emit("message", JSON.stringify(["EVENT", subId, forgedProfileB]));
             }
             sock.emit("message", JSON.stringify(["EOSE", subId]));
           }
@@ -666,14 +860,14 @@ describe("filterBuzzThreadEvents and live read-only query", () => {
       text: m.text,
     }))).toEqual([
       {
-        id: TEST_ROOT_ID,
+        id: rootEvent.id,
         authorName: "Mack",
         shortPubkey: TEST_AUTHOR_PK_A.slice(0, 8),
         isRoot: true,
         text: "Root message!",
       },
       {
-        id: TEST_REPLY_1_ID,
+        id: replyEvent.id,
         authorName: null,
         shortPubkey: TEST_AUTHOR_PK_B.slice(0, 8),
         isRoot: false,
@@ -687,7 +881,11 @@ describe("filterBuzzThreadEvents and live read-only query", () => {
     const uri = `buzz://message?channel=${TEST_CHANNEL_A}&id=${TEST_ROOT_ID}&thread=${TEST_ROOT_ID}`;
 
     const result = await readBuzzThreadsForComments([{ body: uri }], {
-      env: { STAPLE_BUZZ_IDENTITY_FILE: identityFile, STAPLE_BUZZ_RELAY: "wss://relay.example.test" },
+      env: {
+        STAPLE_BUZZ_IDENTITY_FILE: identityFile,
+        STAPLE_BUZZ_RELAY: "wss://relay.example.test",
+        STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A,
+      },
       authGraceMs: 10,
       createWebSocket: () =>
         new MockBuzzSocket((frame, sock) => {
@@ -704,22 +902,35 @@ describe("filterBuzzThreadEvents and live read-only query", () => {
     });
   });
 
-  it("redacts secrets and identity file path when relay errors occur", async () => {
+  it("redacts secrets, identity file path, and relay hostname when relay errors occur", async () => {
     const identityFile = createTempIdentityFile(`nsec: ${TEST_NSEC}\n`);
     const uri = `buzz://message?channel=${TEST_CHANNEL_A}&id=${TEST_ROOT_ID}&thread=${TEST_ROOT_ID}`;
+    const relayHost = "private-relay.internal.test";
+    const relayUrl = `wss://${relayHost}:8443/ws`;
 
     const result = await readBuzzThreadsForComments([{ body: uri }], {
-      env: { STAPLE_BUZZ_IDENTITY_FILE: identityFile, STAPLE_BUZZ_RELAY: "wss://relay.example.test" },
+      env: {
+        STAPLE_BUZZ_IDENTITY_FILE: identityFile,
+        STAPLE_BUZZ_RELAY: relayUrl,
+        STAPLE_BUZZ_CHANNELS: TEST_CHANNEL_A,
+      },
       authGraceMs: 10,
       createWebSocket: () =>
         new MockBuzzSocket((_frame, sock) => {
-          sock.emit("error", new Error(`Socket failed reading ${identityFile} with ${TEST_NSEC} and ${TEST_SK_HEX}`));
+          sock.emit(
+            "error",
+            new Error(
+              `getaddrinfo ENOTFOUND ${relayHost} connecting to ${relayUrl} reading ${identityFile} with ${TEST_NSEC} and ${TEST_SK_HEX}`,
+            ),
+          );
         }),
     });
 
     expect(result.status).toBe("error");
     expect(result.threads).toEqual([]);
     expect(result.message).toBeTruthy();
+    expect(result.message).not.toContain(relayHost);
+    expect(result.message).not.toContain(relayUrl);
     expect(result.message).not.toContain(identityFile);
     expect(result.message).not.toContain(TEST_NSEC);
     expect(result.message).not.toContain(TEST_SK_HEX);
