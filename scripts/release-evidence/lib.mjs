@@ -125,8 +125,10 @@ export const sleep = (s) => new Promise((ok) => setTimeout(ok, s * 1000));
 //   (2) run-completion.ts:1105 -> recovery/service.ts:4331 scheduleDispositionRepairAttempt queues
 //       "issue_disposition_repair_retry" when the run succeeded and the card is still todo/in_progress
 //       (recovery/legacy-continuation.ts:71 skips any other status as "recorded_disposition").
-// "backlog" (not done) keeps the card unresolved, so a card blocked by it stays blocked and a later board "done" still
-// fires issue_blockers_resolved (routes/issues.ts, becameDone -> listWakeableBlockedDependents).
+// "backlog" is a recorded disposition. in_review (needs a review path, routes/issues.ts INVALID_AGENT_IN_REVIEW_DISPOSITION)
+// and blocked (needs unresolved blockers or unblockDescriptor, routes/issues.ts:~16096) are refused for a bare stub, and
+// done would resolve cards. Caveat: a LATER board backlog -> done on a card parked here wakes its assignee with
+// issue_status_changed (routes/issues.ts statusChangedFromBacklog), so callers must not close a parked, assigned card.
 // The process adapter injects PAPERCLIP_API_URL / _AGENT_ID / _COMPANY_ID (adapter-utils server-utils.ts buildPaperclipEnv),
 // PAPERCLIP_RUN_ID and the run token PAPERCLIP_API_KEY (adapters/process/execute.ts:55-60); it does not set PAPERCLIP_TASK_ID,
 // so the stub finds its cards by listing the issues assigned to it. It never prints the token.

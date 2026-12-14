@@ -17,10 +17,10 @@ test('judgeStep exact: right count passes, wrong count fails (every exact step)'
   assert.match(judgeStep(step('title only'), ['issue_commented']).reason, /expected exactly 0 run\(s\), got 1/);
   assert.match(judgeStep(step('create one card'), []).reason, /expected exactly 1 run\(s\), got 0/);
   assert.match(judgeStep(step('unassigned'), ['x']).reason, /exactly 0/);
-  assert.match(judgeStep(step('blocked'), ['issue_assigned']).reason, /exactly 0/);
+  assert.match(judgeStep(step('blocked by X'), ['issue_assigned']).reason, /exactly 0/);
 });
-test('judgeStep max: A done allows 0 or 1, fails on 2; a repeated wake reason fails', () => {
-  const done = step('marked done');
+test('judgeStep max: blocker done allows 0 or 1, fails on 2; a repeated wake reason fails', () => {
+  const done = step('blocker X');
   assert.equal(judgeStep(done, []).ok, true);
   assert.equal(judgeStep(done, ['issue_blockers_resolved']).ok, true);
   assert.match(judgeStep(done, ['a', 'b']).reason, /at most 1/);
@@ -41,6 +41,8 @@ function board(extra = {}) {
   const spawn = (why) => {
     runs.push({ id: `r${runs.length}`, contextSnapshot: { wakeReason: why } });
     const silent = agentCfg?.command === '/bin/true';
+    // the worker stub parks every assigned todo/in_progress card in backlog (lib.mjs WORKER_STUB_SOURCE)
+    if (!silent) for (const c of Object.values(cards)) if (c.assigneeAgentId && (!c.status || c.status === 'todo' || c.status === 'in_progress')) c.status = 'backlog';
     if (silent || extra.repairWake) runs.push({ id: `r${runs.length}`, contextSnapshot: { wakeReason: why === 'issue_assigned' ? 'missing_issue_comment' : 'issue_disposition_repair_retry' } });
   };
   const f = mockFetch(({ method, path, body }) => {
@@ -58,9 +60,13 @@ function board(extra = {}) {
     const m = path.match(/^\/api\/issues\/(i\d+)(\/comments)?$/);
     if (m && m[2] && method === 'POST') { if (cards[m[1]].assigneeAgentId) spawn('issue_commented'); return [201, {}]; }
     if (m && method === 'PATCH') {
+      const before = cards[m[1]].status;
       Object.assign(cards[m[1]], body);
       if (body.title && extra.titleSpawns) spawn('issue_commented');
-      if (body.status === 'done') spawn('issue_blockers_resolved');
+      // routes/issues.ts statusChangedFromBacklog: backlog -> anything (incl. done) wakes an assignee
+      if (body.status !== undefined && before === 'backlog' && body.status !== 'backlog' && cards[m[1]].assigneeAgentId) spawn('issue_status_changed');
+      // becameDone -> listWakeableBlockedDependents -> issue_blockers_resolved
+      if (body.status === 'done' && before !== 'done') for (const d of Object.values(cards)) if (d.assigneeAgentId && (d.blockedByIssueIds || []).includes(m[1])) spawn('issue_blockers_resolved');
       return [200, cards[m[1]]];
     }
     if (m && method === 'GET') return [200, cards[m[1]]];
@@ -91,7 +97,7 @@ test('--live against the unfixed behaviour: title edit wakes the agent -> FAIL f
 test('--live: blocked card that wakes the agent FAILs and pushes the total over 3', async () => {
   const { f } = board({ blockedSpawns: true }); const log = collect();
   assert.equal(await run(o(['--live', '--wait', '0']), { fetcher: f, log, sleep: async () => {} }), false);
-  assert.ok(log.lines.some((l) => l.startsWith('FAIL a card blocked by A')));
+  assert.ok(log.lines.some((l) => l.startsWith('FAIL a card blocked by X')));
   assert.ok(log.lines.some((l) => l.startsWith('FAIL total runs: 4 run(s) in total, max 3')));
 });
 test('no env and server down fail as FAIL lines, no stack trace', async () => {
@@ -157,4 +163,24 @@ test('WORKER_STUB_SOURCE: comments as its own run on each todo/in_progress card,
   } finally { srv.close(); }
   const bad = await new Promise((ok) => execFile(process.execPath, ['-e', WORKER_STUB_SOURCE], { env: { PAPERCLIP_API_URL: 'http://127.0.0.1:1', PAPERCLIP_API_KEY: 'tok-SECRET' } }, (err, so, se) => ok({ err, se })));
   assert.ok(bad.err && !bad.se.includes('SECRET'), 'unreachable server: non-zero exit, no token printed');
+});
+
+test('step 6: closing the stub-parked assigned Card A wakes it (issue_status_changed) plus C = 2 runs, FAIL; closing unassigned X = 1 run, PASS', async () => {
+  const done = EXPECTED.find((s) => s.name.includes('blocker X'));
+  const old = board(); const post = (p, b) => old.f(`http://x${p}`, { method: 'POST', body: JSON.stringify(b) }).then((r) => r.json());
+  const patch = (p, b) => old.f(`http://x${p}`, { method: 'PATCH', body: JSON.stringify(b) });
+  await post('/api/companies', {}); await post('/api/companies/co9/agents', { adapterConfig: { command: 'node' } });
+  const A = await post('/api/companies/co9/issues', { status: 'todo', title: 'Card A', assigneeAgentId: 'ag9' });
+  await post('/api/companies/co9/issues', { status: 'todo', title: 'Card C', assigneeAgentId: 'ag9', blockedByIssueIds: [A.id] });
+  const before = old.runs.length;
+  await patch(`/api/issues/${A.id}`, { status: 'done' });
+  const reasons = old.runs.slice(before).map((r) => r.contextSnapshot.wakeReason);
+  assert.deepEqual(reasons.sort(), ['issue_blockers_resolved', 'issue_status_changed']);
+  assert.equal(judgeStep(done, reasons).ok, false);
+  const { f, runs } = board(); const log = collect();
+  assert.equal(await run(o(['--live', '--wait', '0']), { fetcher: f, log, sleep: async () => {} }), true, log.lines.join('\n'));
+  assert.deepEqual(runs.slice(-1).map((r) => r.contextSnapshot.wakeReason), ['issue_blockers_resolved']);
+  assert.equal(runs.length, 3);
+  assert.ok(f.calls.some((c) => c.method === 'PATCH' && c.body?.status === 'done' && c.path !== '/api/issues/i1'), 'closes X, not A');
+  assert.ok(!f.calls.some((c) => c.method === 'PATCH' && c.path === '/api/issues/i1' && c.body?.status === 'done'));
 });

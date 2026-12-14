@@ -2,7 +2,7 @@
 // GH-9 release evidence: counts the heartbeat runs an ordinary assigned agent (wakeOnDemand on, timer off, like
 // a chat seat) gets from each board action, and asserts the expected number per step.
 //   create card assigned to it = 1     person comments on it = 1      title-only edit = 0
-//   edit of an unassigned card = 0     blocked card created+assigned = 0     marking A done <= 1
+//   edit of an unassigned card = 0     blocked card created+assigned = 0 (blocked by an unassigned X)     marking its unassigned blocker X done <= 1
 //   total <= 3, and no wake reason repeats within a step.
 //
 // The Worker is a stub that behaves like a healthy assignee (lib.mjs WORKER_STUB_SOURCE: comments on each assigned
@@ -10,6 +10,11 @@
 // missing_issue_comment and issue_disposition_repair_retry wakes on current main and fail every count. Those
 // repair wakes are NOT excluded from the counts: any extra wake of any reason still fails a step.
 //
+// Step 6 closes X, an UNASSIGNED blocker, not the stub-parked Card A: on origin/main a board PATCH backlog -> done on an
+// assigned card also queues issue_status_changed for the assignee (routes/issues.ts statusChangedFromBacklog, no
+// closed-status check), which is a separate product question and would add a second wake that has nothing to do
+// with #9. X has no assignee, so only issue_blockers_resolved for Card C can fire (assignee guard at routes/issues.ts
+// "issue.assigneeAgentId &&" after statusChangedFromBacklog; becameDone -> listWakeableBlockedDependents).
 // Env: STAPLE_URL (default http://localhost:3200), STAPLE_BOARD_KEY. A throwaway company and agent are created
 // and archived (--live only). Dry-run (default) reads GET /api/companies and prints the plan.
 // Usage: node gh9-repro.mjs [--wait 45] [--live]
@@ -22,8 +27,8 @@ export const EXPECTED = [
   { name: 'a person comments on it', exact: 1 },
   { name: 'a person edits its title only', exact: 0 },
   { name: 'a person edits an unassigned card', exact: 0 },
-  { name: 'a card blocked by A is created and assigned', exact: 0 },
-  { name: 'A is marked done', max: 1 },
+  { name: 'a card blocked by X is created and assigned', exact: 0 },
+  { name: 'the blocker X of a blocked card is marked done', max: 1 },
 ];
 export const TOTAL_MAX = 3;
 
@@ -59,14 +64,14 @@ export async function run(opts, { fetcher = fetch, log = console.log, sleep = re
     const ag = sandbox.agents[0], co = sandbox.company.id;
     const card = async (o) => must(await board.post(`/api/companies/${co}/issues`, { status: 'todo', ...o }), 'create card');
     const seen = new Set();
-    let a, b, c;
+    let a, b, c, x;
     const actions = [
       async () => { a = await card({ title: 'Card A', assigneeAgentId: ag.id }); },
       async () => must(await board.post(`/api/issues/${a.id}/comments`, { body: 'A person comments' }), 'comment'),
       async () => must(await board.patch(`/api/issues/${a.id}`, { title: 'Card A, renamed' }), 'rename'),
       async () => { b = await card({ title: 'Card B' }); must(await board.patch(`/api/issues/${b.id}`, { description: 'edited' }), 'edit unassigned'); },
-      async () => { c = await card({ title: 'Card C', assigneeAgentId: ag.id, blockedByIssueIds: [a.id] }); },
-      async () => must(await board.patch(`/api/issues/${a.id}`, { status: 'done' }), 'mark done'),
+      async () => { x = await card({ title: 'Blocker X' }); c = await card({ title: 'Card C', assigneeAgentId: ag.id, blockedByIssueIds: [x.id] }); },
+      async () => must(await board.patch(`/api/issues/${x.id}`, { status: 'done' }), 'mark blocker done'),
     ];
     for (let i = 0; i < EXPECTED.length; i++) {
       await actions[i]();

@@ -48,7 +48,7 @@ Options: `--mode self|normal` (default self; `normal` is an expected-FAIL baseli
 
 ## gh9-repro.mjs (issue #9)
 Counts heartbeat runs per board action for an ordinary agent and asserts: create assigned = 1, person comment = 1,
-title-only edit = 0, unassigned edit = 0, blocked card created = 0, A done <= 1, total <= 3, and no repeated wake
+title-only edit = 0, unassigned edit = 0, blocked card created = 0, unassigned blocker X of a blocked card done <= 1, total <= 3, and no repeated wake
 reason inside a step. The Worker is a stub that comments on and parks each card it is assigned (a silent `/bin/true` agent would itself raise `missing_issue_comment` and `issue_disposition_repair_retry` wakes); no wake reason is excluded from the counts. Builds and archives a throwaway company. Env: `STAPLE_BOARD_KEY`.
 ```
 node scripts/release-evidence/gh9-repro.mjs          # dry-run
