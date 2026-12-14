@@ -9,7 +9,6 @@ repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 repro=false
 dry_run=false
-backup_done=false
 health_timeout=300
 requested_sha=
 artifact_dir=
@@ -28,12 +27,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--backup-done] [--health-timeout-seconds N] [--artifact-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
+usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
 while (($#)); do
   case "$1" in
     --dry-run) dry_run=true ;;
     --repro) repro=true ;;
-    --backup-done) backup_done=true ;;
     --artifact-dir)
       shift
       if (($# == 0)) || [[ -z $1 ]]; then usage; exit 2; fi
@@ -83,10 +81,11 @@ node "$helper" login-check "$STAPLE_TEST_LOGIN"
 [[ ! -L "$installs" ]] || { echo 'installs must not be a symlink.' >&2; exit 2; }
 old_target=$(readlink -f -- "$pc")
 case "$old_target" in "$installs"/*) ;; *) echo 'Current pc link must point into /home/staple-test/installs/.' >&2; exit 2 ;; esac
-if ! $backup_done; then
-  echo 'Before switching, Mack must snapshot the embedded-Postgres data directory and rerun with --backup-done. Code rollback cannot undo database migrations.' >&2
-  exit 2
-fi
+# GH-36: take and verify our own backup (db dump, .env, config.json, secrets/) from the CURRENT install before anything is
+# downloaded or switched. Code rollback cannot undo database migrations. Any failure here stops the install.
+instance_dir=${STAPLE_INSTANCE_DIR:-${PAPERCLIP_HOME:-$home/.paperclip}/instances/${PAPERCLIP_INSTANCE_ID:-default}}
+node "$repo_root/scripts/staple-install-backup.mjs" run --instance-dir "$instance_dir" --paperclip-cli "$old_target/node_modules/paperclipai/dist/index.js" \
+  || { echo 'Pre-install backup failed; nothing was installed or switched.' >&2; exit 1; }
 mkdir -p -- "$installs"
 
 run_id=

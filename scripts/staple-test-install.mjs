@@ -103,7 +103,7 @@ export function dryRunPlan(sha, repro, artifactDir) {
   return [
     artifactDir ? `Use local artifact folder ${artifactDir} for main ${target} (WSL, staple-test; no gh)` : `Select successful main run for ${target} with gh (WSL, staple-test)`,
     'Refuse a real pc directory; show its top-level contents for Mack to inspect and convert manually',
-    'Require --backup-done after Mack snapshots the embedded-Postgres data directory',
+    'Take a pre-install backup under <instance>/backups/pre-install-<time>/ (database dump via upstream db:backup, .env, config.json, secrets/ owner-only, manifest.json with sha256), verify it, and refuse to install if any step fails',
     artifactDir ? 'Refuse symlinks, subfolders and non-regular files; copy the artifact into a separate tarball folder inside /home/staple-test/installs before verification' : 'Download its exact staple-package-<sha> artifact into a separate tarball folder inside /home/staple-test/installs',
     'Verify manifest headSha/stapleSha/main ref, every tarball, SHA256SUMS and file inventory',
     'Install local tarballs in a new /home/staple-test/installs/<version> folder; third-party dependencies may use npm registry',
