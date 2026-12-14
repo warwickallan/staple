@@ -73,15 +73,38 @@ export function plan({ flags, config = {}, scriptsDir = HERE }) {
   }));
 }
 
-// Secrets never reach the log or the console. redact() runs on the WHOLE output before tail() cuts it, so a token
-// split at the tail boundary can't leave a usable piece (Carbon, PR 143).
+// Secrets never reach the log or the console. redact() runs on the output before tail() cuts it, so a token split
+// at the tail boundary can't leave a usable piece (Carbon, PR 143).
 // 1. The value of any env var whose name holds KEY, TOKEN, SECRET, PASSWORD or PASSWD (6+ characters).
-// 2. Known shapes: Bearer/Basic credentials, GitHub ghp_/gho_/ghs_/ghu_/ghr_/github_pat_, sk-…, pcp_…, nsec1…,
-//    xox?-… (Slack), AKIA… (AWS), JWTs, key=value or "key": "value" for secret-sounding keys, 32+ hex runs, and
-//    40+ base64-ish runs that mix upper case, lower case and digits (plain paths and words don't).
+// 2. Known shapes: Bearer and Basic credentials, GitHub ghp_/gho_/ghs_/ghu_/ghr_/github_pat_, sk-…, pcp_…, nsec1…,
+//    xox?-… (Slack), AKIA… (AWS), JWTs, the password in scheme://user:pass@host URLs, 32+ hex runs, 40+ base64 runs
+//    that mix upper case, lower case and digits, and the value of a secret-named key (see KEY_VALUE below).
+// Every pattern starts at a literal, a lookbehind or a bounded run, so redact() is linear in the input: no pattern
+// can backtrack quadratically on long hyphenated or repeated text (Carbon's ReDoS finding). As defence in depth,
+// tail() redacts only the last MAX_REDACT_CHARS of a step's output, and drops the fragment at that cut.
 const SECRET_ENV_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD/i;
+export const MAX_REDACT_CHARS = 64 * 1024;
+const SECRET_KEY_NAME = String.raw`[\w-]{0,40}?(?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|token|secret|password|passwd|pwd|authorization|credentials?|[_-]key)[\w-]{0,20}`;
+// A secret-named key, then : or =, then its value: "double quoted", 'single quoted' (spaces included), or a bare run.
+// A quoted "value" that is itself followed by : or = is a key, not the value, so the real value after it is the one
+// masked ('Missing api_key: "api_key": "…"').
+const KEY_VALUE = new RegExp(
+  String.raw`(?<![\w-])(["']?)(${SECRET_KEY_NAME})\1(\s{0,8}[:=]\s{0,8})` +
+  String.raw`(?:"((?:[^"\\\n]|\\.){1,4096})"(?!\s*[:=])|'((?:[^'\\\n]|\\.){1,4096})'(?!\s*[:=])|((?:(?:Bearer|Basic|Token)\s{1,8})?[^\s"',;]{1,4096}))`,
+  'gi');
+function maskKeyValue(m, q, key, sep, dq, sq, bare) {
+  if (dq !== undefined) return `${q}${key}${q}${sep}"[REDACTED]"`;
+  if (sq !== undefined) return `${q}${key}${q}${sep}'[REDACTED]'`;
+  const scheme = /^(Bearer|Basic|Token)\s+/i.exec(bare)?.[0] ?? '';
+  if (bare.length - scheme.length < 6) return m;   // too short to be a credential ("token: none", "tokens: 12")
+  return `${q}${key}${q}${sep}${scheme}[REDACTED]`;
+}
+const isBase64Secret = (m) => /[A-Z]/.test(m) && /[a-z]/.test(m) && /\d/.test(m)
+  && !(/[/+]/.test(m) && /[-_]/.test(m));   // standard base64 uses + and /, url-safe uses - and _; a path mixes / and -
 const SECRET_PATTERNS = [
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]'],
+  [/\bBearer\s{1,8}[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]'],
+  [/\bBasic\s{1,8}(?=[A-Za-z0-9+/]{0,512}[\d+/=])[A-Za-z0-9+/]{8,}={0,2}/gi, 'Basic [REDACTED]'],   // not "Basic settings"
+  [/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,30}:\/\/[^\s:/@"'<>]{1,256}:)[^\s@/"'<>]{1,256}@/gi, '$1[REDACTED]@'],
   [/\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{16,}\b/g, '[REDACTED]'],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED]'],
   [/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]'],
@@ -90,9 +113,9 @@ const SECRET_PATTERNS = [
   [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
   [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED]'],
-  [/(["']?\b[\w-]*(?:api[_-]?key|token|secret|password|passwd|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{6,}/gi, '$1[REDACTED]'],
+  [KEY_VALUE, maskKeyValue],
   [/\b[0-9a-fA-F]{32,}\b/g, '[REDACTED]'],
-  [/[A-Za-z0-9+/_-]{40,}={0,2}/g, (m) => (/[A-Z]/.test(m) && /[a-z]/.test(m) && /\d/.test(m) ? '[REDACTED]' : m)],
+  [/[A-Za-z0-9+/_-]{40,}={0,2}/g, (m) => (isBase64Secret(m) ? '[REDACTED]' : m)],
 ];
 
 export function redact(text, env = {}) {
@@ -105,8 +128,13 @@ export function redact(text, env = {}) {
   return t;
 }
 
-function tail(text, env) {
-  const t = redact(text, env).trim().replace(/\s+/g, ' ');
+// Only the end of the output is kept, so only the last MAX_REDACT_CHARS are redacted. The whole partial LINE at that
+// cut is dropped (not just the partial word), so a secret split there can't survive, even a multi-word one or one
+// followed by mostly whitespace. Output with no newline in its last 64KB therefore logs nothing from that part.
+export function tail(text, env) {
+  let raw = String(text ?? '');
+  if (raw.length > MAX_REDACT_CHARS) raw = raw.slice(-MAX_REDACT_CHARS).replace(/^[^\n]*(?:\n|$)/, '');
+  const t = redact(raw, env).trim().replace(/\s+/g, ' ');
   return t.length > TAIL_CHARS ? `…${t.slice(-TAIL_CHARS)}` : t;
 }
 

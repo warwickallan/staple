@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { STEPS, parseArgs, plan, redact, run } from './continuity-run.mjs';
+import { MAX_REDACT_CHARS, STEPS, parseArgs, plan, redact, run, tail } from './continuity-run.mjs';
 
 // Stubs only: an injected runner, or stub step scripts in a temp dir. No real reader, board, Buzz or model is touched.
 const script = fileURLToPath(new URL('./continuity-run.mjs', import.meta.url));
@@ -258,6 +258,105 @@ test('redact keeps ordinary output readable', () => {
   const plain = 'anthropic £40.18 left, 153.14h (87%, fresh); openai unknown; /home/hermes/work/staple/work/continuity exit=0 tokens: 12';
   assert.equal(redact(plain, { HOME: '/home/hermes' }), plain);
   assert.equal(redact('commit abc1234 and short ids stay'), 'commit abc1234 and short ids stay');
+});
+
+// Carbon's PR 143 recheck, finding 1: redact() backtracked quadratically on hyphenated text (7s at 80KB, a hang at
+// 400KB). Every input here is 400KB+ and built to stress one pattern; each must finish well under a second.
+test('redact is linear: adversarial 400KB inputs each finish fast', () => {
+  const N = 400_000;
+  const inputs = {
+    hyphenRun: rep('a-', N),
+    keywordRun: rep('token-', N),
+    keywordNoSep: rep('api_key', N),
+    colons: rep('a:', N),
+    quotes: rep('"', N),
+    quotedKeys: rep('"token": ', N),
+    bearerRun: rep('Bearer ', N),
+    basicRun: rep('Basic ', N),
+    schemeRun: rep('a+b.c-', N),
+    urlNoAt: rep('https://user:', N),
+    hexish: rep('abcdef0123456789-', N),
+    b64ish: rep('Ab1+', N),
+    words: rep('pending awaiting token password secret ', N),
+  };
+  for (const [name, input] of Object.entries(inputs)) {
+    const t0 = performance.now();
+    redact(input, ENV_SECRETS);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 1000, `${name}: ${Math.round(ms)} ms`);
+  }
+});
+
+test('a step with 1MB of noisy output is logged quickly, and only its last 64KB is redacted', () => {
+  const dir = tmp();
+  try {
+    const stdout = rep('a-', 1_000_000);
+    const t0 = performance.now();
+    const res = runQuiet(['--log-dir', dir, '--skip-stall', '--skip-memory'], { runner: () => ({ code: 0, stdout, stderr: '' }) });
+    assert.ok(performance.now() - t0 < 2000, 'not hung');
+    assert.equal(res.code, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the 64KB cut drops the whole partial line, so a secret split there leaves nothing', () => {
+  const secret = 'correct horse battery staple';
+  for (const before of [3, 10, 20]) {   // the cut falls inside the secret
+    const tailPart = `${secret.slice(before)}${' '.repeat(MAX_REDACT_CHARS - (secret.length - before) - 10)}\nok done\n`;
+    const text = `${'x'.repeat(5000)} ${secret.slice(0, before)}${tailPart}`;
+    const out = tail(text, {});
+    assert.equal(out, 'ok done', `cut ${before}`);
+  }
+  assert.equal(tail(`${rep('q', MAX_REDACT_CHARS + 10)}`, {}), '', 'no newline in the last 64KB: nothing logged');
+});
+
+// Carbon's PR 143 recheck, finding 2.
+test('URL credentials: the password in scheme://user:pass@host is masked; user and host stay', () => {
+  const cases = [
+    ['https://alice:hunter2pass@github.com/org/repo.git', 'https://alice:[REDACTED]@github.com/org/repo.git'],
+    ['postgres://dbuser:s3cr3t-pw@db.internal:5432/staple', 'postgres://dbuser:[REDACTED]@db.internal:5432/staple'],
+    ['http://bot:pw1234@localhost:3200/api', 'http://bot:[REDACTED]@localhost:3200/api'],
+    ['git+ssh://git:tok3n@host/x', 'git+ssh://git:[REDACTED]@host/x'],
+    ['clone (https://u:p%40ss@example.com) ok', 'clone (https://u:[REDACTED]@example.com) ok'],
+  ];
+  for (const [input, want] of cases) assert.equal(redact(input), want);
+  for (const keep of ['https://github.com/org/repo', 'http://localhost:3200/api', 'https://user@example.com/x', 'host:5432']) {
+    assert.equal(redact(keep), keep);
+  }
+});
+
+// Carbon's PR 143 recheck, finding 3: his exact cases. The secret value must not survive in any of them.
+test('key/value forms: keyword before JSON, quoted multi-word values, and *_KEY names not in env', () => {
+  const cases = [
+    ['Invalid api_key: "api_key": "myRealSecret123"', 'myRealSecret123'],
+    ['Bad password: "password": "myRealPassword123"', 'myRealPassword123'],
+    ['Invalid secret: "secret": "my_real_secret_123"', 'my_real_secret_123'],
+    ['Bad authorization: "authorization": "my_real_secret_123"', 'my_real_secret_123'],
+    ['Header Authorization: "authorization": "Token my_real_secret_123"', 'my_real_secret_123'],
+    ['"password": "correct horse battery"', 'horse battery'],
+    ["password='correct horse battery'", 'horse battery'],
+    ['SECRET_KEY=mysecretkey123 STAPLE_BOARD_KEY=boardsecret123', 'mysecretkey123'],
+    ['SECRET_KEY=mysecretkey123 STAPLE_BOARD_KEY=boardsecret123', 'boardsecret123'],
+    ['PRIVATE_KEY=supersecretkey99', 'supersecretkey99'],
+    ['AWS_SECRET_ACCESS_KEY=supersecretkey99', 'supersecretkey99'],
+    ['Authorization: Token my_real_secret_123', 'my_real_secret_123'],
+    ['{"apiKey":"abc123def456","name":"ok"}', 'abc123def456'],
+    ['"client_secret" : "s p a c e d secret"', 's p a c e d'],
+  ];
+  for (const [input, secret] of cases) {
+    const out = redact(input);
+    assert.ok(!out.includes(secret), `${input} -> ${out}`);
+    assert.match(out, /\[REDACTED\]/, input);
+  }
+  assert.equal(redact('{"apiKey":"abc123def456","name":"ok"}'), '{"apiKey":"[REDACTED]","name":"ok"}', 'the rest of the JSON stays');
+});
+
+test('no over-redaction of ordinary text (Carbon\'s nice-to-haves)', () => {
+  for (const keep of [
+    'Basic settings and Basic authentication',
+    '/home/HermesAgent/staple-v2/work/continuity-2026/run',
+    'token: none', 'tokens: 12', 'monkey=banana123', 'next step: build the 2026 report',
+  ]) assert.equal(redact(keep), keep);
+  assert.equal(redact('Basic dXNlcjpwYXNzd29yZA=='), 'Basic [REDACTED]', 'a real Basic credential is still masked');
 });
 
 test('the default log folder is git-ignored', (t) => {
