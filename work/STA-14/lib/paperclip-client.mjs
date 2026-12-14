@@ -98,6 +98,29 @@ async function mapConcurrent(items, limit, worker) {
   return results;
 }
 
+// When a currently blocked issue last moved INTO blocked, from its activity log (ISO string or null).
+// Walks status-bearing entries (issue.created / issue.updated with details.status) newest first:
+// the run of "blocked" entries ends at a non-blocked status, or at the entry whose _previous.status
+// shows the change from something else. Re-sending status "blocked" with no change carries no
+// _previous, so it does not restart the clock. Same-instant entries put "blocked" first, so a
+// transition logged in the same millisecond as an earlier status still counts. Not every status
+// change is logged, which is why _previous, not the entry before, decides where the run starts.
+export function blockedSinceFromActivity(entries) {
+  if (!Array.isArray(entries)) return null;
+  const rows = entries
+    .map((e, i) => ({ e, i, t: Date.parse(e?.createdAt ?? ''), status: e?.details?.status }))
+    .filter((r) => Number.isFinite(r.t) && typeof r.status === 'string')
+    .sort((a, b) => b.t - a.t || (a.status === 'blocked' ? 0 : 1) - (b.status === 'blocked' ? 0 : 1) || a.i - b.i);
+  let since = null;
+  for (const r of rows) {
+    if (r.status !== 'blocked') break;
+    since = r.t;
+    const prev = r.e.details?._previous?.status;
+    if (typeof prev === 'string' && prev !== 'blocked') break;
+  }
+  return since === null ? null : new Date(since).toISOString();
+}
+
 export async function loadStapleBoardSnapshot(options = {}) {
   if (options.companyId && options.companyId !== STAPLE_COMPANY_ID) {
     throw new Error('Only the Staple company is allowed.');
@@ -152,18 +175,30 @@ export async function loadStapleBoardSnapshot(options = {}) {
   // The list endpoint omits blockedBy, so fetch the single-issue view for blocked cards only
   // (GET /issues/:id, app/server/src/routes/issues.ts:10013; it returns blockedBy at :10134).
   // One failed fetch leaves that card without blockers; it never fails the snapshot.
+  // Blocked clock: the issue's activity log (GET /issues/:id/activity, app/server/src/routes/activity.ts:367)
+  // gives when it last moved INTO blocked, so a comment or edit on a blocked card no longer restarts it.
+  // Each fetch fails alone: no blockedBy means no "waiting on"; no blockedSince means updatedAt is used.
   const blockedCards = issues.filter((x) => x && x.id && x.status === 'blocked');
-  const blockedByById = new Map();
+  const extraById = new Map();
   await mapConcurrent(blockedCards, 5, async (issue) => {
+    const id = encodeURIComponent(issue.id);
+    const extra = {};
     try {
-      const one = await getJson(apiBase, `/issues/${encodeURIComponent(issue.id)}`, token, reqOpts);
-      if (Array.isArray(one?.blockedBy)) blockedByById.set(issue.id, one.blockedBy);
+      const one = await getJson(apiBase, `/issues/${id}`, token, reqOpts);
+      if (Array.isArray(one?.blockedBy)) extra.blockedBy = one.blockedBy;
     } catch {
       // keep going: this card just shows no "waiting on"
     }
+    try {
+      const since = blockedSinceFromActivity(await getJson(apiBase, `/issues/${id}/activity`, token, reqOpts));
+      if (since) extra.blockedSince = since;
+    } catch {
+      // keep going: the clock falls back to updatedAt
+    }
+    if (Object.keys(extra).length > 0) extraById.set(issue.id, extra);
   });
-  if (blockedByById.size > 0) {
-    issues = issues.map((x) => (x && blockedByById.has(x.id) ? { ...x, blockedBy: blockedByById.get(x.id) } : x));
+  if (extraById.size > 0) {
+    issues = issues.map((x) => (x && extraById.has(x.id) ? { ...x, ...extraById.get(x.id) } : x));
   }
 
   const rankStatus = (s) => {
