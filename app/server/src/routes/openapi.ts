@@ -6011,6 +6011,8 @@ registerCurrentRoute({
   path: "/api/org-teams/{id}/workload",
   tags: ["org-teams"],
   summary: "Get workload for an organization team",
+  description:
+    "Returns team members, objectives, linked projects, open issues, and linked responsibilities. Linked responsibilities are populated only when enableResponsibilities is enabled and the caller is a board user or a standard-scope (non-low-trust) team member agent.",
   responses: {
     200: r.ok(),
     401: r.unauthorized,
@@ -6100,6 +6102,8 @@ registerCurrentRoute({
   path: "/api/org-teams/{id}/responsibilities",
   tags: ["org-teams"],
   summary: "Link a responsibility to an organization team",
+  description:
+    "Requires enableResponsibilities. Only the responsibility's owner (a board user whose userId equals ownerUserId, or a directed agent acting for that owner with company_scope:read) may link it to a team.",
   body: linkOrgTeamResponsibilitySchema,
   responses: {
     201: r.ok(),
@@ -6108,6 +6112,7 @@ registerCurrentRoute({
     403: r.forbidden,
     404: r.notFound,
     409: r.conflict,
+    422: r.unprocessable,
   },
 });
 
@@ -6116,8 +6121,11 @@ registerCurrentRoute({
   path: "/api/org-teams/{id}/responsibilities/{responsibilityId}",
   tags: ["org-teams"],
   summary: "Unlink a responsibility from an organization team",
+  description:
+    "Requires enableResponsibilities. May be invoked by the responsibility owner (or a directed agent acting for them with company_scope:read), the team lead (with company_scope:read), or a board user.",
   responses: {
     200: r.ok(),
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,

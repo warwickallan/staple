@@ -8,12 +8,16 @@ import { createMemoryOrgTeamRepository, orgTeamService } from "../services/org-t
 const companyId = "company-1";
 const otherCompanyId = "company-2";
 
-function board(company = companyId) {
-  return { kind: "board" as const, companyId: company, userId: "warwick" };
+function board(company = companyId, userId = "warwick") {
+  return { kind: "board" as const, companyId: company, userId };
 }
 
-function agent(agentId: string, company = companyId) {
-  return { kind: "agent" as const, companyId: company, agentId };
+function agent(
+  agentId: string,
+  company = companyId,
+  extras: { actingForUserId?: string | null; hasCompanyScopeRead?: boolean } = {},
+) {
+  return { kind: "agent" as const, companyId: company, agentId, ...extras };
 }
 
 function harness() {
@@ -237,7 +241,7 @@ describe("organizational teams", () => {
     await expect(svc.removeMember(board(), platform.id, "lead-a")).rejects.toMatchObject({ status: 409 });
   });
 
-  it("links and unlinks scoped team responsibilities with health/metric summary and routine count", async () => {
+  it("links and unlinks scoped team responsibilities with owner consent, health/metric summary, and routine count", async () => {
     const respSeed = [
       {
         id: "resp-a",
@@ -278,6 +282,7 @@ describe("organizational teams", () => {
         { companyId, id: "lead-a" },
         { companyId, id: "lead-b" },
         { companyId, id: "specialist" },
+        { companyId, id: "guide" },
         { companyId, id: "outsider" },
       ],
       goals: [],
@@ -292,23 +297,34 @@ describe("organizational teams", () => {
       ],
       issues: [],
     });
-    const svc = orgTeamService(repo);
+    const svc = orgTeamService(repo, { responsibilitiesEnabled: () => true });
     const platform = await svc.create(board(), { companyId, name: "Platform", leadAgentId: "lead-a" });
     const product = await svc.create(board(), { companyId, name: "Product", leadAgentId: "lead-b" });
     await svc.addMember(board(), platform.id, "specialist");
     await svc.addMember(board(), product.id, "specialist");
 
-    // Lead and board can link; cross-company -> 422; duplicate -> 409
-    await expect(svc.linkResponsibility(agent("lead-a"), platform.id, "resp-a")).resolves.toEqual({
+    // Non-owner board user and lead agent not acting for the owner are denied (403)
+    await expect(svc.linkResponsibility(board(companyId, "alex"), platform.id, "resp-a")).rejects.toMatchObject({ status: 403 });
+    await expect(svc.linkResponsibility(agent("lead-a"), platform.id, "resp-a")).rejects.toMatchObject({ status: 403 });
+    await expect(
+      svc.linkResponsibility(agent("lead-a", companyId, { actingForUserId: "alex" }), platform.id, "resp-a"),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Owner board user and agent acting for owner can link; cross-company -> 422; duplicate -> 409
+    await expect(svc.linkResponsibility(board(companyId, "warwick"), platform.id, "resp-a")).resolves.toEqual({
       teamId: platform.id,
       responsibilityId: "resp-a",
     });
-    await expect(svc.linkResponsibility(board(), product.id, "resp-b")).resolves.toEqual({
+    await expect(
+      svc.linkResponsibility(agent("lead-b", companyId, { actingForUserId: "alex" }), product.id, "resp-b"),
+    ).resolves.toEqual({
       teamId: product.id,
       responsibilityId: "resp-b",
     });
     await expect(svc.linkResponsibility(board(), platform.id, "resp-other")).rejects.toMatchObject({ status: 422 });
-    await expect(svc.linkResponsibility(agent("lead-a"), platform.id, "resp-a")).rejects.toMatchObject({ status: 409 });
+    await expect(svc.linkResponsibility(board(companyId, "warwick"), platform.id, "resp-a")).rejects.toMatchObject({
+      status: 409,
+    });
 
     // Shared specialist reads both teams' responsibilities with derived health + routine count
     const platformWork = await svc.workload(agent("specialist"), platform.id);
@@ -339,14 +355,15 @@ describe("organizational teams", () => {
       }),
     ]);
 
-    // Member, outsider, and another team's lead get 403 on mutations and non-member reads
+    // Member, outsider, and another team's lead (not acting for owner) get 403 on mutations and non-member reads
     await expect(svc.linkResponsibility(agent("specialist"), platform.id, "resp-b")).rejects.toMatchObject({ status: 403 });
     await expect(svc.unlinkResponsibility(agent("specialist"), platform.id, "resp-a")).rejects.toMatchObject({ status: 403 });
     await expect(svc.linkResponsibility(agent("lead-a"), product.id, "resp-a")).rejects.toMatchObject({ status: 403 });
+    await expect(svc.unlinkResponsibility(agent("lead-a"), product.id, "resp-b")).rejects.toMatchObject({ status: 403 });
     await expect(svc.workload(agent("lead-a"), product.id)).rejects.toMatchObject({ status: 403 });
     await expect(svc.workload(agent("outsider"), platform.id)).rejects.toMatchObject({ status: 403 });
 
-    // Unlink works for lead/board; missing link -> 404
+    // Unlink works for team lead, non-lead agent acting for owner, and board; missing link -> 404
     await expect(svc.unlinkResponsibility(agent("lead-a"), platform.id, "resp-a")).resolves.toEqual({
       teamId: platform.id,
       responsibilityId: "resp-a",
@@ -354,8 +371,83 @@ describe("organizational teams", () => {
     await expect(svc.unlinkResponsibility(agent("lead-a"), platform.id, "resp-a")).rejects.toMatchObject({ status: 404 });
     expect((await svc.workload(agent("specialist"), platform.id)).responsibilities).toEqual([]);
 
+    await expect(
+      svc.unlinkResponsibility(agent("guide", companyId, { actingForUserId: "warwick" }), product.id, "resp-b"),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      svc.unlinkResponsibility(agent("guide", companyId, { actingForUserId: "alex" }), product.id, "resp-b"),
+    ).resolves.toEqual({
+      teamId: product.id,
+      responsibilityId: "resp-b",
+    });
+
+    // Board can unlink even if not the owner
+    await expect(svc.linkResponsibility(board(companyId, "alex"), product.id, "resp-b")).resolves.toEqual({
+      teamId: product.id,
+      responsibilityId: "resp-b",
+    });
+    await expect(svc.unlinkResponsibility(board(companyId, "warwick"), product.id, "resp-b")).resolves.toEqual({
+      teamId: product.id,
+      responsibilityId: "resp-b",
+    });
+
     // Existing responsibility ownerUserId remains untouched
     expect(respSeed[0]?.ownerUserId).toBe("warwick");
     expect(respSeed[1]?.ownerUserId).toBe("alex");
+  });
+
+  it("hides linked responsibilities from low-trust members and gates responsibility ops when flag is off", async () => {
+    let enabled = true;
+    const repo = createMemoryOrgTeamRepository({
+      agents: [
+        { companyId, id: "lead-a" },
+        { companyId, id: "specialist" },
+        { companyId, id: "low-trust", permissions: { trustPreset: "low_trust_review" } },
+      ],
+      goals: [],
+      projects: [],
+      channels: [],
+      responsibilities: [
+        { id: "resp-a", companyId, ownerUserId: "warwick", title: "Platform uptime", status: "active" },
+      ],
+      responsibilityLinks: [],
+      issues: [],
+    });
+    const svc = orgTeamService(repo, { responsibilitiesEnabled: () => enabled });
+    const platform = await svc.create(board(), { companyId, name: "Platform", leadAgentId: "lead-a" });
+    await svc.addMember(board(), platform.id, "specialist");
+    await svc.addMember(board(), platform.id, "low-trust");
+    await svc.linkResponsibility(board(companyId, "warwick"), platform.id, "resp-a");
+
+    // Standard member sees linked responsibilities; low-trust member sees none (and cannot link/unlink)
+    expect((await svc.workload(agent("specialist"), platform.id)).responsibilities).toHaveLength(1);
+    expect((await svc.workload(agent("low-trust"), platform.id)).responsibilities).toEqual([]);
+    expect(
+      (await svc.workload(agent("specialist", companyId, { hasCompanyScopeRead: false }), platform.id)).responsibilities,
+    ).toEqual([]);
+    await expect(
+      svc.linkResponsibility(agent("low-trust", companyId, { actingForUserId: "warwick" }), platform.id, "resp-a"),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      svc.unlinkResponsibility(agent("low-trust", companyId, { actingForUserId: "warwick" }), platform.id, "resp-a"),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // When flag is off, link/unlink return 404 disabled and workload returns empty responsibilities
+    enabled = false;
+    await expect(svc.linkResponsibility(board(companyId, "warwick"), platform.id, "resp-a")).rejects.toMatchObject({
+      status: 404,
+      details: expect.objectContaining({ code: "responsibilities_disabled" }),
+    });
+    await expect(svc.unlinkResponsibility(board(companyId, "warwick"), platform.id, "resp-a")).rejects.toMatchObject({
+      status: 404,
+      details: expect.objectContaining({ code: "responsibilities_disabled" }),
+    });
+    expect((await svc.workload(board(), platform.id)).responsibilities).toEqual([]);
+    expect((await svc.workload(agent("specialist"), platform.id)).responsibilities).toEqual([]);
+
+    // Omitting responsibilitiesEnabled fails closed
+    const defaultSvc = orgTeamService(repo);
+    await expect(defaultSvc.linkResponsibility(board(), platform.id, "resp-a")).rejects.toMatchObject({ status: 404 });
+    expect((await defaultSvc.workload(board(), platform.id)).responsibilities).toEqual([]);
   });
 });

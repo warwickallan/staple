@@ -16,9 +16,19 @@ import {
   responsibilityLinks,
 } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { permissionsImplyLowTrust } from "../lib/agent-permissions.js";
+import {
+  canReadTeamLinkedResponsibilities,
+  evaluateTeamResponsibilityLink,
+  evaluateTeamResponsibilityLinkAttempt,
+  evaluateTeamResponsibilityUnlink,
+  evaluateTeamResponsibilityUnlinkAttempt,
+} from "./org-team-responsibility-policy.js";
+import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 
 const CLOSED_ISSUE_STATUSES = ["done", "cancelled"];
 const RESPONSIBILITY_AT_RISK_THRESHOLD = 0.75;
+const ANY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type OrgTeamResponsibilityHealth = "on_track" | "at_risk" | "behind" | "not_measured";
 
@@ -41,7 +51,23 @@ export type OrgTeamResponsibilitySummary = {
 
 export type OrgTeamActor =
   | { kind: "board"; companyId: string; userId: string }
-  | { kind: "agent"; companyId: string; agentId: string };
+  | {
+      kind: "agent";
+      companyId: string;
+      agentId: string;
+      actingForUserId?: string | null;
+      hasCompanyScopeRead?: boolean;
+    };
+
+export type OrgTeamResponsibilityRef = {
+  id: string;
+  companyId: string;
+  ownerUserId: string;
+};
+
+export type OrgTeamServiceOptions = {
+  responsibilitiesEnabled?: () => boolean | Promise<boolean>;
+};
 
 export type OrgTeamRecord = {
   id: string;
@@ -69,9 +95,10 @@ export type OrgTeamWorkload = OrgTeamRecord & {
 
 export type OrgTeamRepository = {
   agentInCompany(companyId: string, agentId: string): Promise<boolean>;
+  isLowTrustAgent(companyId: string, agentId: string): Promise<boolean>;
   goalInCompany(companyId: string, goalId: string): Promise<boolean>;
   projectInCompany(companyId: string, projectId: string): Promise<boolean>;
-  responsibilityInCompany(companyId: string, responsibilityId: string): Promise<boolean>;
+  findResponsibility(companyId: string, responsibilityId: string): Promise<OrgTeamResponsibilityRef | null>;
   channelInCompany(companyId: string, channelId: string): Promise<boolean>;
   createTeam(team: OrgTeamRecord): Promise<void>;
   getTeam(id: string): Promise<OrgTeamRecord | null>;
@@ -118,7 +145,7 @@ export type MemoryOrgTeamResponsibilityLinkSeed = {
 };
 
 export type MemoryOrgTeamSeed = {
-  agents: { companyId: string; id: string }[];
+  agents: { companyId: string; id: string; permissions?: Record<string, unknown> }[];
   goals: { companyId: string; id: string }[];
   projects: { companyId: string; id: string }[];
   channels: { companyId: string; id: string }[];
@@ -211,10 +238,18 @@ export function createMemoryOrgTeamRepository(seed: MemoryOrgTeamSeed): OrgTeamR
 
   return {
     agentInCompany: async (companyId, agentId) => has(seed.agents, companyId, agentId),
+    isLowTrustAgent: async (companyId, agentId) => {
+      const agent = seed.agents.find((row) => row.companyId === companyId && row.id === agentId);
+      return agent ? permissionsImplyLowTrust(agent.permissions) : false;
+    },
     goalInCompany: async (companyId, goalId) => has(seed.goals, companyId, goalId),
     projectInCompany: async (companyId, projectId) => has(seed.projects, companyId, projectId),
-    responsibilityInCompany: async (companyId, responsibilityId) =>
-      has(seed.responsibilities ?? [], companyId, responsibilityId),
+    findResponsibility: async (companyId, responsibilityId) => {
+      const row = (seed.responsibilities ?? []).find(
+        (candidate) => candidate.companyId === companyId && candidate.id === responsibilityId,
+      );
+      return row ? { id: row.id, companyId: row.companyId, ownerUserId: row.ownerUserId ?? "" } : null;
+    },
     channelInCompany: async (companyId, channelId) => has(seed.channels, companyId, channelId),
     createTeam: async (team) => {
       teams.set(team.id, { ...team });
@@ -358,6 +393,11 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
         .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
       return Boolean(row);
     },
+    isLowTrustAgent: async (companyId, agentId) => {
+      const [row] = await db.select({ permissions: agents.permissions }).from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+      return row ? permissionsImplyLowTrust(row.permissions) : false;
+    },
     goalInCompany: async (companyId, goalId) => {
       const [row] = await db.select({ id: goals.id }).from(goals)
         .where(and(eq(goals.id, goalId), eq(goals.companyId, companyId)));
@@ -368,10 +408,15 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
         .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)));
       return Boolean(row);
     },
-    responsibilityInCompany: async (companyId, responsibilityId) => {
-      const [row] = await db.select({ id: responsibilities.id }).from(responsibilities)
+    findResponsibility: async (companyId, responsibilityId) => {
+      if (!ANY_UUID_RE.test(responsibilityId)) return null;
+      const [row] = await db.select({
+        id: responsibilities.id,
+        companyId: responsibilities.companyId,
+        ownerUserId: responsibilities.ownerUserId,
+      }).from(responsibilities)
         .where(and(eq(responsibilities.id, responsibilityId), eq(responsibilities.companyId, companyId)));
-      return Boolean(row);
+      return row ?? null;
     },
     channelInCompany: async (companyId, channelId) => {
       const [row] = await db.select({ id: channels.id }).from(channels)
@@ -441,6 +486,7 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
       return inserted.length > 0;
     },
     unlinkResponsibility: async (teamId, responsibilityId) => {
+      if (!ANY_UUID_RE.test(responsibilityId)) return false;
       const removed = await db.delete(orgTeamResponsibilities)
         .where(and(
           eq(orgTeamResponsibilities.teamId, teamId),
@@ -571,12 +617,27 @@ async function assertLead(actor: OrgTeamActor, team: OrgTeamRecord) {
   if (actor.agentId !== team.leadAgentId) throw forbidden("Team lead access required");
 }
 
-async function workload(repo: OrgTeamRepository, team: OrgTeamRecord): Promise<OrgTeamWorkload> {
+async function workload(
+  repo: OrgTeamRepository,
+  team: OrgTeamRecord,
+  actor: OrgTeamActor,
+  responsibilitiesEnabled: boolean,
+): Promise<OrgTeamWorkload> {
+  const agentImpliesLowTrust = actor.kind === "agent"
+    ? await repo.isLowTrustAgent(team.companyId, actor.agentId)
+    : false;
+  const includeResponsibilities = canReadTeamLinkedResponsibilities({
+    responsibilitiesEnabled,
+    actor,
+    agentImpliesLowTrust,
+  });
   const [memberAgentIds, objectiveIds, projectIds, linkedResponsibilities] = await Promise.all([
     repo.memberIds(team.id),
     repo.objectiveIds(team.id),
     repo.projectIds(team.id),
-    repo.linkedResponsibilities(team.companyId, team.id),
+    includeResponsibilities
+      ? repo.linkedResponsibilities(team.companyId, team.id)
+      : Promise.resolve([]),
   ]);
   const items = await repo.openIssues(team.companyId, projectIds);
   return {
@@ -589,7 +650,13 @@ async function workload(repo: OrgTeamRepository, team: OrgTeamRecord): Promise<O
   };
 }
 
-export function orgTeamService(repo: OrgTeamRepository) {
+export function orgTeamService(repo: OrgTeamRepository, opts: OrgTeamServiceOptions = {}) {
+  const isResponsibilitiesEnabled = async () => Boolean(await opts.responsibilitiesEnabled?.());
+
+  async function assertResponsibilitiesEnabled() {
+    if (!(await isResponsibilitiesEnabled())) throw responsibilitiesDisabledError();
+  }
+
   return {
     find: (teamId: string) => repo.getTeam(teamId),
 
@@ -658,21 +725,70 @@ export function orgTeamService(repo: OrgTeamRepository) {
       return { teamId: team.id, projectId };
     },
 
-    linkResponsibility: async (actor: OrgTeamActor, teamId: string, responsibilityId: string) => {
+    linkResponsibility: async (
+      actor: OrgTeamActor,
+      teamId: string,
+      responsibilityId: string,
+      linkOpts?: { canLinkForOwner?: (ownerUserId: string) => boolean | Promise<boolean> },
+    ) => {
+      await assertResponsibilitiesEnabled();
       const team = await requireTeam(repo, actor, teamId);
-      await assertLead(actor, team);
-      if (!(await repo.responsibilityInCompany(team.companyId, responsibilityId))) {
+      const agentImpliesLowTrust = actor.kind === "agent"
+        ? await repo.isLowTrustAgent(team.companyId, actor.agentId)
+        : false;
+      const attempt = evaluateTeamResponsibilityLinkAttempt({ actor, agentImpliesLowTrust });
+      if (!attempt.allowed) throw forbidden(attempt.message);
+      const responsibility = await repo.findResponsibility(team.companyId, responsibilityId);
+      if (!responsibility) {
         throw unprocessable("Responsibility is not in this company");
       }
+      const canActForOwner = linkOpts?.canLinkForOwner
+        ? await linkOpts.canLinkForOwner(responsibility.ownerUserId)
+        : undefined;
+      const decision = evaluateTeamResponsibilityLink({
+        actor,
+        responsibilityOwnerUserId: responsibility.ownerUserId,
+        agentImpliesLowTrust,
+        canActForOwner,
+      });
+      if (!decision.allowed) throw forbidden(decision.message);
       if (!(await repo.linkResponsibility(team.id, team.companyId, responsibilityId))) {
         throw conflict("Responsibility is already on this team");
       }
       return { teamId: team.id, responsibilityId };
     },
 
-    unlinkResponsibility: async (actor: OrgTeamActor, teamId: string, responsibilityId: string) => {
+    unlinkResponsibility: async (
+      actor: OrgTeamActor,
+      teamId: string,
+      responsibilityId: string,
+      unlinkOpts?: { canUnlinkForOwner?: (ownerUserId: string) => boolean | Promise<boolean> },
+    ) => {
+      await assertResponsibilitiesEnabled();
       const team = await requireTeam(repo, actor, teamId);
-      await assertLead(actor, team);
+      const agentImpliesLowTrust = actor.kind === "agent"
+        ? await repo.isLowTrustAgent(team.companyId, actor.agentId)
+        : false;
+      const attempt = evaluateTeamResponsibilityUnlinkAttempt({
+        actor,
+        teamLeadAgentId: team.leadAgentId,
+        agentImpliesLowTrust,
+      });
+      if (!attempt.allowed) throw forbidden(attempt.message);
+      if (!attempt.isBoardOrLead) {
+        const responsibility = await repo.findResponsibility(team.companyId, responsibilityId);
+        const canActForOwner = responsibility && unlinkOpts?.canUnlinkForOwner
+          ? await unlinkOpts.canUnlinkForOwner(responsibility.ownerUserId)
+          : undefined;
+        const decision = evaluateTeamResponsibilityUnlink({
+          actor,
+          teamLeadAgentId: team.leadAgentId,
+          responsibilityOwnerUserId: responsibility?.ownerUserId ?? null,
+          agentImpliesLowTrust,
+          canActForOwner,
+        });
+        if (!decision.allowed) throw forbidden(decision.message);
+      }
       if (!(await repo.unlinkResponsibility(team.id, responsibilityId))) {
         throw notFound("Team responsibility link not found");
       }
@@ -704,7 +820,7 @@ export function orgTeamService(repo: OrgTeamRepository) {
     workload: async (actor: OrgTeamActor, teamId: string) => {
       const team = await requireTeam(repo, actor, teamId);
       await assertMember(repo, actor, team);
-      return workload(repo, team);
+      return workload(repo, team, actor, await isResponsibilitiesEnabled());
     },
   };
 }
