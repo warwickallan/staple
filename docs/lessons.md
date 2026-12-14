@@ -11,9 +11,14 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 - **An empty agent list is not an unfinished company.** Remember when the founder starts human-led, and file a new hire as a peer. A chief executive stays optional. *(#16)*
 
+## 14 December 2026
+
+- **A capped mention is already marked seen.** Keep the newest one and send it when the wake window frees, or it is gone for good. *(GH-22.)*
+
 ## 13 December 2026: project ownership, permissions and schema verification
 
 - **Human member pickers in normal workspaces must use `user-directory`, not `members`.** `ProjectProperties` called `accessApi.listMembers` (gated by `users:manage_permissions`, returning 403 for ordinary operators/members and exposing pending/suspended seats) while active workspaces use `accessApi.listUserDirectory`. *(PR #14, Carbon.)*
+
 
 
 ## 13 December 2026

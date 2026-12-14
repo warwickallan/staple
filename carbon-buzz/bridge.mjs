@@ -32,6 +32,13 @@ const log = (o) => appendFileSync(join(cfg.dataDir, 'log.jsonl'), JSON.stringify
 const mention = new RegExp('@' + cfg.name + '\\b', 'i');
 let ws = null, channels = {}, sending = false, nextTry = 0, posting = false, catchingUp = true, ahead = 0;
 
+// True when another wake is allowed. A mention that arrives while this is false is not dropped:
+// it is already marked seen, so the newest one is held and sent from pump once a slot frees (GH-22).
+function wakeRoom() {
+  st.wakes = st.wakes.filter((t) => t > now() - 86400000);
+  return st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length < cfg.maxWakes && st.wakes.length < cfg.maxPerDay;
+}
+
 function onEvent(ev) {
   if (!ev) return;
   const tag = (n) => (ev.tags.find((t) => t[0] === n) || [])[1];
@@ -42,12 +49,12 @@ function onEvent(ev) {
   if (!catchingUp) st.cursor = Math.max(st.cursor, ahead);
   if (ev.tags.some((t) => t[0] === 'p' && t[1] === id.pk) || mention.test(ev.content)) {
     // Loop-breaker and quota guard: agents answering each other can't run away with the allowance.
-    st.wakes = st.wakes.filter((t) => t > now() - 86400000);
     // Buzz threads are flat: a reply to a message inside a thread must point at the thread root, or the relay rejects it
     // ("root tag does not match thread ancestry", Mack 13 Dec). Same rule as buzz-bell/say.mjs.
     const anc = ev.tags.find((t) => t[0] === 'e' && t[3] === 'root') || ev.tags.find((t) => t[0] === 'e' && t[3] === 'reply');
-    if (st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length >= cfg.maxWakes || st.wakes.length >= cfg.maxPerDay) log({ ev: 'capped', id: ev.id });
-    else { st.wakes.push(now()); st.pending.push({ id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') }); }
+    const item = { id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') };
+    if (!wakeRoom()) { log({ ev: 'capped', id: ev.id }); st.held = item; }
+    else { st.wakes.push(now()); st.pending.push(item); }
   }
   save();
 }
@@ -85,6 +92,7 @@ const agentapi = (args) => new Promise((ok, no) => execFile(cfg.agentExe, [...cf
   { timeout: 300000, windowsHide: true, env: process.env }, (e, out, err) => (e ? no(new Error(String(err || e.message).slice(0, 300))) : ok(out))));
 
 async function pump() {   // one wake at a time, oldest first, kept on disk until delivered
+  if (st.held && wakeRoom()) { const m = st.held; st.held = null; st.wakes.push(now()); st.pending.push(m); save(); }
   if (sending || !st.pending.length || now() < nextTry) return;
   sending = true; const m = st.pending[0];
   await learnName(m.from);   // at most one 3 s lookup per sender per run; a failure just leaves "unrecognised member"
