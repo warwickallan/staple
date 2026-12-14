@@ -1,4 +1,4 @@
-import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivitiesBatch, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -122,7 +122,8 @@ import {
   validatePaperclipRunnerMuseConfig,
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
-import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
+import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, permissionsImplyLowTrust } from "../lib/agent-permissions.js";
+import { resolveUpdatedAgentGrants, type ResolvedUpdatedAgentGrantChange } from "../lib/portability-agent-grants.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
@@ -868,6 +869,9 @@ function normalizePortablePermissionGrants(value: unknown): PortableAgentPermiss
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry): PortableAgentPermissionGrant[] => {
     if (!isPlainRecord(entry)) return [];
+    // Portable permissionGrants carry { permissionKey, scope }; drop enabled: false
+    // so disabled entries never grant, while flag/denial revocation governs UPDATE.
+    if (entry.enabled === false) return [];
     const permissionKey = asString(entry.permissionKey);
     if (!permissionKey || !VALID_PERMISSION_KEYS.has(permissionKey as PermissionKey)) return [];
     return [{
@@ -3602,21 +3606,34 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
   async function applyImportedAgentPermissionGrants(
     companyId: string,
     agentId: string,
-    permissionGrants: PortableAgentPermissionGrant[],
+    grantChanges: readonly ResolvedUpdatedAgentGrantChange[],
     grantedByUserId: string | null,
   ) {
-    if (permissionGrants.length === 0) return;
-    await access.ensureMembership(companyId, "agent", agentId, "member", "active");
-    for (const grant of permissionGrants) {
-      await access.setPrincipalPermission(
-        companyId,
-        "agent",
-        agentId,
-        grant.permissionKey,
-        true,
-        grantedByUserId,
-        grant.scope ?? null,
-      );
+    if (grantChanges.length === 0) return;
+    if (grantChanges.some((change) => change.enabled)) {
+      await access.ensureMembership(companyId, "agent", agentId, "member", "active");
+    }
+    for (const change of grantChanges) {
+      if (change.enabled) {
+        await access.setPrincipalPermission(
+          companyId,
+          "agent",
+          agentId,
+          change.permissionKey,
+          true,
+          grantedByUserId,
+          change.scope ?? null,
+        );
+      } else {
+        await access.setPrincipalPermission(
+          companyId,
+          "agent",
+          agentId,
+          change.permissionKey,
+          false,
+          null,
+        );
+      }
     }
   }
 
@@ -5320,6 +5337,38 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const importedGrants = (agent: { role: string }, manifestAgent: { permissions?: unknown; permissionGrants?: PortableAgentPermissionGrant[] }) =>
       (manifestAgent.permissionGrants ?? []).filter(grant =>
         !(agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)));
+    const canLogGrantChanges =
+      typeof (db as { select?: unknown }).select === "function"
+      && typeof (db as { insert?: unknown }).insert === "function";
+    const logImportedAgentGrantChanges = async (
+      companyId: string,
+      agentId: string,
+      grantChanges: readonly ResolvedUpdatedAgentGrantChange[],
+      grantedByUserId: string | null,
+    ) => {
+      if (!canLogGrantChanges || grantChanges.length === 0) return;
+      const actorType = actorAgentId ? "agent" : "user";
+      const actorId = actorAgentId ?? grantedByUserId ?? "board";
+      await logActivitiesBatch(
+        db,
+        grantChanges.map((change) => ({
+          companyId,
+          actorType,
+          actorId,
+          agentId: actorAgentId ?? null,
+          action: "agent.permission_grant_updated",
+          entityType: "agent",
+          entityId: agentId,
+          details: {
+            permissionKey: change.permissionKey,
+            enabled: change.enabled,
+            source: "company_import",
+            ...(change.enabled && change.scope ? { scope: change.scope } : {}),
+          },
+        })),
+        options?.interactionPublications,
+      );
+    };
     const mode = resolveImportMode(options);
     const plan = await buildPreview(input, options);
     if (plan.preview.errors.length > 0) {
@@ -5814,10 +5863,28 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             } catch (err) {
               warnings.push(`Failed to materialize instructions bundle for ${manifestAgent.slug}: ${err instanceof Error ? err.message : String(err)}`);
             }
+            const effectiveRole = updated.role ?? manifestAgent.role;
+            const ceoHiringDenied = effectiveRole === "ceo" && Boolean(ceoHiringDenial(manifestAgent.permissions));
+            const grantChanges = resolveUpdatedAgentGrants({
+              role: effectiveRole,
+              permissions: manifestAgent.permissions,
+              permissionGrants: manifestAgent.permissionGrants,
+              ceoHiringDenied,
+              lowTrust: permissionsImplyLowTrust(manifestAgent.permissions) || permissionsImplyLowTrust(updated.permissions),
+            });
+            const unappliedGrantChanges = grantChanges.filter(
+              (change) => !(ceoHiringDenied && change.permissionKey === "agents:create" && !change.enabled),
+            );
             await applyImportedAgentPermissionGrants(
               targetCompany.id,
               updated.id,
-              importedGrants(updated, manifestAgent),
+              unappliedGrantChanges,
+              actorUserId ?? null,
+            );
+            await logImportedAgentGrantChanges(
+              targetCompany.id,
+              updated.id,
+              grantChanges,
               actorUserId ?? null,
             );
             agentStatusById.set(updated.id, updated.status ?? agentStatusById.get(updated.id) ?? null);
@@ -5866,10 +5933,21 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           } catch (err) {
             warnings.push(`Failed to materialize instructions bundle for ${manifestAgent.slug}: ${err instanceof Error ? err.message : String(err)}`);
           }
+          const createdGrantChanges = importedGrants(created, manifestAgent).map((grant) => ({
+            permissionKey: grant.permissionKey,
+            enabled: true,
+            scope: grant.scope ?? null,
+          }));
           await applyImportedAgentPermissionGrants(
             targetCompany.id,
             created.id,
-            importedGrants(created, manifestAgent),
+            createdGrantChanges,
+            actorUserId ?? null,
+          );
+          await logImportedAgentGrantChanges(
+            targetCompany.id,
+            created.id,
+            createdGrantChanges,
             actorUserId ?? null,
           );
           agentStatusById.set(created.id, created.status ?? (pauseAutomations ? "paused" : "idle"));
