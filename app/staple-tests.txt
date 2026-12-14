@@ -25,3 +25,5 @@ server/src/__tests__/buzz-thread-route-handler.test.ts
 server/src/__tests__/buzz-thread-routes.test.ts
 server/src/__tests__/openapi-routes.test.ts
 ui/src/components/BuzzThreadPanel.test.tsx
+server/src/__tests__/org-teams.test.ts
+server/src/__tests__/org-teams-routes.test.ts

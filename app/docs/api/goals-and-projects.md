@@ -140,3 +140,32 @@ GET /api/projects/{projectId}/workspaces
 PATCH /api/projects/{projectId}/workspaces/{workspaceId}
 DELETE /api/projects/{projectId}/workspaces/{workspaceId}
 ```
+
+## Organizational teams
+
+A team is a company unit with a lead, members, objectives and a workload. It is not a chat channel. One agent can be a member of more than one team. Linking a channel is optional.
+
+The board creates a team and names its lead. The lead is a member. The lead or the board can add members, link existing goals as objectives, link existing projects, and set or clear the channel. A member can read the team workload. An agent who is not a member cannot. Open issues on the linked projects are the workload; `done` and `cancelled` issues are left out.
+
+```
+POST /api/companies/{companyId}/org-teams
+{ "name": "Platform", "leadAgentId": "{agentId}", "channelId": null }
+
+GET /api/companies/{companyId}/org-teams
+PATCH /api/org-teams/{teamId}
+{ "channelId": "{channelId}" }
+
+POST /api/org-teams/{teamId}/members
+{ "agentId": "{agentId}" }
+
+DELETE /api/org-teams/{teamId}/members/{agentId}
+POST /api/org-teams/{teamId}/objectives
+{ "goalId": "{goalId}" }
+
+POST /api/org-teams/{teamId}/projects
+{ "projectId": "{projectId}" }
+
+GET /api/org-teams/{teamId}/workload
+```
+
+The lead cannot be removed. Records from another company are rejected.

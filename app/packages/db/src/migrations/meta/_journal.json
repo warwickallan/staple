@@ -3620,6 +3620,13 @@
       "when": 1797220000000,
       "tag": "0518_legacy_ceo_manage_permissions_grant",
       "breakpoints": true
+    },
+    {
+      "idx": 519,
+      "version": "7",
+      "when": 1797225000000,
+      "tag": "0519_mushy_penance",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,198 @@
+import { describe, expect, it } from "vitest";
+import { createMemoryOrgTeamRepository, orgTeamService } from "../services/org-teams.js";
+
+// Gap on origin/main: an agent has a single reportsTo parent, and "teams" is a
+// catalog package plus a chat adapter. Nothing lets two organizational teams
+// share one specialist, each with its own lead, objectives, workload, and an
+// optional channel, with membership as the permission boundary.
+const companyId = "company-1";
+const otherCompanyId = "company-2";
+
+function board(company = companyId) {
+  return { kind: "board" as const, companyId: company, userId: "warwick" };
+}
+
+function agent(agentId: string, company = companyId) {
+  return { kind: "agent" as const, companyId: company, agentId };
+}
+
+function harness() {
+  const repo = createMemoryOrgTeamRepository({
+    agents: [
+      { companyId, id: "lead-a" },
+      { companyId, id: "lead-b" },
+      { companyId, id: "specialist" },
+      { companyId, id: "outsider" },
+      { companyId: otherCompanyId, id: "other-lead" },
+    ],
+    goals: [
+      { companyId, id: "goal-a" },
+      { companyId, id: "goal-b" },
+      { companyId: otherCompanyId, id: "goal-other" },
+    ],
+    projects: [
+      { companyId, id: "project-a" },
+      { companyId, id: "project-b" },
+    ],
+    channels: [
+      { companyId, id: "channel-a" },
+      { companyId: otherCompanyId, id: "channel-other" },
+    ],
+    issues: [
+      {
+        id: "issue-a",
+        companyId,
+        projectId: "project-a",
+        assigneeAgentId: "specialist",
+        title: "Platform review",
+        status: "todo",
+        createdAt: "2026-12-13T09:00:00.000Z",
+      },
+      {
+        id: "issue-a-done",
+        companyId,
+        projectId: "project-a",
+        assigneeAgentId: "lead-a",
+        title: "Already finished",
+        status: "done",
+        createdAt: "2026-12-13T08:00:00.000Z",
+      },
+      {
+        id: "issue-b",
+        companyId,
+        projectId: "project-b",
+        assigneeAgentId: "specialist",
+        title: "Product copy",
+        status: "in_progress",
+        createdAt: "2026-12-13T10:00:00.000Z",
+      },
+      {
+        id: "issue-b-cancelled",
+        companyId,
+        projectId: "project-b",
+        assigneeAgentId: "lead-b",
+        title: "Dropped",
+        status: "cancelled",
+        createdAt: "2026-12-13T07:00:00.000Z",
+      },
+      {
+        id: "issue-elsewhere",
+        companyId,
+        projectId: "project-unlinked",
+        assigneeAgentId: "specialist",
+        title: "Not this team's project",
+        status: "todo",
+        createdAt: "2026-12-13T11:00:00.000Z",
+      },
+    ],
+  });
+  return orgTeamService(repo);
+}
+
+describe("organizational teams", () => {
+  it("lets two teams share a specialist, each with a lead, objectives, workload, and an optional channel", async () => {
+    const svc = harness();
+    const platform = await svc.create(board(), {
+      companyId,
+      name: "Platform",
+      leadAgentId: "lead-a",
+    });
+    const product = await svc.create(board(), {
+      companyId,
+      name: "Product",
+      leadAgentId: "lead-b",
+      channelId: null,
+    });
+
+    expect(platform.channelId).toBeNull();
+    expect(product.channelId).toBeNull();
+
+    const withChannel = await svc.setChannel(board(), platform.id, "channel-a");
+    expect(withChannel.channelId).toBe("channel-a");
+
+    await svc.addObjective(board(), platform.id, "goal-a");
+    await svc.addObjective(board(), product.id, "goal-b");
+    await svc.linkProject(board(), platform.id, "project-a");
+    await svc.linkProject(board(), product.id, "project-b");
+    await svc.addMember(board(), platform.id, "specialist");
+    await svc.addMember(board(), product.id, "specialist");
+
+    const specialist = agent("specialist");
+    const platformWork = await svc.workload(specialist, platform.id);
+    const productWork = await svc.workload(specialist, product.id);
+
+    expect(platformWork.leadAgentId).toBe("lead-a");
+    expect(platformWork.memberAgentIds).toEqual(["lead-a", "specialist"]);
+    expect(platformWork.objectives.map((objective) => objective.goalId)).toEqual(["goal-a"]);
+    expect(platformWork.channelId).toBe("channel-a");
+    expect(platformWork.items.map((item) => item.id)).toEqual(["issue-a"]);
+
+    expect(productWork.leadAgentId).toBe("lead-b");
+    expect(productWork.memberAgentIds).toEqual(["lead-b", "specialist"]);
+    expect(productWork.objectives.map((objective) => objective.goalId)).toEqual(["goal-b"]);
+    expect(productWork.channelId).toBeNull();
+    expect(productWork.items.map((item) => item.id)).toEqual(["issue-b"]);
+  });
+
+  it("scopes reads to members and writes to the lead or the board", async () => {
+    const svc = harness();
+    const platform = await svc.create(board(), {
+      companyId,
+      name: "Platform",
+      leadAgentId: "lead-a",
+    });
+    const product = await svc.create(board(), {
+      companyId,
+      name: "Product",
+      leadAgentId: "lead-b",
+    });
+    await svc.linkProject(board(), platform.id, "project-a");
+    await svc.linkProject(board(), product.id, "project-b");
+    await svc.addMember(board(), platform.id, "specialist");
+    await svc.addMember(board(), product.id, "specialist");
+
+    await expect(svc.workload(agent("lead-a"), product.id)).rejects.toMatchObject({ status: 403 });
+    await expect(svc.workload(agent("outsider"), platform.id)).rejects.toMatchObject({ status: 403 });
+    await expect(svc.workload(agent("specialist"), platform.id)).resolves.toMatchObject({
+      items: [{ id: "issue-a" }],
+    });
+    await expect(svc.workload(agent("specialist"), product.id)).resolves.toMatchObject({
+      items: [{ id: "issue-b" }],
+    });
+    await expect(svc.workload(board(), platform.id)).resolves.toMatchObject({
+      leadAgentId: "lead-a",
+    });
+
+    await expect(svc.addMember(agent("specialist"), platform.id, "outsider")).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(svc.addMember(agent("lead-a"), product.id, "outsider")).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(svc.addMember(agent("lead-a"), platform.id, "outsider")).resolves.toMatchObject({
+      memberAgentIds: ["lead-a", "outsider", "specialist"],
+    });
+
+    await expect(svc.create(agent("lead-a"), {
+      companyId,
+      name: "Shadow",
+      leadAgentId: "lead-a",
+    })).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("rejects records from another company and a second membership", async () => {
+    const svc = harness();
+    const platform = await svc.create(board(), {
+      companyId,
+      name: "Platform",
+      leadAgentId: "lead-a",
+    });
+
+    await expect(svc.addObjective(board(), platform.id, "goal-other")).rejects.toMatchObject({ status: 422 });
+    await expect(svc.setChannel(board(), platform.id, "channel-other")).rejects.toMatchObject({ status: 422 });
+    await expect(svc.addMember(board(), platform.id, "other-lead")).rejects.toMatchObject({ status: 422 });
+    await expect(svc.addMember(board(), platform.id, "specialist")).resolves.toBeTruthy();
+    await expect(svc.addMember(board(), platform.id, "specialist")).rejects.toMatchObject({ status: 409 });
+    await expect(svc.removeMember(board(), platform.id, "lead-a")).rejects.toMatchObject({ status: 409 });
+  });
+});

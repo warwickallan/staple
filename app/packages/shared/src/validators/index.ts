@@ -653,6 +653,19 @@ export {
 } from "./goal.js";
 
 export {
+  createOrgTeamSchema,
+  setOrgTeamChannelSchema,
+  addOrgTeamMemberSchema,
+  addOrgTeamObjectiveSchema,
+  linkOrgTeamProjectSchema,
+  type CreateOrgTeam,
+  type SetOrgTeamChannel,
+  type AddOrgTeamMember,
+  type AddOrgTeamObjective,
+  type LinkOrgTeamProject,
+} from "./org-teams.js";
+
+export {
   createResponsibilitySchema,
   proposeResponsibilitySchema,
   updateResponsibilitySchema,
