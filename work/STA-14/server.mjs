@@ -19,6 +19,7 @@ import { buildBuildView } from './lib/build-view.mjs';
 import {
   DEFAULT_TRACE_TIMEOUT_MS,
   DEFAULT_TRACE_TTL_MS,
+  TRACE_FAILURE_TTL_MS,
   createTraceLoader,
 } from './lib/trace-view.mjs';
 
@@ -80,6 +81,7 @@ export function createStapleServer(options = {}) {
   const traceTtlMs = Number(options.traceTtlMs ?? process.env.TRACE_CACHE_TTL_MS ?? DEFAULT_TRACE_TTL_MS);
   const traceTimeoutMs = Number(options.traceTimeoutMs ?? DEFAULT_TRACE_TIMEOUT_MS);
   const loadTrace = options.loadTrace || createTraceLoader({
+    failureTtlMs: TRACE_FAILURE_TTL_MS,
     ttlMs: Number.isFinite(traceTtlMs) ? traceTtlMs : DEFAULT_TRACE_TTL_MS,
     timeoutMs: Number.isFinite(traceTimeoutMs) ? traceTimeoutMs : DEFAULT_TRACE_TIMEOUT_MS,
     fetchImpl: options.traceFetch || fetch,
