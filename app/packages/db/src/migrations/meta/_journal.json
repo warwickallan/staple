@@ -3641,6 +3641,13 @@
       "when": 1797235000000,
       "tag": "0521_org_team_responsibility_linker",
       "breakpoints": true
+    },
+    {
+      "idx": 522,
+      "version": "7",
+      "when": 1797240000000,
+      "tag": "0522_goal_owner_user",
+      "breakpoints": true
     }
   ]
 }

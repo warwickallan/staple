@@ -71,15 +71,31 @@ export function goalService(db: Db) {
 
     create: (companyId: string, data: Omit<typeof goals.$inferInsert, "companyId">) =>
       db.transaction(async (tx) => {
+        const ownerUserId =
+          typeof data.ownerUserId === "string"
+            ? data.ownerUserId.trim() || null
+            : (data.ownerUserId ?? null);
+        if (typeof data.ownerUserId === "string" && ownerUserId === null) {
+          throw unprocessable("Goal owner user id cannot be empty");
+        }
+        if (data.ownerAgentId != null && ownerUserId != null) {
+          throw unprocessable("Goal can only have one accountable owner");
+        }
+        const ownerAgentId = ownerUserId !== null ? null : (data.ownerAgentId ?? null);
         await assertParentCompany(tx, companyId, data.parentId);
         await assertCompanyAgentReference(tx, {
           companyId,
-          agentId: data.ownerAgentId,
+          agentId: ownerAgentId,
           label: "Goal owner agent",
         });
         return tx
           .insert(goals)
-          .values({ ...data, companyId })
+          .values({
+            ...data,
+            companyId,
+            ownerAgentId,
+            ownerUserId,
+          })
           .returning()
           .then((rows) => rows[0]);
       }),
@@ -87,7 +103,11 @@ export function goalService(db: Db) {
     update: (id: string, data: UpdateGoal) =>
       db.transaction(async (tx) => {
         const [existing] = await tx
-          .select({ companyId: goals.companyId, ownerAgentId: goals.ownerAgentId })
+          .select({
+            companyId: goals.companyId,
+            ownerAgentId: goals.ownerAgentId,
+            ownerUserId: goals.ownerUserId,
+          })
           .from(goals)
           .where(eq(goals.id, id))
           .for("no key update");
@@ -100,7 +120,12 @@ export function goalService(db: Db) {
         if (requestedCompanyId !== undefined && requestedCompanyId !== existing.companyId) {
           throw unprocessable("Goal company cannot be changed");
         }
-        const patch = parsed.data;
+        const patch: UpdateGoal = { ...parsed.data };
+        if (patch.ownerUserId !== undefined && patch.ownerUserId !== null) {
+          patch.ownerAgentId = null;
+        } else if (patch.ownerAgentId !== undefined && patch.ownerAgentId !== null) {
+          patch.ownerUserId = null;
+        }
         if (patch.parentId === id) {
           throw unprocessable("A goal cannot be its own parent");
         }

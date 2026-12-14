@@ -3,6 +3,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { GOAL_STATUSES, GOAL_LEVELS } from "@paperclipai/shared";
 import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
+import { accessApi } from "../api/access";
 import { agentsApi } from "../api/agents";
 import { describeError } from "../api/errors";
 import { goalsApi } from "../api/goals";
@@ -24,6 +25,7 @@ import {
   Minimize2,
   Target,
   Layers,
+  User,
 } from "lucide-react";
 import { eligibleCompanyAgents, formatAgentOptionLabel } from "./ProjectGoalPicker";
 import { cn } from "../lib/utils";
@@ -46,7 +48,7 @@ export function NewGoalDialog() {
   const [status, setStatus] = useState("planned");
   const [level, setLevel] = useState("task");
   const [parentId, setParentId] = useState("");
-  const [ownerAgentId, setOwnerAgentId] = useState("");
+  const [ownerValue, setOwnerValue] = useState("");
   const [expanded, setExpanded] = useState(false);
 
   const [statusOpen, setStatusOpen] = useState(false);
@@ -68,7 +70,15 @@ export function NewGoalDialog() {
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId && newGoalOpen,
   });
+  const { data: userDirectory } = useQuery({
+    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
+    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
+    enabled: !!selectedCompanyId && newGoalOpen,
+  });
   const ownerAgentOptions = eligibleCompanyAgents(agents);
+  const ownerUserOptions = (userDirectory?.users ?? []).filter((entry) =>
+    Boolean(entry.user?.id ?? entry.principalId),
+  );
 
   const createGoal = useMutation({
     mutationFn: (data: Record<string, unknown>) =>
@@ -93,13 +103,15 @@ export function NewGoalDialog() {
     setStatus("planned");
     setLevel("task");
     setParentId("");
-    setOwnerAgentId("");
+    setOwnerValue("");
     setOwnerOpen(false);
     setExpanded(false);
   }
 
   function handleSubmit() {
     if (!selectedCompanyId || !title.trim()) return;
+    const ownerUserId = ownerValue.startsWith("user:") ? ownerValue.slice("user:".length) : undefined;
+    const ownerAgentId = ownerValue.startsWith("agent:") ? ownerValue.slice("agent:".length) : undefined;
     createGoal.mutate({
       title: title.trim(),
       description: description.trim() || undefined,
@@ -107,6 +119,7 @@ export function NewGoalDialog() {
       level,
       ...(appliedParentId ? { parentId: appliedParentId } : {}),
       ...(ownerAgentId ? { ownerAgentId } : {}),
+      ...(ownerUserId ? { ownerUserId } : {}),
     });
   }
 
@@ -118,7 +131,17 @@ export function NewGoalDialog() {
   }
 
   const currentParent = (goals ?? []).find((g) => g.id === appliedParentId);
-  const currentOwner = ownerAgentOptions.find((a) => a.id === ownerAgentId);
+  const currentOwnerUserId = ownerValue.startsWith("user:") ? ownerValue.slice("user:".length) : "";
+  const currentOwnerAgentId = ownerValue.startsWith("agent:") ? ownerValue.slice("agent:".length) : "";
+  const currentOwnerUser = currentOwnerUserId
+    ? ownerUserOptions.find((entry) => (entry.user?.id ?? entry.principalId) === currentOwnerUserId)
+    : undefined;
+  const currentOwnerAgent = currentOwnerAgentId
+    ? ownerAgentOptions.find((a) => a.id === currentOwnerAgentId)
+    : undefined;
+  const currentOwnerLabel = currentOwnerUser
+    ? currentOwnerUser.user?.name?.trim() || currentOwnerUser.user?.email?.trim() || currentOwnerUser.principalId
+    : currentOwnerAgent?.name ?? null;
 
   return (
     <Dialog
@@ -291,34 +314,73 @@ export function NewGoalDialog() {
                 data-testid="new-goal-owner-trigger"
                 className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs hover:bg-accent/50 transition-colors"
               >
-                <Bot className="h-3 w-3 text-muted-foreground" />
-                {currentOwner ? currentOwner.name : "Owner agent"}
+                {currentOwnerAgent ? (
+                  <Bot className="h-3 w-3 text-muted-foreground" />
+                ) : (
+                  <User className="h-3 w-3 text-muted-foreground" />
+                )}
+                {currentOwnerLabel ?? "Owner"}
               </button>
             </PopoverTrigger>
-            <PopoverContent className="w-48 p-1" align="start" disablePortal>
+            <PopoverContent className="w-48 p-1 max-h-64 overflow-y-auto" align="start" disablePortal>
               <button
                 type="button"
                 className={cn(
                   "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50",
-                  !ownerAgentId && "bg-accent"
+                  !ownerValue && "bg-accent"
                 )}
-                onClick={() => { setOwnerAgentId(""); setOwnerOpen(false); }}
+                onClick={() => { setOwnerValue(""); setOwnerOpen(false); }}
               >
                 No owner
               </button>
-              {ownerAgentOptions.map((agent) => (
-                <button
-                  key={agent.id}
-                  type="button"
-                  className={cn(
-                    "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 truncate",
-                    agent.id === ownerAgentId && "bg-accent"
-                  )}
-                  onClick={() => { setOwnerAgentId(agent.id); setOwnerOpen(false); }}
-                >
-                  {formatAgentOptionLabel(agent)}
-                </button>
-              ))}
+              {ownerUserOptions.length > 0 ? (
+                <>
+                  <div className="px-2 pb-0.5 pt-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    People
+                  </div>
+                  {ownerUserOptions.map((entry) => {
+                    const userId = entry.user?.id ?? entry.principalId;
+                    const value = `user:${userId}`;
+                    const label = entry.user?.name?.trim() || entry.user?.email?.trim() || userId;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        className={cn(
+                          "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 truncate",
+                          ownerValue === value && "bg-accent"
+                        )}
+                        onClick={() => { setOwnerValue(value); setOwnerOpen(false); }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </>
+              ) : null}
+              {ownerAgentOptions.length > 0 ? (
+                <>
+                  <div className="px-2 pb-0.5 pt-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    Agents
+                  </div>
+                  {ownerAgentOptions.map((agent) => {
+                    const value = `agent:${agent.id}`;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        className={cn(
+                          "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 truncate",
+                          ownerValue === value && "bg-accent"
+                        )}
+                        onClick={() => { setOwnerValue(value); setOwnerOpen(false); }}
+                      >
+                        {formatAgentOptionLabel(agent)}
+                      </button>
+                    );
+                  })}
+                </>
+              ) : null}
             </PopoverContent>
           </Popover>
         </div>

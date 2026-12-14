@@ -14,10 +14,12 @@ server/src/__tests__/heartbeat-follow-up-limit.test.ts
 server/src/__tests__/legacy-continuation-authority.test.ts
 server/src/services/heartbeat/run-completion.test.ts
 server/src/__tests__/project-lead-goal-routes.test.ts
+server/src/__tests__/goal-owner-user-routes.test.ts
 server/src/__tests__/project-decision-owner-route.test.ts
 server/src/__tests__/project-goal-validation.test.ts
 server/src/__tests__/goal-parent-company-validation.test.ts
 ui/src/components/ProjectAndGoalOwnership.test.tsx
+ui/src/components/GoalOwnerUser.test.tsx
 ui/src/lib/projectFieldSaveQueue.test.ts
 server/src/__tests__/issue-backlog-close-wake.test.ts
 server/src/__tests__/buzz-thread.test.ts

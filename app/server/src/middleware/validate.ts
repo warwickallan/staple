@@ -49,3 +49,29 @@ export function validateIssueMutationBody(schema: ZodSchema) {
     next();
   };
 }
+
+export function isGoalSingleOwnerZodIssue(issue: Pick<ZodIssue, "code" | "path">): boolean {
+  return (
+    issue.code === "custom" &&
+    issue.path.length === 1 &&
+    issue.path[0] === "ownerUserId"
+  );
+}
+
+export function validateGoalMutationBody(schema: ZodSchema) {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    try {
+      req.body = schema.parse(req.body);
+    } catch (err) {
+      if (
+        err instanceof ZodError &&
+        err.issues.length > 0 &&
+        err.issues.every(isGoalSingleOwnerZodIssue)
+      ) {
+        throw unprocessable("Validation error", err.issues);
+      }
+      throw err;
+    }
+    next();
+  };
+}
