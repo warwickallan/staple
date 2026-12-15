@@ -168,17 +168,9 @@ if $check_only; then echo "CHECK-ONLY PASS: would roll back $new ($new_version) 
 echo "Rolling back $new ($new_version) -> $old ($old_version) with $archive"
 
 # GH-181: detect immediate server exit or service-manager crash-loop so recovery starts within seconds
-# instead of waiting the full health_timeout. A still-starting/running server still gets the full timeout.
-redact_log_lines() {
-  sed -E \
-    -e 's/pcp_[A-Za-z0-9_-]{8,}/[REDACTED]/g' \
-    -e 's/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/[REDACTED]/g' \
-    -e 's/\b(ghp|gho|ghu|ghs|ghr|sk|xoxb|xoxp|AKIA)[A-Za-z0-9_-]{10,}/[REDACTED]/g' \
-    -e 's/(Bearer|Basic)[[:space:]]+[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/gI' \
-    -e 's/((postgres|postgresql|mysql|redis|amqp|https?):\/\/)[^[:space:]@]+@/\1[REDACTED]@/gI' \
-    -e 's/((^|[^A-Za-z0-9_])"?[A-Za-z0-9_.-]*(password|passwd|secret|token|api[_-]?key|private[_-]?key|master[_-]?key|auth[_-]?key|cookie|session[_-]?id|jwt|database_url)[A-Za-z0-9_.-]*"?[[:space:]]*[:=][[:space:]]*)"?[^[:space:],;}"'"'"']+"?/\1[REDACTED]/gI'
-}
-
+# instead of waiting the full health_timeout. A still-starting/running server (or one that recovers after
+# a single transient restart) still gets the full timeout. Never print server log lines; print only exit
+# details, unit state, and where to find the log.
 detect_service_unit() {
   local unit=${STAPLE_SERVICE_UNIT:-}
   if [[ -z $unit && -r $start_script ]]; then
@@ -189,18 +181,44 @@ detect_service_unit() {
   fi
 }
 
-print_server_log() {
-  local unit=${1:-} jlog=
-  if [[ -n $server_log && -r $server_log && -s $server_log ]]; then
-    echo "Last lines of server log ($server_log, redacted):" >&2
-    tail -n 20 -- "$server_log" 2>/dev/null | redact_log_lines | sed 's/^/  /' >&2 || true
-  elif [[ -n $unit ]] && command -v journalctl >/dev/null 2>&1; then
-    jlog=$(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" journalctl --user -u "$unit" -n 20 --no-pager 2>/dev/null || true)
-    if [[ -n $jlog ]]; then
-      echo "Last lines of service log ($unit, redacted):" >&2
-      printf '%s\n' "$jlog" | redact_log_lines | sed 's/^/  /' >&2 || true
-    fi
+print_log_location() {
+  local printed=false
+  if [[ -n $server_log ]]; then
+    echo "Server log: $server_log" >&2
+    printed=true
   fi
+  if [[ -n $service_unit ]]; then
+    echo "Service log: journalctl --user -u $service_unit" >&2
+    printed=true
+  fi
+  if ! $printed; then
+    echo "Server log: check $start_script or the service manager journal." >&2
+  fi
+}
+
+report_start_failure() {
+  local rc=$1 key val active_state= sub_state= unit_result= exec_status= n_restarts=
+  if [[ -n $service_unit ]] && command -v systemctl >/dev/null 2>&1; then
+    while IFS='=' read -r key val; do
+      case "$key" in
+        ActiveState) active_state=$val ;;
+        SubState) sub_state=$val ;;
+        Result) unit_result=$val ;;
+        ExecMainStatus) exec_status=$val ;;
+        NRestarts) n_restarts=$val ;;
+      esac
+    done < <(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user show \
+      -p ActiveState -p SubState -p Result -p ExecMainStatus -p NRestarts \
+      -- "$service_unit" 2>/dev/null || true)
+    if [[ -n $active_state ]]; then
+      echo "Start script failed ($start_script: exit_code=$rc; $service_unit: state=$active_state/$sub_state, result=${unit_result:-unknown}, unit_exit_code=${exec_status:-unknown}, restarts=${n_restarts:-0})." >&2
+    else
+      echo "Start script failed ($start_script: exit_code=$rc; $service_unit: state=unknown)." >&2
+    fi
+  else
+    echo "Start script failed ($start_script: exit_code=$rc; unit_state=n/a)." >&2
+  fi
+  print_log_location
 }
 
 start_server() {
@@ -224,9 +242,8 @@ start_server() {
   fi
 
   start_out_file=$(mktemp "${TMPDIR:-/tmp}/staple-start-out.XXXXXX")
-  "$start_script" > "$start_out_file" 9>&- || rc=$?
+  "$start_script" > "$start_out_file" 2>/dev/null 9>&- || rc=$?
   if [[ -f $start_out_file ]]; then
-    cat -- "$start_out_file" || true
     while IFS= read -r line; do
       case "$line" in
         STAPLE_SERVER_PID=*)
@@ -245,11 +262,14 @@ start_server() {
     val=$(head -n 1 -- "$STAPLE_SERVER_PID_FILE" 2>/dev/null | tr -d '[:space:]' || true)
     [[ $val =~ ^[1-9][0-9]*$ ]] && server_pid=$val
   fi
+  if ((rc != 0)); then
+    report_start_failure "$rc"
+  fi
   return "$rc"
 }
 
 check_server_alive() {
-  local key val active_state= sub_state= unit_result= exec_status= exec_code= n_restarts= exit_code=unknown
+  local key val active_state= sub_state= unit_result= exec_status= n_restarts= restarts_since_start=0 exit_code=unknown
   if [[ -n $service_unit ]] && command -v systemctl >/dev/null 2>&1; then
     while IFS='=' read -r key val; do
       case "$key" in
@@ -257,24 +277,26 @@ check_server_alive() {
         SubState) sub_state=$val ;;
         Result) unit_result=$val ;;
         ExecMainStatus) exec_status=$val ;;
-        ExecMainCode) exec_code=$val ;;
         NRestarts) n_restarts=$val ;;
       esac
     done < <(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user show \
-      -p ActiveState -p SubState -p Result -p ExecMainStatus -p ExecMainCode -p NRestarts \
+      -p ActiveState -p SubState -p Result -p ExecMainStatus -p NRestarts \
       -- "$service_unit" 2>/dev/null || true)
     if [[ -n $active_state ]]; then
-      if [[ $n_restarts =~ ^[0-9]+$ ]] && ((n_restarts < service_base_restarts)); then
-        service_base_restarts=$n_restarts
-      fi
-      if [[ $sub_state == auto-restart ]] || ( [[ $n_restarts =~ ^[0-9]+$ ]] && ((n_restarts > service_base_restarts)) ); then
-        echo "Server exited and is restarting under service manager ($service_unit: state=$active_state/$sub_state, result=${unit_result:-unknown}, exit_code=${exec_status:-unknown}, restarts=${n_restarts:-0})." >&2
-        print_server_log "$service_unit"
-        return 1
+      if [[ $n_restarts =~ ^[0-9]+$ ]]; then
+        if ((n_restarts < service_base_restarts)); then
+          service_base_restarts=$n_restarts
+        fi
+        restarts_since_start=$((n_restarts - service_base_restarts))
+        if ((restarts_since_start >= 2)); then
+          echo "Server crash-looping under service manager ($service_unit: state=$active_state/$sub_state, result=${unit_result:-unknown}, exit_code=${exec_status:-unknown}, restarts=${restarts_since_start})." >&2
+          print_log_location
+          return 1
+        fi
       fi
       if [[ $active_state == failed || $active_state == inactive || $sub_state == dead || $sub_state == failed || $sub_state == exited ]]; then
         echo "Server exited before becoming healthy ($service_unit: state=$active_state/$sub_state, result=${unit_result:-unknown}, exit_code=${exec_status:-unknown})." >&2
-        print_server_log "$service_unit"
+        print_log_location
         return 1
       fi
       return 0
@@ -286,8 +308,8 @@ check_server_alive() {
       val=$(head -n 1 -- "$server_exit_file" 2>/dev/null | tr -d '[:space:]' || true)
       [[ $val =~ ^[0-9]+$ ]] && exit_code=$val
     fi
-    echo "Server exited before becoming healthy (pid $server_pid, exit_code=$exit_code)." >&2
-    print_server_log ""
+    echo "Server exited before becoming healthy (pid $server_pid, state=exited, exit_code=$exit_code)." >&2
+    print_log_location
     return 1
   fi
   return 0
