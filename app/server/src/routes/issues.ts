@@ -5381,7 +5381,7 @@ export function issueRoutes(
       res.status(403).json({ error: "Forbidden" });
       return false;
     }
-    if (actorAgent.role === "ceo") return true;
+    // GH-16: no CEO-role bypass; the agents:create grant decides for every agent.
     const hiring = await access.decide({
       actor: req.actor,
       action: "agents:create",
