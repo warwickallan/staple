@@ -229,7 +229,7 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
         eq(activityLog.agentId, agentId),
         isNull(activityLog.runId),
       ));
-    expect(runlessRows.filter((row) => row.action === "issue.cross_issue_influence_observed")).toHaveLength(201);
+    expect(runlessRows.filter((row) => row.action === "issue.cross_issue_influence_observed")).toHaveLength(203);
     expect(runlessRows.filter((row) => row.action === "issue.cross_issue_influence_cap_rejected")).toHaveLength(1);
   });
 });
