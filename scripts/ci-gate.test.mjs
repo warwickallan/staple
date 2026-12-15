@@ -28,6 +28,13 @@ test('a carbon-buzz change needs the tests, not the package (PR 161 skipped them
   assert.deepEqual(neededChecks(['carbon-buzz-notes/x.md', 'docs/carbon-buzz/x.md']), { tests: false, package: false });
 });
 
+test('buzz-thread-link.mjs needs the tests; its own test files and other scripts do not', () => {
+  assert.deepEqual(neededChecks(['scripts/buzz-thread-link.mjs']), { tests: true, package: false });
+  for (const f of ['scripts/buzz-thread-link.test.mjs', 'scripts/buzz-thread-link-hardening.test.mjs', 'scripts/trace.mjs', 'docs/scripts/buzz-thread-link.mjs']) {
+    assert.deepEqual(neededChecks([f]), { tests: false, package: false }, f);
+  }
+});
+
 test('each workflow file and the package scripts trigger only their own check', () => {
   assert.deepEqual(neededChecks(['.github/workflows/staple-tests.yml']), { tests: true, package: false });
   assert.deepEqual(neededChecks(['.github/workflows/staple-package.yml']), { tests: false, package: true });
