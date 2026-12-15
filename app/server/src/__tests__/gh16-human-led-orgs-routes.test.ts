@@ -21,6 +21,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { accessService } from "../services/access.js";
 import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
+import { coreSkillSelectionsForAdapter } from "../services/core-skill-defaults.js";
 import { agentJoinGrantsFromDefaults } from "../services/invite-grants.js";
 
 vi.hoisted(() => {
@@ -113,7 +114,13 @@ describePostgres("GH-16: peer-led orgs get the CEO's instructions, not its autho
   it("3. an invite-joined peer on a skills-capable adapter starts with the core Paperclip skills; grants are unchanged", async () => {
     const companyId = await humanLedCompany();
     const localPeer = await joinByInvite(companyId, "Local peer", "claude_local");
-    expect(await desiredSkillKeys(localPeer)).toEqual([...PAPERCLIP_CORE_SKILL_KEYS]);
+    // The company's runner selection may move a claude_local join onto Paperclip Runner (as on Linux CI); the runner
+    // config then drops the operational skill, the same rule as hiring. So expect the core set for the adapter it got.
+    const [stored] = await db.select().from(agents).where(eq(agents.id, localPeer));
+    const expectedSkills = (coreSkillSelectionsForAdapter(stored!.adapterType, (stored!.adapterConfig ?? {}) as Record<string, unknown>) ?? [])
+      .map((entry) => entry.key);
+    expect(expectedSkills.length, `adapter ${stored!.adapterType} takes skills`).toBeGreaterThanOrEqual(PAPERCLIP_CORE_SKILL_KEYS.length - 1);
+    expect(await desiredSkillKeys(localPeer), `adapter ${stored!.adapterType}`).toEqual(expectedSkills);
     // Instructions, not authority: the same standard join grants as any invite-joined agent, and no agents:create.
     const expectedGrants = agentJoinGrantsFromDefaults(null, localPeer).map((grant) => grant.permissionKey).sort();
     expect(await grantKeys(companyId, localPeer)).toEqual(expectedGrants);
