@@ -14,6 +14,7 @@ Durable Markdown lives here in git; live status and coordination stay in records
 - [`../MARLEY-CONTRACT.md`](../MARLEY-CONTRACT.md): standing five engineering rules and working agreement.
 - [`lessons.md`](lessons.md): one-line-per-lesson log; update in the same PR as the `Lesson:` line.
 - [`gen3-agent.md`](gen3-agent.md): Gen 3 agent definition and the read-only reference check (`node scripts/gen3-check.mjs`).
+- [`../skills/research/SKILL.md`](../skills/research/SKILL.md): the research skill; any agent can run a bounded Pax-style assessment by reading it and supplying a commission (#72).
 - [`memory-routine.md`](memory-routine.md): per-machine memory check that posts count-only lines to home cards (`node scripts/memory-routine.mjs`).
 - [`staple-test-install.md`](staple-test-install.md): installer backup contents, validation, and restore layout.
 - [`staple-restore-drill.md`](staple-restore-drill.md): scripted restore drill into scratch (touches nothing live); live rollback stays manual.
