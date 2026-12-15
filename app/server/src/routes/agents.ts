@@ -5184,12 +5184,20 @@ export function agentRoutes(
         res.status(403).json({ error: "Forbidden" });
         return;
       }
-      // Managing these permissions requires the users:manage_permissions grant.
-      const decision = await access.decide({
-        actor: req.actor,
-        action: "users:manage_permissions",
-        resource: { type: "company", companyId: existing.companyId },
-      });
+      // agents:manage_permissions covers this route and nothing else. The wider
+      // users:manage_permissions grant, which also opens member and policy
+      // administration, includes it.
+      const resource = { type: "company" as const, companyId: existing.companyId };
+      let decision = await access.decide({ actor: req.actor, action: "agents:manage_permissions", resource });
+      if (!decision.allowed && decision.reason === "deny_missing_grant" && !decision.code) {
+        decision = await access.decide({ actor: req.actor, action: "users:manage_permissions", resource });
+        if (!decision.allowed && decision.reason === "deny_missing_grant" && !decision.code) {
+          throw forbidden(
+            `${decision.explanation} The narrower agents:manage_permissions grant is enough to change an agent's permissions.`,
+            authorizationDeniedDetails(decision),
+          );
+        }
+      }
       if (!decision.allowed) {
         throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       }

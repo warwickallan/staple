@@ -200,6 +200,7 @@ function plainAuthorizationActionPhrase(action: AuthorizationAction): string {
   switch (action) {
     case "tasks:assign": return "assign this task";
     case "tasks:write_without_run": return "write to tasks without a heartbeat run";
+    case "agents:manage_permissions": return "change an agent's permissions";
     case "issue:mutate": return "change this task";
     case "issue:comment": return "comment on this task";
     case "issue:read": return "view this task";
@@ -858,6 +859,22 @@ function activeResponsibleUserCanAuthorizeAgentWriteWithoutRun(
   );
 }
 
+function activeResponsibleUserCanAuthorizeAgentPermissionChange(
+  action: AuthorizationAction,
+  membership: ResponsibleUserSnapshot["activeMembership"],
+  agentDecision: AuthorizationDecision,
+) {
+  return Boolean(
+    action === "agents:manage_permissions" &&
+    membership &&
+    membership.status === "active" &&
+    membership.membershipRole !== "viewer" &&
+    agentDecision.allowed &&
+    agentDecision.reason === "allow_explicit_grant" &&
+    agentDecision.grant?.principalType === "agent",
+  );
+}
+
 function scopeBoolean(scope: Record<string, unknown> | null | undefined, key: string) {
   return scope?.[key] === true;
 }
@@ -1455,6 +1472,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // Agent creation is company-wide and stays outside low-trust execution.
       input.action === "agents:create" ||
       input.action === "users:manage_permissions" ||
+      input.action === "agents:manage_permissions" ||
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
@@ -2975,6 +2993,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return agentDecision;
     }
 
+    if (activeResponsibleUserCanAuthorizeAgentPermissionChange(input.action, snapshot.activeMembership, agentDecision)) {
+      // agents:manage_permissions is a seat grant that people do not hold:
+      // a person changes agent permissions with their own board access.
+      return agentDecision;
+    }
+
     const userDecision = snapshot.userExists && snapshot.activeMembership
       ? await decideBase({
           ...input,
@@ -3050,6 +3074,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const userDecision = snapshot.userExists && snapshot.activeMembership
       ? await decideBase({
           ...input,
+          // People do not hold the seat grant; ask for the person's equivalent.
+          action: input.action === "agents:manage_permissions" ? "users:manage_permissions" : input.action,
           actor: { type: "board", userId: authorizingUserId, ignoreInstanceAdmin: true, source: "session" },
         })
       : deny({

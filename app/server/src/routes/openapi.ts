@@ -4119,7 +4119,7 @@ registry.registerPath({
   path: "/api/agents/{id}/permissions",
   tags: ["agents"],
   summary: "Update agent permissions",
-  description: "Board users with write access, or same-company agents with the users:manage_permissions grant, may update an agent's permissions. An agent's CEO role alone does not grant access. Granting agents:create through this route also requires the caller to be allowed to create agents.",
+  description: "Board users with write access, or same-company agents with the agents:manage_permissions grant (or the wider users:manage_permissions grant), may update an agent's permissions. An agent's CEO role alone does not grant access. Granting agents:create through this route also requires the caller to be allowed to create agents.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateAgentPermissionsSchema),
