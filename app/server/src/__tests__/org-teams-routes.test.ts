@@ -127,6 +127,8 @@ vi.mock("../services/authorization.js", () => ({
     ...(decision.code ? { code: decision.code } : {}),
     reason: decision.reason ?? "deny_low_trust_boundary",
   }),
+  // No extra filter in this mocked-router suite; org-teams-acceptance.test.ts proves the real read condition on Postgres.
+  issueReadSqlCondition: async () => undefined,
 }));
 vi.mock("../services/instance-settings.js", () => ({
   instanceSettingsService: () => ({

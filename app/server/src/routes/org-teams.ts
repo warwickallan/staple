@@ -14,7 +14,7 @@ import { validate } from "../middleware/validate.js";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { accessService } from "../services/access.js";
 import { logActivity } from "../services/activity-log.js";
-import { authorizationDeniedDetails } from "../services/authorization.js";
+import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { orgTeamDbRepository, orgTeamService, type OrgTeamActor } from "../services/org-teams.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
@@ -125,9 +125,11 @@ export function orgTeamRoutes(db: Db) {
           resource: { type: "company", companyId: team.companyId },
         })).allowed
       : true;
+    // Team membership never widens task privacy: the items are filtered by the viewer's own read condition (#13).
     res.json(await svc.workload(
       baseActor.kind === "agent" ? { ...baseActor, hasCompanyScopeRead } : baseActor,
       team.id,
+      { issueReadCondition: await issueReadSqlCondition(db, req.actor) },
     ));
   });
 

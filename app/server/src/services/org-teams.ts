@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNotNull, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, notInArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -123,7 +123,9 @@ export type OrgTeamRepository = {
   ): Promise<boolean>;
   unlinkResponsibility(teamId: string, responsibilityId: string): Promise<boolean>;
   linkedResponsibilities(companyId: string, teamId: string): Promise<OrgTeamResponsibilitySummary[]>;
-  openIssues(companyId: string, projectIds: string[]): Promise<WorkloadItem[]>;
+  /** Open issues on the team's projects. `readCondition` is the viewer's issueReadSqlCondition, so a team view never
+   * shows a task the viewer couldn't read elsewhere (private agent-created tasks, #13). */
+  openIssues(companyId: string, projectIds: string[], readCondition?: SQL<boolean>): Promise<WorkloadItem[]>;
   listTeams(companyId: string): Promise<OrgTeamRecord[]>;
   teamsForAgent(companyId: string, agentId: string): Promise<OrgTeamRecord[]>;
 };
@@ -601,7 +603,7 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
         };
       });
     },
-    openIssues: async (companyId, projectIds) => {
+    openIssues: async (companyId, projectIds, readCondition) => {
       if (projectIds.length === 0) return [];
       const rows = await db.select({
         id: issues.id,
@@ -613,6 +615,7 @@ export function orgTeamDbRepository(db: Db): OrgTeamRepository {
         eq(issues.companyId, companyId),
         inArray(issues.projectId, projectIds),
         notInArray(issues.status, CLOSED_ISSUE_STATUSES),
+        readCondition,
       )).orderBy(asc(issues.createdAt), asc(issues.id));
       return rows.flatMap((row) => row.projectId ? [{
         id: row.id,
@@ -656,6 +659,7 @@ async function workload(
   team: OrgTeamRecord,
   actor: OrgTeamActor,
   responsibilitiesEnabled: boolean,
+  issueReadCondition?: SQL<boolean>,
 ): Promise<OrgTeamWorkload> {
   const agentImpliesLowTrust = actor.kind === "agent"
     ? await repo.isLowTrustAgent(team.companyId, actor.agentId)
@@ -673,7 +677,7 @@ async function workload(
       ? repo.linkedResponsibilities(team.companyId, team.id)
       : Promise.resolve([]),
   ]);
-  const items = await repo.openIssues(team.companyId, projectIds);
+  const items = await repo.openIssues(team.companyId, projectIds, issueReadCondition);
   return {
     ...team,
     memberAgentIds: [...memberAgentIds].sort(),
@@ -852,10 +856,10 @@ export function orgTeamService(repo: OrgTeamRepository, opts: OrgTeamServiceOpti
       return { teamId: team.id, memberAgentIds };
     },
 
-    workload: async (actor: OrgTeamActor, teamId: string) => {
+    workload: async (actor: OrgTeamActor, teamId: string, opts: { issueReadCondition?: SQL<boolean> } = {}) => {
       const team = await requireTeam(repo, actor, teamId);
       await assertMember(repo, actor, team);
-      return workload(repo, team, actor, await isResponsibilitiesEnabled());
+      return workload(repo, team, actor, await isResponsibilitiesEnabled(), opts.issueReadCondition);
     },
   };
 }
