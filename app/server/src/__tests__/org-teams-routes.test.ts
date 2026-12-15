@@ -127,6 +127,8 @@ vi.mock("../services/authorization.js", () => ({
     ...(decision.code ? { code: decision.code } : {}),
     reason: decision.reason ?? "deny_low_trust_boundary",
   }),
+  // No extra filter in this mocked-router suite; org-teams-acceptance.test.ts proves the real read condition on Postgres.
+  issueReadSqlCondition: async () => undefined,
 }));
 vi.mock("../services/instance-settings.js", () => ({
   instanceSettingsService: () => ({
@@ -934,14 +936,14 @@ describe("org-teams routes", () => {
     expect(specialistWork.status).toBe(200);
     expect((specialistWork.body as { responsibilities: unknown[] }).responsibilities).toHaveLength(1);
 
-    // Low-trust member sees team items/members, but sees NO linked responsibilities
+    // Low-trust member sees the team, but no task items (issue:read denied, PR 171) and no linked responsibilities
     const lowTrustWork = await dispatch(router, "GET", `/org-teams/${platform.id}/workload`, {
       actor: agentActor(LOW_TRUST_MEMBER),
     });
     expect(lowTrustWork.status).toBe(200);
     expect(lowTrustWork.body).toMatchObject({
       id: platform.id,
-      items: [{ id: "issue-a" }],
+      items: [],
       responsibilities: [],
     });
 
