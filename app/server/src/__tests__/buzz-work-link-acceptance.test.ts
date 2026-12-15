@@ -1232,7 +1232,14 @@ if (m && text.includes('thoughts on bounded promotion?')) {
     await waitUntil(() => readFileSync(join(dataDir, "log.jsonl"), "utf8").includes("no live wake token"), 3000);
     expect(relayEvents.some((e) => e.content.includes("REPLAY ATTACK"))).toBe(false);
 
-    // 5c. Fill maxWakes=2 cap -> 2nd wake succeeds, 3rd held, 4th displaces held and emits 1 cap notice without @agent, 5th suppressed silently
+    // 5c. Fill maxWakes=2 cap -> 2nd wake succeeds; later mentions are queued in FIFO order (PR 161, #22), never dropped.
+    // The sender gets exactly one "queued, N ahead" notice without @agent, and no further wakes run inside the window.
+    type BridgeState = { held?: unknown; queued?: Array<{ id: string; text: string }> };
+    const bridgeState = () => JSON.parse(readFileSync(join(dataDir, "state.json"), "utf8")) as BridgeState;
+    const queuedNotices = () =>
+      relayEvents.filter(
+        (e) => e.pubkey.toLowerCase() === agentBuzzId.pkHex.toLowerCase() && e.content.startsWith("queued, "),
+      );
     const tBase = rootEv.created_at + 10;
     pushToRelay(
       signTestEvent(humanId, {
@@ -1251,54 +1258,47 @@ if (m && text.includes('thoughts on bounded promotion?')) {
     pushToRelay(
       signTestEvent(humanId, {
         kind: 9,
-        content: "@agent cap test 2 should hold",
+        content: "@agent cap test 2 queued first",
         tags: [["h", channelId], ["e", rootEv.id, "", "reply"]],
         created_at: tBase + 1,
       }),
     );
-    await waitUntil(() => {
-      const st = JSON.parse(readFileSync(join(dataDir, "state.json"), "utf8")) as { held?: unknown };
-      return !!st.held;
-    }, 3000);
+    expect(await waitUntil(() => (bridgeState().queued ?? []).length === 1, 3000)).toBe(true);
+    expect(await waitUntil(() => queuedNotices().length === 1, 5000)).toBe(true);
+    expect(queuedNotices()[0]!.content).toContain("queued, 0 ahead");
 
     pushToRelay(
       signTestEvent(humanId, {
         kind: 9,
-        content: "@agent cap test 3 displaces held",
+        content: "@agent cap test 3 queued second",
         tags: [["h", channelId], ["e", rootEv.id, "", "reply"]],
         created_at: tBase + 2,
       }),
     );
-    const gotNotice = await waitUntil(
-      () =>
-        relayEvents.some(
-          (e) =>
-            e.pubkey.toLowerCase() === agentBuzzId.pkHex.toLowerCase() &&
-            e.content.includes("wake cap is reached"),
-        ),
-      5000,
-    );
-    expect(gotNotice).toBe(true);
-
     pushToRelay(
       signTestEvent(humanId, {
         kind: 9,
-        content: "@agent cap test 4 already noticed",
+        content: "@agent cap test 4 queued third",
         tags: [["h", channelId], ["e", rootEv.id, "", "reply"]],
         created_at: tBase + 3,
       }),
     );
+    expect(await waitUntil(() => (bridgeState().queued ?? []).length === 3, 3000)).toBe(true);
     await pauseTick(250);
 
     const finalBuzzWakes = readFileSync(wakesLogPath, "utf8").trim().split("\n").filter(Boolean).length;
-    const notices = relayEvents.filter(
-      (e) =>
-        e.pubkey.toLowerCase() === agentBuzzId.pkHex.toLowerCase() &&
-        e.content.includes("wake cap is reached"),
-    );
+    const finalState = bridgeState();
     expect(finalBuzzWakes).toBe(2);
+    expect(finalState.held).toBeUndefined();
+    expect((finalState.queued ?? []).map((q) => q.text)).toEqual([
+      "@agent cap test 2 queued first",
+      "@agent cap test 3 queued second",
+      "@agent cap test 4 queued third",
+    ]);
+    const notices = queuedNotices();
     expect(notices).toHaveLength(1);
     expect(notices[0]!.content.toLowerCase()).not.toContain("@agent");
+    expect(relayEvents.some((e) => e.content.includes("wake cap is reached"))).toBe(false);
 
     // 5d. Staple runless @mention on wake-enabled peer triggers 0 wakes, rolling daily cap (20) returns 429, run-backed write still wakes peer
     const runlessMentionRes = await fetch(`${apiUrl}/issues/${peerIssueId}/comments`, {
