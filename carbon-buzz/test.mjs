@@ -4,7 +4,13 @@ import { createRequire } from 'node:module';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-const buzzDir = 'C:/ClaudeStuff/ClaudeHP/buzz-bell';
+// The real Buzz library (lib.mjs with its ws and nostr-tools). On the HP it lives in C:/ClaudeStuff/ClaudeHP/buzz-bell;
+// anywhere else, point BUZZ_BELL_DIR at a copy (GH-22: the suite used to run on the HP only).
+const buzzDir = (process.env.BUZZ_BELL_DIR || 'C:/ClaudeStuff/ClaudeHP/buzz-bell').replace(/\\/g, '/');
+if (!existsSync(join(buzzDir, 'lib.mjs'))) {
+  console.error(`FAIL setup: no Buzz library at ${buzzDir}/lib.mjs. Set BUZZ_BELL_DIR to the buzz-bell folder, then run node test.mjs from inside carbon-buzz/.`);
+  process.exit(1);
+}
 const req = createRequire(buzzDir + '/lib.mjs');
 const { WebSocketServer } = req('ws'); const nt = req('nostr-tools');
 const ROOM = '11111111-1111-1111-1111-111111111111';

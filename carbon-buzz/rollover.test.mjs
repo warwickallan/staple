@@ -153,6 +153,9 @@ test('size trigger: at the turn limit the old chat is asked for a handover, a ne
     assert.ok(prompt.includes('read C:\\Staple\\AGENTS.md') && prompt.includes('Task: GH-84 on PR 999'), 'preamble plus the note');
     const st = h.state(); assert.ok(st.active.conversationId.startsWith('conv-new-'));
     assert.ok(h.wakes()[2].args.includes(st.active.conversationId) && h.wakes()[2].args.at(-1).includes('three'), 'next message routed to the new chat');
+    // GH-22: provenance holds in the new chat too: still marked as not typed by Warwick, never sent as the user.
+    assert.ok(h.wakes()[2].args.at(-1).startsWith('[BUZZ MESSAGE, not typed by Warwick]'), 'new chat wake keeps its provenance label');
+    assert.ok(!h.wakes()[2].args.includes('--as-user'), 'new chat wake is not sent as the user');
     assert.deepEqual(st.previous.map((p) => p.conversationId), ['conv-1'], 'old chat kept on record');
     assert.ok(only(h.calls()), 'no command other than send/new/metadata: nothing deletes a chat');
     assert.ok(!h.posts().some((p) => p.content.includes('GH-84 on PR 999')), 'the note is never posted to Buzz');
