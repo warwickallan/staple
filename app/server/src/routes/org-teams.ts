@@ -14,7 +14,7 @@ import { validate } from "../middleware/validate.js";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { accessService } from "../services/access.js";
 import { logActivity } from "../services/activity-log.js";
-import { authorizationDeniedDetails } from "../services/authorization.js";
+import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { orgTeamDbRepository, orgTeamService, type OrgTeamActor } from "../services/org-teams.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
@@ -125,9 +125,19 @@ export function orgTeamRoutes(db: Db) {
           resource: { type: "company", companyId: team.companyId },
         })).allowed
       : true;
+    // Team membership never widens task privacy (#13). A viewer denied issue:read in this company gets no
+    // task items at all; everyone else gets only the items their own read condition allows.
+    const canReadIssues = (await access.decide({
+      actor: req.actor,
+      action: "issue:read",
+      resource: { type: "issue", companyId: team.companyId },
+    })).allowed;
     res.json(await svc.workload(
       baseActor.kind === "agent" ? { ...baseActor, hasCompanyScopeRead } : baseActor,
       team.id,
+      canReadIssues
+        ? { issueReadCondition: await issueReadSqlCondition(db, req.actor) }
+        : { issueReadDenied: true },
     ));
   });
 
