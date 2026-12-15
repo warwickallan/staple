@@ -14,6 +14,7 @@ It acts on reversible decisions itself, "asking Warwick only at one-way doors", 
 ## Three types
 - **persistent collaborator**: keeps identity, knowledge and relationships across sessions (Marley, Mack, Pax).
 - **execution worker**: takes bounded jobs; may be a standing agent.
+  - **Headless workers are not Gen 3** (Warwick, 15 Dec 2026): Booboo and Beauty each take one card, do one bounded job and end. They have no identity, bank or memory files, and don't orchestrate. Rook is the only Gen 3 Codex agent.
 - **skill**: a portable method that agents invoke; owns no outcome.
 
 ## Reference check (M = machine-checked, J = judgement)
