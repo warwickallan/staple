@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { conversationIdFrom, firstPrompt, planModelFromMetadata, projectFromMetadata, rolloverConfig, rolloverReason, tokensFromMetadata } from './rollover.mjs';
 
 const bridgePath = join(import.meta.dirname, 'bridge.mjs');
@@ -102,7 +103,7 @@ function harness(rollover, { note = true, ready = true, project = null, roomName
   let proc = null, listens = 0;
   const lines = (f) => (existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
   const h = {
-    outbox, metaFail, down, planFile, newFile, noteFile, readyFile, projectFile, stateFile: join(data, 'state.json'),
+    root, outbox, metaFail, down, planFile, newFile, noteFile, readyFile, projectFile, stateFile: join(data, 'state.json'),
     calls: () => lines(woke),
     wakes: () => lines(woke).filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[BUZZ MESSAGE')),
     asks: () => lines(woke).filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[HANDOVER REQUEST')),
@@ -122,8 +123,9 @@ function harness(rollover, { note = true, ready = true, project = null, roomName
       const tok = JSON.parse(wake.args.at(-1).match(/\{"channel".*?"text":"your reply"\}/)[0]).token;
       writeFileSync(join(outbox, 'r' + (++seq) + '.json'), JSON.stringify({ token: tok, text }));
     },
-    start() {
-      proc = spawn(process.execPath, [bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, READY_FILE: readyFile, PROJECT_FILE: projectFile, ...(roomName ? { ROOM_NAME: roomName } : {}), OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile }, stdio: ['ignore', 'ignore', 'inherit'] });
+    start({ args = [], env = {} } = {}) {
+      proc = spawn(process.execPath, [...args, bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, READY_FILE: readyFile, PROJECT_FILE: projectFile, ...(roomName ? { ROOM_NAME: roomName } : {}), OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile, ...env }, stdio: ['ignore', 'ignore', 'inherit'] });
+      return proc;
     },
     async listening() { const n = ++listens; await waitFor(() => h.logs().filter((l) => l.ev === 'listening').length >= n); },
     async stop() { if (proc && proc.exitCode == null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); } proc = null; },
@@ -414,7 +416,7 @@ test('a restart between making the new chat and checking it checks that same cha
   try {
     const at = Date.now() - 60000;
     writeFileSync(h.stateFile, JSON.stringify({ cursor: Math.floor(Date.now() / 1000) - 5, active: { conversationId: 'conv-1', seed: 'conv-1', startedAt: at, turns: 2, lastWakeAt: at, busySince: 0 },
-      roll: { from: 'conv-1', reason: 'size: 2 turns', token: 'a'.repeat(32), project: null, asked: true, askedAt: at, note: 'n', tries: 0, to: 'conv-new-saved' } }));
+      roll: { from: 'conv-1', reason: 'size: 2 turns', token: 'a'.repeat(32), readyToken: 'b'.repeat(32), ready: true, project: null, asked: true, askedAt: at, note: 'n', tries: 0, to: 'conv-new-saved' } }));
     h.start(); await h.listening(); h.say('one'); await waitFor(() => h.wakes().length === 1);
     assert.equal(h.news().length, 0); assert.ok(h.wakes()[0].args.includes('conv-new-saved'));
   } finally { await h.cleanup(); }
@@ -627,6 +629,101 @@ test('a wrong-model chat cannot hijack st.active with a ready file after stay()'
     await waitFor(() => existsSync(join(h.outbox, 'late-ready.json.rejected')));
     assert.ok(h.logs().some((l) => l.ev === 'rejected' && l.why === 'no live ready token'));
     assert.equal(h.state().active.conversationId, 'conv-1');
+    assert.equal(h.posts().length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test('legacy in-progress rollover without readyToken fails closed, stays on old chat, stands down target, and delivers waiting message to old chat', async () => {
+  const h = harness({ ...fast, turns: 2 });
+  try {
+    const at = Date.now() - 60000;
+    const pending = [{
+      id: 'a1'.repeat(32),
+      root: 'a1'.repeat(32),
+      from: A,
+      channel: ROOM,
+      text: '@Carbon legacy-waiting',
+      tries: 0,
+      token: 'c'.repeat(32),
+    }];
+    writeFileSync(h.stateFile, JSON.stringify({
+      cursor: Math.floor(Date.now() / 1000) - 5,
+      seen: [],
+      pending,
+      queued: [],
+      wakes: [],
+      tokens: {},
+      used: {},
+      inflight: {},
+      queuedNoticed: {},
+      active: { conversationId: 'conv-1', seed: 'conv-1', startedAt: at, turns: 2, lastWakeAt: at, busySince: 0 },
+      roll: { from: 'conv-1', reason: 'size: 2 turns', token: 'a'.repeat(32), project: null, asked: true, askedAt: at, note: 'n', tries: 0, to: 'conv-new-legacy', planOk: true },
+    }));
+    h.start(); await h.listening();
+    await waitFor(() => h.wakes().length === 1 && h.state().pending.length === 0);
+    assert.equal(h.state().active.conversationId, 'conv-1', 'must stay on old chat when legacy rollover has no readyToken');
+    assert.ok(h.wakes()[0].args.includes('conv-1') && h.wakes()[0].args.at(-1).includes('legacy-waiting'), 'waiting message must go to old chat');
+    assert.ok(/Carry on in this chat/.test(h.wakes()[0].args.at(-1)));
+    const rejected = h.logs().filter((l) => l.ev === 'rollover-rejected');
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].chat, 'conv-new-legacy');
+    assert.equal(rejected[0].legacy, true);
+    await waitFor(() => standDowns(h).length === 1);
+    assert.ok(standDowns(h)[0].args.includes('conv-new-legacy'), 'target chat must be stood down');
+    assert.equal(h.state().roll, undefined);
+    assert.ok(!h.logs().some((l) => l.ev === 'rolled-over'));
+  } finally { await h.cleanup(); }
+});
+
+test('ready state is saved to state.json before unlinkSync removes the ready file, so a crash before unlink completes rollover cleanly', async () => {
+  const h = harness({ ...fast, turns: 2, readyWaitMinutes: 0.5 }, { ready: false });
+  try {
+    await toTrigger(h);
+    h.say('three');
+    await waitFor(() => h.news().length === 1 && h.state().roll?.planOk === true);
+    const firstRoll = h.state().roll;
+    const readyTok = readyTokenOf(h.news()[0]);
+    await h.stop();
+
+    const preloadPath = join(h.root, 'crash-at-unlink.mjs');
+    const traceFile = join(h.root, 'unlink-trace.json');
+    writeFileSync(preloadPath, `
+      import { createRequire, syncBuiltinESMExports } from 'node:module';
+      const require = createRequire(import.meta.url);
+      const fs = require('node:fs');
+      const origUnlink = fs.unlinkSync;
+      fs.unlinkSync = function (p) {
+        if (typeof p === 'string' && p.startsWith(process.env.OUTBOX) && p.endsWith('.sending')) {
+          let parsed = null;
+          try { parsed = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+          if (parsed && Object.hasOwn(parsed, 'ready')) {
+            const st = JSON.parse(fs.readFileSync(process.env.STATE_FILE, 'utf8'));
+            fs.writeFileSync(process.env.UNLINK_TRACE, JSON.stringify({ readyAtUnlink: st.roll?.ready, file: p }));
+            process.exit(1);
+          }
+        }
+        return origUnlink.apply(this, arguments);
+      };
+      syncBuiltinESMExports();
+    `);
+
+    const proc = h.start({ args: ['--import', pathToFileURL(preloadPath).href], env: { UNLINK_TRACE: traceFile, STATE_FILE: h.stateFile } });
+    await h.listening();
+    writeFileSync(join(h.outbox, 'ready.json'), JSON.stringify({ token: readyTok, ready: true }));
+    const code = await new Promise((r) => proc.once('exit', r));
+    assert.equal(code, 1);
+
+    const trace = JSON.parse(readFileSync(traceFile, 'utf8'));
+    assert.equal(trace.readyAtUnlink, true, 'st.roll.ready must be persisted to state.json before unlinkSync runs');
+    assert.equal(h.state().roll.ready, true, 'state.json on disk must already have roll.ready === true');
+    assert.ok(existsSync(trace.file), '.sending ready file remains on disk after crash before unlinkSync');
+
+    h.start(); await h.listening();
+    await waitFor(() => h.wakes().length === 3 && h.state().pending.length === 0);
+    assert.equal(h.state().active.conversationId, firstRoll.to);
+    assert.equal(h.state().roll, undefined);
+    assert.ok(h.wakes()[2].args.includes(firstRoll.to) && h.wakes()[2].args.at(-1).includes('three'));
+    await waitFor(() => h.logs().some((l) => l.ev === 'rejected' && l.why === 'no live ready token'));
     assert.equal(h.posts().length, 0);
   } finally { await h.cleanup(); }
 });

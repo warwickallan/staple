@@ -225,6 +225,7 @@ async function rollover() {
     nextTry = backoff(R.tries); save(); return true;
   }
   const nid = R.to;
+  if (!R.readyToken) return stay('in-progress rollover has no ready token', { legacy: true });
   if (!R.planOk) {
     // Did it come up on the right model? A few quick tries, in case a chat this new can't be read yet.
     let got = null, err = null;
@@ -317,7 +318,7 @@ async function postFiles() {
         if (!ro || !st.roll || st.roll.ready || o.ready !== true || typeof o.token !== 'string' || !st.roll.readyToken || o.token !== st.roll.readyToken) {
           reject('no live ready token'); continue;
         }
-        st.roll.ready = true; unlinkSync(p); save();
+        st.roll.ready = true; save(); unlinkSync(p);
         log({ ev: 'rollover-ready', chat: st.roll.to ?? null });
         continue;
       }

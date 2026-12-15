@@ -435,11 +435,13 @@ test('unreachable agent across multiple wake windows does not burst past maxWake
   } catch (e) { e.message += '\n' + h.stderr(); throw e; } finally { await h.cleanup(); }
 });
 
-test('pre-existing oversized st.pending from an older state.json cannot burst past maxWakes or maxPerDay', async () => {
+test('pre-existing oversized st.pending with legacy wakes from an older state.json cannot burst past maxWakes or maxPerDay', async () => {
   const wakeWindowMs = 1200;
   const maxWakes = 2;
-  const h = createHarness({ maxWakes, wakeWindowMs, maxQueue: 10, maxPerDay: 3 });
+  const h = createHarness({ maxWakes, wakeWindowMs, maxQueue: 10, maxPerDay: 5 });
   try {
+    const nowMs = Date.now();
+    const legacyWakes = [nowMs - wakeWindowMs - 600, nowMs - wakeWindowMs - 500];
     const pending = [1, 2, 3, 4].map((i) => ({
       id: `p${i}`.padEnd(64, '0'),
       root: `p${i}`.padEnd(64, '0'),
@@ -449,13 +451,19 @@ test('pre-existing oversized st.pending from an older state.json cannot burst pa
       tries: 0,
       token: String(i).repeat(32),
     }));
-    h.writeState({ cursor: Math.floor(Date.now() / 1000) - 5, seen: [], pending, queued: [], wakes: [], tokens: {}, used: {}, inflight: {}, queuedNoticed: {} });
+    h.writeState({ cursor: Math.floor(nowMs / 1000) - 5, seen: [], pending, queued: [], wakes: legacyWakes, tokens: {}, used: {}, inflight: {}, queuedNoticed: {} });
     h.start(); await h.listening();
 
     await waitFor(() => h.wakes().length === 3, 8000);
     await pause(wakeWindowMs + 400);
-    assert.equal(h.wakes().length, 3, 'daily cap maxPerDay=3 stops the 4th pre-existing pending item');
+    assert.equal(h.wakes().length, 3, 'daily cap maxPerDay=5 with 2 legacy wakes stops the 4th pre-existing pending item');
     assert.equal(h.state().pending.length, 1);
+    assert.deepEqual(
+      h.wakes().map((w) => w.match(/@Carbon (seeded-\d+)/)[1]),
+      ['seeded-1', 'seeded-2', 'seeded-3'],
+      'pre-existing pending items deliver in FIFO order',
+    );
+    assert.equal(h.state().pending[0].text, '@Carbon seeded-4');
 
     const wokeTimes = h.logs().filter((l) => l.ev === 'woke').map((l) => Date.parse(l.wokeAt));
     assert.equal(wokeTimes.length, 3);
