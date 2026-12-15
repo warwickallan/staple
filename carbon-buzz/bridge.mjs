@@ -11,7 +11,7 @@ import { acquireLock, releaseLock } from './lock.mjs';
 import { activeChat, conversationIdFrom, firstPrompt, handoverRequest, projectFromMetadata, rolloverConfig, rolloverReason, tokensFromMetadata, turnRunning } from './rollover.mjs';
 
 const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, maxQueue: 50, retryMs: 5000, maxRetryMs: 300000,
-  reconnectMs: 5000, tickMs: 1000, quietMs: 0, agentArgs: [], agentExe: process.env.ANTIGRAVITY_AGENTAPI_EXE,
+  reconnectMs: 5000, confirmMs: 30000, refusedRetryMs: 300000, tickMs: 1000, quietMs: 0, agentArgs: [], agentExe: process.env.ANTIGRAVITY_AGENTAPI_EXE,
   ...JSON.parse(readFileSync(process.argv[2], 'utf-8')) };
 const { loadIdentity, connect, publish, query } = await import(pathToFileURL(join(cfg.buzzDir, 'lib.mjs')));
 for (const k of ['identity', 'conversationId', 'dataDir', 'outbox', 'agentExe']) if (!cfg[k]) throw new Error('config needs ' + k);
@@ -291,14 +291,27 @@ function rooms(s) {   // one lookup, then close it, so lookups never pile up on 
   });
 }
 
+// GH-22: "listening" is logged only when the relay confirms the room subscription (EOSE). On 15 Dec the relay refused every
+// subscription after an outage, the bridge had already logged "listening", and it sat deaf for over an hour.
+//  - Never answered: reconnect after confirmMs of silence. Every event restarts the clock, so a long catch-up isn't cut off.
+//  - Refused (CLOSED, now or later): log it and leave the timing to buzz-bell's lib.mjs, which drops the connection after
+//    about 15 s unless the reason is permanent. If nobody has dropped it after refusedRetryMs, reconnect anyway.
 async function listen() {
-  let s, beat, rescan, over = false;
-  const again = (why) => { if (over) return; over = true; clearInterval(beat); clearInterval(rescan); if (ws === s) ws = null;
+  let s, beat, rescan, retry, waiting = null, over = false;   // waiting: the room count of a subscription not confirmed yet
+  const again = (why) => { if (over) return; over = true; clearInterval(beat); clearInterval(rescan); clearTimeout(retry); if (ws === s) ws = null;
     try { s?.terminate(); } catch {} log({ ev: 'disconnected', why }); setTimeout(listen, cfg.reconnectMs); };
+  const retryIn = (ms, why) => { clearTimeout(retry); retry = setTimeout(() => again(why), ms); };
+  const awaitAnswer = () => retryIn(cfg.confirmMs, `not listening: the relay did not confirm the room subscription within ${cfg.confirmMs / 1000} s`);
+  const confirmed = () => { if (over || waiting == null) return; clearTimeout(retry); log({ ev: 'listening', rooms: waiting }); waiting = null; };
+  const refused = (why) => { if (over) return; waiting = null;
+    log({ ev: 'not-listening', why: 'the relay refused the room subscription: ' + String(why || 'no reason given').slice(0, 200) });
+    retryIn(cfg.refusedRetryMs, 'not listening: retrying a refused room subscription'); };
   try {
     catchingUp = true; ahead = st.cursor;
     s = await connect(id, { onEvent: (sub, ev) => {
-      if (ev) onEvent(ev); else if (sub === 'ch') { catchingUp = false; st.cursor = Math.max(st.cursor, ahead); save(); } } });
+      if (ev) { if (sub === 'ch' && waiting != null && !over) awaitAnswer(); onEvent(ev); }
+      else if (sub === 'ch') { catchingUp = false; st.cursor = Math.max(st.cursor, ahead); save(); confirmed(); } },
+    onNotice: (m) => { if (m[0] === 'CLOSED' && m[1] === 'ch') refused(m[2]); } });
     s.on('error', () => {}); s.on('close', () => again('closed'));
     if (s.readyState !== 1) return again('closed early');
     let alive = true; s.on('pong', () => { alive = true; });
@@ -309,7 +322,8 @@ async function listen() {
       if (!Object.keys(channels).length) return again('no rooms');
       if (over || s.readyState !== 1) return;
       ws = s;
-      if (fresh) { catchingUp = true; s.send(JSON.stringify(['REQ', 'ch', { kinds: [9], '#h': Object.keys(channels), since: st.cursor - 5 }])); log({ ev: 'listening', rooms: Object.keys(channels).length }); }
+      if (fresh) { catchingUp = true; waiting = Object.keys(channels).length; awaitAnswer();
+        s.send(JSON.stringify(['REQ', 'ch', { kinds: [9], '#h': Object.keys(channels), since: st.cursor - 5 }])); }
     };
     rescan = setInterval(() => scan().catch(() => {}), 300000);
     await scan();
