@@ -101,6 +101,8 @@ export interface ResponsibilityLink {
   issueId: string | null;
   routineId: string | null;
   skillId: string | null;
+  /** GH-14: a goal this responsibility serves. */
+  goalId: string | null;
   createdAt: Date;
 }
 

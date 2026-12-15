@@ -1,6 +1,6 @@
 # Staple rollback and roll-forward runbook (test copy)
 
-For #23 steps 7-8. Mack runs it by hand in WSL Ubuntu-24.04 as `staple-test`, on the test copy (:3200). Nothing here is automated, and nothing here has been run yet. Run it from the checkout in `/home/staple-test`. Steps 3 and 4 change the live test copy.
+For #23 steps 7-8. Mack runs it in WSL Ubuntu-24.04 as `staple-test`, on the test copy (:3200). Step 3 is scripted: `scripts/staple-rollback.sh` (GH-36); the same script rolls back live with `--target live` and every target flag typed out (`docs/staple-live-install.md`). Run it from the checkout in `/home/staple-test`. Steps 3 and 4 change the live test copy.
 
 **Needs Warwick's yes on the card before step 3 (rollback) and again before step 4 (roll-forward).** Steps 0 to 2 touch nothing live. Warwick's yes is a direct yes on the card, not relayed text.
 
@@ -65,6 +65,16 @@ The drill starts with `--no-repair`, so a missing JWT secret in the archived `.e
 How you know it worked: the last line is exactly `RESTORE DRILL: PASS`. Anything else, or exit 1 or 2, stops here (step 6). Do not start step 3.
 
 ## 3. Roll back (#23 step 7) — needs Warwick's yes
+
+Scripted (GH-36). It does exactly the manual chain below, checks OLD, the archive (mode 600, `.sha256`, `.env`, `config.json`, no `external-db/`) and `.post-` before it stops anything, and on a failure after the move it does the step 6 recovery itself:
+
+```sh
+scripts/staple-rollback.sh --rc "$RC" --archive "$A" --old "$OLD" --confirm-rollback [--plugin-dir <unpacked plugin package>]
+```
+
+`--confirm-rollback` is your statement that Warwick said yes. `--plugin-dir` relinks the plugin to OLD's own `@paperclipai/plugin-sdk` (refused before any stop if OLD has none: disable the plugin through the board API first). Its last line is `PASS rolled back to <OLDV> on :3200; post-RC instance kept at <path>`. Then run the checks under "Then:" below.
+
+Manual chain (what the script runs):
 
 ```sh
 ~/stop-test.sh && test -z "$(find $I -name postmaster.pid -print -quit)" && test ! -e $I.post-$RC \
@@ -134,5 +144,5 @@ Stop, change nothing else, and post on the card: the step, the command, and the 
 - `health-version`, `no-login`, `smoke`: `scripts/staple-test-install.mjs:215-245` (`health-version`, `no-login`, `smoke`), `:260-262` (dispatch).
 - Drill gate, `--archive`, `--expect-equal`, `--no-repair`, doctor strings, last line: `scripts/staple-restore-drill.sh:32-33`, `:133-135` (lock), `:138-163` (archive), `:258-261` (doctor strings), `:118-119`; `docs/staple-restore-drill.md`.
 - `companies` count: `scripts/staple-restore-drill.mjs:318-321`, `:372`.
-- Rollback and roll-forward commands: Hermes's "Corrected #23 lines" (#23 comment, 13 Dec), adjusted as above.
+- Rollback and roll-forward commands: Hermes's "Corrected #23 lines" (#23 comment, 13 Dec), adjusted as above. Step 3 scripted in `scripts/staple-rollback.sh` (GH-36), fixture-tested by `scripts/staple-rollback.test.sh`.
 - Why `.env` must be in the archive: `docs/lessons.md:62`.

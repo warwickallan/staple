@@ -7,12 +7,14 @@
 import { execFile } from 'node:child_process';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkUsageDir, DEFAULT_USAGE_DIR } from '../usage-dir.mjs';
 
-export const DEFAULT_USAGE_DIR = 'C:\\ClaudeStuff\\Shared\\usage';
+export { DEFAULT_USAGE_DIR };
 export const CONFIDENCE = Object.freeze({
   provider: 'provider-reported',       // the provider's own rate-limit data, passed through unchanged
   cli: 'cli-reported',                 // the provider's CLI, not yet checked against the provider's app
   cliUntrusted: 'cli-reported-untrusted', // a CLI known to disagree with the app at least once
+  cliAppChecked: 'cli-reported-app-checked', // a CLI whose numbers Warwick compared with the provider's app, and they matched
 });
 const KIND_BY_MINUTES = new Map([[300, 'five_hour'], [1440, 'one_day'], [10080, 'seven_day']]);
 
@@ -58,6 +60,7 @@ export function reading({ pool, source, confidence, fetchedAt, windows, extra = 
 }
 
 export function writeReading(dir, doc) {
+  checkUsageDir(dir);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${doc.pool}.json`);
   writeFileSync(`${file}.tmp`, `${JSON.stringify(doc, null, 2)}\n`);

@@ -701,6 +701,9 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     const executionWorkspacePolicy = await withDefaultProjectStorage(db, companyId,
       withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy) ?? null, environment) as typeof projectData.executionWorkspacePolicy;
 
+    // GH-14: one lead, a person or an agent; a human lead clears the agent lead.
+    if (typeof projectData.leadUserId === "string") projectData.leadUserId = projectData.leadUserId.trim() || null;
+    if (projectData.leadUserId) projectData.leadAgentId = null;
     return db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await assertCompanyAgentReference(txDb, {
@@ -1036,6 +1039,10 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       if (ids && ids.length > 0) {
         await assertGoalsBelongToCompany(db, existingProject.companyId, ids);
       }
+      // GH-14: one lead, a person or an agent; setting either clears the other.
+      if (typeof projectData.leadUserId === "string") projectData.leadUserId = projectData.leadUserId.trim() || null;
+      if (projectData.leadUserId) projectData.leadAgentId = null;
+      else if (projectData.leadAgentId) projectData.leadUserId = null;
       await assertCompanyAgentReference(db, {
         companyId: existingProject.companyId,
         agentId: projectData.leadAgentId,

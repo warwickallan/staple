@@ -15,7 +15,7 @@ const DEFAULT_BOARD = 'http://127.0.0.1:3100';
 const MAX_PR_PAGES = 5;
 const MAX_COMMENT_PAGES = 3;
 
-class Fail extends Error { constructor(message, code = 1) { super(message); this.code = code; } }
+export class Fail extends Error { constructor(message, code = 1) { super(message); this.code = code; } }
 
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -80,7 +80,7 @@ export function summariseCi(runs) {
 
 // ---- I/O ----------------------------------------------------------------------------------------
 
-function client(fetchFn, env) {
+export function client(fetchFn, env) {
   const token = env.GITHUB_TOKEN || '';
   const hide = s => (token ? String(s).split(token).join('[REDACTED]') : String(s));
   const key = env.STAPLE_BOARD_KEY || '';
@@ -111,7 +111,7 @@ function client(fetchFn, env) {
   };
 }
 
-async function paged(c, path, maxPages) {
+export async function paged(c, path, maxPages) {
   const out = [];
   for (let page = 1; page <= maxPages; page++) {
     const body = await c.gh(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);

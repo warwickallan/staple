@@ -21,6 +21,10 @@ server/src/__tests__/project-goal-validation.test.ts
 server/src/__tests__/goal-parent-company-validation.test.ts
 ui/src/components/ProjectAndGoalOwnership.test.tsx
 ui/src/components/GoalOwnerUser.test.tsx
+server/src/__tests__/gh14-ownership-acceptance-routes.test.ts
+server/src/__tests__/responsibility-goal-links.test.ts
+ui/src/components/ProjectLeadPerson.test.tsx
+ui/src/pages/GoalDetail.readonly.test.tsx
 ui/src/lib/projectFieldSaveQueue.test.ts
 server/src/__tests__/issue-backlog-close-wake.test.ts
 server/src/__tests__/buzz-thread.test.ts
@@ -38,3 +42,5 @@ server/src/__tests__/agent-created-private-visibility.test.ts
 server/src/__tests__/agent-created-private-count-leaks.test.ts
 server/src/__tests__/buzz-work-link-acceptance.test.ts
 ui/src/components/BuzzThreadSideBySide.test.tsx
+server/src/__tests__/gh8-authority-acceptance-routes.test.ts
+server/src/__tests__/gh16-human-led-orgs-routes.test.ts

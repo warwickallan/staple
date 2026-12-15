@@ -3648,6 +3648,13 @@
       "when": 1797240000000,
       "tag": "0522_goal_owner_user",
       "breakpoints": true
+    },
+    {
+      "idx": 523,
+      "version": "7",
+      "when": 1797280633593,
+      "tag": "0523_lead_user_goal_links",
+      "breakpoints": true
     }
   ]
 }

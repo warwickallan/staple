@@ -12,7 +12,7 @@ import { closeSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { CONFIDENCE, DEFAULT_USAGE_DIR, kindFromMinutes, parseArgs, reading, windowFrom, writeReading } from './lib.mjs';
+import { CONFIDENCE, DEFAULT_USAGE_DIR, isoFrom, kindFromMinutes, parseArgs, reading, windowFrom, writeReading } from './lib.mjs';
 
 export const ALLOWED_METHODS = Object.freeze(['initialize', 'initialized', 'account/rateLimits/read']);
 
@@ -49,6 +49,31 @@ function withMeteredProvenance(doc) {
   };
 }
 
+// rateLimitResetCredits: free resets the provider grants ("Full reset (Weekly + 5 hr)"). The Codex app shows an available
+// one beside the weekly window, so it reads as a second weekly reset; it is a credit Warwick can spend, not a window.
+// Kept as counts and times only: the credit id and description are dropped. Absent from the response -> no field.
+const TOKEN_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const tokenOr = (v) => (typeof v === 'string' && TOKEN_RE.test(v) ? v : 'unknown');   // RegExp.test(undefined) tests "undefined"
+export function resetCreditsOf(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const credits = (Array.isArray(raw.credits) ? raw.credits : []).flatMap((c) => {
+    if (!c || typeof c !== 'object') return [];
+    return [{
+      type: tokenOr(c.resetType),
+      status: tokenOr(c.status),
+      title: typeof c.title === 'string' ? c.title.replace(/[^\w ()+.,:-]/g, '').trim().slice(0, 80) : '',
+      grantedAt: isoFrom(c.grantedAt),
+      expiresAt: isoFrom(c.expiresAt),
+    }];
+  });
+  const counted = Number.isInteger(raw.availableCount) && raw.availableCount >= 0 ? raw.availableCount : null;
+  return { available: counted ?? credits.filter(c => c.status === 'available').length, credits };
+}
+const withResetCredits = (extra, result) => {
+  const resetCredits = resetCreditsOf(result?.rateLimitResetCredits);
+  return resetCredits ? { ...extra, resetCredits } : extra;
+};
+
 // Only the general "codex" bucket stands for the shared OpenAI pool. Other metered IDs are not aliases for that pool.
 // Ported from Rook's aa8880ae (PR 65 review, finding 2).
 const isGeneral = (id) => id === null || id === undefined || id === 'codex';
@@ -66,17 +91,17 @@ export function fromAppServer(result, fetchedAt) {
     return withMeteredProvenance(reading({
       pool: 'openai', source: 'codex-app-server', confidence: CONFIDENCE.provider, fetchedAt,
       windows: [], allowEmptyWindows: true,
-      extra: { plan: typeof rl?.planType === 'string' ? rl.planType : 'unknown', capacityScope: 'unknown', meteredLimits },
+      extra: withResetCredits({ plan: typeof rl?.planType === 'string' ? rl.planType : 'unknown', capacityScope: 'unknown', meteredLimits }, result),
     }));
   }
   return withMeteredProvenance(reading({
     pool: 'openai', source: 'codex-app-server', confidence: CONFIDENCE.provider, fetchedAt,
     windows,
-    extra: {
+    extra: withResetCredits({
       plan: typeof rl.planType === 'string' ? rl.planType : 'unknown',
       capacityScope: { kind: 'shared', id: 'codex', model: 'unknown' },
       meteredLimits,
-    },
+    }, result),
   }));
 }
 
@@ -180,14 +205,16 @@ export async function readOpenAI({ codexExe = defaultCodexExe(), sessionsDir = j
   try { ev = newestSessionEvent(sessionsDir); } catch { /* Keep the successful app-server measurements. */ }
   if (!ev) return appServerDoc;
   const sessionDoc = fromSessionEvent(ev);
-  return { ...sessionDoc, meteredLimits: appServerDoc.meteredLimits };
+  const merged = { ...sessionDoc, meteredLimits: appServerDoc.meteredLimits };
+  return appServerDoc.resetCredits ? { ...merged, resetCredits: appServerDoc.resetCredits } : merged;
 }
 
 async function main() {
   try {
     const a = parseArgs(process.argv.slice(2), ['dir', 'codex', 'sessions']);
     const doc = await readOpenAI({ codexExe: a.codex, sessionsDir: a.sessions });
-    console.log(`openai: ${doc.windows.map(w => `${w.kind} ${w.remainingPercent}% left`).join(', ')} (${doc.source}) -> ${writeReading(a.dir ?? DEFAULT_USAGE_DIR, doc)}`);
+    const credits = doc.resetCredits ? `, reset credits available ${doc.resetCredits.available}` : '';
+    console.log(`openai: ${doc.windows.map(w => `${w.kind} ${w.remainingPercent}% left`).join(', ')}${credits} (${doc.source}) -> ${writeReading(a.dir ?? DEFAULT_USAGE_DIR, doc)}`);
   } catch (e) { console.error(e.message); process.exitCode = 1; }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

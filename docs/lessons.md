@@ -2,6 +2,40 @@
 
 One line each, newest first: what went wrong or nearly did, and what to do instead. A PR that teaches something adds its
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
+`node scripts/lessons-gap.mjs` lists merged PRs whose lesson isn't here yet; `--write` adds them.
+
+## 15 December 2026: added by scripts/lessons-gap.mjs
+
+- **reproduce acceptance with real agent keys through `actorMiddleware`, not injected actors.** Some gates read the role, grants and responsible user from the database, and an injected actor skips that. *([PR #165](https://github.com/warwickallan/staple/pull/165), GH-8.)*
+- **`scripts/ci-gate.mjs:16` runs the Staple tests only when `app/` or the tests workflow changes, so a carbon-buzz-only PR such as 161 skips them.** Yet `buzz-work-link-acceptance.test.ts` (listed in `app/staple-tests.txt`) runs `carbon-buzz/bridge.mjs`, so main went red without anyone seeing it. Adding `/^carbon-buzz\//` to the gate's `tests` paths would close that gap; I've left it out of this PR for Marley to decide. *([PR #164](https://github.com/warwickallan/staple/pull/164), GH-22.)*
+- **a handover note can arrive while `send-message` is still running, the same race as PR 66 finding 1.** The token must be live before the request is sent. The test caught it, and it's fixed. *([PR #163](https://github.com/warwickallan/staple/pull/163), GH-84.)*
+- **read every line drizzle-kit generates.** Snapshot drift re-added a column that 0517 already created, and pruning tracked snapshots deletes history. *([PR #162](https://github.com/warwickallan/staple/pull/162), GH-14.)*
+- **drain free cap slots before deciding to queue, so order holds and no spurious "queued" notices go out.** *([PR #161](https://github.com/warwickallan/staple/pull/161), GH-22.)*
+- **Make a safety check name the one safe case ("is :3200"), not one dangerous case ("is :3100"), so a new port fails safe.** *([PR #160](https://github.com/warwickallan/staple/pull/160), GH-36.)*
+- **Qualify the deploy path, not just the artifact: run the exact install and rollback against a target shaped like live before calling a release ready.** *([PR #159](https://github.com/warwickallan/staple/pull/159), GH-36.)*
+- **"two weekly resets" in a provider app may be a granted reset credit, not a second window.** Read the whole response before assuming a missing window. *([PR #158](https://github.com/warwickallan/staple/pull/158), GH-52.)*
+- **the board has no status-change column, but the activity log's `_previous` carries it.** Check there before settling for `updatedAt` as a proxy. *([PR #157](https://github.com/warwickallan/staple/pull/157), GH-19.)*
+- **a pnpm `pack` of a workspace plugin silently relies on workspace links; prove packaging with a clean install.** *([PR #156](https://github.com/warwickallan/staple/pull/156), GH-44.)*
+- **a rule that "every PR's lesson goes in lessons.md" needs a gap check, or it drifts.** *([PR #155](https://github.com/warwickallan/staple/pull/155), GH-18.)*
+- **a Windows default path is a relative name on Linux, so resolve defaults per platform in one place.** *([PR #154](https://github.com/warwickallan/staple/pull/154), GH-52.)*
+
+## 14 December 2026: added by scripts/lessons-gap.mjs
+
+- **Qualify the deploy path, not just the artifact.** Run the exact install and rollback against a target shaped like live before calling a release ready. *(GH-36: RC1 ff634a73 was qualified on the test copy, whose layout differs from live's (upstream CLI, systemd unit, shim); #36 step 4 was missed.)*
+- **An ownership field needs both an authz rule (who may set it) and a protection rule (who may not take it away).** *([PR #151](https://github.com/warwickallan/staple/pull/151), GH-14.)*
+- **Privacy has to be checked on every count path, not just lists; aggregates that query issues directly bypass issueReadSqlCondition.** *([PR #150](https://github.com/warwickallan/staple/pull/150), GH-13.)*
+- **Reproduce the acceptance end to end before changing code; the gaps then come with evidence.** *([PR #149](https://github.com/warwickallan/staple/pull/149), GH-16.)*
+- **A health measure is only outcome-based if its timestamps are; updatedAt is activity.** *([PR #148](https://github.com/warwickallan/staple/pull/148), GH-19.)*
+- **Dedupe keys must not include labels that can change for the same event.** *([PR #146](https://github.com/warwickallan/staple/pull/146), GH-21.)*
+- **Moving inline JS into a module means checking the CSP; 'unsafe-inline' alone blocks same-origin modules.** *([PR #144](https://github.com/warwickallan/staple/pull/144), GH-19.)*
+- **Write runbooks from the real scripts, not from earlier notes.** *([PR #142](https://github.com/warwickallan/staple/pull/142), GH-23.)*
+- **Escalate delivery failures to their owner first; reach Warwick only when the owner hasn't cleared it.** *([PR #141](https://github.com/warwickallan/staple/pull/141), GH-21.)*
+- **Consent-based sharing must store who consented and re-check it at read time.** *([PR #139](https://github.com/warwickallan/staple/pull/139), GH-15.)*
+- **Audit what changed, not what was requested; read the before-state to know the difference.** *([PR #138](https://github.com/warwickallan/staple/pull/138), GH-8.)*
+- **A comment on a done card reopens it, so automated posters must check the card's status first.** *([PR #134](https://github.com/warwickallan/staple/pull/134), GH-71.)*
+- **Keep health derivation inside the org-teams service so it stays testable on its own.** *([PR #133](https://github.com/warwickallan/staple/pull/133), GH-15.)*
+- **Validate raw path encodings and reserved top-level GitHub paths before URL() normalises them, and loop over all matches.** *([PR #130](https://github.com/warwickallan/staple/pull/130), GH-18.)*
+- **Run the scratch copy with --no-repair; repair mode would silently fix the very gaps a restore drill exists to catch.** *([PR #127](https://github.com/warwickallan/staple/pull/127), GH-23.)*
 
 ## 14 December 2026: backfilled from merged PRs #92–#128
 
@@ -34,11 +68,11 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## 14 December 2026
 
-- **A capped mention is already marked seen.** Keep the newest one and send it when the wake window frees, or it is gone for good. *(GH-22.)*
+- **A capped mention is already marked seen.** Keep the newest one and send it when the wake window frees, or it is gone for good. *([PR #107](https://github.com/warwickallan/staple/pull/107), GH-22.)*
 
 ## 13 December 2026: project ownership, permissions and schema verification
 
-- **Human member pickers in normal workspaces must use `user-directory`, not `members`.** `ProjectProperties` called `accessApi.listMembers` (gated by `users:manage_permissions`, returning 403 for ordinary operators/members and exposing pending/suspended seats) while active workspaces use `accessApi.listUserDirectory`. *(PR #14, Carbon.)*
+- **Human member pickers in normal workspaces must use `user-directory`, not `members`.** `ProjectProperties` called `accessApi.listMembers` (gated by `users:manage_permissions`, returning 403 for ordinary operators/members and exposing pending/suspended seats) while active workspaces use `accessApi.listUserDirectory`. *([PR #97](https://github.com/warwickallan/staple/pull/97), GH-14, Carbon.)*
 
 
 

@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 # Mack runs this manually inside WSL Ubuntu-24.04 as staple-test.
+# GH-36: the same installer can target live, but only when named explicitly: --target live plus every one of --user,
+# --home, --port, --login, --start-script and --stop-script typed out. With no flags it is the :3200 test copy, unchanged.
 set -Eeuo pipefail
 
 home=/home/staple-test
-installs="$home/installs"
-pc="$home/pc"
+user=staple-test
+port=3200
+target=test
+login_flag=
+key_auth=false
+start_script=
+stop_script=
+instance_flag=
+plugin_dir=
+explicit=()
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 repro=false
@@ -37,9 +47,20 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
+usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
+flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
 while (($#)); do
   case "$1" in
+    --target) flag_value "$@"; shift; target=$1; explicit+=(target) ;;
+    --user) flag_value "$@"; shift; user=$1; explicit+=(user) ;;
+    --home) flag_value "$@"; shift; home=$1; explicit+=(home) ;;
+    --port) flag_value "$@"; shift; port=$1; explicit+=(port) ;;
+    --login) flag_value "$@"; shift; ! $key_auth || { echo '--login and --key-file are alternatives; give one.' >&2; exit 2; }; login_flag=$1; explicit+=(login) ;;
+    --key-file) flag_value "$@"; shift; [[ -z $login_flag ]] || { echo '--login and --key-file are alternatives; give one.' >&2; exit 2; }; login_flag=$1; key_auth=true; explicit+=(login) ;;
+    --start-script) flag_value "$@"; shift; start_script=$1; explicit+=(start-script) ;;
+    --stop-script) flag_value "$@"; shift; stop_script=$1; explicit+=(stop-script) ;;
+    --instance) flag_value "$@"; shift; instance_flag=$1; explicit+=(instance) ;;
+    --plugin-dir) flag_value "$@"; shift; plugin_dir=$1 ;;
     --dry-run) dry_run=true ;;
     --repro) repro=true ;;
     --backup-done) usage; exit 2 ;;
@@ -70,10 +91,75 @@ fi
 if [[ ! $backup_keep =~ ^[1-9][0-9]*$ ]] || ((${#backup_keep} > 6)); then
   echo "Invalid STAPLE_BACKUP_KEEP='$backup_keep'; expected an integer >= 1." >&2; exit 2
 fi
-if [[ $(id -un) != staple-test || $HOME != "$home" ]]; then
-  echo 'Run as staple-test with HOME=/home/staple-test.' >&2; exit 2
+# Explicit target (GH-36). test: the defaults, and only --login may be given. live: every flag below typed out, and a port
+# that is not the test copy's. Anything else refuses before touching anything.
+has_flag() { local f; for f in "${explicit[@]}"; do [[ $f == "$1" ]] && return 0; done; return 1; }
+case "$target" in
+  test)
+    for f in user home port instance; do
+      if has_flag "$f"; then echo "--$f changes the target; name it explicitly with --target live." >&2; exit 2; fi
+    done ;;
+  live)
+    for f in user home port login start-script stop-script; do
+      has_flag "$f" || { echo "--target live needs --$f typed out; refusing." >&2; exit 2; }
+    done
+    [[ $port != 3200 ]] || { echo '--target live cannot use the test port 3200.' >&2; exit 2; }
+    $key_auth || { echo '--target live needs --key-file (a board API key); a password login is refused on live.' >&2; exit 2; } ;;
+  *) echo "Unknown --target '$target'; use test or live." >&2; exit 2 ;;
+esac
+if [[ $target == live ]] && $repro; then echo '--repro runs GH-7/GH-9 test fixtures; refused with --target live.' >&2; exit 2; fi
+[[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid --user '$user'." >&2; exit 2; }
+if has_flag home; then
+  [[ $home == /home/* && $home != */ && $home != *..* && $home != *//* ]] || { echo "--home must be an absolute /home/<dir> path." >&2; exit 2; }
 fi
-case "$repo_root" in "$home"/*) ;; *) echo 'Run the installer from a checkout inside /home/staple-test.' >&2; exit 2 ;; esac
+[[ $port =~ ^[1-9][0-9]{3,4}$ ]] && ((port <= 65535)) || { echo "Invalid --port '$port'." >&2; exit 2; }
+installs="$home/installs"
+pc="$home/pc"
+start_script=${start_script:-$home/start-test.sh}
+stop_script=${stop_script:-$home/stop-test.sh}
+# Start and stop scripts may be given on either target (the target is user, home and port), but must live in that home.
+in_home() { local real; real=$(readlink -f -- "$1") || return 1; case "$real" in "$home"/*) return 0 ;; *) return 1 ;; esac; }
+for s in "$start_script" "$stop_script"; do case "$s" in "$home"/*) ;; *) echo "Start and stop scripts must be inside $home." >&2; exit 2 ;; esac; done
+export STAPLE_INSTALL_BASE="http://127.0.0.1:$port"
+export STAPLE_INSTALL_USER=$user STAPLE_INSTALL_HOME=$home
+if [[ -n $login_flag ]]; then STAPLE_TEST_LOGIN=$login_flag; export STAPLE_TEST_LOGIN; fi
+if $key_auth; then export STAPLE_BOARD_AUTH=key; else unset STAPLE_BOARD_AUTH; fi
+export STAPLE_INSTALL_TARGET=$target   # the helper refuses any password sign-in, and the test email default, on live   # --key-file: Bearer board key, no password
+if [[ $(id -un) != "$user" || $HOME != "$home" ]]; then
+  echo "Run as $user with HOME=$home." >&2; exit 2
+fi
+case "$repo_root" in "$home"/*) ;; *) echo "Run the installer from a checkout inside $home." >&2; exit 2 ;; esac
+echo "Target: $target ($user, $home, :$port)" >&2
+
+# Plugin SDK link (GH-36, from Mack's STA-74 proof). A plugin tarball that does not bundle @paperclipai/plugin-sdk gets
+# node_modules/@paperclipai/plugin-sdk linked to THE SAME RELEASE's SDK: never another version, never a bundled swap.
+# The SDK's own version is the release version (e.g. 2026.1207.0-staple.g<sha>), not the plugin's declared 1.0.0.
+plugin_sdk_of() {   # plugin_sdk_of <install dir>: print the SDK dir if it is that release's own SDK, else fail
+  local dir=$1/node_modules/@paperclipai/plugin-sdk release sdk_name sdk_version
+  [[ -d $dir && ! -L $dir && -f $dir/package.json ]] || { echo "No @paperclipai/plugin-sdk in $1." >&2; return 1; }
+  release=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$1/node_modules/paperclipai/package.json") || return 1
+  sdk_name=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name)' "$dir/package.json") || return 1
+  sdk_version=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$dir/package.json") || return 1
+  [[ $sdk_name == @paperclipai/plugin-sdk && -n $release && $sdk_version == "$release" ]] \
+    || { echo "SDK in $1 is $sdk_name $sdk_version, not the release's own ($release)." >&2; return 1; }
+  printf '%s\n' "$dir"
+}
+plugin_sdk_link() {   # plugin_sdk_link <install dir>: point the plugin at that release's SDK and prove it
+  local sdk link
+  sdk=$(plugin_sdk_of "$1") || return 1
+  link="$plugin_dir/node_modules/@paperclipai/plugin-sdk"
+  mkdir -p -- "$plugin_dir/node_modules/@paperclipai"
+  ln -sfn -- "$sdk" "$link"
+  [[ $(readlink -f -- "$link") == "$sdk" ]] || { echo "Plugin SDK link did not resolve to $sdk." >&2; return 1; }
+  echo "Plugin SDK linked: $link -> $sdk ($(node -p 'require(process.argv[1]).version' "$sdk/package.json"))"
+}
+if [[ -n $plugin_dir ]]; then
+  case "$plugin_dir" in "$home"/*) ;; *) echo "--plugin-dir must be inside $home." >&2; exit 2 ;; esac
+  in_home "$plugin_dir" || { echo "--plugin-dir resolves outside $home." >&2; exit 2; }
+  [[ -d $plugin_dir && ! -L $plugin_dir && -f $plugin_dir/package.json ]] || { echo "--plugin-dir is not an unpacked plugin package." >&2; exit 2; }
+  existing="$plugin_dir/node_modules/@paperclipai/plugin-sdk"
+  [[ ! -e $existing || -L $existing ]] || { echo "$existing is a real directory (a bundled SDK); refusing to replace it." >&2; exit 2; }
+fi
 
 if $dry_run; then
   node "$helper" plan "$requested_sha" "$($repro && echo repro || echo no-repro)" "$artifact_dir"
@@ -83,7 +169,8 @@ fi
 required_commands=(npm node readlink tar gzip sha256sum flock df du awk sort)
 if [[ -z "$artifact_dir" ]]; then required_commands+=(gh); fi
 for command in "${required_commands[@]}"; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done
-for file in "$home/start-test.sh" "$home/stop-test.sh"; do
+for file in "$start_script" "$stop_script"; do
+  in_home "$file" || { echo "$file resolves outside $home; refusing." >&2; exit 2; }
   [[ -x "$file" ]] || { echo "Missing executable $file" >&2; exit 2; }
 done
 [[ -e "$pc" || -L "$pc" ]] || { echo 'Current pc install is missing.' >&2; exit 2; }
@@ -91,11 +178,11 @@ done
 if [[ ! -L "$pc" ]]; then
   echo 'pc is a real directory. Top-level contents:' >&2
   find "$pc" -mindepth 1 -maxdepth 1 -printf '  %f\n' >&2
-  echo 'Stop: Mack must inspect data, config, .env and lock files, then convert pc to a link into /home/staple-test/installs/ as a separate manual step.' >&2
+  echo "Stop: convert pc to a link into $installs/ first (scripts/staple-legacy-to-pc.sh), after Mack inspects data, config, .env and lock files." >&2
   exit 2
 fi
-[[ -n ${STAPLE_TEST_LOGIN:-} && -f ${STAPLE_TEST_LOGIN:-} ]] || { echo 'Set STAPLE_TEST_LOGIN to the existing test board login file.' >&2; exit 2; }
-case "$(readlink -f -- "$STAPLE_TEST_LOGIN")" in "$home"/*) ;; *) echo 'Test board login must be inside /home/staple-test.' >&2; exit 2 ;; esac
+[[ -n ${STAPLE_TEST_LOGIN:-} && -f ${STAPLE_TEST_LOGIN:-} ]] || { echo 'Set STAPLE_TEST_LOGIN (or --login) to the existing board login file.' >&2; exit 2; }
+case "$(readlink -f -- "$STAPLE_TEST_LOGIN")" in "$home"/*) ;; *) echo "Board login must be inside $home." >&2; exit 2 ;; esac
 node "$helper" login-check "$STAPLE_TEST_LOGIN"
 [[ ! -L "$installs" ]] || { echo 'installs must not be a symlink.' >&2; exit 2; }
 umask 077
@@ -103,9 +190,11 @@ lock_file="$home/.staple-test-install.lock"
 exec 9>"$lock_file"
 flock -n 9 || { echo 'Another Staple test install is running.' >&2; exit 2; }
 old_target=$(readlink -f -- "$pc")
-case "$old_target" in "$installs"/*) ;; *) echo 'Current pc link must point into /home/staple-test/installs/.' >&2; exit 2 ;; esac
-instance="$home/.paperclip/instances/default"
-[[ ! -L "$instance" && -d "$instance" ]] || { echo 'Expected test instance folder is missing or a symlink.' >&2; exit 2; }
+case "$old_target" in "$installs"/*) ;; *) echo "Current pc link must point into $installs/." >&2; exit 2 ;; esac
+instance=${instance_flag:-$home/.paperclip/instances/default}
+case "$instance" in "$home"/*) ;; *) echo "--instance must be inside $home." >&2; exit 2 ;; esac
+in_home "$instance" || { echo "--instance resolves outside $home." >&2; exit 2; }
+[[ ! -L "$instance" && -d "$instance" ]] || { echo 'Expected instance folder is missing or a symlink.' >&2; exit 2; }
 [[ ! -L "$instance/.env" && -f "$instance/.env" ]] || { echo 'Instance .env is missing or not a regular file; refusing to switch.' >&2; exit 2; }
 [[ ! -L "$instance/config.json" && -f "$instance/config.json" ]] || { echo 'Instance config.json is missing or not a regular file; refusing to switch.' >&2; exit 2; }
 if [[ -e "$instance/secrets" || -L "$instance/secrets" ]]; then
@@ -315,6 +404,7 @@ if [[ -d "$pg_pkg" ]]; then
   echo "Embedded Postgres libraries linked: $pg_links symlinks, none broken."
 fi
 node "$helper" install-check "$new_dir" "$new_dir/verified.json" "$version"
+if [[ -n $plugin_dir ]]; then plugin_sdk_of "$new_dir" >/dev/null || { echo 'New release has no usable plugin SDK; refusing to switch.' >&2; exit 1; }; fi
 node "$new_dir/node_modules/paperclipai/dist/index.js" --version | grep -Fx -- "$version"
 
 old_version=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$old_target/node_modules/paperclipai/package.json")
@@ -328,14 +418,14 @@ wait_health() {
     sleep 2
   done
   node "$helper" health-version "$expected" "$STAPLE_TEST_LOGIN" || true
-  echo "Health with version $expected did not recover on :3200 within $health_timeout seconds." >&2
+  echo "Health with version $expected did not recover on :$port within $health_timeout seconds." >&2
   return 1
 }
 
 restore_old() {
   local result=0
   echo 'Switch failed; restoring previous install.' >&2
-  if ! "$home/stop-test.sh" 9>&-; then
+  if ! "$stop_script" 9>&-; then
     echo 'Rollback stop failed; leaving pc and service untouched. Mack must intervene.' >&2
     return 1
   fi
@@ -351,8 +441,36 @@ restore_old() {
     echo 'pc does not resolve to the rollback target; refusing to start.' >&2
     return 1
   fi
+  if [[ -n "$(find "$instance" -name postmaster.pid -print -quit 2>/dev/null)" ]]; then
+    echo 'postmaster.pid still present after stop; leaving the service stopped.' >&2
+    return 1
+  fi
+  # Gravity, PR 159: never start the old install with the plugin still on the new release's SDK.
+  if [[ -n $plugin_dir ]] && ! plugin_sdk_link "$old_target"; then
+    rm -f -- "$plugin_dir/node_modules/@paperclipai/plugin-sdk"
+    echo "Old install has no matching plugin SDK: removed the plugin's SDK link (it would have pointed at the new release); disable the plugin in $plugin_dir through the board API." >&2
+  fi
+  # GH-36 (Kimbal, PR 159): the new release may have migrated the database when it started, so the old binary must not
+  # start on that data. The verified pre-install archive was taken while the service was stopped, before any start, so
+  # it holds the pre-migration database: put that back first, keeping the migrated one aside (never deleted).
+  if [[ "$database_external" == true ]]; then
+    echo "External database: restore it from $backup_file by hand before starting the old install; leaving the service stopped." >&2
+    return 1
+  fi
+  if [[ -z ${backup_file:-} || ! -f $backup_file ]]; then
+    echo 'No verified pre-install archive to restore the database from; leaving the service stopped.' >&2
+    return 1
+  fi
+  local migrated="$database_dir.failed-install-$(date -u +%Y%m%dT%H%M%SZ)"
+  if ! mv -- "$database_dir" "$migrated"; then echo 'Cannot move the migrated database aside; leaving the service stopped.' >&2; return 1; fi
+  if ! (umask 077 && tar -C "$instance" -xzpf "$backup_file" --no-same-owner -- "$database_archive_path") \
+    || [[ ! -f "$database_dir/PG_VERSION" ]]; then
+    echo "Restoring the pre-install database failed; the migrated one is kept at $migrated; leaving the service stopped." >&2
+    return 1
+  fi
+  echo "Pre-install database restored from $backup_file; the migrated one is kept at $migrated"
   if ((result == 0)); then
-    "$home/start-test.sh" 9>&- || result=1
+    "$start_script" 9>&- || result=1
   fi
   if ((result == 0)); then wait_health "$old_version" || result=1; fi
   if ((result == 0)); then echo "Rollback healthy: $old_target"; else echo 'Rollback needs Mack to intervene.' >&2; fi
@@ -366,7 +484,7 @@ restart_old() {
   else
     echo 'pc is missing; refusing to start a service.' >&2; return 1
   fi
-  "$home/start-test.sh" 9>&- || { echo 'Existing service restart failed; Mack must intervene.' >&2; return 1; }
+  "$start_script" 9>&- || { echo 'Existing service restart failed; Mack must intervene.' >&2; return 1; }
   wait_health "$old_version" || { echo 'Existing service health did not recover after backup failure.' >&2; return 1; }
   echo "Existing install healthy after backup failure: $old_target"
   if [[ -n ${new_dir:-} && -d "$new_dir" ]]; then
@@ -389,7 +507,7 @@ backup_sha_file="$backup_file.sha256"
 umask 077
 unset TAR_OPTIONS
 backup_stopped=true
-"$home/stop-test.sh" 9>&-
+"$stop_script" 9>&-
 [[ ! -e "$database_dir/postmaster.pid" ]] || { echo 'Embedded PostgreSQL still has postmaster.pid after stop; refusing to archive or switch.' >&2; exit 1; }
 backup_stage_dir=$(mktemp -d "$backup_dir/.stage-$sha-XXXXXX")
 chmod 700 -- "$backup_stage_dir"
@@ -456,7 +574,8 @@ switch_started=true
 backup_stopped=false
 rm -- "$pc"
 ln -s -- "$new_dir" "$pc"
-"$home/start-test.sh" 9>&-
+if [[ -n $plugin_dir ]]; then plugin_sdk_link "$new_dir"; fi
+"$start_script" 9>&-
 wait_health "$version"
 node "$helper" no-login
 node "$helper" smoke "$STAPLE_TEST_LOGIN"
@@ -465,4 +584,4 @@ if $repro; then
   node "$repo_root/work/GH-9/repro.mjs"
 fi
 switch_started=false
-echo "PASS installed $version on :3200 from $sha; old install retained at $old_target"
+echo "PASS installed $version on :$port from $sha; old install retained at $old_target"

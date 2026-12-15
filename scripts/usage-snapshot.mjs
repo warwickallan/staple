@@ -32,7 +32,8 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { trendWithCurrent } from './usage-trend.mjs';
 
-export const DEFAULT_USAGE_DIR = 'C:\\ClaudeStuff\\Shared\\usage';
+import { checkUsageDir, DEFAULT_USAGE_DIR } from './usage-dir.mjs';
+export { DEFAULT_USAGE_DIR };
 export const USAGE_HISTORY_FILENAME = 'usage-history.jsonl';
 export const DEFAULT_USAGE_HISTORY = join(DEFAULT_USAGE_DIR, USAGE_HISTORY_FILENAME);
 export const POOLS = Object.freeze([
@@ -68,7 +69,7 @@ export function usageDir(argv, fallback = DEFAULT_USAGE_DIR) {
     if (dir) throw new Error('--dir was given twice');
     dir = value;
   }
-  return dir ?? fallback;
+  return checkUsageDir(dir ?? fallback);
 }
 
 export function parseSnapshotArgs(argv, fallbackDir = DEFAULT_USAGE_DIR) {
@@ -100,10 +101,10 @@ export function parseSnapshotArgs(argv, fallbackDir = DEFAULT_USAGE_DIR) {
     }
     throw new Error('Invalid command-line arguments');
   }
-  const resolvedDir = dir ?? fallbackDir;
+  const resolvedDir = checkUsageDir(dir ?? fallbackDir);
   return {
     dir: resolvedDir,
-    historyPath: historyPath ?? join(resolvedDir, USAGE_HISTORY_FILENAME),
+    historyPath: checkUsageDir(historyPath ?? join(resolvedDir, USAGE_HISTORY_FILENAME)),
     dryRun,
     appendHistory,
   };
@@ -215,7 +216,26 @@ function readingFrom(input, now) {
     fiveHour,
     bites: fiveBites ? 'five_hour' : input.window,
     bitesHoursToReset: fiveBites ? fiveHour.hoursToReset : hoursToReset,
+    ...(input.resetCredits ? { resetCredits: input.resetCredits } : {}),
   };
+}
+
+// Provider-granted free resets (Codex rateLimitResetCredits, see usage-readers/codex.mjs). Counts and times only; a
+// credit is not a window and never changes remainingPercent or the use-first order.
+function resetCreditsFrom(raw) {
+  if (!isObject(raw) || !Number.isInteger(raw.available) || raw.available < 0) return null;
+  const credits = Array.isArray(raw.credits) ? raw.credits.flatMap((c) => {
+    if (!isObject(c)) return [];
+    const at = (v) => (instant(v) === null ? 'unknown' : new Date(instant(v)).toISOString());
+    return [{
+      type: token(c.type, /^[a-z0-9_-]{1,40}$/i, 'unknown'),
+      status: token(c.status, /^[a-z0-9_-]{1,40}$/i, 'unknown'),
+      title: token(c.title, /^[\w ()+.,:-]{1,80}$/, ''),
+      grantedAt: at(c.grantedAt),
+      expiresAt: at(c.expiresAt),
+    }];
+  }) : [];
+  return { available: raw.available, credits };
 }
 
 const FILE_DEFAULTS = Object.freeze({
@@ -297,6 +317,7 @@ function poolFileReading(doc, pool, now) {
     meteredLimits,
     window: window.kind,
     fiveHour: window.fiveHour,
+    resetCredits: resetCreditsFrom(doc.resetCredits),
   }, now);
 }
 
@@ -399,7 +420,10 @@ export function formatSummary(snapshot) {
     const five = pool.fiveHour !== 'unknown' && pool.window !== 'five_hour'
       ? ` 5h ${pool.fiveHour.remainingPercent}% left, ${typeof pool.fiveHour.hoursToReset === 'number' ? hours(pool.fiveHour.hoursToReset) + 'h' : 'reset unknown'}`
       : '';
-    return `${pool.pool} ${money}, ${reset} (${pool.remainingPercent}%, ${age})${five}`;
+    const credits = pool.resetCredits?.available > 0
+      ? ` +${pool.resetCredits.available} reset credit${pool.resetCredits.available === 1 ? '' : 's'}`
+      : '';
+    return `${pool.pool} ${money}, ${reset} (${pool.remainingPercent}%, ${age})${five}${credits}`;
   }).join('; ');
 }
 

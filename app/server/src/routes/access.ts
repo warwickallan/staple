@@ -1,6 +1,7 @@
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
 import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { withCoreSkillDefaults } from "../services/core-skill-defaults.js";
 import {
   createHash,
   generateKeyPairSync,
@@ -4393,6 +4394,7 @@ export function accessRoutes(
           }))
         );
 
+        const joinAdapterType = existing.adapterType ?? "process";
         const created = await agentsLifecycle.requestHire(companyId, {
           name: agentName,
           role: "general",
@@ -4400,12 +4402,16 @@ export function accessRoutes(
           status: "idle",
           reportsTo: managerId,
           capabilities: existing.capabilities ?? null,
-          adapterType: existing.adapterType ?? "process",
-          adapterConfig:
+          adapterType: joinAdapterType,
+          // GH-16: a peer that joins by invite starts with the core Paperclip skills, as a CEO does on
+          // hire. They are instructions, not authority; grants stay as set below.
+          adapterConfig: withCoreSkillDefaults(
+            joinAdapterType,
             existing.agentDefaultsPayload &&
             typeof existing.agentDefaultsPayload === "object"
               ? (existing.agentDefaultsPayload as Record<string, unknown>)
               : {},
+          ),
           runtimeConfig: {},
           budgetMonthlyCents: 0,
           spentMonthlyCents: 0,

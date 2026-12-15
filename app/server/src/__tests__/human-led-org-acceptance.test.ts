@@ -488,9 +488,11 @@ describeEmbeddedPostgres("#16 human-led org acceptance", () => {
       });
     }, 60_000);
 
-    it("pinned: peer roots get no default change grants, only a lone root CEO does (gap for #16 next slice)", async () => {
+    it("pinned: the root-CEO change-grant backfill adds nothing for peer roots, which already hold those grants from joining (not a gap; GH-16 ruling)", async () => {
       // services/built-in-agents.ts ensureRootAgentDefaultChangeGrants (:857) selects only a single
-      // root with role ceo, so role-general peer roots yield 0 ensured grants.
+      // root with role ceo, so role-general peer roots yield 0 ensured grants. Peers need none: the
+      // standard join grants already give them agents:configure and skills:create
+      // (gh16-human-led-orgs-routes.test.ts case 1). Marley, 15 Dec.
       const w = await world();
       const access = accessService(db);
       const keysFor = async (agentId: string) =>
@@ -525,10 +527,11 @@ describeEmbeddedPostgres("#16 human-led org acceptance", () => {
       expect(await builtInAgentService(db).ensureCompanyDefaultAgentGrants(ceoCompanyId)).toBe(2);
     }, 60_000);
 
-    it("pinned: peers that joined by invite get no default core skills, which are keyed to role ceo (gap for #16 next slice)", async () => {
-      // routes/agents.ts defaultRoleSkillSelections (:2866) returns core skills only for role ceo or the
-      // board-onboarding first agent. It is private to agentRoutes, so this checks the outcome on the
-      // invite-join path, which does not pass through it at all.
+    it("pinned: peers that joined by invite on the process adapter get no core skills, because process takes no skills", async () => {
+      // GH-16 (Marley, 15 Dec): every agent approved through an invite join now gets the core Paperclip
+      // skills when its adapter takes skills (services/core-skill-defaults.ts, the same rule as hiring).
+      // These peers use the process adapter, which takes none; a claude_local peer gets them
+      // (gh16-human-led-orgs-routes.test.ts case 3).
       const w = await world();
       for (const agentId of [w.peerA, w.peerB]) {
         const [row] = await db.select().from(agents).where(eq(agents.id, agentId));

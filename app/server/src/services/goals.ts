@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companyMemberships, goals } from "@paperclipai/db";
 import { updateGoalSchema, type UpdateGoal } from "@paperclipai/shared";
@@ -22,6 +22,33 @@ async function assertParentCompany(
   const [parent] = await db.select({ id: goals.id }).from(goals)
     .where(and(eq(goals.id, parentId), eq(goals.companyId, companyId))).for("key share");
   if (!parent) throw unprocessable("Parent goal not found in this company");
+}
+
+/**
+ * GH-14: reject a parent change that would make a goal its own ancestor, at any depth. Parent changes in one company
+ * are serialised by a transaction advisory lock, so two concurrent re-parents (A under B, B under A) can't both pass.
+ */
+async function assertNoParentCycle(
+  tx: Pick<Db, "execute">,
+  companyId: string,
+  goalId: string,
+  parentId: string | null | undefined,
+) {
+  if (!parentId) return;
+  if (parentId === goalId) throw unprocessable("A goal cannot be its own parent");
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`goal-parent:${companyId}`}))`);
+  const result = await tx.execute(sql`
+    with recursive ancestors(id, parent_id, depth) as (
+      select ${goals.id}, ${goals.parentId}, 1 from ${goals}
+       where ${goals.id} = ${parentId} and ${goals.companyId} = ${companyId}
+      union all
+      select g.id, g.parent_id, a.depth + 1 from ${goals} g
+        join ancestors a on g.id = a.parent_id
+       where g.company_id = ${companyId} and a.depth < 10000
+    )
+    select 1 as hit from ancestors where id = ${goalId} limit 1`);
+  const rows = Array.isArray(result) ? result : ((result as { rows?: unknown[] }).rows ?? []);
+  if (rows.length > 0) throw unprocessable("This parent would put the goal inside its own subgoals (a cycle)");
 }
 
 async function assertCompanyMemberUserReference(
@@ -194,6 +221,7 @@ export function goalService(db: Db) {
           throw unprocessable("A goal cannot be its own parent");
         }
         await assertParentCompany(tx, existing.companyId, patch.parentId);
+        await assertNoParentCycle(tx, existing.companyId, id, patch.parentId);
         await assertCompanyAgentReference(tx, {
           companyId: existing.companyId,
           agentId: patch.ownerAgentId,

@@ -173,10 +173,11 @@ export function summarizeBuilds(snapshot, options = {}) {
       row.health = 'done';
     } else if (blocked.length > 0) {
       row.health = 'blocked';
-      // "Blocked since" is updatedAt: the board gives no status-change time. The oldest blocked
-      // step sets how long the build has been blocked; a step with no usable time sorts last.
+      // "Blocked since" is blockedSince, the time the step last moved into blocked (from its
+      // activity log, see paperclip-client.mjs); updatedAt only when the log could not say. The
+      // oldest blocked step sets how long the build has been blocked; no usable time sorts last.
       const dated = blocked
-        .map((x) => ({ x, since: timeMs(x.card.updatedAt) }))
+        .map((x) => ({ x, since: timeMs(x.card.blockedSince) ?? timeMs(x.card.updatedAt) }))
         .sort((a, b) => (a.since ?? Infinity) - (b.since ?? Infinity) || String(a.x.step.identifier).localeCompare(String(b.x.step.identifier), 'en', { numeric: true }));
       const oldest = dated[0];
       row.blockedFor = oldest.since === null ? null : Math.max(0, nowMs - oldest.since);

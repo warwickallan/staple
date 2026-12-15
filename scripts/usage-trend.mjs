@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_USAGE_DIR, POOLS, USAGE_HISTORY_FILENAME } from './usage-snapshot.mjs';
+import { checkUsageDir } from './usage-dir.mjs';
 
 export const TREND_WINDOW_HOURS = 24;
 export const MIN_SPAN_HOURS = 1;
@@ -135,7 +136,7 @@ function main(argv) {
     else if (argv[i] === '--json') json = true;
     else throw new Error(`unknown argument ${argv[i]}`);
   }
-  const trend = usageTrend(readHistory(historyPath ?? join(dir, USAGE_HISTORY_FILENAME)), new Date());
+  const trend = usageTrend(readHistory(checkUsageDir(historyPath ?? join(checkUsageDir(dir), USAGE_HISTORY_FILENAME))), new Date());
   console.log(json ? JSON.stringify(trend, null, 2) : formatTrend(trend));
   return 0;
 }

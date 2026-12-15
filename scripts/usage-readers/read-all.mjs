@@ -14,13 +14,18 @@ import { readOpenAI } from './codex.mjs';
 import { readGrok } from './grok.mjs';
 import { HERMES_SOURCE, readHermes } from './hermes.mjs';
 import { DEFAULT_USAGE_DIR, parseArgs, windowFrom, writeReading } from './lib.mjs';
+import { checkUsageDir } from '../usage-dir.mjs';
 
-// Antigravity is NOT in the default set (PR 65 review, finding 1). The reader's "no model turn" check runs on agy's output,
-// after `agy usage` has already run, so it can't stop a billable call. It stays out until someone proves that the
-// installed `agy usage` makes no model call. Until then it runs only when asked for: --with antigravity.
+// Antigravity is in the default set since GH-52 readers-complete (14 Dec 2026). PR 65 review finding 1 kept it out until
+// someone proved that `agy usage` makes no model call. Proof, agy 1.5.30 on the HP, with agy's own --log-file and a TCP
+// watch: the only HTTP calls were cloudcode-pa v1internal:loadCodeAssist (x3) and :fetchAvailableModels (x1), with no
+// generateContent or streamGenerateContent; num_turns 0, total_tokens 0; both 5-hour buckets still 100% left afterwards.
+// Warwick compared it with the Antigravity app on 14 Dec and it matched, so it is cli-reported-app-checked (antigravity.mjs).
+// --with antigravity is still accepted, and does nothing extra.
 export const READERS = Object.freeze([
   ['openai', readOpenAI],
   ['grok', readGrok],
+  ['antigravity', readAntigravity],
 ]);
 export const OPTIONAL_READERS = Object.freeze({ antigravity: readAntigravity });
 
@@ -76,10 +81,11 @@ export async function runReadAll(argv, {
   log = console.log,
 } = {}) {
   const a = parseArgs(argv, ['dir', 'with', 'usage-history'], ['dry-run', 'no-history']);
-  const dir = a.dir ?? DEFAULT_USAGE_DIR;
-  const extra = a.with ? a.with.split(',').map((n) => {
+  const dir = checkUsageDir(a.dir ?? DEFAULT_USAGE_DIR);
+  if (a['usage-history']) checkUsageDir(a['usage-history']);
+  const extra = a.with ? a.with.split(',').flatMap((n) => {
     if (!optionalReaders[n]) throw new Error(`--with knows only: ${Object.keys(optionalReaders).join(', ')}`);
-    return [n, optionalReaders[n]];
+    return readers.some(([name]) => name === n) ? [] : [[n, optionalReaders[n]]];   // already a default reader: run once
   }) : [];
   const dryRun = Boolean(a['dry-run']);
   const appendHistory = !a['no-history'];
@@ -101,7 +107,8 @@ export async function runReadAll(argv, {
 }
 
 async function main() {
-  const res = await runReadAll(process.argv.slice(2));
+  let res;
+  try { res = await runReadAll(process.argv.slice(2)); } catch (e) { console.error(e.message); process.exitCode = 2; return; }
   process.exitCode = res.exitCode;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

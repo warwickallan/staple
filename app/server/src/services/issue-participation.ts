@@ -1,6 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { activityLog, chatConversations, chatMessageLinks, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { activityLog, chatConversations, chatMessageLinks, issueComments, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { HUMAN_TASK_ORIGIN_KINDS } from "@paperclipai/shared";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
@@ -156,11 +156,30 @@ export function userParticipationActivityCondition(companyId: string, userId: st
   )`;
 }
 
+/**
+ * GH-14 (Warwick's decision on #14): a project's human lead watches its tasks, so a completed task in a project the user
+ * leads is theirs: it reaches their Mine list and shows unread until they read it.
+ */
+export function projectLeadCompletedCondition(companyId: string, userId: string) {
+  return sql<boolean>`(
+    ${issues.status} = 'done'
+    AND ${issues.projectId} IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM ${projects}
+      WHERE ${projects.id} = ${issues.projectId}
+        AND ${projects.companyId} = ${companyId}
+        AND ${projects.leadUserId} = ${userId}
+    )
+  )`;
+}
+
 export function touchedByUserCondition(companyId: string, userId: string, directCommentExists?: SQL<boolean>) {
   return sql<boolean>`
     (
       (${issues.createdByUserId} = ${userId} AND ${humanCreatedIssueCondition()})
       OR ${issues.assigneeUserId} = ${userId}
+      OR ${projectLeadCompletedCondition(companyId, userId)}
       OR ${pendingUserRequestCondition(companyId, userId)}
       OR EXISTS (
         SELECT 1
