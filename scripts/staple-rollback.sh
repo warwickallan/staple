@@ -26,6 +26,12 @@ plugin_dir=
 explicit=()
 moved=false
 health_timeout=300
+start_out_file=
+server_pid=
+server_exit_file=
+server_log=
+service_unit=
+service_base_restarts=0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 
@@ -48,6 +54,10 @@ while (($#)); do
     --confirm-rollback) confirmed=true ;;
     --check-only) check_only=true ;;
     --plugin-dir) flag_value "$@"; shift; plugin_dir=$1 ;;
+    --health-timeout-seconds)
+      shift
+      if (($# == 0)) || [[ ! $1 =~ ^[1-9][0-9]*$ ]] || ((${#1} > 6)); then usage; exit 2; fi
+      health_timeout=$1 ;;
     *) usage; exit 2 ;;
   esac
   shift
@@ -157,11 +167,138 @@ flock -n 9 || { echo 'An install or rollback is running.' >&2; exit 2; }
 if $check_only; then echo "CHECK-ONLY PASS: would roll back $new ($new_version) -> $old ($old_version) with $archive; nothing changed."; exit 0; fi
 echo "Rolling back $new ($new_version) -> $old ($old_version) with $archive"
 
+# GH-181: detect immediate server exit or service-manager crash-loop so recovery starts within seconds
+# instead of waiting the full health_timeout. A still-starting/running server still gets the full timeout.
+redact_log_lines() {
+  sed -E \
+    -e 's/pcp_[A-Za-z0-9_-]{8,}/[REDACTED]/g' \
+    -e 's/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/[REDACTED]/g' \
+    -e 's/\b(ghp|gho|ghu|ghs|ghr|sk|xoxb|xoxp|AKIA)[A-Za-z0-9_-]{10,}/[REDACTED]/g' \
+    -e 's/(Bearer|Basic)[[:space:]]+[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/gI' \
+    -e 's/((postgres|postgresql|mysql|redis|amqp|https?):\/\/)[^[:space:]@]+@/\1[REDACTED]@/gI' \
+    -e 's/((^|[^A-Za-z0-9_])"?[A-Za-z0-9_.-]*(password|passwd|secret|token|api[_-]?key|private[_-]?key|master[_-]?key|auth[_-]?key|cookie|session[_-]?id|jwt|database_url)[A-Za-z0-9_.-]*"?[[:space:]]*[:=][[:space:]]*)"?[^[:space:],;}"'"'"']+"?/\1[REDACTED]/gI'
+}
+
+detect_service_unit() {
+  local unit=${STAPLE_SERVICE_UNIT:-}
+  if [[ -z $unit && -r $start_script ]]; then
+    unit=$(awk '/^[[:space:]]*systemctl[[:space:]]+--user[[:space:]]+start[[:space:]]+/ { print $4; exit }' "$start_script")
+  fi
+  if [[ $unit =~ ^[A-Za-z0-9_.@-]+(\.service)?$ ]]; then
+    printf '%s\n' "$unit"
+  fi
+}
+
+print_server_log() {
+  local unit=${1:-} jlog=
+  if [[ -n $server_log && -r $server_log && -s $server_log ]]; then
+    echo "Last lines of server log ($server_log, redacted):" >&2
+    tail -n 20 -- "$server_log" 2>/dev/null | redact_log_lines | sed 's/^/  /' >&2 || true
+  elif [[ -n $unit ]] && command -v journalctl >/dev/null 2>&1; then
+    jlog=$(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" journalctl --user -u "$unit" -n 20 --no-pager 2>/dev/null || true)
+    if [[ -n $jlog ]]; then
+      echo "Last lines of service log ($unit, redacted):" >&2
+      printf '%s\n' "$jlog" | redact_log_lines | sed 's/^/  /' >&2 || true
+    fi
+  fi
+}
+
+start_server() {
+  local rc=0 line key val pre_state= pre_restarts=0
+  server_pid=
+  server_exit_file=${STAPLE_SERVER_EXIT_FILE:-}
+  server_log=${STAPLE_SERVER_LOG:-}
+  service_unit=$(detect_service_unit)
+  service_base_restarts=0
+
+  if [[ -n $service_unit ]] && command -v systemctl >/dev/null 2>&1; then
+    while IFS='=' read -r key val; do
+      case "$key" in
+        ActiveState) pre_state=$val ;;
+        NRestarts) [[ $val =~ ^[0-9]+$ ]] && pre_restarts=$val ;;
+      esac
+    done < <(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user show -p ActiveState -p NRestarts -- "$service_unit" 2>/dev/null || true)
+    if [[ $pre_state == active || $pre_state == activating ]]; then
+      service_base_restarts=$pre_restarts
+    fi
+  fi
+
+  start_out_file=$(mktemp "${TMPDIR:-/tmp}/staple-start-out.XXXXXX")
+  "$start_script" > "$start_out_file" 9>&- || rc=$?
+  if [[ -f $start_out_file ]]; then
+    cat -- "$start_out_file" || true
+    while IFS= read -r line; do
+      case "$line" in
+        STAPLE_SERVER_PID=*)
+          val=${line#STAPLE_SERVER_PID=}
+          [[ $val =~ ^[1-9][0-9]*$ ]] && server_pid=$val ;;
+        STAPLE_SERVER_EXIT_FILE=*)
+          server_exit_file=${line#STAPLE_SERVER_EXIT_FILE=} ;;
+        STAPLE_SERVER_LOG=*)
+          server_log=${line#STAPLE_SERVER_LOG=} ;;
+      esac
+    done < "$start_out_file"
+    rm -f -- "$start_out_file"
+    start_out_file=
+  fi
+  if [[ -z $server_pid && -n ${STAPLE_SERVER_PID_FILE:-} && -r ${STAPLE_SERVER_PID_FILE} ]]; then
+    val=$(head -n 1 -- "$STAPLE_SERVER_PID_FILE" 2>/dev/null | tr -d '[:space:]' || true)
+    [[ $val =~ ^[1-9][0-9]*$ ]] && server_pid=$val
+  fi
+  return "$rc"
+}
+
+check_server_alive() {
+  local key val active_state= sub_state= unit_result= exec_status= exec_code= n_restarts= exit_code=unknown
+  if [[ -n $service_unit ]] && command -v systemctl >/dev/null 2>&1; then
+    while IFS='=' read -r key val; do
+      case "$key" in
+        ActiveState) active_state=$val ;;
+        SubState) sub_state=$val ;;
+        Result) unit_result=$val ;;
+        ExecMainStatus) exec_status=$val ;;
+        ExecMainCode) exec_code=$val ;;
+        NRestarts) n_restarts=$val ;;
+      esac
+    done < <(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user show \
+      -p ActiveState -p SubState -p Result -p ExecMainStatus -p ExecMainCode -p NRestarts \
+      -- "$service_unit" 2>/dev/null || true)
+    if [[ -n $active_state ]]; then
+      if [[ $n_restarts =~ ^[0-9]+$ ]] && ((n_restarts < service_base_restarts)); then
+        service_base_restarts=$n_restarts
+      fi
+      if [[ $sub_state == auto-restart ]] || ( [[ $n_restarts =~ ^[0-9]+$ ]] && ((n_restarts > service_base_restarts)) ); then
+        echo "Server exited and is restarting under service manager ($service_unit: state=$active_state/$sub_state, result=${unit_result:-unknown}, exit_code=${exec_status:-unknown}, restarts=${n_restarts:-0})." >&2
+        print_server_log "$service_unit"
+        return 1
+      fi
+      if [[ $active_state == failed || $active_state == inactive || $sub_state == dead || $sub_state == failed || $sub_state == exited ]]; then
+        echo "Server exited before becoming healthy ($service_unit: state=$active_state/$sub_state, result=${unit_result:-unknown}, exit_code=${exec_status:-unknown})." >&2
+        print_server_log "$service_unit"
+        return 1
+      fi
+      return 0
+    fi
+  fi
+
+  if [[ -n $server_pid ]] && ! kill -0 "$server_pid" 2>/dev/null; then
+    if [[ -n $server_exit_file && -r $server_exit_file ]]; then
+      val=$(head -n 1 -- "$server_exit_file" 2>/dev/null | tr -d '[:space:]' || true)
+      [[ $val =~ ^[0-9]+$ ]] && exit_code=$val
+    fi
+    echo "Server exited before becoming healthy (pid $server_pid, exit_code=$exit_code)." >&2
+    print_server_log ""
+    return 1
+  fi
+  return 0
+}
+
 wait_version() {   # wait_version <version>: health with that version, within health_timeout seconds
   local deadline=$((SECONDS + health_timeout))
   until node "$helper" health-version "$1" "$STAPLE_TEST_LOGIN" >/dev/null 2>&1; do
+    check_server_alive || return 1
     ((SECONDS < deadline)) || { node "$helper" health-version "$1" "$STAPLE_TEST_LOGIN"; return 1; }
-    sleep 2
+    sleep 1
   done
 }
 
@@ -182,7 +319,7 @@ recover_rc() {
   mv -- "$post" "$instance" || { echo "Cannot move $post back to $instance; it is untouched." >&2; return 1; }
   ln -sfn -- "$new" "$pc" || { echo "Cannot relink $pc to $new." >&2; return 1; }
   if [[ -n $plugin_dir ]] && ! plugin_sdk_link "$new"; then rm -f -- "$plugin_dir/node_modules/@paperclipai/plugin-sdk"; echo "Plugin SDK not relinked to the RC: removed the stale link; disable the plugin in $plugin_dir." >&2; fi
-  "$start_script" 9>&- || { echo 'Starting the RC failed.' >&2; return 1; }
+  start_server || { echo 'Starting the RC failed.' >&2; return 1; }
   wait_version "$new_version" || return 1
   echo "Back on the RC: $new ($new_version)" >&2
 }
@@ -191,6 +328,7 @@ on_exit() {
   local status=$?
   trap - EXIT
   set +e
+  if [[ -n "$start_out_file" && -f "$start_out_file" && ! -L "$start_out_file" ]]; then rm -f -- "$start_out_file"; fi
   if ((status != 0)) && $moved; then
     recover_rc || echo 'Putting the RC back failed; Mack must intervene.' >&2
   fi
@@ -207,7 +345,7 @@ moved=true
 tar -C "$instance" -xzpf "$archive" --no-same-owner
 ln -sfn -- "$old" "$pc"
 if [[ -n $plugin_dir ]]; then plugin_sdk_link "$old"; fi
-"$start_script" 9>&-
+start_server
 wait_version "$old_version" || exit 1
 node "$helper" no-login
 node "$helper" smoke "$STAPLE_TEST_LOGIN"
