@@ -2,16 +2,21 @@ import { describe, expect, it } from "vitest";
 import {
   CROSS_ISSUE_INFLUENCE_ENFORCE_AT,
   CROSS_ISSUE_INFLUENCE_LIMIT,
+  RUNLESS_ISSUE_WRITE_BURST_LIMIT,
+  RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS,
   crossIssueInfluenceLimitError,
   evaluateCrossIssueInfluenceLimit,
+  evaluateRunlessIssueWriteBurstLimit,
   observeCrossIssueInfluence,
 } from "../services/cross-issue-influence-limit.ts";
 
 function counterDb(
   initialCount = 0,
   runOverrides: Record<string, unknown> | null = {},
+  oldestCreatedAt: Date | null = null,
 ) {
   let observedCount = initialCount;
+  let oldestObservedAt = oldestCreatedAt;
   const inserted: Array<Record<string, unknown>> = [];
   const tx = {
     execute: async () => [],
@@ -20,7 +25,10 @@ function counterDb(
         where: () => {
           if (Object.keys(selection).includes("count")) {
             return {
-              then: (resolve: (rows: unknown[]) => unknown) => resolve([{ count: observedCount }]),
+              then: (resolve: (rows: unknown[]) => unknown) => resolve([{
+                count: observedCount,
+                oldestCreatedAt: oldestObservedAt,
+              }]),
             };
           }
           return {
@@ -240,7 +248,7 @@ describe("cross-issue influence limit rollout", () => {
     ]);
   });
 
-  it("records runless daily writes against the per-agent 24-hour counter when explicitly authorized", async () => {
+  it("records runless writes against the per-agent 10-minute burst counter when explicitly authorized", async () => {
     const fake = counterDb(0, null);
     const now = CROSS_ISSUE_INFLUENCE_ENFORCE_AT;
     const decision = await observeCrossIssueInfluence(fake.db as never, {
@@ -257,10 +265,11 @@ describe("cross-issue influence limit rollout", () => {
     expect(decision).toMatchObject({
       allowed: true,
       mode: "enforce",
-      scope: "daily",
+      scope: "burst",
       count: 1,
-      cap: 20,
+      cap: RUNLESS_ISSUE_WRITE_BURST_LIMIT,
     });
+    expect(decision?.retryAfterSeconds).toBeUndefined();
     expect(fake.inserted).toEqual([
       expect.objectContaining({
         action: "issue.cross_issue_influence_observed",
@@ -268,7 +277,7 @@ describe("cross-issue influence limit rollout", () => {
         responsibleUserId: "user-1",
         createdAt: now,
         details: expect.objectContaining({
-          scope: "daily",
+          scope: "burst",
           withoutRun: true,
           kind: "comment",
         }),
@@ -276,8 +285,10 @@ describe("cross-issue influence limit rollout", () => {
     ]);
   });
 
-  it("fails closed on the twenty-first runless write in the 24-hour window", async () => {
-    const fake = counterDb(CROSS_ISSUE_INFLUENCE_LIMIT, null);
+  it("fails closed on the sixty-first runless write in 10 minutes with Retry-After seconds and does not count refused writes", async () => {
+    const now = CROSS_ISSUE_INFLUENCE_ENFORCE_AT;
+    const oldest = new Date(now.getTime() - (RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS - 42_000));
+    const fake = counterDb(RUNLESS_ISSUE_WRITE_BURST_LIMIT, null, oldest);
     const rejected = await observeCrossIssueInfluence(fake.db as never, {
       companyId: "22222222-2222-4222-8222-222222222222",
       runId: null,
@@ -285,20 +296,26 @@ describe("cross-issue influence limit rollout", () => {
       agentId: "33333333-3333-4333-8333-333333333333",
       targetIssueId: "55555555-5555-4555-8555-555555555555",
       kind: "update",
-      now: CROSS_ISSUE_INFLUENCE_ENFORCE_AT,
+      now,
     });
     expect(rejected).toMatchObject({
       allowed: false,
       mode: "enforce",
-      scope: "daily",
-      count: CROSS_ISSUE_INFLUENCE_LIMIT + 1,
-      cap: CROSS_ISSUE_INFLUENCE_LIMIT,
+      scope: "burst",
+      count: RUNLESS_ISSUE_WRITE_BURST_LIMIT + 1,
+      cap: RUNLESS_ISSUE_WRITE_BURST_LIMIT,
+      retryAfterSeconds: 42,
     });
+    expect(fake.observedCount).toBe(RUNLESS_ISSUE_WRITE_BURST_LIMIT);
     expect(fake.inserted).toEqual([
       expect.objectContaining({
         action: "issue.cross_issue_influence_cap_rejected",
         runId: null,
-        details: expect.objectContaining({ scope: "daily", withoutRun: true }),
+        details: expect.objectContaining({
+          scope: "burst",
+          withoutRun: true,
+          retryAfterSeconds: 42,
+        }),
       }),
     ]);
     const capError = crossIssueInfluenceLimitError(rejected!, {
@@ -307,11 +324,37 @@ describe("cross-issue influence limit rollout", () => {
     });
     expect(capError.details).toMatchObject({
       code: "cross_issue_influence_cap_exceeded",
-      scope: "daily",
-      cap: 20,
-      count: 21,
+      scope: "burst",
+      cap: 60,
+      count: 61,
+      retryAfterSeconds: 42,
     });
-    expect(capError.details.boundary).toContain("Daily runless write cap of 20 writes");
+    expect(capError.details.boundary).toContain("Short burst limit of 60 writes per 10 minutes");
+    expect(capError.error).toContain("42 seconds");
+  });
+
+  it("evaluates the burst guard independently from upstream's per-run 20 limit", () => {
+    const now = CROSS_ISSUE_INFLUENCE_ENFORCE_AT;
+    expect(RUNLESS_ISSUE_WRITE_BURST_LIMIT).toBe(60);
+    expect(RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS).toBe(10 * 60 * 1000);
+    expect(CROSS_ISSUE_INFLUENCE_LIMIT).toBe(20);
+    expect(evaluateRunlessIssueWriteBurstLimit({ priorCount: 59, now })).toMatchObject({
+      allowed: true,
+      scope: "burst",
+      count: 60,
+      cap: 60,
+    });
+    expect(evaluateRunlessIssueWriteBurstLimit({
+      priorCount: 60,
+      oldestCreatedAt: new Date(now.getTime() - 9 * 60 * 1000),
+      now,
+    })).toMatchObject({
+      allowed: false,
+      scope: "burst",
+      count: 61,
+      cap: 60,
+      retryAfterSeconds: 60,
+    });
   });
 
   it("still fails closed when runId is omitted without allowWithoutRun or when a bogus runId accompanies allowWithoutRun", async () => {

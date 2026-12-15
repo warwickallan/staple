@@ -14,6 +14,8 @@ import {
 } from "./helpers/embedded-postgres.js";
 import {
   CROSS_ISSUE_INFLUENCE_ENFORCE_AT,
+  RUNLESS_ISSUE_WRITE_BURST_LIMIT,
+  RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS,
   observeCrossIssueInfluence,
 } from "../services/cross-issue-influence-limit.js";
 
@@ -114,18 +116,18 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
     expect(recorded.filter((row) => row.action === "issue.cross_issue_influence_cap_rejected")).toHaveLength(1);
   });
 
-  it("serializes concurrent runless writes at the daily cap and isolates them from per-run counters", async () => {
+  it("serializes concurrent runless writes at the 10-minute burst limit, allows 200 writes spread over a day, and isolates per-run counters", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const runId = randomUUID();
     const sourceIssueId = randomUUID();
     const targetIssueId = randomUUID();
     const now = new Date("2026-08-12T12:00:00.000Z");
-    const expiredAt = new Date(now.getTime() - 24 * 60 * 60 * 1000 - 1_000);
+    const expiredAt = new Date(now.getTime() - RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS - 1_000);
 
     await db.insert(companies).values({
       id: companyId,
-      name: "Paperclip Daily",
+      name: "Paperclip Burst",
       issuePrefix: `D${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       defaultResponsibleUserId: "board-user",
     });
@@ -147,21 +149,22 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
       responsibleUserId: "board-user",
       contextSnapshot: { issueId: sourceIssueId },
     });
-    // One stale entry (>24h ago) should not count against today's budget, while
-    // 18 recent runless entries leave slots 19 and 20 for concurrent callers.
+    // 142 earlier writes spread across the same day (>10 minutes ago) do not count
+    // against the 10-minute burst window, while 58 recent writes leave slots 59 and 60
+    // for concurrent callers (200 total writes in the day all succeed).
     await db.insert(activityLog).values([
-      {
+      ...Array.from({ length: 142 }, (_, idx) => ({
         companyId,
-        actorType: "agent",
+        actorType: "agent" as const,
         actorId: agentId,
         agentId,
         runId: null,
         action: "issue.cross_issue_influence_observed",
         entityType: "issue",
         entityId: targetIssueId,
-        createdAt: expiredAt,
-      },
-      ...Array.from({ length: 18 }, () => ({
+        createdAt: new Date(expiredAt.getTime() - idx * 60_000),
+      })),
+      ...Array.from({ length: RUNLESS_ISSUE_WRITE_BURST_LIMIT - 2 }, () => ({
         companyId,
         actorType: "agent" as const,
         actorId: agentId,
@@ -192,10 +195,21 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
 
     expect(decisions.map((decision) => decision?.allowed).sort()).toEqual([false, true, true]);
     expect(decisions.map((decision) => decision?.count).sort((a, b) => Number(a) - Number(b)))
-      .toEqual([19, 20, 21]);
-    expect(decisions.every((decision) => decision?.scope === "daily")).toBe(true);
+      .toEqual([59, 60, 61]);
+    expect(decisions.every((decision) => decision?.scope === "burst")).toBe(true);
+    const rejected = decisions.find((decision) => decision?.allowed === false);
+    expect(rejected?.retryAfterSeconds).toBe(540);
 
-    // Exhausting the daily runless counter must not consume the heartbeat run's per-run budget.
+    // Refused writes do not count toward the burst, so once the oldest in-window
+    // writes age past 10 minutes, the next write succeeds on its own.
+    const afterWindow = new Date(now.getTime() + RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS - 59_000);
+    const cleared = await observeCrossIssueInfluence(db, {
+      ...runlessInput,
+      now: afterWindow,
+    });
+    expect(cleared).toMatchObject({ allowed: true, scope: "burst", count: 3, cap: 60 });
+
+    // Exhausting the runless burst counter must not consume the heartbeat run's per-run budget.
     const runScopedDecision = await observeCrossIssueInfluence(db, {
       companyId,
       runId,
@@ -215,7 +229,7 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
         eq(activityLog.agentId, agentId),
         isNull(activityLog.runId),
       ));
-    expect(runlessRows.filter((row) => row.action === "issue.cross_issue_influence_observed")).toHaveLength(21);
+    expect(runlessRows.filter((row) => row.action === "issue.cross_issue_influence_observed")).toHaveLength(201);
     expect(runlessRows.filter((row) => row.action === "issue.cross_issue_influence_cap_rejected")).toHaveLength(1);
   });
 });

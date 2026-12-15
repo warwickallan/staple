@@ -23,7 +23,10 @@ import {
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { createApp } from "../app.js";
-import { CROSS_ISSUE_INFLUENCE_LIMIT } from "../services/cross-issue-influence-limit.js";
+import {
+  RUNLESS_ISSUE_WRITE_BURST_LIMIT,
+  RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS,
+} from "../services/cross-issue-influence-limit.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import {
@@ -60,8 +63,8 @@ const hash = (token: string) => createHash("sha256").update(token).digest("hex")
  * Verifies GH-49: an explicitly board-granted active agent seat can comment on
  * and update same-company cards with its agent key and no heartbeat run, while
  * ungranted/revoked/restricted actors stay fail-closed, audit entries preserve
- * real attribution (`runId: null`), no unintended wakes occur, and the daily
- * cap (20) is enforced separately from the per-run cap.
+ * real attribution (`runId: null`), no unintended wakes occur, and the 10-minute
+ * burst guard (60) is enforced separately from the per-run cap (20).
  */
 describePostgres("agent card writes without a heartbeat run (tasks:write_without_run)", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -525,7 +528,7 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     } catch {
       parsed = null;
     }
-    return { status: response.status, body: parsed, text };
+    return { status: response.status, body: parsed, text, headers: response.headers };
   }
 
   it("refuses runless comments and updates by default when tasks:write_without_run is not granted", async () => {
@@ -973,7 +976,7 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     });
   }, 60_000);
 
-  it("caps runless writes at 20 per rolling day while leaving run-scoped per-run counters isolated", async () => {
+  it("guards runless writes with a 60-per-10-minute burst limit and Retry-After while leaving run-scoped per-run counters isolated", async () => {
     await requestJson(
       "PATCH",
       `/agents/${writerId}/permission-grants`,
@@ -982,9 +985,11 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     );
     await db.delete(activityLog);
 
-    // Seed 18 runless observations within the active 24h window.
-    await db.insert(activityLog).values(
-      Array.from({ length: CROSS_ISSUE_INFLUENCE_LIMIT - 2 }, () => ({
+    // Seed 142 earlier writes today (>10 minutes ago) plus 58 recent writes
+    // inside the active 10-minute window: no daily total applies.
+    const nowMs = Date.now();
+    await db.insert(activityLog).values([
+      ...Array.from({ length: 142 }, (_, idx) => ({
         companyId: companyAId,
         actorType: "agent" as const,
         actorId: writerId,
@@ -994,52 +999,79 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
         action: "issue.cross_issue_influence_observed",
         entityType: "issue",
         entityId: ownOpenIssueId,
+        createdAt: new Date(nowMs - RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS - 60_000 - idx * 60_000),
       })),
-    );
+      ...Array.from({ length: RUNLESS_ISSUE_WRITE_BURST_LIMIT - 2 }, () => ({
+        companyId: companyAId,
+        actorType: "agent" as const,
+        actorId: writerId,
+        agentId: writerId,
+        runId: null,
+        responsibleUserId: boardUserId,
+        action: "issue.cross_issue_influence_observed",
+        entityType: "issue",
+        entityId: ownOpenIssueId,
+        createdAt: new Date(nowMs - 60_000),
+      })),
+    ]);
 
-    // 19th write: comment succeeds.
-    const nineteenth = await requestJson(
+    // 59th in-window write: comment succeeds.
+    const fiftyNinth = await requestJson(
       "POST",
       `/issues/${ownOpenIssueId}/comments`,
       writerToken,
-      { body: "Nineteenth daily runless write" },
+      { body: "Fifty-ninth burst runless write" },
     );
-    expect(nineteenth.status, nineteenth.text).toBe(201);
+    expect(fiftyNinth.status, fiftyNinth.text).toBe(201);
 
-    // 20th write: PATCH update succeeds.
-    const twentieth = await requestJson(
+    // 60th in-window write: PATCH update succeeds.
+    const sixtieth = await requestJson(
       "PATCH",
       `/issues/${unassignedIssueId}`,
       writerToken,
-      { title: "Twentieth daily runless write" },
+      { title: "Sixtieth burst runless write" },
     );
-    expect(twentieth.status, twentieth.text).toBe(200);
+    expect(sixtieth.status, sixtieth.text).toBe(200);
 
-    // 21st write: comment refused fail-closed with 429 daily cap.
-    const twentyFirstComment = await requestJson(
+    // 61st in-window write: comment refused fail-closed with 429 burst limit and Retry-After.
+    const sixtyFirstComment = await requestJson(
       "POST",
       `/issues/${ownOpenIssueId}/comments`,
       writerToken,
-      { body: "Twenty-first should fail closed" },
+      { body: "Sixty-first should fail closed" },
     );
-    expect(twentyFirstComment.status, twentyFirstComment.text).toBe(429);
-    expect(twentyFirstComment.body?.details).toMatchObject({
+    expect(sixtyFirstComment.status, sixtyFirstComment.text).toBe(429);
+    const retryAfterHeader = Number(sixtyFirstComment.headers.get("retry-after"));
+    expect(Number.isInteger(retryAfterHeader)).toBe(true);
+    expect(retryAfterHeader).toBeGreaterThanOrEqual(1);
+    expect(retryAfterHeader).toBeLessThanOrEqual(600);
+    expect(sixtyFirstComment.body?.details).toMatchObject({
       code: "cross_issue_influence_cap_exceeded",
-      scope: "daily",
-      cap: 20,
-      count: 21,
+      scope: "burst",
+      cap: 60,
+      count: 61,
       mode: "enforce",
+      retryAfterSeconds: retryAfterHeader,
     });
-    expect(String((twentyFirstComment.body?.details as { boundary?: string })?.boundary)).toContain("20");
+    expect(String((sixtyFirstComment.body?.details as { boundary?: string })?.boundary)).toContain("Short burst limit of 60 writes per 10 minutes");
+    expect(String(sixtyFirstComment.body?.error)).toContain(`${retryAfterHeader} second`);
 
-    // 22nd write: PATCH update also shares the daily counter and refuses 429.
-    const twentySecondPatch = await requestJson(
+    // 62nd in-window write: PATCH update also shares the burst counter and refuses 429
+    // without incrementing the observed count (still 61).
+    const sixtySecondPatch = await requestJson(
       "PATCH",
       `/issues/${unassignedIssueId}`,
       writerToken,
-      { title: "Should also hit daily cap" },
+      { title: "Should also hit burst limit" },
     );
-    expect(twentySecondPatch.status, twentySecondPatch.text).toBe(429);
+    expect(sixtySecondPatch.status, sixtySecondPatch.text).toBe(429);
+    expect(sixtySecondPatch.body?.details).toMatchObject({
+      code: "cross_issue_influence_cap_exceeded",
+      scope: "burst",
+      cap: 60,
+      count: 61,
+    });
+    expect(Number(sixtySecondPatch.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
 
     const rejectedLogs = await db
       .select()
@@ -1053,12 +1085,12 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
     expect(rejectedLogs).toHaveLength(2);
 
     // Run-scoped write with an active heartbeat run still uses its per-run
-    // counter (starts at 1) and is not blocked by the exhausted daily cap.
+    // counter (starts at 1, cap 20) and is not blocked by the exhausted burst guard.
     const runScopedComment = await requestJson(
       "POST",
       `/issues/${peerOpenIssueId}/comments`,
       writerToken,
-      { body: "Run-scoped comment after daily cap" },
+      { body: "Run-scoped comment after burst limit" },
       { "x-paperclip-run-id": activeRunId },
     );
     expect(runScopedComment.status, runScopedComment.text).toBe(201);

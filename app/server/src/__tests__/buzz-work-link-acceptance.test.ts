@@ -1300,7 +1300,7 @@ if (m && text.includes('thoughts on bounded promotion?')) {
     expect(notices[0]!.content.toLowerCase()).not.toContain("@agent");
     expect(relayEvents.some((e) => e.content.includes("wake cap is reached"))).toBe(false);
 
-    // 5d. Staple runless @mention on wake-enabled peer triggers 0 wakes, rolling daily cap (20) returns 429, run-backed write still wakes peer
+    // 5d. Staple runless @mention on wake-enabled peer triggers 0 wakes, rolling 10-minute burst limit (60) returns 429 with Retry-After, run-backed write still wakes peer
     const runlessMentionRes = await fetch(`${apiUrl}/issues/${peerIssueId}/comments`, {
       method: "POST",
       headers: { Authorization: `Bearer ${grantedKey}`, "Content-Type": "application/json" },
@@ -1310,15 +1310,17 @@ if (m && text.includes('thoughts on bounded promotion?')) {
     expect((await db.select().from(agentWakeupRequests)).length).toBe(0);
 
     let hit429 = false;
-    for (let i = 0; i < 25; i += 1) {
+    for (let i = 0; i < 65; i += 1) {
       const r = await fetch(`${apiUrl}/issues/${promotedIssueId}/comments`, {
         method: "POST",
         headers: { Authorization: `Bearer ${grantedKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ body: `Daily runless cap probe ${i}` }),
+        body: JSON.stringify({ body: `Burst runless cap probe ${i}` }),
       });
       if (r.status === 429) {
-        const body = (await r.json()) as { details?: { code?: string } };
+        const body = (await r.json()) as { details?: { code?: string; scope?: string } };
         expect(body.details?.code).toBe("cross_issue_influence_cap_exceeded");
+        expect(body.details?.scope).toBe("burst");
+        expect(Number(r.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
         hit429 = true;
         break;
       }
