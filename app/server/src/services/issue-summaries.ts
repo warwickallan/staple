@@ -1,6 +1,6 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, projects, type Db } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import { directHumanCommentCondition } from "./issue-participation.js";
 import { inboxVisibleForUserCondition, mineParticipationIssueIds, unreadForUserCondition } from "./issues.js";
@@ -97,6 +97,15 @@ export async function listIssueNavigationState(
         where ${activityLog.details}->>'handledForUserId' = ${userId}
           and ${activityLog.details}->'receipt'->>'outcome' = 'withdrawn'
           and ${activityLog.createdAt} > coalesce(${issueReadStates.lastReadAt}, to_timestamp(0))
+      union
+      -- GH-14: a task completed in a project the user leads, since their last read.
+      select c.id from navigation_candidates c
+        join ${issues} on ${issues.id} = c.id and ${issues.companyId} = ${companyId}
+        join ${projects} on ${projects.id} = ${issues.projectId} and ${projects.companyId} = ${companyId}
+        left join ${issueReadStates} on ${issueReadStates.issueId} = c.id
+          and ${issueReadStates.companyId} = ${companyId} and ${issueReadStates.userId} = ${userId}
+        where ${issues.status} = 'done' and ${projects.leadUserId} = ${userId}
+          and ${issues.completedAt} > coalesce(${issueReadStates.lastReadAt}, to_timestamp(0))
     ), unread_participants as materialized (
       select possible.id from possible_unread possible join navigation_participants p on p.id = possible.id
     ), navigation_comments as (
@@ -112,6 +121,7 @@ export async function listIssueNavigationState(
       select ${issues.id}, ${issues.companyId}, ${issues.parentId}, ${issues.status},
         ${issues.conversationAgentId}, ${issues.createdByUserId}, ${issues.createdByAgentId},
         ${issues.assigneeUserId}, ${issues.createdAt}, ${issues.originKind},
+        ${issues.projectId}, ${issues.completedAt},
         comments.last_comment_at, comments.last_external_comment_at,
         ${issueReadStates.lastReadAt} as last_read_at
       from navigation_candidates c join unread_participants possible on possible.id = c.id

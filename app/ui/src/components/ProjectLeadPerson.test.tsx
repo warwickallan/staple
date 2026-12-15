@@ -159,13 +159,8 @@ vi.mock("@/features/connections/ConnectionSetupFlow", () => ({
   ConnectionSetupFlow: () => <div />,
 }));
 
-import { createProjectFieldSaveQueue } from "@/lib/projectFieldSaveQueue";
-import { GoalProperties } from "./GoalProperties";
-import { GoalTree } from "./GoalTree";
-import { NewGoalDialog } from "./NewGoalDialog";
 import { NewProjectForm } from "./NewProjectDialog";
-import { ProjectGoalPicker } from "./ProjectGoalPicker";
-import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "./ProjectProperties";
+import { ProjectProperties } from "./ProjectProperties";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

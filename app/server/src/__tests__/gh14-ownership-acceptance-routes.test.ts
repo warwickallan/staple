@@ -5,6 +5,7 @@
 //    and shows unread until they read it; a non-lead never sees it.
 import { randomUUID } from "node:crypto";
 import express from "express";
+import { sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -26,6 +27,7 @@ import { errorHandler } from "../middleware/index.js";
 import { goalRoutes } from "../routes/goals.js";
 import { projectRoutes } from "../routes/projects.js";
 import { issueService } from "../services/issues.js";
+import { listIssueNavigationState } from "../services/issue-summaries.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -210,9 +212,27 @@ describeEmbeddedPostgres("GH-14 ownership acceptance: human project lead, goal c
     expect(mine).not.toContain(elsewhere!.id);
     expect((await svc.list(companyId, { touchedByUserId: other })).map((i) => i.id)).not.toContain(done!.id);
 
-    expect((await svc.list(companyId, { unreadForUserId: lead })).map((i) => i.id)).toContain(done!.id);
-    await svc.markRead(companyId, done!.id, lead, new Date(Date.now() + 1000));
+    // A completed subtask under the open task, for the navigation counts.
+    const [child] = await db.insert(issues).values({ companyId, projectId, parentId: open!.id, title: "Sub shipped", status: "done", priority: "medium", completedAt: new Date() }).returning();
+    const ids = [done!.id, open!.id, elsewhere!.id];
+    const nav = (userId: string) => listIssueNavigationState(db, companyId, ids, sql<boolean>`true`, userId);
+
+    expect((await svc.list(companyId, { unreadForUserId: lead })).map((i) => i.id)).toEqual(expect.arrayContaining([done!.id, child!.id]));
+    const before = await nav(lead);
+    expect(before.get(done!.id)).toMatchObject({ isParticipantForMe: true, isUnreadForMe: true });
+    expect(before.get(open!.id)).toMatchObject({ isParticipantForMe: false, isUnreadForMe: false, subtaskCount: 1, unreadSubtaskCount: 1 });
+    expect(before.get(elsewhere!.id)).toMatchObject({ isParticipantForMe: false, isUnreadForMe: false });
+    const otherNav = await nav(other);
+    expect(otherNav.get(done!.id)).toMatchObject({ isParticipantForMe: false, isUnreadForMe: false });
+    expect(otherNav.get(open!.id)).toMatchObject({ subtaskCount: 1, unreadSubtaskCount: 0 });
+
+    const readAt = new Date(Date.now() + 1000);
+    await svc.markRead(companyId, done!.id, lead, readAt);
+    await svc.markRead(companyId, child!.id, lead, readAt);
     expect((await svc.list(companyId, { unreadForUserId: lead })).map((i) => i.id)).not.toContain(done!.id);
     expect((await svc.list(companyId, { touchedByUserId: lead })).map((i) => i.id)).toContain(done!.id);
+    const after = await nav(lead);
+    expect(after.get(done!.id)).toMatchObject({ isParticipantForMe: true, isUnreadForMe: false });
+    expect(after.get(open!.id)).toMatchObject({ subtaskCount: 1, unreadSubtaskCount: 0 });
   }, 60_000);
 });
