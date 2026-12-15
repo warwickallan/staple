@@ -30,7 +30,12 @@ const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], queued: []
   ...(existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {}) };
 st.tokens ??= {}; st.used ??= {}; st.inflight ??= {}; st.queued ??= []; st.queuedNoticed ??= {};
 if (st.held) { if (!st.queued.some((q) => q.id === st.held.id)) st.queued.unshift(st.held); delete st.held; }
-const save = () => { st.seen = st.seen.slice(-1000); writeFileSync(stateFile + '.tmp', JSON.stringify(st)); renameSync(stateFile + '.tmp', stateFile); };
+// On Windows the rename fails (EPERM/EBUSY/EACCES) while anything else has state.json open for a moment (a reader, antivirus,
+// the indexer), and the throw used to kill the bridge. Retry briefly. Found by the GH-84 tests, which read state.json often.
+const pauseSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const save = () => { st.seen = st.seen.slice(-1000); writeFileSync(stateFile + '.tmp', JSON.stringify(st));
+  for (let i = 0; ; i++) try { renameSync(stateFile + '.tmp', stateFile); return; }
+    catch (e) { if (i >= 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e; pauseSync(10); } };
 const log = (o) => appendFileSync(join(cfg.dataDir, 'log.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n');
 const mention = new RegExp('@' + cfg.name + '\\b', 'i');
 let ws = null, channels = {}, sending = false, nextTry = 0, posting = false, catchingUp = true, ahead = 0;
@@ -140,7 +145,9 @@ async function rollover() {
   if (!st.roll) {
     if (turnRunning(a, ro, now())) return false;   // never move a chat on in the middle of a turn
     let meta = null;
-    try { meta = await agentapi(['get-conversation-metadata', a.conversationId]); } catch (e) { log({ ev: 'rollover-meta-failed', err: e.message }); }
+    // PR 163 check (Gravity, finding 1): fail closed. Without metadata there is no project id, and Antigravity may be
+    // unhealthy, so this wake goes to the current chat and the rollover is tried again before the next one.
+    try { meta = await agentapi(['get-conversation-metadata', a.conversationId]); } catch (e) { log({ ev: 'rollover-meta-failed', err: e.message }); return false; }
     const reason = rolloverReason(a, ro, now(), tokensFromMetadata(meta));
     if (!reason) return false;
     st.roll = { from: a.conversationId, reason, token: randomBytes(16).toString('hex'), project: projectFromMetadata(meta), asked: false, askedAt: 0, note: null, tries: 0 };
@@ -183,7 +190,10 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
     if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now(), conv: to }; save(); }
     try {
       await agentapi(['send-message', '--title=Buzz message', to, wakeText(m)]); st.pending.shift();
-      if (ro) { const a = activeChat(st, cfg, now()); a.turns += 1; a.lastWakeAt = now(); a.busySince = now(); }
+      // PR 163 check (Gravity, finding 2): the turn belongs to THIS wake's token, so a late reply to an earlier wake
+      // cannot clear it while this one is still running.
+      if (ro) { const a = activeChat(st, cfg, now()); a.turns += 1; a.lastWakeAt = now();
+        if (Object.hasOwn(st.tokens, m.token)) { a.busySince = now(); a.busyToken = m.token; } }
       // Who/where only, never the text (GH-21): stall-watch uses these to say who has not answered what.
       log({ ev: 'woke', id: m.id, agent: cfg.name, channel: m.channel, root: m.root || m.id, from: m.from, wokeAt: new Date().toISOString() });
     }
@@ -195,8 +205,15 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
 }
 
 async function post() {
-  if (posting || !ws || ws.readyState !== 1) return;
+  // PR 163 check (Gravity, finding 3): the outbox is read even while Buzz is down, so a handover note (local only) is
+  // never lost to a dropped connection. Only the Buzz publishes below wait for the connection.
+  if (posting) return;
   posting = true;
+  try { await postFiles(); } finally { posting = false; }
+}
+const online = () => !!ws && ws.readyState === 1;
+
+async function postFiles() {
   // Claim each reply under its own name first, so a newer reply saved under the same name is never deleted unsent.
   for (const f of readdirSync(cfg.outbox).filter((x) => x.endsWith('.json')))
     try { renameSync(join(cfg.outbox, f), join(cfg.outbox, `${f}.${now()}.sending`)); } catch { /* still being written */ }
@@ -209,12 +226,14 @@ async function post() {
       // GH-84: a handover note is never posted. Only the live rollover's own token is accepted, once. The token is live from
       // the moment it is saved, before the request is sent, so a note written while send-message is still running counts
       // (same race as PR 66 review, finding 1).
+      if (!o || typeof o !== 'object' || Array.isArray(o)) { reject('not an object'); continue; }   // PR 163 check: null guard
       if (Object.hasOwn(o, 'handover')) {
         if (!ro || !st.roll || st.roll.note != null || typeof o.token !== 'string' || o.token !== st.roll.token || typeof o.handover !== 'string') { reject('no live handover token'); continue; }
         st.roll.note = o.handover.trim().slice(0, ro.noteMaxChars); unlinkSync(p); save();
         log({ ev: 'handover-received', from: st.roll.from, chars: st.roll.note.length });
         continue;
       }
+      if (!online()) continue;   // a Buzz reply waits, claimed, until the connection is back (PR 163 check, finding 3)
       if (typeof o.text !== 'string' || !o.text.trim() || o.text.length > 4000) { reject('bad text'); continue; }
       for (const m of [st.tokens, st.used]) for (const [k, v] of Object.entries(m)) if (now() - (v.at ?? v) > TOKEN_TTL_MS) delete m[k];
       for (const k of Object.keys(st.inflight)) if (!existsSync(join(cfg.outbox, k))) delete st.inflight[k];
@@ -225,7 +244,7 @@ async function post() {
         if (!ok) { reject('no live wake token'); continue; }
         if (!channels[st.tokens[o.token].channel]) { reject('unknown channel'); continue; }
         // Consume BEFORE posting and save it, so a crash after the relay accepts can never leave the token usable.
-        wake = { ...st.tokens[o.token], createdAt: Math.floor(now() / 1000) };
+        wake = { ...st.tokens[o.token], token: o.token, createdAt: Math.floor(now() / 1000) };
         delete st.tokens[o.token]; st.used[o.token] = now(); st.inflight[f] = wake; save();
       }
       // Exactly once (PR 66 review, finding 3): the event's created_at is fixed and saved before the first publish. A retry of
@@ -238,13 +257,12 @@ async function post() {
       // NIP-01 relays answer a repeat of a stored event with "duplicate:" (some with OK false): either way it's already posted.
       const dup = /^duplicate:/i.test(String(r.msg || ''));
       if (r.ok || dup) {
-        // GH-84: the active chat answered, so its turn is over.
-        if (ro && st.active && (!wake.conv || wake.conv === st.active.conversationId)) st.active.busySince = 0;
+        // GH-84: the active chat answered THE wake that is running, so its turn is over (PR 163 check, finding 2).
+        if (ro && st.active && st.active.busyToken && wake.token === st.active.busyToken) { st.active.busySince = 0; delete st.active.busyToken; }
         unlinkSync(p); delete st.inflight[f]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id, ...(dup ? { duplicate: true } : {}) }); }
       else log({ ev: 'post-failed', msg: r.msg });
     } catch (e) { log({ ev: 'post-error', file: f, err: String(e.message).slice(0, 200) }); }
   }
-  posting = false;
 }
 
 function rooms(s) {   // one lookup, then close it, so lookups never pile up on the server

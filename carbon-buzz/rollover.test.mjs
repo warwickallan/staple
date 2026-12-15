@@ -13,7 +13,7 @@ const A = '22'.repeat(32);
 const ROOM = 'room-1';
 
 // Pretend Buzz: messages are dropped as files into INJECT_DIR; posts are appended to POSTS.
-const LIB = `import { appendFileSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+const LIB = `import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 const dir = process.env.INJECT_DIR; mkdirSync(dir, { recursive: true });
 function emit(sock, sub, ev) { const raw = Buffer.from(JSON.stringify(ev ? ['EVENT', sub, ev] : ['EOSE', sub])); for (const fn of [...(sock.listeners.message || [])]) fn(raw); }
@@ -33,7 +33,7 @@ export async function connect(_id, { onEvent }) {
       else if (m[2].kinds[0] === 9) { this.chat = true; emit(this, m[1], null); } },
     ping() { for (const fn of this.listeners.pong || []) fn(); }, terminate() { this.readyState = 3; } };
   sock.on('message', (raw) => { const m = JSON.parse(raw.toString()); if (m[1] === 'ch') onEvent('ch', m[0] === 'EVENT' ? m[2] : null); });
-  setInterval(() => drain(sock), 20);
+  setInterval(() => { sock.readyState = existsSync(process.env.DOWN_FILE) ? 3 : 1; drain(sock); }, 20);
   return sock;
 }
 `;
@@ -43,7 +43,8 @@ const AGENT = `import { appendFileSync, existsSync, writeFileSync } from 'node:f
 import { join } from 'node:path';
 const a = process.argv.slice(2), i = a.indexOf('agentapi'), cmd = a[i + 1];
 appendFileSync(process.env.WOKE, JSON.stringify({ cmd, args: a.slice(i + 1), project: process.env.ANTIGRAVITY_PROJECT_ID || null }) + '\\n');
-if (cmd === 'get-conversation-metadata') console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { projectId: 'proj-' + a.at(-1), staticConfig: { maxOutputTokens: 999999 } } } } }));
+if (cmd === 'get-conversation-metadata' && existsSync(process.env.META_FAIL)) { console.error('language server unavailable'); process.exit(1); }
+else if (cmd === 'get-conversation-metadata') console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { projectId: 'proj-' + a.at(-1), staticConfig: { maxOutputTokens: 999999 } } } } }));
 else if (cmd === 'new-conversation') console.log(JSON.stringify({ response: { newConversation: { prompt: 'x', conversationId: 'conv-new-' + process.hrtime.bigint() } } }));
 else if (cmd === 'send-message') {
   const text = a.at(-1);
@@ -57,9 +58,9 @@ else if (cmd === 'send-message') {
 
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 function waitFor(fn, ms = 10000) {
-  const end = Date.now() + ms;
+  const end = Date.now() + ms, caller = (new Error().stack.split('\n')[2] || '').trim();   // name the wait that timed out
   return new Promise((resolve, reject) => {
-    const tick = () => { let v; try { v = fn(); } catch (e) { reject(e); return; } if (v) return resolve(v); if (Date.now() > end) return reject(new Error('timed out')); setTimeout(tick, 30); };
+    const tick = () => { let v; try { v = fn(); } catch (e) { reject(e); return; } if (v) return resolve(v); if (Date.now() > end) return reject(new Error('timed out: ' + caller)); setTimeout(tick, 30); };
     tick();
   });
 }
@@ -68,7 +69,7 @@ let seq = 0;
 function harness(rollover, { note = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'carbon-roll-'));
   const inject = join(root, 'inject'), data = join(root, 'data'), outbox = join(root, 'outbox'), buzz = join(root, 'buzz');
-  const woke = join(root, 'woke.jsonl'), posts = join(root, 'posts.jsonl'), noteFile = join(root, 'note-on');
+  const woke = join(root, 'woke.jsonl'), posts = join(root, 'posts.jsonl'), noteFile = join(root, 'note-on'), metaFail = join(root, 'meta-fail'), down = join(root, 'down');
   for (const d of [inject, data, outbox, buzz]) mkdirSync(d, { recursive: true });
   writeFileSync(join(buzz, 'lib.mjs'), LIB); writeFileSync(join(root, 'agent.mjs'), AGENT); writeFileSync(join(root, 'id.txt'), 'fixture');
   if (note) writeFileSync(noteFile, '');
@@ -79,7 +80,7 @@ function harness(rollover, { note = true } = {}) {
   let proc = null, listens = 0;
   const lines = (f) => (existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
   const h = {
-    outbox,
+    outbox, metaFail, down,
     calls: () => lines(woke),
     wakes: () => lines(woke).filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[BUZZ MESSAGE')),
     asks: () => lines(woke).filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[HANDOVER REQUEST')),
@@ -88,7 +89,8 @@ function harness(rollover, { note = true } = {}) {
     posts: () => lines(posts),
     state: () => JSON.parse(readFileSync(join(data, 'state.json'), 'utf8')),
     // No fixed sleeps (flake hunt): wait until the bridge has SAVED the last wake, then until its busy mark has expired.
-    async turnOver() { await waitFor(() => { const st = h.state(); return st.pending.length === 0 && st.active && Date.now() - st.active.busySince > (rollover?.busyMinutes ?? 0) * 60000 + 50; }); },
+    async turnOver() { try { await waitFor(() => { const st = h.state(); return st.pending.length === 0 && st.active && Date.now() - st.active.busySince > (rollover?.busyMinutes ?? 0) * 60000 + 50; }); }
+      catch (e) { const st = h.state(); console.error('DIAG', JSON.stringify({ pending: st.pending.length, active: st.active, roll: !!st.roll, now: Date.now(), logs: h.logs().slice(-8).map((l) => [l.ev, l.err || l.why || l.reason || '']) })); throw e; } },
     say(text) {
       const id = Buffer.from(text + (++seq)).toString('hex').padEnd(64, '0').slice(0, 64);
       writeFileSync(join(inject, String(seq).padStart(5, '0') + '.json'),
@@ -99,7 +101,7 @@ function harness(rollover, { note = true } = {}) {
       writeFileSync(join(outbox, 'r' + (++seq) + '.json'), JSON.stringify({ token: tok, text }));
     },
     start() {
-      proc = spawn(process.execPath, [bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, OUTBOX: outbox }, stdio: ['ignore', 'ignore', 'inherit'] });
+      proc = spawn(process.execPath, [bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down }, stdio: ['ignore', 'ignore', 'inherit'] });
     },
     async listening() { const n = ++listens; await waitFor(() => h.logs().filter((l) => l.ev === 'listening').length >= n); },
     async stop() { if (proc && proc.exitCode == null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); } proc = null; },
@@ -118,6 +120,8 @@ test('config: rollover is off without a block, and needs the model and AGENTS.md
   assert.equal(rolloverConfig({ rollover: { model: 'pro', agentsFile: 'x' } }).turns, 40);
   assert.equal(rolloverConfig({ rollover: { model: 'pro', agentsFile: 'x' } }).tokens, 150000);
   assert.equal(rolloverConfig({ rollover: { model: 'pro', agentsFile: 'x' } }).idleHours, 4);
+  assert.deepEqual(rolloverConfig({ rollover: { model: 'pro', agentsFile: ['a.md', 'b.md'] } }).agentsFiles, ['a.md', 'b.md']);
+  assert.throws(() => rolloverConfig({ rollover: { model: 'pro', agentsFile: [] } }), /agentsFile/);
 });
 
 test('helpers: the new id comes from response.newConversation, and only token USAGE counts', () => {
@@ -230,5 +234,66 @@ test('without a rollover block the bridge behaves as before: no metadata calls, 
     h.start(); await h.listening();
     h.say('one'); h.say('two'); await waitFor(() => h.wakes().length === 2);
     assert.ok(h.calls().every((c) => c.cmd === 'send-message') && h.wakes().every((w) => w.args.includes('conv-1')));
+  } finally { await h.cleanup(); }
+});
+
+// PR 163 check (Gravity, finding 1)
+test('a metadata error fails closed: no rollover, the wake goes to the current chat, and it rolls once metadata is back', async () => {
+  const h = harness({ ...fast, turns: 1 });
+  try {
+    h.start(); await h.listening();
+    h.say('one'); await waitFor(() => h.wakes().length === 1); await h.turnOver();
+    writeFileSync(h.metaFail, '');
+    h.say('two'); await waitFor(() => h.wakes().length === 2);
+    assert.equal(h.asks().length + h.news().length, 0, 'no handover request and no new chat while metadata fails');
+    assert.ok(h.wakes()[1].args.includes('conv-1') && h.logs().some((l) => l.ev === 'rollover-meta-failed'));
+    rmSync(h.metaFail); await h.turnOver();
+    h.say('three'); await waitFor(() => h.wakes().length === 3);
+    assert.equal(h.news().length, 1); assert.equal(h.news()[0].project, 'proj-conv-1', 'created with the project id');
+  } finally { await h.cleanup(); }
+});
+
+// PR 163 check (Gravity, finding 2)
+test('overlapping wakes: a late reply to an earlier wake does not end the turn that is still running', async () => {
+  const h = harness({ ...fast, turns: 1, busyMinutes: 10 });
+  try {
+    h.start(); await h.listening();
+    h.say('one'); await waitFor(() => h.wakes().length === 1);
+    h.say('two'); await waitFor(() => h.wakes().length === 2);
+    h.reply(h.wakes()[0], 'late answer to one'); await waitFor(() => h.posts().some((p) => p.content === 'late answer to one'));
+    h.say('three'); await waitFor(() => h.wakes().length === 3);
+    assert.equal(h.asks().length, 0, 'wake two is still running: no rollover');
+    assert.ok(h.wakes()[2].args.includes('conv-1'));
+    h.reply(h.wakes()[2], 'answer to three'); await waitFor(() => h.posts().some((p) => p.content === 'answer to three'));
+    h.say('four'); await waitFor(() => h.wakes().length === 4);
+    assert.equal(h.news().length, 1, 'the running wake answered: now it rolls');
+    assert.ok(h.wakes()[3].args.includes(h.state().active.conversationId));
+  } finally { await h.cleanup(); }
+});
+
+// PR 163 check (Gravity, finding 3)
+test('Buzz down: the handover note is still read, and a Buzz reply waits for the connection', async () => {
+  const h = harness({ ...fast, turns: 1, noteWaitMinutes: 0.2 });   // note wait 12 s
+  try {
+    h.start(); await h.listening();
+    h.say('one'); await waitFor(() => h.wakes().length === 1); await h.turnOver();
+    writeFileSync(h.down, '');
+    const t0 = Date.now(); h.say('two'); await waitFor(() => h.wakes().length === 2);
+    assert.ok(Date.now() - t0 < 8000, 'did not sit out the note wait');
+    assert.ok(h.news()[0].args.at(-1).includes('Task: GH-84 on PR 999'), 'the note made it into the new chat');
+    h.reply(h.wakes()[1], 'held while down'); await pause(800);
+    assert.ok(!h.posts().some((p) => p.content === 'held while down'), 'nothing published while Buzz is down');
+    rmSync(h.down);
+    await waitFor(() => h.posts().some((p) => p.content === 'held while down'));
+  } finally { await h.cleanup(); }
+});
+
+test('a reply file that is JSON null is refused, not retried forever', async () => {
+  const h = harness({ ...fast, turns: 100 });
+  try {
+    h.start(); await h.listening();
+    writeFileSync(join(h.outbox, 'null.json'), 'null');
+    await waitFor(() => existsSync(join(h.outbox, 'null.json.rejected')));
+    assert.ok(h.logs().some((l) => l.ev === 'rejected' && l.why === 'not an object'));
   } finally { await h.cleanup(); }
 });
