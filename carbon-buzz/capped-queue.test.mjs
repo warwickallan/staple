@@ -401,3 +401,72 @@ test('transient wake failure while draining does not lose queued item or spin', 
     assert.equal(h.state().queued.length, 0);
   } catch (e) { e.message += '\n' + h.stderr(); throw e; } finally { await h.cleanup(); }
 });
+
+test('unreachable agent across multiple wake windows does not burst past maxWakes on recovery, and delivers all FIFO', async () => {
+  const wakeWindowMs = 1200;
+  const maxWakes = 2;
+  const h = createHarness({ maxWakes, wakeWindowMs, maxQueue: 10, maxPerDay: 30 });
+  try {
+    h.start(); await h.listening();
+    writeFileSync(h.failFile, '1');
+    for (let i = 1; i <= 6; i++) h.say('outage-' + i, i % 2 ? A : B);
+    await waitFor(() => h.logs().some((l) => l.ev === 'wake-failed'), 5000);
+
+    // Stay unreachable across > 3 wakeWindowMs windows so old code would drain everything into st.pending.
+    await pause(wakeWindowMs * 3 + 300);
+    assert.equal(h.wakes().length, 0, 'no wake delivered while agent is unreachable');
+
+    rmSync(h.failFile);
+    await waitFor(() => h.wakes().length === 6 && h.logs().filter((l) => l.ev === 'woke').length === 6 && h.state().pending.length === 0, 12000);
+    assert.deepEqual(
+      h.wakes().map((w) => w.match(/@Carbon (outage-\d+)/)[1]),
+      ['outage-1', 'outage-2', 'outage-3', 'outage-4', 'outage-5', 'outage-6'],
+      'all mentions delivered once each in FIFO order',
+    );
+    assert.equal(h.state().pending.length, 0);
+    assert.equal(h.state().queued.length, 0);
+
+    const wokeTimes = h.logs().filter((l) => l.ev === 'woke').map((l) => Date.parse(l.wokeAt));
+    assert.equal(wokeTimes.length, 6);
+    for (let i = 0; i + maxWakes < wokeTimes.length; i++) {
+      const span = wokeTimes[i + maxWakes] - wokeTimes[i];
+      assert.ok(span >= wakeWindowMs - 100, `burst cap violated: wakes ${i}..${i + maxWakes} delivered within ${span} ms (< ${wakeWindowMs - 100} ms)`);
+    }
+  } catch (e) { e.message += '\n' + h.stderr(); throw e; } finally { await h.cleanup(); }
+});
+
+test('pre-existing oversized st.pending with legacy wakes from an older state.json cannot burst past maxWakes or maxPerDay', async () => {
+  const wakeWindowMs = 1200;
+  const maxWakes = 2;
+  const h = createHarness({ maxWakes, wakeWindowMs, maxQueue: 10, maxPerDay: 5 });
+  try {
+    const nowMs = Date.now();
+    const legacyWakes = [nowMs - wakeWindowMs - 600, nowMs - wakeWindowMs - 500];
+    const pending = [1, 2, 3, 4].map((i) => ({
+      id: `p${i}`.padEnd(64, '0'),
+      root: `p${i}`.padEnd(64, '0'),
+      from: A,
+      channel: ROOM,
+      text: `@Carbon seeded-${i}`,
+      tries: 0,
+      token: String(i).repeat(32),
+    }));
+    h.writeState({ cursor: Math.floor(nowMs / 1000) - 5, seen: [], pending, queued: [], wakes: legacyWakes, tokens: {}, used: {}, inflight: {}, queuedNoticed: {} });
+    h.start(); await h.listening();
+
+    await waitFor(() => h.wakes().length === 3, 8000);
+    await pause(wakeWindowMs + 400);
+    assert.equal(h.wakes().length, 3, 'daily cap maxPerDay=5 with 2 legacy wakes stops the 4th pre-existing pending item');
+    assert.equal(h.state().pending.length, 1);
+    assert.deepEqual(
+      h.wakes().map((w) => w.match(/@Carbon (seeded-\d+)/)[1]),
+      ['seeded-1', 'seeded-2', 'seeded-3'],
+      'pre-existing pending items deliver in FIFO order',
+    );
+    assert.equal(h.state().pending[0].text, '@Carbon seeded-4');
+
+    const wokeTimes = h.logs().filter((l) => l.ev === 'woke').map((l) => Date.parse(l.wokeAt));
+    assert.equal(wokeTimes.length, 3);
+    assert.ok(wokeTimes[2] - wokeTimes[0] >= wakeWindowMs - 100, `3rd pending item must wait for next window, got ${wokeTimes[2] - wokeTimes[0]} ms`);
+  } catch (e) { e.message += '\n' + h.stderr(); throw e; } finally { await h.cleanup(); }
+});

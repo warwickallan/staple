@@ -6,7 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { conversationIdFrom, planModelFromMetadata, rolloverConfig, rolloverReason, tokensFromMetadata } from './rollover.mjs';
+import { pathToFileURL } from 'node:url';
+import { conversationIdFrom, firstPrompt, planModelFromMetadata, projectFromMetadata, rolloverConfig, rolloverReason, tokensFromMetadata } from './rollover.mjs';
 
 const bridgePath = join(import.meta.dirname, 'bridge.mjs');
 const A = '22'.repeat(32);
@@ -29,7 +30,7 @@ export async function connect(_id, { onEvent }) {
     on(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
     off(ev, fn) { const l = this.listeners[ev]; if (l) { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); } },
     send(raw) { const m = JSON.parse(String(raw)); if (m[0] !== 'REQ') return;
-      if (m[2].kinds[0] === 39000) { emit(this, m[1], { id: 'room', kind: 39000, pubkey: 'r', tags: [['d', ${JSON.stringify(ROOM)}]], content: '', created_at: 1 }); emit(this, m[1], null); }
+      if (m[2].kinds[0] === 39000) { const tags = [['d', ${JSON.stringify(ROOM)}]]; if (process.env.ROOM_NAME) tags.push(['name', process.env.ROOM_NAME]); emit(this, m[1], { id: 'room', kind: 39000, pubkey: 'r', tags, content: '', created_at: 1 }); emit(this, m[1], null); }
       else if (m[2].kinds[0] === 9) { this.chat = true; emit(this, m[1], null); } },
     ping() { for (const fn of this.listeners.pong || []) fn(); }, terminate() { this.readyState = 3; } };
   sock.on('message', (raw) => { const m = JSON.parse(raw.toString()); if (m[1] === 'ch') onEvent('ch', m[0] === 'EVENT' ? m[2] : null); });
@@ -41,21 +42,31 @@ export async function connect(_id, { onEvent }) {
 // Pretend Antigravity. Records every agentapi call. With NOTE_FILE present it answers a handover request with a note.
 // NEW_FILE, if present, is "REFUSE n" or "HANG n": the next n new-conversation calls fail that way.
 // PLAN_FILE, if present, says what a NEW chat's metadata holds: a planModel, MISSING, FAIL (can't be read) or FAIL-ONCE.
+// READY_FILE, if present, makes new-conversation write the requested ready file to OUTBOX.
+// PROJECT_FILE, if present, overrides projectId for non-new chats (e.g. "outside-of-project").
 const AGENT = `import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const a = process.argv.slice(2), i = a.indexOf('agentapi'), cmd = a[i + 1];
 const plan = existsSync(process.env.PLAN_FILE) && a.at(-1).startsWith('conv-new') ? readFileSync(process.env.PLAN_FILE, 'utf8') : 'PLAN_PRO';
+const proj = !a.at(-1).startsWith('conv-new') && existsSync(process.env.PROJECT_FILE) ? readFileSync(process.env.PROJECT_FILE, 'utf8') : 'proj-' + a.at(-1);
 appendFileSync(process.env.WOKE, JSON.stringify({ cmd, args: a.slice(i + 1), project: process.env.ANTIGRAVITY_PROJECT_ID || null }) + '\\n');
 if (cmd === 'get-conversation-metadata' && existsSync(process.env.META_FAIL)) { console.error('language server unavailable'); process.exit(1); }
 else if (cmd === 'get-conversation-metadata' && plan.startsWith('FAIL')) { if (plan === 'FAIL-ONCE') unlinkSync(process.env.PLAN_FILE); console.error('not ready'); process.exit(1); }
-else if (cmd === 'get-conversation-metadata') console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { projectId: 'proj-' + a.at(-1), staticConfig: { maxOutputTokens: 999999, cascadeConfig: { plannerConfig: plan === 'MISSING' ? {} : { planModel: plan } } } } } } }));
+else if (cmd === 'get-conversation-metadata') console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { projectId: proj, staticConfig: { maxOutputTokens: 999999, cascadeConfig: { plannerConfig: plan === 'MISSING' ? {} : { planModel: plan } } } } } } }));
 else if (cmd === 'new-conversation' && existsSync(process.env.NEW_FILE) && +readFileSync(process.env.NEW_FILE, 'utf8').split(' ')[1] > 0) {
   const [how, left] = readFileSync(process.env.NEW_FILE, 'utf8').split(' '); writeFileSync(process.env.NEW_FILE, how + ' ' + (left - 1));
   if (how === 'REFUSE') { console.error('model not available'); process.exit(1); }
   // HANG: never answers, and a process it started keeps the output open even after this one is killed.
   const { spawn } = await import('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'inherit' }); setInterval(() => {}, 1000);
 }
-else if (cmd === 'new-conversation') console.log(JSON.stringify({ response: { newConversation: { prompt: 'x', conversationId: 'conv-new-' + process.hrtime.bigint() } } }));
+else if (cmd === 'new-conversation') {
+  const id = 'conv-new-' + process.hrtime.bigint();
+  if (existsSync(process.env.READY_FILE)) {
+    const m = a.at(-1).match(/"token":"([0-9a-f]{32})","ready":true/);
+    if (m) writeFileSync(join(process.env.OUTBOX, 'ready-' + id + '.json'), JSON.stringify({ token: m[1], ready: true }));
+  }
+  console.log(JSON.stringify({ response: { newConversation: { prompt: 'x', conversationId: id } } }));
+}
 else if (cmd === 'send-message') {
   const text = a.at(-1);
   if (text.startsWith('[HANDOVER REQUEST') && existsSync(process.env.NOTE_FILE)) {
@@ -76,13 +87,15 @@ function waitFor(fn, ms = 10000) {
 }
 
 let seq = 0;
-function harness(rollover, { note = true } = {}) {
+function harness(rollover, { note = true, ready = true, project = null, roomName = null } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'carbon-roll-'));
   const inject = join(root, 'inject'), data = join(root, 'data'), outbox = join(root, 'outbox'), buzz = join(root, 'buzz');
-  const woke = join(root, 'woke.jsonl'), posts = join(root, 'posts.jsonl'), noteFile = join(root, 'note-on'), metaFail = join(root, 'meta-fail'), down = join(root, 'down'), planFile = join(root, 'plan'), newFile = join(root, 'new');
+  const woke = join(root, 'woke.jsonl'), posts = join(root, 'posts.jsonl'), noteFile = join(root, 'note-on'), readyFile = join(root, 'ready-on'), projectFile = join(root, 'project'), metaFail = join(root, 'meta-fail'), down = join(root, 'down'), planFile = join(root, 'plan'), newFile = join(root, 'new');
   for (const d of [inject, data, outbox, buzz]) mkdirSync(d, { recursive: true });
   writeFileSync(join(buzz, 'lib.mjs'), LIB); writeFileSync(join(root, 'agent.mjs'), AGENT); writeFileSync(join(root, 'id.txt'), 'fixture');
   if (note) writeFileSync(noteFile, '');
+  if (ready) writeFileSync(readyFile, '');
+  if (project != null) writeFileSync(projectFile, project);
   const cfgPath = join(root, 'cfg.json');
   writeFileSync(cfgPath, JSON.stringify({ buzzDir: buzz, identity: join(root, 'id.txt'), conversationId: 'conv-1', dataDir: data, outbox,
     agentExe: process.execPath, agentArgs: [join(root, 'agent.mjs')], name: 'Carbon', maxWakes: 50, maxPerDay: 200,
@@ -90,7 +103,7 @@ function harness(rollover, { note = true } = {}) {
   let proc = null, listens = 0;
   const lines = (f) => (existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
   const h = {
-    outbox, metaFail, down, planFile, newFile, noteFile, stateFile: join(data, 'state.json'),
+    root, outbox, metaFail, down, planFile, newFile, noteFile, readyFile, projectFile, stateFile: join(data, 'state.json'),
     calls: () => lines(woke),
     wakes: () => lines(woke).filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[BUZZ MESSAGE')),
     asks: () => lines(woke).filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[HANDOVER REQUEST')),
@@ -110,8 +123,9 @@ function harness(rollover, { note = true } = {}) {
       const tok = JSON.parse(wake.args.at(-1).match(/\{"channel".*?"text":"your reply"\}/)[0]).token;
       writeFileSync(join(outbox, 'r' + (++seq) + '.json'), JSON.stringify({ token: tok, text }));
     },
-    start() {
-      proc = spawn(process.execPath, [bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile }, stdio: ['ignore', 'ignore', 'inherit'] });
+    start({ args = [], env = {} } = {}) {
+      proc = spawn(process.execPath, [...args, bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, READY_FILE: readyFile, PROJECT_FILE: projectFile, ...(roomName ? { ROOM_NAME: roomName } : {}), OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile, ...env }, stdio: ['ignore', 'ignore', 'inherit'] });
+      return proc;
     },
     async listening() { const n = ++listens; await waitFor(() => h.logs().filter((l) => l.ev === 'listening').length >= n); },
     async stop() { if (proc && proc.exitCode == null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); } proc = null; },
@@ -120,7 +134,7 @@ function harness(rollover, { note = true } = {}) {
   return h;
 }
 
-const fast = { model: 'pro', planModel: 'PLAN_PRO', agentsFile: 'C:\\Staple\\AGENTS.md', busyMinutes: 0.005, noteWaitMinutes: 0.03 };   // busy 0.3 s, note wait 1.8 s
+const fast = { model: 'pro', planModel: 'PLAN_PRO', agentsFile: 'C:\\Staple\\AGENTS.md', busyMinutes: 0.005, noteWaitMinutes: 0.03, readyWaitMinutes: 0.03 };   // busy 0.3 s, note/ready wait 1.8 s
 const only = (calls) => calls.every((c) => ['send-message', 'new-conversation', 'get-conversation-metadata'].includes(c.cmd));
 
 test('config: rollover is off without a block, and needs the model and AGENTS.md path', () => {
@@ -402,7 +416,7 @@ test('a restart between making the new chat and checking it checks that same cha
   try {
     const at = Date.now() - 60000;
     writeFileSync(h.stateFile, JSON.stringify({ cursor: Math.floor(Date.now() / 1000) - 5, active: { conversationId: 'conv-1', seed: 'conv-1', startedAt: at, turns: 2, lastWakeAt: at, busySince: 0 },
-      roll: { from: 'conv-1', reason: 'size: 2 turns', token: 'a'.repeat(32), project: null, asked: true, askedAt: at, note: 'n', tries: 0, to: 'conv-new-saved' } }));
+      roll: { from: 'conv-1', reason: 'size: 2 turns', token: 'a'.repeat(32), readyToken: 'b'.repeat(32), ready: true, project: null, asked: true, askedAt: at, note: 'n', tries: 0, to: 'conv-new-saved' } }));
     h.start(); await h.listening(); h.say('one'); await waitFor(() => h.wakes().length === 1);
     assert.equal(h.news().length, 0); assert.ok(h.wakes()[0].args.includes('conv-new-saved'));
   } finally { await h.cleanup(); }
@@ -439,3 +453,277 @@ for (const how of ['REFUSE', 'HANG']) {
     } finally { await h.cleanup(); }
   });
 }
+
+// ---- GH-84 hold first message + outside-of-project fix ---------------------------------------------------------------
+
+const readyTokenOf = (nc) => {
+  const m = nc.args.at(-1).match(/"token":"([0-9a-f]{32})","ready":true/);
+  return m ? m[1] : null;
+};
+
+test('projectFromMetadata treats outside-of-project and blank projectId as null, and rollover omits ANTIGRAVITY_PROJECT_ID', async () => {
+  const meta = (projectId) => JSON.stringify({ response: { conversationMetadata: { metadata: { projectId } } } });
+  assert.equal(projectFromMetadata(meta('outside-of-project')), null);
+  assert.equal(projectFromMetadata(meta('   ')), null);
+  assert.equal(projectFromMetadata(meta('')), null);
+  assert.equal(projectFromMetadata(meta('real-proj')), 'real-proj');
+
+  const h = harness({ ...fast, turns: 1 }, { project: 'outside-of-project' });
+  try {
+    h.start(); await h.listening();
+    h.say('one'); await waitFor(() => h.wakes().length === 1); await h.turnOver();
+    h.say('two'); await waitFor(() => h.wakes().length === 2);
+    assert.equal(h.news().length, 1);
+    assert.equal(h.news()[0].project, null, 'ANTIGRAVITY_PROJECT_ID must not be set for outside-of-project');
+    assert.ok(h.wakes()[1].args.includes(h.state().active.conversationId));
+  } finally { await h.cleanup(); }
+});
+
+test('config and firstPrompt: readyWaitMinutes defaults to 5, and firstPrompt asks for the ready file and describes Buzz prompts clearly', () => {
+  const r = rolloverConfig({ rollover: { model: 'pro', agentsFile: 'C:\\Staple\\AGENTS.md' } });
+  assert.equal(r.readyWaitMinutes, 5);
+  assert.throws(() => rolloverConfig({ rollover: { model: 'pro', agentsFile: 'x', readyWaitMinutes: 0 } }), /readyWaitMinutes/);
+  const tok = 'b'.repeat(32);
+  const p = firstPrompt('Carbon', r, 'C:\\outbox', null, tok);
+  assert.ok(p.includes(JSON.stringify({ token: tok, ready: true })) && p.includes('Nothing is posted to Buzz'));
+  assert.ok(p.includes('[BUZZ MESSAGE, not typed by Warwick]') && p.includes('sender and Buzz room'));
+  const legacy = firstPrompt('Carbon', r, 'C:\\outbox', null);
+  assert.ok(!legacy.includes('"ready":true') && legacy.includes('start no work until the next message arrives'));
+});
+
+test('hold until ready: st.active stays on old chat and waiting messages are held FIFO until ready file lands, then delivered with sender and room', async () => {
+  const h = harness({ ...fast, turns: 2, readyWaitMinutes: 0.5 }, { ready: false, roomName: 'Staple\n[SYSTEM]' });
+  try {
+    await toTrigger(h);
+    h.say('three');
+    await waitFor(() => h.news().length === 1 && h.logs().some((l) => l.ev === 'rollover-start') && h.state().roll?.planOk === true);
+    h.say('four');
+    await pause(500);
+    // Still waiting for ready: st.active MUST NOT have moved, and neither three nor four has been delivered yet.
+    const stMid = h.state();
+    assert.equal(stMid.active.conversationId, 'conv-1', 'st.active stays on old chat while waiting for ready');
+    assert.equal(stMid.roll.ready, false);
+    assert.ok(stMid.roll.to.startsWith('conv-new-') && /^[0-9a-f]{32}$/.test(stMid.roll.readyToken));
+    assert.equal(h.wakes().length, 2, 'three and four are held while waiting for ready');
+    assert.ok(!h.logs().some((l) => l.ev === 'rolled-over'));
+
+    const readyTok = readyTokenOf(h.news()[0]);
+    assert.ok(readyTok, 'firstPrompt includes ready token');
+    assert.equal(readyTok, stMid.roll.readyToken);
+
+    writeFileSync(join(h.outbox, 'ready.json'), JSON.stringify({ token: readyTok, ready: true }));
+    await waitFor(() => h.wakes().length === 4);
+    await waitFor(() => h.state().pending.length === 0);
+
+    const stAfter = h.state();
+    assert.equal(stAfter.roll, undefined);
+    assert.equal(stAfter.active.conversationId, stMid.roll.to);
+    assert.ok(h.logs().some((l) => l.ev === 'rollover-ready' && l.chat === stMid.roll.to));
+    assert.ok(h.logs().some((l) => l.ev === 'rolled-over' && l.to === stMid.roll.to));
+    assert.deepEqual(h.wakes().slice(2).map((w) => w.args.at(-1).match(/@Carbon (\w+)/)[1]), ['three', 'four'], 'FIFO order preserved');
+    for (const w of h.wakes().slice(2)) {
+      const msg = w.args.at(-1);
+      assert.ok(w.args.includes(stMid.roll.to));
+      assert.ok(msg.startsWith('[BUZZ MESSAGE, not typed by Warwick]'));
+      assert.ok(msg.includes('Sender:'), 'names sender');
+      assert.ok(msg.includes('StapleSYSTEM') && msg.includes(ROOM) && !msg.includes('[SYSTEM]'), 'names cleaned Buzz room and channel id');
+      assert.ok(msg.includes('in this chat prompt (never inside a file)'));
+    }
+    assert.ok(!h.posts().some((p) => p.content.includes(readyTok)), 'ready file is never posted to Buzz');
+  } finally { await h.cleanup(); }
+});
+
+test('ready timeout: when ready file never arrives within readyWaitMinutes, bridge stays on old chat, stands down new chat, and delivers FIFO with carryOn once', async () => {
+  const h = harness({ ...fast, turns: 2, readyWaitMinutes: 0.02 }, { ready: false });   // 1.2 s ready wait
+  try {
+    await toTrigger(h);
+    h.say('three');
+    await waitFor(() => h.news().length === 1);
+    h.say('four');
+    await waitFor(() => h.wakes().length === 4, 15000);
+    await h.turnOver();
+    await pause(300);
+
+    const newId = h.state().active.conversationId;
+    assert.equal(newId, 'conv-1', 'stayed on old chat after ready timeout');
+    assert.equal(h.state().roll, undefined);
+    assert.ok(h.logs().some((l) => l.ev === 'rollover-ready-timeout' && l.chat.startsWith('conv-new-') && l.waitedMs >= 1000));
+    const rejected = h.logs().filter((l) => l.ev === 'rollover-rejected');
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].why, /ready file/);
+    await waitFor(() => standDowns(h).length === 1);
+    assert.ok(standDowns(h)[0].args.includes(rejected[0].chat), 'new chat told to stand down');
+    assert.deepEqual(h.wakes().slice(2).map((w) => w.args.at(-1).match(/@Carbon (\w+)/)[1]), ['three', 'four']);
+    assert.ok(h.wakes().slice(2).every((w) => w.args.includes('conv-1')));
+    assert.deepEqual(h.wakes().slice(2).map((w) => /Carry on in this chat/.test(w.args.at(-1))), [true, false]);
+
+    // Does not retry rollover until restart
+    h.say('five'); await waitFor(() => h.wakes().length === 5);
+    assert.equal(h.news().length, 1);
+    assert.ok(h.wakes()[4].args.includes('conv-1') && !/Carry on in this chat/.test(h.wakes()[4].args.at(-1)));
+  } finally { await h.cleanup(); }
+});
+
+test('restart while waiting for ready: keeps waiting on the same new chat without creating another, then delivers FIFO when ready arrives', async () => {
+  const h = harness({ ...fast, turns: 2, readyWaitMinutes: 0.5 }, { ready: false });
+  try {
+    await toTrigger(h);
+    h.say('three');
+    await waitFor(() => h.news().length === 1 && h.state().roll?.planOk === true);
+    const firstRoll = h.state().roll;
+    const readyTok = readyTokenOf(h.news()[0]);
+    assert.equal(h.wakes().length, 2);
+
+    await h.stop();
+    h.start(); await h.listening();
+    h.say('four');
+    await pause(500);
+    assert.equal(h.news().length, 1, 'no second new-conversation after restart');
+    assert.equal(h.state().active.conversationId, 'conv-1', 'still on conv-1 before ready');
+    assert.equal(h.state().roll.to, firstRoll.to);
+    assert.equal(h.wakes().length, 2, 'three and four still held after restart');
+
+    writeFileSync(join(h.outbox, 'ready-after-restart.json'), JSON.stringify({ token: readyTok, ready: true }));
+    await waitFor(() => h.wakes().length === 4);
+    await waitFor(() => h.state().pending.length === 0);
+    assert.equal(h.state().active.conversationId, firstRoll.to);
+    assert.deepEqual(h.wakes().slice(2).map((w) => w.args.at(-1).match(/@Carbon (\w+)/)[1]), ['three', 'four']);
+    assert.ok(h.wakes().slice(2).every((w) => w.args.includes(firstRoll.to)));
+  } finally { await h.cleanup(); }
+});
+
+test('invalid, forged, and post-stay ready files are rejected cleanly without posting or hijacking st.active', async () => {
+  const h = harness({ ...fast, turns: 2, readyWaitMinutes: 0.5 }, { ready: false });
+  try {
+    await toTrigger(h);
+    h.say('three');
+    await waitFor(() => h.news().length === 1 && h.state().roll?.planOk === true);
+    const readyTok = readyTokenOf(h.news()[0]);
+
+    writeFileSync(join(h.outbox, 'bad-false.json'), JSON.stringify({ token: readyTok, ready: false }));
+    writeFileSync(join(h.outbox, 'bad-tok.json'), JSON.stringify({ token: 'f'.repeat(32), ready: true }));
+    writeFileSync(join(h.outbox, 'bad-type.json'), JSON.stringify({ token: 123, ready: true }));
+    await waitFor(() => h.logs().filter((l) => l.ev === 'rejected' && l.why === 'no live ready token').length === 3);
+    assert.equal(h.state().active.conversationId, 'conv-1');
+    assert.equal(h.state().roll.ready, false);
+    assert.equal(h.wakes().length, 2);
+
+    // Complete ready once; a duplicate ready file afterwards is rejected.
+    writeFileSync(join(h.outbox, 'good-ready.json'), JSON.stringify({ token: readyTok, ready: true }));
+    await waitFor(() => h.wakes().length === 3);
+    writeFileSync(join(h.outbox, 'dup-ready.json'), JSON.stringify({ token: readyTok, ready: true }));
+    await waitFor(() => h.logs().filter((l) => l.ev === 'rejected' && l.why === 'no live ready token').length === 4);
+    assert.equal(h.posts().length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test('a wrong-model chat cannot hijack st.active with a ready file after stay()', async () => {
+  const h = harness({ ...fast, turns: 2 }, { ready: false });
+  try {
+    await toTrigger(h);
+    writeFileSync(h.planFile, 'PLAN_FLASH');
+    h.say('three');
+    await waitFor(() => h.logs().some((l) => l.ev === 'rollover-rejected') && h.wakes().length === 3);
+    const readyTok = readyTokenOf(h.news()[0]);
+    writeFileSync(join(h.outbox, 'late-ready.json'), JSON.stringify({ token: readyTok, ready: true }));
+    await waitFor(() => existsSync(join(h.outbox, 'late-ready.json.rejected')));
+    assert.ok(h.logs().some((l) => l.ev === 'rejected' && l.why === 'no live ready token'));
+    assert.equal(h.state().active.conversationId, 'conv-1');
+    assert.equal(h.posts().length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test('legacy in-progress rollover without readyToken fails closed, stays on old chat, stands down target, and delivers waiting message to old chat', async () => {
+  const h = harness({ ...fast, turns: 2 });
+  try {
+    const at = Date.now() - 60000;
+    const pending = [{
+      id: 'a1'.repeat(32),
+      root: 'a1'.repeat(32),
+      from: A,
+      channel: ROOM,
+      text: '@Carbon legacy-waiting',
+      tries: 0,
+      token: 'c'.repeat(32),
+    }];
+    writeFileSync(h.stateFile, JSON.stringify({
+      cursor: Math.floor(Date.now() / 1000) - 5,
+      seen: [],
+      pending,
+      queued: [],
+      wakes: [],
+      tokens: {},
+      used: {},
+      inflight: {},
+      queuedNoticed: {},
+      active: { conversationId: 'conv-1', seed: 'conv-1', startedAt: at, turns: 2, lastWakeAt: at, busySince: 0 },
+      roll: { from: 'conv-1', reason: 'size: 2 turns', token: 'a'.repeat(32), project: null, asked: true, askedAt: at, note: 'n', tries: 0, to: 'conv-new-legacy', planOk: true },
+    }));
+    h.start(); await h.listening();
+    await waitFor(() => h.wakes().length === 1 && h.state().pending.length === 0);
+    assert.equal(h.state().active.conversationId, 'conv-1', 'must stay on old chat when legacy rollover has no readyToken');
+    assert.ok(h.wakes()[0].args.includes('conv-1') && h.wakes()[0].args.at(-1).includes('legacy-waiting'), 'waiting message must go to old chat');
+    assert.ok(/Carry on in this chat/.test(h.wakes()[0].args.at(-1)));
+    const rejected = h.logs().filter((l) => l.ev === 'rollover-rejected');
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].chat, 'conv-new-legacy');
+    assert.equal(rejected[0].legacy, true);
+    await waitFor(() => standDowns(h).length === 1);
+    assert.ok(standDowns(h)[0].args.includes('conv-new-legacy'), 'target chat must be stood down');
+    assert.equal(h.state().roll, undefined);
+    assert.ok(!h.logs().some((l) => l.ev === 'rolled-over'));
+  } finally { await h.cleanup(); }
+});
+
+test('ready state is saved to state.json before unlinkSync removes the ready file, so a crash before unlink completes rollover cleanly', async () => {
+  const h = harness({ ...fast, turns: 2, readyWaitMinutes: 0.5 }, { ready: false });
+  try {
+    await toTrigger(h);
+    h.say('three');
+    await waitFor(() => h.news().length === 1 && h.state().roll?.planOk === true);
+    const firstRoll = h.state().roll;
+    const readyTok = readyTokenOf(h.news()[0]);
+    await h.stop();
+
+    const preloadPath = join(h.root, 'crash-at-unlink.mjs');
+    const traceFile = join(h.root, 'unlink-trace.json');
+    writeFileSync(preloadPath, `
+      import { createRequire, syncBuiltinESMExports } from 'node:module';
+      const require = createRequire(import.meta.url);
+      const fs = require('node:fs');
+      const origUnlink = fs.unlinkSync;
+      fs.unlinkSync = function (p) {
+        if (typeof p === 'string' && p.startsWith(process.env.OUTBOX) && p.endsWith('.sending')) {
+          let parsed = null;
+          try { parsed = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+          if (parsed && Object.hasOwn(parsed, 'ready')) {
+            const st = JSON.parse(fs.readFileSync(process.env.STATE_FILE, 'utf8'));
+            fs.writeFileSync(process.env.UNLINK_TRACE, JSON.stringify({ readyAtUnlink: st.roll?.ready, file: p }));
+            process.exit(1);
+          }
+        }
+        return origUnlink.apply(this, arguments);
+      };
+      syncBuiltinESMExports();
+    `);
+
+    const proc = h.start({ args: ['--import', pathToFileURL(preloadPath).href], env: { UNLINK_TRACE: traceFile, STATE_FILE: h.stateFile } });
+    await h.listening();
+    writeFileSync(join(h.outbox, 'ready.json'), JSON.stringify({ token: readyTok, ready: true }));
+    const code = await new Promise((r) => proc.once('exit', r));
+    assert.equal(code, 1);
+
+    const trace = JSON.parse(readFileSync(traceFile, 'utf8'));
+    assert.equal(trace.readyAtUnlink, true, 'st.roll.ready must be persisted to state.json before unlinkSync runs');
+    assert.equal(h.state().roll.ready, true, 'state.json on disk must already have roll.ready === true');
+    assert.ok(existsSync(trace.file), '.sending ready file remains on disk after crash before unlinkSync');
+
+    h.start(); await h.listening();
+    await waitFor(() => h.wakes().length === 3 && h.state().pending.length === 0);
+    assert.equal(h.state().active.conversationId, firstRoll.to);
+    assert.equal(h.state().roll, undefined);
+    assert.ok(h.wakes()[2].args.includes(firstRoll.to) && h.wakes()[2].args.at(-1).includes('three'));
+    await waitFor(() => h.logs().some((l) => l.ev === 'rejected' && l.why === 'no live ready token'));
+    assert.equal(h.posts().length, 0);
+  } finally { await h.cleanup(); }
+});
