@@ -33,7 +33,10 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const [name, setName] = useState("");
   const [color] = useState(() => PROJECT_COLORS[Math.floor(Math.random() * PROJECT_COLORS.length)]!);
   const [repos, setRepos] = useState<ProjectRepository[]>([]);
-  const [leadAgentId, setLeadAgentId] = useState("");
+  /** An agent id, or `user:<id>` for a person lead (the API takes one or the other). */
+  const [lead, setLead] = useState("");
+  const leadUserId = lead.startsWith("user:") ? lead.slice("user:".length) : "";
+  const leadAgentId = lead && !leadUserId ? lead : "";
   const [decisionOwnerUserId, setDecisionOwnerUserId] = useState("");
   const [goalIds, setGoalIds] = useState<string[]>([]);
   const [connecting, setConnecting] = useState(false);
@@ -72,6 +75,7 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
       status: "planned",
       repositoryIds: repos.map((repo) => repo.id),
       ...(leadAgentId ? { leadAgentId } : {}),
+      ...(leadUserId ? { leadUserId } : {}),
       ...(decisionOwnerUserId ? { decisionOwnerUserId } : {}),
       ...(goalIds.length > 0 ? { goalIds } : {}),
       ...(selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}),
@@ -135,16 +139,25 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
                   id="new-project-lead-agent"
                   aria-label="Project lead"
                   data-testid="new-project-lead-agent"
-                  value={leadAgentId}
+                  value={lead}
                   disabled={create.isPending}
-                  onChange={(event) => setLeadAgentId(event.target.value)}
+                  onChange={(event) => setLead(event.target.value)}
                 >
-                  <option value="">No lead agent</option>
-                  {leadAgentOptions.map((agent) => (
-                    <option key={agent.id} value={agent.id}>
-                      {formatAgentOptionLabel(agent)}
-                    </option>
-                  ))}
+                  <option value="">No lead</option>
+                  {decisionOwnerOptions.length > 0 && <optgroup label="People">
+                    {decisionOwnerOptions.map((entry) => (
+                      <option key={entry.user!.id} value={`user:${entry.user!.id}`}>
+                        {entry.user!.name || entry.user!.email || entry.user!.id}
+                      </option>
+                    ))}
+                  </optgroup>}
+                  <optgroup label="Agents">
+                    {leadAgentOptions.map((agent) => (
+                      <option key={agent.id} value={agent.id}>
+                        {formatAgentOptionLabel(agent)}
+                      </option>
+                    ))}
+                  </optgroup>
                 </NativeSelect>
               </div>
               <div className="space-y-1">

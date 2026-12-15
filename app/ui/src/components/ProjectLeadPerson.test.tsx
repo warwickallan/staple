@@ -374,4 +374,29 @@ describe("GH-14: project lead can be a person or an agent", () => {
     await act(async () => { changeSelect(select, ""); });
     expect(onFieldUpdate).toHaveBeenLastCalledWith("lead_agent", { leadAgentId: null, leadUserId: null });
   });
+
+  it("NewProjectForm can create a project with a person lead (leadUserId only, no leadAgentId)", async () => {
+    apiMocks.createProject.mockResolvedValue(makeProject({ id: "project-created", name: "Launch" }));
+    const onClose = vi.fn();
+    await renderTree(<NewProjectForm companyId="company-1" onClose={onClose} />);
+    const nameInput = document.body.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!;
+    const leadSelect = document.body.querySelector<HTMLSelectElement>('[data-testid="new-project-lead-agent"]')!;
+    expect([...leadSelect.querySelectorAll("optgroup")].map((g) => g.label)).toEqual(["People", "Agents"]);
+    expect(leadSelect.options[0]!.textContent).toBe("No lead");
+    await act(async () => {
+      changeInput(nameInput, "Launch");
+      changeSelect(leadSelect, "user:user-2");
+    });
+    const submitBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button[type='submit']")]
+      .find((btn) => btn.textContent?.includes("Create project"))!;
+    await act(async () => {
+      submitBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(apiMocks.createProject).toHaveBeenCalledTimes(1);
+    const body = apiMocks.createProject.mock.calls[0]![1] as Record<string, unknown>;
+    expect(body).toMatchObject({ name: "Launch", leadUserId: "user-2" });
+    expect(body).not.toHaveProperty("leadAgentId");
+    expect(onClose).toHaveBeenCalled();
+  });
 });
