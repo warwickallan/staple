@@ -210,7 +210,8 @@ async function rollover() {
     // The note is the old chat's own words. A live reply or ready token quoted in it would let a rejected chat act, so it goes.
     const scrub = [...Object.keys(st.tokens), R.token, R.readyToken].filter(Boolean);
     const note = R.note == null ? null : scrub.reduce((t, k) => t.replaceAll(k, '[token removed]'), R.note);
-    const proj = typeof R.project === 'string' ? R.project.trim() : '';
+    // rollover.projectId, if set, wins (STA-96: Carbon's new chats must not depend on another sidecar's project).
+    const proj = ro.projectId || (typeof R.project === 'string' ? R.project.trim() : '');
     // No project on the old chat: leave the bridge's own ANTIGRAVITY_PROJECT_ID alone. Antigravity sets it for every sidecar,
     // and that project holds the permission to write to the outbox (Gravity, 15 Dec: without it the new chat can't reply).
     const env = proj && proj !== 'outside-of-project' ? { ANTIGRAVITY_PROJECT_ID: proj } : {};
