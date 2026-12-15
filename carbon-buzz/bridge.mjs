@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { minutesFromConfig, recordUnanswered } from './unanswered.mjs';
+import { acquireLock, releaseLock } from './lock.mjs';
 import { activeChat, conversationIdFrom, firstPrompt, handoverRequest, projectFromMetadata, rolloverConfig, rolloverReason, tokensFromMetadata, turnRunning } from './rollover.mjs';
 
 const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, maxQueue: 50, retryMs: 5000, maxRetryMs: 300000,
@@ -15,6 +16,15 @@ const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30,
 const { loadIdentity, connect, publish, query } = await import(pathToFileURL(join(cfg.buzzDir, 'lib.mjs')));
 for (const k of ['identity', 'conversationId', 'dataDir', 'outbox', 'agentExe']) if (!cfg[k]) throw new Error('config needs ' + k);
 mkdirSync(cfg.dataDir, { recursive: true }); mkdirSync(cfg.outbox, { recursive: true });
+// GH-22: one bridge per data folder, taken before state.json is read. A second bridge here would double every wake and reply.
+const lockFile = join(cfg.dataDir, 'bridge.lock');
+const lock = acquireLock(lockFile);
+if (!lock.ok) {
+  console.error(`not starting: another bridge (pid ${lock.holder?.pid ?? 'unknown'}) holds ${lockFile}`);
+  process.exit(1);
+}
+process.on('exit', () => releaseLock(lockFile));
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));
 const ro = rolloverConfig(cfg);   // GH-84: null (off) unless the config has a rollover block
 
 const id = loadIdentity(cfg.identity);
@@ -37,6 +47,10 @@ const save = () => { st.seen = st.seen.slice(-1000); writeFileSync(stateFile + '
   for (let i = 0; ; i++) try { renameSync(stateFile + '.tmp', stateFile); return; }
     catch (e) { if (i >= 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e; pauseSync(10); } };
 const log = (o) => appendFileSync(join(cfg.dataDir, 'log.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n');
+// GH-22 rollback check: show what is still waiting, so whoever rolls back can see the queue is empty first (README).
+log({ ev: 'start', pid: process.pid, queued: st.queued.length, pending: st.pending.length,
+  ...(lock.tookOver ? { tookOverLock: lock.tookOver.pid ?? 'unreadable' } : {}) });
+console.log(`${cfg.name} bridge started (pid ${process.pid}): queued ${st.queued.length}, pending ${st.pending.length}${lock.tookOver ? `, took over a stale lock from pid ${lock.tookOver.pid ?? 'unknown'}` : ''}`);
 const mention = new RegExp('@' + cfg.name + '\\b', 'i');
 let ws = null, channels = {}, sending = false, nextTry = 0, posting = false, catchingUp = true, ahead = 0;
 
