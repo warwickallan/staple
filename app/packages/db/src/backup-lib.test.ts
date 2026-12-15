@@ -275,6 +275,102 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     }
   }, 30_000);
 
+  it("rejects user-defined window functions in JavaScript backups", async () => {
+    const source = await createTempDatabase();
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`CREATE FUNCTION public.js_backup_window() RETURNS bigint
+        LANGUAGE internal WINDOW AS 'window_row_number'`);
+      await expect(runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("window-function-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      })).rejects.toThrow("window function public.js_backup_window");
+    } finally {
+      await sourceSql.end();
+    }
+  }, 30_000);
+
+  it("skips unsupported relations owned by extensions", async () => {
+    const source = await createTempDatabase();
+    const target = await createSiblingDatabase(source, "extension_relation_restore_target");
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    const targetSql = postgres(target, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`CREATE EXTENSION pg_stat_statements`);
+      const backup = await runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("extension-relation-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      await runDatabaseRestore({ connectionString: target, backupFile: backup.backupFile });
+      expect(await targetSql`SELECT extname FROM pg_extension WHERE extname = 'pg_stat_statements'`)
+        .toEqual([{ extname: "pg_stat_statements" }]);
+      expect(await targetSql`SELECT relname FROM pg_class WHERE relname = 'pg_stat_statements'`)
+        .toContainEqual({ relname: "pg_stat_statements" });
+    } finally {
+      await sourceSql.end();
+      await targetSql.end();
+    }
+  }, 30_000);
+
+  it.each([
+    ["missing", path.join(os.tmpdir(), `missing-pg-dump-${process.pid}-${Date.now()}.exe`), "pg_dump is unavailable"],
+    ["failing", process.execPath, "pg_dump failed (exit code 9)"],
+  ] as const)("falls back to JavaScript when pg_dump is %s", async (_mode, binary, reason) => {
+    const connectionString = await createTempDatabase();
+    const originalPgDumpPath = process.env.PAPERCLIP_PG_DUMP_PATH;
+    process.env.PAPERCLIP_PG_DUMP_PATH = binary;
+    try {
+      const backup = await runDatabaseBackup({
+        connectionString,
+        backupDir: createTempDir("pg-dump-fallback-"),
+        backupEngine: "auto",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      expect(backup.engine).toBe("javascript");
+      expect(backup.fallbackReason).toBe(reason);
+      const summary = formatDatabaseBackupResult(backup);
+      expect(summary).toContain(`fallback: ${reason}`);
+      expect(summary).not.toContain(binary);
+      expect(summary).not.toContain(connectionString);
+      expect(gunzipSync(await fs.promises.readFile(backup.backupFile)).toString("utf8"))
+        .toContain(`(fallback: ${reason})`);
+    } finally {
+      if (originalPgDumpPath === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
+      else process.env.PAPERCLIP_PG_DUMP_PATH = originalPgDumpPath;
+    }
+  }, 60_000);
+
+  it("quotes embedded double quotes in JavaScript backup column names", async () => {
+    const source = await createTempDatabase();
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`CREATE TABLE public.js_backup_quoted_columns ("say""hello" text); INSERT INTO public.js_backup_quoted_columns VALUES ('hello')`);
+      const backup = await runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("quoted-column-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      const sqlText = gunzipSync(await fs.promises.readFile(backup.backupFile)).toString("utf8");
+      expect(sqlText).toContain('"say""hello"');
+      const restore = await createSiblingDatabase(source, "quoted_column_restore_target");
+      await runDatabaseRestore({ connectionString: restore, backupFile: backup.backupFile });
+      const restoreSql = postgres(restore, { max: 1, onnotice: () => {} });
+      try {
+        const rows = await restoreSql`SELECT "say""hello" FROM public.js_backup_quoted_columns`;
+        expect(rows).toEqual([{ 'say"hello': "hello" }]);
+      } finally {
+        await restoreSql.end();
+      }
+    } finally {
+      await sourceSql.end();
+    }
+  }, 60_000);
+
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("checkpoint-pg-dump-");
@@ -750,7 +846,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
       const restoreSql = postgres(restoreConnectionString, { max: 1, onnotice: () => {} });
       const originalPgDumpPath = process.env.PAPERCLIP_PG_DUMP_PATH;
       const originalPsqlPath = process.env.PAPERCLIP_PSQL_PATH;
-      process.env.PAPERCLIP_PG_DUMP_PATH = "/bin/false";
+      process.env.PAPERCLIP_PG_DUMP_PATH = process.execPath;
       process.env.PAPERCLIP_PSQL_PATH = "/bin/false";
 
       try {
@@ -784,9 +880,9 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
 
         const backupSql = gunzipSync(await fs.promises.readFile(result.backupFile)).toString("utf8");
         expect(result.engine).toBe("javascript");
-        expect(result.fallbackReason).toBe("pg_dump is unavailable");
-        expect(formatDatabaseBackupResult(result)).toContain("fallback: pg_dump is unavailable");
-        expect(backupSql).toContain("-- Backup engine: javascript (fallback: pg_dump is unavailable)");
+        expect(result.fallbackReason).toBe("pg_dump failed (exit code 9)");
+        expect(formatDatabaseBackupResult(result)).toContain("fallback: pg_dump failed (exit code 9)");
+        expect(backupSql).toContain("-- Backup engine: javascript (fallback: pg_dump failed (exit code 9))");
         expect(backupSql.indexOf("-- Data for: public.aaa_child_records")).toBeGreaterThan(-1);
         expect(backupSql.indexOf("-- Data for: public.aaa_child_records")).toBeLessThan(
           backupSql.indexOf("-- Data for: public.zzz_parent_records"),

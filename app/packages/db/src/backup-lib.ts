@@ -93,10 +93,30 @@ function sanitizeRestoreErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+type ChildExecutionFailureDetails =
+  | { kind: "exit"; code: number | null; signal: NodeJS.Signals | null }
+  | { kind: "spawn"; code: string | undefined };
+
+class ChildExecutionError extends Error {
+  constructor(message: string, readonly details: ChildExecutionFailureDetails) {
+    super(message);
+    this.name = "ChildExecutionError";
+  }
+}
+
 function classifyPgDumpFallback(error: unknown): string {
-  return error && typeof error === "object" && (error as Record<string, unknown>).code === "ENOENT"
-    ? "pg_dump is unavailable"
-    : "pg_dump failed";
+  const details = error instanceof ChildExecutionError ? error.details : null;
+  if (details?.kind === "spawn") {
+    if (details.code === "ENOENT") return "pg_dump is unavailable";
+    if (details.code && ["EACCES", "EINVAL", "EMFILE", "ENFILE", "ENOEXEC", "ETXTBSY"].includes(details.code)) {
+      return `pg_dump could not start (${details.code})`;
+    }
+  }
+  if (details?.kind === "exit") {
+    if (details.signal) return `pg_dump failed (signal ${details.signal})`;
+    if (details.code !== null && Number.isSafeInteger(details.code)) return `pg_dump failed (exit code ${details.code})`;
+  }
+  return "pg_dump failed";
 }
 
 function timestamp(date: Date = new Date()): string {
@@ -319,16 +339,28 @@ async function waitForChildExit(child: ReturnType<typeof spawn>, label: string):
     stderr = appendCapturedStderr(stderr, chunk);
   });
 
-  const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-    child.once("error", reject);
+  const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: NodeJS.ErrnoException }>((resolve) => {
+    child.once("error", error => resolve({ code: null, signal: null, error }));
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
 
+  if (result.error) {
+    throw new ChildExecutionError(
+      `${label} could not start: ${result.error.message}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+      { kind: "spawn", code: result.error.code },
+    );
+  }
   if (result.signal) {
-    throw new Error(`${label} exited via ${result.signal}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+    throw new ChildExecutionError(
+      `${label} exited via ${result.signal}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+      { kind: "exit", code: result.code, signal: result.signal },
+    );
   }
   if (result.code !== 0) {
-    throw new Error(`${label} failed with exit code ${result.code ?? "unknown"}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+    throw new ChildExecutionError(
+      `${label} failed with exit code ${result.code ?? "unknown"}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+      { kind: "exit", code: result.code, signal: null },
+    );
   }
 }
 
@@ -650,6 +682,10 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE c.relkind IN ('v', 'm', 'f', 'p', 'c')
         AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d
+          WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+        )
       ORDER BY n.nspname, c.relname
     `;
     const unsupportedTypes = await sql<{ name: string; kind: string }[]>`
@@ -710,10 +746,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       WHERE NOT t.tgisinternal AND t.tgenabled <> 'O'
         AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
       UNION ALL
-      SELECT format('%I.%I', n.nspname, p.proname) AS name, 'aggregate' AS kind
+      SELECT format('%I.%I', n.nspname, p.proname) AS name,
+             CASE p.prokind WHEN 'a' THEN 'aggregate' ELSE 'window function' END AS kind
       FROM pg_proc p
       JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE p.prokind = 'a'
+      WHERE p.prokind IN ('a', 'w')
         AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
         AND NOT EXISTS (
           SELECT 1 FROM pg_depend d
@@ -896,7 +933,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           typeStr = col.data_type;
         }
 
-        let def = `  "${col.column_name}" ${typeStr}`;
+        let def = `  ${quoteIdentifier(col.column_name)} ${typeStr}`;
         if (col.is_identity === "YES") {
           const sequence = sequences.find(seq => seq.is_identity && seq.owner_schema === schema_name
             && seq.owner_table === tablename && seq.owner_column === col.column_name);
@@ -1102,7 +1139,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         WHERE table_schema = ${schema_name} AND table_name = ${tablename}
         ORDER BY ordinal_position
       `;
-      const colNames = cols.map((c) => `"${c.column_name}"`).join(", ");
+      const colNames = cols.map((c) => quoteIdentifier(c.column_name)).join(", ");
 
       emit(`-- Data for: ${schema_name}.${tablename} (${count[0]!.n} rows)`);
 
