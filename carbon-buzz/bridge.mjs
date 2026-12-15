@@ -67,10 +67,13 @@ function tellQueued(m, queueAhead) {
   return true;
 }
 
-// True when another wake is allowed. Daily and burst caps stay unchanged.
-function wakeRoom() {
+// True when another wake is allowed. Undelivered pending items count against the cap when admitting/draining,
+// and delivered timestamps are recorded on actual delivery so unreachable outages cannot accumulate bursts.
+function wakeRoom(forDelivery = false) {
   st.wakes = st.wakes.filter((t) => t > now() - 86400000);
-  return st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length < cfg.maxWakes && st.wakes.length < cfg.maxPerDay;
+  const inflight = forDelivery ? 0 : st.pending.length;
+  return st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length + inflight < cfg.maxWakes &&
+    st.wakes.length + inflight < cfg.maxPerDay;
 }
 
 // Promote oldest queued mentions into pending as cap slots free, preserving strict FIFO order.
@@ -79,7 +82,6 @@ function drainQueue() {
   while (st.queued.length && wakeRoom()) {
     const m = st.queued.shift();
     if (!st.queued.some((q) => q.from === m.from)) delete st.queuedNoticed[m.from];
-    st.wakes.push(now());
     st.pending.push(m);
     moved = true;
   }
@@ -114,7 +116,7 @@ function onEvent(ev) {
         log({ ev: 'capped', id: ev.id, queued: true, ahead: queueAhead, queueLength: st.queued.length, notice });
       }
     }
-    else { st.wakes.push(now()); st.pending.push(item); }
+    else { st.pending.push(item); }
   }
   save();
 }
@@ -256,6 +258,7 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
   sending = true;
   try {
     if (ro && await rollover()) return;
+    if (!wakeRoom(true)) return;
     const m = st.pending[0], to = ro ? activeChat(st, cfg, now()).conversationId : cfg.conversationId;
     await learnName(m.from);   // at most one 3 s lookup per sender per run; a failure just leaves "unrecognised member"
     // A wake queued before tokens existed gets one. A retry never brings back a consumed token: it gets a fresh one.
@@ -265,7 +268,7 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
     if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now(), conv: to }; save(); }
     try {
       const stayed = !!(ro && st.active.stayed);
-      await agentapi(['send-message', '--title=Buzz message', to, wakeText(m) + (stayed ? carryOn : '')]); st.pending.shift();
+      await agentapi(['send-message', '--title=Buzz message', to, wakeText(m) + (stayed ? carryOn : '')]); st.pending.shift(); st.wakes.push(now());
       if (stayed) delete st.active.stayed;
       // PR 163 check (Gravity, finding 2): the turn belongs to THIS wake's token, so a late reply to an earlier wake
       // cannot clear it while this one is still running.
