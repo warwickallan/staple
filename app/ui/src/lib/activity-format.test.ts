@@ -166,6 +166,10 @@ describe("activity formatting", () => {
       "Run finished without a next step - recovery escalated",
     );
   });
+
+  it("uses neutral wording for cross-issue write limit refusals", () => {
+    expect(formatIssueActivityAction("issue.cross_issue_influence_cap_rejected")).toBe("hit a write limit");
+  });
   describe("connected app activity", () => {
     const connectionId = "7f3c2a10-5b4e-4d2a-9c1f-0e8d6b5a4c3d";
     const gatewayName = "mcp.google-workspace-7f3c2a10:gmail-get-message";

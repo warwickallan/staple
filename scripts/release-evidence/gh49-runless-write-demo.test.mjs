@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CAP_CODE, OBSERVED, REQUIRED_CODE, judgeAudit, judgeComment, judgeDailyCap, judgeDenied, parseOptions, priorRunlessWrites, run } from './gh49-runless-write-demo.mjs';
+import { CAP_CODE, OBSERVED, REQUIRED_CODE, judgeAudit, judgeBurstCap, judgeComment, judgeDenied, parseOptions, priorRunlessWrites, run } from './gh49-runless-write-demo.mjs';
 import { collect, mockFetch } from './mock-fetch.mjs';
 
 const AG = 'agent-1';
 const ENV = { STAPLE_COMPANY_ID: 'co1', STAPLE_AGENT_ID: AG, STAPLE_AGENT_KEY: 'agent-key-SECRET', STAPLE_BOARD_KEY: 'board-key-SECRET' };
 const ok201 = { status: 201, body: {} };
-const cap429 = { status: 429, body: { details: { code: CAP_CODE, scope: 'daily', cap: 20, count: 21 } } };
+const cap429 = { status: 429, body: { details: { code: CAP_CODE, scope: 'burst', cap: 60, count: 61, retryAfterSeconds: 600 } } };
 
 test('judgeDenied: 403 with the run-context code passes; other status or code fails', () => {
   assert.equal(judgeDenied({ status: 403, body: { details: { code: REQUIRED_CODE } } }).ok, true);
@@ -27,18 +27,18 @@ test('judgeAudit: actorType agent and runId null passes; a user actor or a run i
   assert.match(judgeAudit([{ ...row, runId: 'r1' }], { agentId: AG, issueId: 'i1' }).reason, /runId "r1"/);
   assert.match(judgeAudit([], { agentId: AG, issueId: 'i1' }).reason, /no issue\.comment_added/);
 });
-test('priorRunlessWrites counts only this agent, runless, observed, in the last 24h', () => {
+test('priorRunlessWrites counts only this agent, runless, observed, in the last 10m', () => {
   const now = Date.parse('2026-12-14T12:00:00Z');
-  const mk = (o) => ({ action: OBSERVED, runId: null, agentId: AG, createdAt: '2026-12-14T10:00:00Z', ...o });
-  assert.equal(priorRunlessWrites([mk(), mk(), mk({ runId: 'r' }), mk({ agentId: 'z' }), mk({ createdAt: '2026-12-12T10:00:00Z' }), mk({ action: 'other' })], AG, now), 2);
+  const mk = (o) => ({ action: OBSERVED, runId: null, agentId: AG, createdAt: '2026-12-14T11:55:00Z', ...o });
+  assert.equal(priorRunlessWrites([mk(), mk(), mk({ runId: 'r' }), mk({ agentId: 'z' }), mk({ createdAt: '2026-12-14T11:45:00Z' }), mk({ action: 'other' })], AG, now), 2);
 });
-test('judgeDailyCap: the write past the cap is refused (pass); too lenient or wrong body fails', () => {
-  assert.equal(judgeDailyCap({ prior: 1, cap: 20, results: [...Array(19).fill(ok201), cap429] }).ok, true);
-  assert.match(judgeDailyCap({ prior: 1, cap: 20, results: Array(20).fill(ok201) }).reason, /should be refused with 429, got 201/);
-  assert.match(judgeDailyCap({ prior: 1, cap: 20, results: [...Array(18).fill(ok201), { status: 500, body: {} }, cap429] }).reason, /write 20 of the window should succeed/);
-  assert.match(judgeDailyCap({ prior: 0, cap: 20, results: [...Array(20).fill(ok201), { status: 429, body: { details: { code: 'x' } } }] }).reason, /details\.code/);
-  assert.match(judgeDailyCap({ prior: 0, cap: 20, results: [...Array(20).fill(ok201), { status: 429, body: { details: { code: CAP_CODE, scope: 'run', cap: 20 } } }] }).reason, /scope/);
-  assert.match(judgeDailyCap({ prior: 0, cap: 20, results: [ok201] }).reason, /expected 21 writes/);
+test('judgeBurstCap: the write past the cap is refused (pass); too lenient or wrong body fails', () => {
+  assert.equal(judgeBurstCap({ prior: 1, cap: 60, results: [...Array(59).fill(ok201), cap429] }).ok, true);
+  assert.match(judgeBurstCap({ prior: 1, cap: 60, results: Array(60).fill(ok201) }).reason, /should be refused with 429, got 201/);
+  assert.match(judgeBurstCap({ prior: 1, cap: 60, results: [...Array(58).fill(ok201), { status: 500, body: {} }, cap429] }).reason, /write 60 of the window should succeed/);
+  assert.match(judgeBurstCap({ prior: 0, cap: 60, results: [...Array(60).fill(ok201), { status: 429, body: { details: { code: 'x' } } }] }).reason, /details\.code/);
+  assert.match(judgeBurstCap({ prior: 0, cap: 60, results: [...Array(60).fill(ok201), { status: 429, body: { details: { code: CAP_CODE, scope: 'run', cap: 60 } } }] }).reason, /scope/);
+  assert.match(judgeBurstCap({ prior: 0, cap: 60, results: [ok201] }).reason, /expected 61 writes/);
 });
 
 // A board with PR 92 behaviour. withPr92=false models the old server: runless writes need nothing and have no cap.
@@ -55,7 +55,7 @@ function board({ withPr92 = true, runsGrow = false } = {}) {
       assert.ok(headers.authorization.includes('agent-key'));
       if (withPr92 && !st.granted) return [403, { error: 'no', details: { code: REQUIRED_CODE } }];
       const count = st.rows.filter((r) => r.action === OBSERVED).length;
-      if (withPr92 && count >= 20) return [429, { details: { code: CAP_CODE, scope: 'daily', cap: 20, count: count + 1, mode: 'enforce' } }];
+      if (withPr92 && count >= 60) return [429, { details: { code: CAP_CODE, scope: 'burst', cap: 60, count: count + 1, retryAfterSeconds: 600, mode: 'enforce' } }];
       const at = new Date().toISOString();
       st.rows.unshift({ action: 'issue.comment_added', entityId: 'i1', actorType: 'agent', actorId: AG, agentId: AG, runId: null, createdAt: at });
       st.rows.unshift({ action: OBSERVED, entityId: 'i1', actorType: 'agent', actorId: AG, agentId: AG, runId: null, createdAt: at });
@@ -78,7 +78,7 @@ test('--live on a PR 92 build: all steps PASS, grant revoked at the end', async 
   assert.equal(await run({ ...parseOptions(['--live']), env: ENV }, { fetcher: f, log }), true, log.lines.join('\n'));
   for (const s of ['(a)', '(b) granted', '(b) audit', '(c)', 'cleanup', '(d)']) assert.ok(log.lines.some((l) => l.startsWith(`PASS ${s}`)), `${s}\n${log.lines.join('\n')}`);
   assert.equal(st.granted, false);
-  assert.equal(st.rows.filter((r) => r.action === OBSERVED).length, 20);
+  assert.equal(st.rows.filter((r) => r.action === OBSERVED).length, 60);
   assert.ok(!log.lines.join('\n').includes('SECRET'));
 });
 test('--live on a build without PR 92: (a) and (c) FAIL, exit false', async () => {

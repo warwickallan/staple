@@ -99,4 +99,63 @@ describe("issueWriteDenialForActivity", () => {
     expect(bad?.context.issueIdentifier).toBeNull();
     expect(bad?.context.cap).toBeNull();
   });
+
+  it("passes burst scope and retryAfterSeconds through to the burst notice", () => {
+    const result = issueWriteDenialForActivity(
+      "issue.cross_issue_influence_cap_rejected",
+      {
+        identifier: "TASK-482",
+        scope: "burst",
+        cap: 60,
+        count: 61,
+        retryAfterSeconds: 45,
+      },
+      { actorLabel: "Fable" },
+    );
+
+    expect(result?.code).toBe("cross_issue_influence_cap_exceeded");
+    expect(result?.context).toMatchObject({
+      actorLabel: "Fable",
+      issueIdentifier: "TASK-482",
+      scope: "burst",
+      cap: 60,
+      count: 61,
+      retryAfterSeconds: 45,
+    });
+
+    const html = renderToStaticMarkup(
+      <IssueWriteDenialNotice code={result!.code} context={result!.context} />,
+    );
+    expect(html).toContain("Short burst limit of 60 writes per 10 minutes");
+    expect(html).toContain("45 seconds");
+  });
+
+  it("maps legacy daily-scope activity rows to burst so they do not render as per-run limits", () => {
+    const result = issueWriteDenialForActivity(
+      "issue.cross_issue_influence_cap_rejected",
+      {
+        identifier: "TASK-482",
+        scope: "daily",
+        cap: 20,
+        count: 21,
+      },
+      { actorLabel: "Fable" },
+    );
+
+    expect(result?.code).toBe("cross_issue_influence_cap_exceeded");
+    expect(result?.context).toMatchObject({
+      actorLabel: "Fable",
+      issueIdentifier: "TASK-482",
+      scope: "burst",
+      cap: 20,
+      count: 21,
+      retryAfterSeconds: null,
+    });
+
+    const html = renderToStaticMarkup(
+      <IssueWriteDenialNotice code={result!.code} context={result!.context} />,
+    );
+    expect(html).toContain("short burst limit for runless writes");
+    expect(html).not.toContain("This run has spent its cross-issue write budget");
+  });
 });

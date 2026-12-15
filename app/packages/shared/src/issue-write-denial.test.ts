@@ -181,15 +181,19 @@ describe("issueWriteDenialResponse", () => {
     expect(issueWriteDenialResponse("issue_write_not_visible").status).toBe(403);
   });
 
-  it("describes the daily runless write cap when scope is daily", () => {
+  it("describes the short burst limit and wait seconds when scope is burst", () => {
     const { status, body } = issueWriteDenialResponse("cross_issue_influence_cap_exceeded", {
-      cap: 20,
-      count: 21,
-      scope: "daily",
+      cap: 60,
+      count: 61,
+      scope: "burst",
+      retryAfterSeconds: 42,
     });
     expect(status).toBe(429);
-    expect(body.details.boundary).toContain("Daily runless write cap of 20 writes");
-    expect(body.error).toContain("24-hour");
+    expect(body.details.boundary).toContain("Short burst limit of 60 writes per 10 minutes");
+    expect(body.error).toContain("short burst limit");
+    expect(body.error).toContain("42 seconds");
+    expect(body.error).toContain("10-minute");
     expect(body.error).toContain("Who can act:");
+    expect(body.error).not.toContain("24-hour");
   });
 });

@@ -73,12 +73,14 @@ export interface IssueWriteDenialContext {
   issueIdentifier?: string | null;
   /** Board path of the target issue, e.g. `/TASK/issues/TASK-482`. */
   issuePath?: string | null;
-  /** Per-run cross-issue influence cap, or per-day runless chat-write cap. */
+  /** Per-run cross-issue influence cap, or per-10-minute runless burst limit. */
   cap?: number | null;
-  /** Cap scope (`"run"` default or `"daily"` for runless chat writes). */
-  scope?: "run" | "daily" | null;
+  /** Cap scope (`"run"` default or `"burst"` for runless writes). */
+  scope?: "run" | "burst" | null;
   /** Attempt count that tripped the cap. */
   count?: number | null;
+  /** Whole seconds until the rolling burst window clears. */
+  retryAfterSeconds?: number | null;
   /** ISO timestamp at which log-only rollout becomes enforcement. */
   enforceAt?: string | null;
 }
@@ -247,23 +249,33 @@ export function describeIssueWriteDenial(
     case "cross_issue_influence_cap_exceeded": {
       const cap = context.cap ?? 20;
       const attempt = context.count ?? null;
-      if (context.scope === "daily") {
+      if (context.scope === "burst") {
+        const burstCap = context.cap ?? 60;
+        const waitSeconds =
+          typeof context.retryAfterSeconds === "number" && Number.isFinite(context.retryAfterSeconds)
+            ? Math.max(1, Math.ceil(context.retryAfterSeconds))
+            : null;
+        const waitPhrase = waitSeconds !== null
+          ? `${waitSeconds} ${waitSeconds === 1 ? "second" : "seconds"}`
+          : "a few minutes";
         return {
           code,
           status: 429,
           tone: "cap",
           // No parentheses: surfaces render the boundary inside their own parens.
-          boundary: `Daily runless write cap of ${cap} writes`,
-          title: "This agent has spent its daily runless write budget",
+          boundary: `Short burst limit of ${burstCap} writes per 10 minutes`,
+          title: "This agent hit the short burst limit for runless writes",
           description:
-            `An agent granted tasks:write_without_run may make at most ${cap} comments or task ` +
-            `updates per 24-hour window without a heartbeat run${attempt !== null ? `; this was attempt ${attempt}` : ""}. ` +
-            `The cap bounds runaway chat writes and loops — it is a rate backstop, not a ` +
-            `permission decision, so ${actor} is still allowed to write to ${issue}.`,
+            `An agent granted tasks:write_without_run may make at most ${burstCap} comments or task ` +
+            `updates in any 10-minute window without a heartbeat run${attempt !== null ? `; this was attempt ${attempt}` : ""}. ` +
+            `This short burst limit stops runaway loops — it is a rate backstop, not a ` +
+            `permission decision, so ${actor} is still allowed to write to ${issue}. ` +
+            `Wait ${waitPhrase} before retrying.`,
           whoCanAct:
-            `${actor} once its 24-hour window resets or from a heartbeat run, or ${assignee} on ${issue} directly.`,
+            `${actor} after waiting ${waitPhrase} or from a heartbeat run, or ${assignee} on ${issue} directly.`,
           sanctionedPath:
-            `Wait for the 24-hour rolling window to reset, or run ${actor} in a heartbeat run where the per-run budget applies.`,
+            `Wait ${waitPhrase} for the 10-minute burst window to clear (refused writes do not count), ` +
+            `or run ${actor} in a heartbeat run where the per-run budget applies.`,
         };
       }
       return {

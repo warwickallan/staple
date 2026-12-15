@@ -27,7 +27,7 @@ These permission keys have no blanket grant for new standard agents: `agents:cre
 
 `tasks:retry` lets one agent press a task's Retry (`POST /api/issues/{id}/retry`) for the board user who granted it. Only a grant saved by a board user without a scope counts. The agent's own key scope, trust boundary and company policy still apply. The Retry runs with that person's authority and gates, so the agent can press it only where the person could. Chat tasks stay with their conversation owner. Each agent can request at most 3 Retries per task in a rolling day, and each request is logged as `issue.retry_requested_by_agent` with the agent and the granting user.
 
-`tasks:write_without_run` lets an explicitly board-granted active agent seat post comments (`POST /api/issues/{id}/comments`) and updates (`PATCH /api/issues/{id}`) to ordinary same-company cards (`conversationAgentId` is `null`) using an `agent_key` without a heartbeat run. Paused, terminated, or pending-approval seats, suspended memberships, viewer responsible users, low-trust presets/policies, skill-test keys, task-bridge keys, and DM conversation threads remain denied, and sending an invalid or spoofed `X-Paperclip-Run-Id` header still fails closed. Each runless write is audited as that agent with `runId: null` and counts toward a separate per-agent rolling 24-hour cap of 20 writes (fail-closed at 21). Run-scoped writes continue using the per-run cap.
+`tasks:write_without_run` lets an explicitly board-granted active agent seat post comments (`POST /api/issues/{id}/comments`) and updates (`PATCH /api/issues/{id}`) to ordinary same-company cards (`conversationAgentId` is `null`) using an `agent_key` without a heartbeat run. Paused, terminated, or pending-approval seats, suspended memberships, viewer responsible users, low-trust presets/policies, skill-test keys, task-bridge keys, and DM conversation threads remain denied, and sending an invalid or spoofed `X-Paperclip-Run-Id` header still fails closed. Each runless write is audited as that agent with `runId: null` and has no daily total, only a separate per-agent short burst guard of 60 writes in any rolling 10-minute window (fail-closed at 61 with HTTP 429 and `Retry-After`; refused writes do not count toward the burst). Run-scoped writes continue using the per-run cap.
 
 The new direct grants do not grant company administration, user permission management, blanket tool administration, or cross-company access. The responsible user's permissions, route checks, and the normal approval gates still apply.
 
@@ -121,7 +121,7 @@ the normal agent rewake throttle; comment presentation cannot give it human
 wake privileges. Agent issue comments and updates require a persisted heartbeat
 run bound to the authenticated agent and company unless the active agent seat holds an
 explicit `tasks:write_without_run` grant for an `agent_key` request without a run
-header (capped at 20 runless writes per agent per rolling 24 hours); missing,
+header (subject to a short burst guard of 60 runless writes per agent per rolling 10 minutes, with no daily total); missing,
 invalid, or mismatched run context fails closed before mutation. A run may attempt at most 20 cross-issue comments, issue
 updates, or issue-thread interaction resolutions across one shared counter. The
 server records each attempt with its source issue, target issue, run, count, and

@@ -26,9 +26,9 @@ Options: `--issues file.json`, `--repo owner/name`, `--label demo`, `--project I
 ## gh49-runless-write-demo.mjs (issue #49, STA-72)
 Needs **PR 92 (branch gh-49-chat-writes) merged and deployed** to the test copy. Proves an agent key with no run:
 without the `tasks:write_without_run` grant a comment is 403 `cross_issue_influence_run_context_required`; with the
-grant it succeeds and the activity row is actorType agent, runId null; the write past 20 in 24h is 429
-`cross_issue_influence_cap_exceeded` (scope daily); no new heartbeat runs. `--live` grants and revokes the
-permission and uses up the agent's 24h runless budget, so use a throwaway agent.
+grant it succeeds and the activity row is actorType agent, runId null; the write past 60 in 10 minutes is 429
+`cross_issue_influence_cap_exceeded` (scope burst); no new heartbeat runs. `--live` grants and revokes the
+permission and uses up the agent's 10-minute runless burst budget, so use a throwaway agent.
 Env: `STAPLE_COMPANY_ID`, `STAPLE_AGENT_ID`, `STAPLE_AGENT_KEY`, `STAPLE_BOARD_KEY`.
 ```
 node scripts/release-evidence/gh49-runless-write-demo.mjs          # dry-run

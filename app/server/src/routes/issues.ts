@@ -4165,6 +4165,9 @@ export function issueRoutes(
       identifier: issue.identifier ?? null,
       assigneeAgentId: null,
     });
+    if (decision.retryAfterSeconds !== undefined) {
+      res.set("Retry-After", String(decision.retryAfterSeconds));
+    }
     res.status(429).json(
       crossIssueInfluenceLimitError(decision, {
         actorLabel: labels.actorLabel,

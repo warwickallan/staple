@@ -1,4 +1,4 @@
-import { and, count, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, count, eq, gt, isNull, min, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns } from "@paperclipai/db";
 import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
@@ -6,15 +6,16 @@ import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 
 export const CROSS_ISSUE_INFLUENCE_LIMIT = 20;
-export const CROSS_ISSUE_INFLUENCE_DAILY_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const RUNLESS_ISSUE_WRITE_BURST_LIMIT = 60;
+export const RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS = 10 * 60 * 1000;
 export const CROSS_ISSUE_INFLUENCE_ENFORCE_AT = new Date("2026-08-11T00:00:00.000Z");
 
 const CROSS_ISSUE_INFLUENCE_ACTIVITY = "issue.cross_issue_influence_observed";
 const CROSS_ISSUE_INFLUENCE_REJECTED_ACTIVITY = "issue.cross_issue_influence_cap_rejected";
 
 /**
- * Every kind shares one per-run counter (or per-agent rolling 24-hour counter
- * for runless writes authorized via tasks:write_without_run). `interaction_resolution`
+ * Every kind shares one per-run counter (or per-agent rolling 10-minute burst
+ * guard for runless writes authorized via tasks:write_without_run). `interaction_resolution`
  * covers the issue-thread accept/reject/respond/verdict routes: an open `anyone`
  * resolver audience is not a licence to resolve, wake, and spawn suggested tasks
  * across the whole company from one run.
@@ -24,10 +25,11 @@ export type CrossIssueInfluenceKind = "comment" | "update" | "interaction_resolu
 export type CrossIssueInfluenceDecision = {
   allowed: boolean;
   mode: "log_only" | "enforce";
-  scope?: "run" | "daily";
+  scope?: "run" | "burst";
   count: number;
   cap: number;
   enforceAt: string;
+  retryAfterSeconds?: number;
 };
 
 export function crossIssueInfluenceRunContextError() {
@@ -62,6 +64,34 @@ export function evaluateCrossIssueInfluenceLimit(input: {
   };
 }
 
+export function evaluateRunlessIssueWriteBurstLimit(input: {
+  priorCount: number;
+  oldestCreatedAt?: Date | null;
+  now?: Date;
+}): CrossIssueInfluenceDecision {
+  const now = input.now ?? new Date();
+  const mode = now >= CROSS_ISSUE_INFLUENCE_ENFORCE_AT ? "enforce" : "log_only";
+  const nextCount = input.priorCount + 1;
+  const allowed = mode === "log_only" || nextCount <= RUNLESS_ISSUE_WRITE_BURST_LIMIT;
+  let retryAfterSeconds: number | undefined;
+  if (!allowed) {
+    const maxSeconds = Math.ceil(RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS / 1000);
+    const remainingMs = input.oldestCreatedAt
+      ? input.oldestCreatedAt.getTime() + RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS - now.getTime()
+      : RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS;
+    retryAfterSeconds = Math.min(maxSeconds, Math.max(1, Math.ceil(remainingMs / 1000)));
+  }
+  return {
+    allowed,
+    mode,
+    scope: "burst",
+    count: nextCount,
+    cap: RUNLESS_ISSUE_WRITE_BURST_LIMIT,
+    enforceAt: CROSS_ISSUE_INFLUENCE_ENFORCE_AT.toISOString(),
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+  };
+}
+
 /**
  * Atomically observes one cross-issue influence attempt for a heartbeat run.
  *
@@ -87,15 +117,18 @@ export async function observeCrossIssueInfluence(
   if (input.runId === undefined || input.runId === null) {
     if (!input.allowWithoutRun) throw crossIssueInfluenceRunContextError();
     const now = input.now ?? new Date();
-    const windowStart = new Date(now.getTime() - CROSS_ISSUE_INFLUENCE_DAILY_WINDOW_MS);
+    const windowStart = new Date(now.getTime() - RUNLESS_ISSUE_WRITE_BURST_WINDOW_MS);
 
     return db.transaction(async (tx) => {
       await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`cross-issue-influence-daily:${input.companyId}:${input.agentId}`}, 0))`,
+        sql`select pg_advisory_xact_lock(hashtextextended(${`cross-issue-influence-burst:${input.companyId}:${input.agentId}`}, 0))`,
       );
 
-      const priorCount = await tx
-        .select({ count: count() })
+      const windowRow = await tx
+        .select({
+          count: count(),
+          oldestCreatedAt: min(activityLog.createdAt),
+        })
         .from(activityLog)
         .where(and(
           eq(activityLog.companyId, input.companyId),
@@ -104,11 +137,19 @@ export async function observeCrossIssueInfluence(
           eq(activityLog.action, CROSS_ISSUE_INFLUENCE_ACTIVITY),
           gt(activityLog.createdAt, windowStart),
         ))
-        .then((rows) => Number(rows[0]?.count ?? 0));
-      const decision: CrossIssueInfluenceDecision = {
-        ...evaluateCrossIssueInfluenceLimit({ priorCount, now }),
-        scope: "daily",
-      };
+        .then((rows) => rows[0]);
+      const priorCount = Number(windowRow?.count ?? 0);
+      const oldestCreatedAt =
+        windowRow?.oldestCreatedAt instanceof Date
+          ? windowRow.oldestCreatedAt
+          : windowRow?.oldestCreatedAt
+            ? new Date(windowRow.oldestCreatedAt)
+            : null;
+      const decision = evaluateRunlessIssueWriteBurstLimit({
+        priorCount,
+        oldestCreatedAt,
+        now,
+      });
 
       await tx.insert(activityLog).values({
         companyId: input.companyId,
@@ -125,7 +166,7 @@ export async function observeCrossIssueInfluence(
         ...(input.now ? { createdAt: input.now } : {}),
         details: {
           kind: input.kind,
-          scope: "daily",
+          scope: "burst",
           withoutRun: true,
           sourceIssueId: null,
           targetIssueId: input.targetIssueId,
@@ -135,12 +176,15 @@ export async function observeCrossIssueInfluence(
           mode: decision.mode,
           enforceAt: decision.enforceAt,
           allowed: decision.allowed,
+          ...(decision.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: decision.retryAfterSeconds }
+            : {}),
         },
       });
 
       const logContext = {
         event: "cross_issue_influence_cap",
-        scope: "daily",
+        scope: "burst",
         companyId: input.companyId,
         runId: null,
         agentId: input.agentId,
@@ -152,11 +196,14 @@ export async function observeCrossIssueInfluence(
         mode: decision.mode,
         enforceAt: decision.enforceAt,
         allowed: decision.allowed,
+        ...(decision.retryAfterSeconds !== undefined
+          ? { retryAfterSeconds: decision.retryAfterSeconds }
+          : {}),
       };
       if (decision.allowed) {
         logger.info(logContext, "runless issue write observed");
       } else {
-        logger.warn(logContext, "runless issue write daily cap exceeded");
+        logger.warn(logContext, "runless issue write burst limit exceeded");
       }
 
       return decision;
@@ -273,12 +320,13 @@ export function crossIssueInfluenceLimitError(
   context: { actorLabel?: string | null; assigneeLabel?: string | null; issueIdentifier?: string | null } = {},
 ) {
   // The cap is a rate backstop, not a permission decision — the shared copy
-  // contract says so explicitly, and names the next run (or daily window) as the way forward.
+  // contract says so explicitly, and names the next run (or burst window) as the way forward.
   const { body } = issueWriteDenialResponse("cross_issue_influence_cap_exceeded", {
     ...context,
     cap: decision.cap,
     scope: decision.scope ?? "run",
     count: decision.count,
+    retryAfterSeconds: decision.retryAfterSeconds ?? null,
     enforceAt: decision.enforceAt,
   });
   return {
@@ -288,6 +336,9 @@ export function crossIssueInfluenceLimitError(
       cap: decision.cap,
       ...(decision.scope ? { scope: decision.scope } : {}),
       count: decision.count,
+      ...(decision.retryAfterSeconds !== undefined
+        ? { retryAfterSeconds: decision.retryAfterSeconds }
+        : {}),
       mode: decision.mode,
       enforceAt: decision.enforceAt,
     },

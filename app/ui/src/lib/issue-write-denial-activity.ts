@@ -26,8 +26,18 @@ export function issueWriteDenialForActivity(
       ...labels,
       issueIdentifier: typeof details?.identifier === "string" ? details.identifier : null,
       cap: typeof details?.cap === "number" ? details.cap : null,
-      scope: details?.scope === "daily" ? "daily" : details?.scope === "run" ? "run" : null,
+      // Legacy activity rows saved before the daily cap was replaced by the
+      // 10-minute burst limit carry scope "daily"; map them to "burst" so they
+      // still render as a runless write limit rather than a per-run cap.
+      scope:
+        details?.scope === "burst" || details?.scope === "daily"
+          ? "burst"
+          : details?.scope === "run"
+            ? "run"
+            : null,
       count: typeof details?.count === "number" ? details.count : null,
+      retryAfterSeconds:
+        typeof details?.retryAfterSeconds === "number" ? details.retryAfterSeconds : null,
       enforceAt: typeof details?.enforceAt === "string" ? details.enforceAt : null,
     },
   };
