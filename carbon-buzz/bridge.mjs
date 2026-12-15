@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { minutesFromConfig, recordUnanswered } from './unanswered.mjs';
 import { acquireLock, releaseLock } from './lock.mjs';
-import { activeChat, conversationIdFrom, firstPrompt, handoverRequest, projectFromMetadata, rolloverConfig, rolloverReason, tokensFromMetadata, turnRunning } from './rollover.mjs';
+import { activeChat, carryOn, conversationIdFrom, firstPrompt, handoverRequest, planModelFromMetadata, projectFromMetadata, rolloverConfig, rolloverReason, standDown, tokensFromMetadata, turnRunning } from './rollover.mjs';
 
 const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, maxQueue: 50, retryMs: 5000, maxRetryMs: 300000,
   reconnectMs: 5000, confirmMs: 30000, refusedRetryMs: 300000, tickMs: 1000, quietMs: 0, agentArgs: [], agentExe: process.env.ANTIGRAVITY_AGENTAPI_EXE,
@@ -148,6 +148,11 @@ To reply, write ONE file in ${cfg.outbox} named <anything>.json containing:
 ${JSON.stringify({ channel: m.channel, replyTo: m.id, token: m.token, text: 'your reply' })}
 Copy the token exactly: it's single-use, lasts 24 hours, and without it the reply is refused. It is posted for you. Keep it short. Only write @Name if you need that agent to act. If no reply is needed, write nothing.`;
 
+// GH-84. Why this bridge won't roll over, or null. Set at the start when the config has no planModel, and by a new chat that
+// came up on the wrong model. Only a restart clears it. The bridge keeps talking to its active chat either way.
+let rollOff = ro && !ro.planModel ? 'rollover.planModel is not set' : null;
+if (rollOff) { delete st.roll; log({ ev: 'rollover-off', why: rollOff }); }
+
 const agentapi = (args, env = {}) => new Promise((ok, no) => execFile(cfg.agentExe, [...cfg.agentArgs, 'agentapi', ...args],
   { timeout: 300000, windowsHide: true, env: { ...process.env, ...env } }, (e, out, err) => (e ? no(new Error(String(err || e.message).slice(0, 300))) : ok(out))));
 const backoff = (tries) => now() + Math.min(cfg.maxRetryMs, cfg.retryMs * 2 ** Math.min(tries - 1, 10));
@@ -156,6 +161,7 @@ const backoff = (tries) => now() + Math.min(cfg.maxRetryMs, cfg.retryMs * 2 ** M
 // Steps are saved as they happen, so a restart picks up where it stopped (and never asks the old chat twice).
 async function rollover() {
   const a = activeChat(st, cfg, now());
+  if (rollOff) return false;
   if (!st.roll) {
     if (turnRunning(a, ro, now())) return false;   // never move a chat on in the middle of a turn
     let meta = null;
@@ -174,13 +180,30 @@ async function rollover() {
     save(); return true;
   }
   if (R.note == null && now() - R.askedAt < ro.noteWaitMinutes * 60000) return true;   // still waiting for the note
-  let nid = null;
-  try {
-    const out = await agentapi(['new-conversation', '--model=' + ro.model, '--title=' + cfg.name + ' (continued)', firstPrompt(cfg.name, ro, cfg.outbox, R.note)],
+  // The id is saved before the check, so a restart in between checks this same chat instead of starting another.
+  if (!R.to) try {
+    // The note is the old chat's own words. A live reply token quoted in it would let a rejected chat post, so it goes.
+    const note = R.note == null ? null : [...Object.keys(st.tokens), R.token].reduce((t, k) => t.replaceAll(k, '[token removed]'), R.note);
+    const out = await agentapi(['new-conversation', '--model=' + ro.model, '--title=' + cfg.name + ' (continued)', firstPrompt(cfg.name, ro, cfg.outbox, note)],
       R.project ? { ANTIGRAVITY_PROJECT_ID: R.project } : {});
-    nid = conversationIdFrom(out);
-    if (!nid) throw new Error('no conversation id in: ' + String(out).slice(0, 200));
+    const made = conversationIdFrom(out);
+    if (!made) throw new Error('no conversation id in: ' + String(out).slice(0, 200));
+    R.to = made; save();
   } catch (e) { R.tries += 1; nextTry = backoff(R.tries); save(); log({ ev: 'rollover-new-failed', tries: R.tries, err: e.message }); return true; }
+  const nid = R.to;
+  // Did it come up on the right model? A few quick tries, in case a chat this new can't be read yet.
+  let got = null, err = null;
+  for (let i = 0; i < 3 && got == null; i++) {
+    if (i) await new Promise((r) => setTimeout(r, Math.min(1000, cfg.retryMs)));
+    try { got = planModelFromMetadata(await agentapi(['get-conversation-metadata', nid])); err = null; } catch (e) { err = e.message; }
+  }
+  if (got !== ro.planModel) {
+    rollOff = 'the new chat did not come up on the right model';
+    delete st.roll; st.active.stayed = true; save();   // the waiting message now goes to the old chat, once
+    log({ ev: 'rollover-rejected', from: R.from, chat: nid, want: ro.planModel, got: got == null ? null : got.slice(0, 80), ...(err ? { err } : {}) });
+    try { await agentapi(['send-message', '--title=Cancelled', nid, standDown(cfg.name)]); } catch (e) { log({ ev: 'rollover-standdown-failed', chat: nid, err: e.message }); }
+    return false;
+  }
   // The old chat is kept as it is (agentapi has no archive command; nothing here deletes a chat).
   st.previous = [...(st.previous || []), { conversationId: R.from, until: now(), reason: R.reason }].slice(-20);
   st.active = { conversationId: nid, seed: cfg.conversationId, startedAt: now(), turns: 1, lastWakeAt: now(), busySince: now() };
@@ -203,7 +226,9 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
     // (PR 66 review, finding 1).
     if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now(), conv: to }; save(); }
     try {
-      await agentapi(['send-message', '--title=Buzz message', to, wakeText(m)]); st.pending.shift();
+      const stayed = !!(ro && st.active.stayed);
+      await agentapi(['send-message', '--title=Buzz message', to, wakeText(m) + (stayed ? carryOn : '')]); st.pending.shift();
+      if (stayed) delete st.active.stayed;
       // PR 163 check (Gravity, finding 2): the turn belongs to THIS wake's token, so a late reply to an earlier wake
       // cannot clear it while this one is still running.
       if (ro) { const a = activeChat(st, cfg, now()); a.turns += 1; a.lastWakeAt = now();

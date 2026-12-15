@@ -62,6 +62,7 @@
 // A bridge not listening that long gives one line in the shadow log, and one more when it recovers. With --notify-buzz the
 // same two go to the owner pubkey as Buzz DMs. Without an owner pubkey they are only logged, never sent to Crumpet instead.
 // While Buzz is down the DM is held and retried every run; after a recovery one DM covers the whole episode.
+// A chat rollover the bridge refused (wrong model, GH-84) gives one more notice by the same rules.
 // Followed in <out>.bridges.json. The printed line then adds "bridges: Carbon listening, Gravity DEAF 25m".
 
 import { readFileSync, appendFileSync, existsSync, writeFileSync, renameSync } from 'node:fs';
