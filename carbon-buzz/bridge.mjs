@@ -20,7 +20,7 @@ mkdirSync(cfg.dataDir, { recursive: true }); mkdirSync(cfg.outbox, { recursive: 
 const lockFile = join(cfg.dataDir, 'bridge.lock');
 const lock = acquireLock(lockFile);
 if (!lock.ok) {
-  console.error(`not starting: another bridge (pid ${lock.holder?.pid ?? 'unknown'}) holds ${lockFile}`);
+  console.error(`not starting: another bridge (pid ${lock.holder?.pid ?? 'unknown'}) holds ${lockFile} (${lock.reason})`);
   process.exit(1);
 }
 process.on('exit', () => releaseLock(lockFile));

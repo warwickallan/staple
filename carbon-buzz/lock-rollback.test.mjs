@@ -3,9 +3,11 @@
 // Portable node:test suite (temp dirs + pretend Buzz lib). Run: node --test lock-rollback.test.mjs (from carbon-buzz/).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { acquireLock, releaseLock } from './lock.mjs';
 
@@ -37,7 +39,7 @@ function setup(state) {
   const cfg = join(dir, 'cfg.json');
   writeFileSync(cfg, JSON.stringify({ buzzDir: dir, identity: join(dir, 'id.txt'), conversationId: 'conv-1', dataDir, outbox: join(dir, 'outbox'),
     agentExe: process.execPath, agentArgs: [join(dir, 'agent.mjs')], tickMs: 50, retryMs: 50, maxRetryMs: 100, reconnectMs: 200 }));
-  if (state) { execFileSync(process.execPath, ['-e', `require('fs').mkdirSync(${JSON.stringify(dataDir)},{recursive:true})`]); writeFileSync(join(dataDir, 'state.json'), JSON.stringify(state)); }
+  if (state) { mkdirSync(dataDir, { recursive: true }); writeFileSync(join(dataDir, 'state.json'), JSON.stringify(state)); }
   const wakes = join(dir, 'wakes.jsonl');
   const procs = [];
   const start = (bridge = join(here, 'bridge.mjs')) => {
@@ -80,9 +82,102 @@ test('lock: a live holder makes a second start refuse; a stale or unreadable loc
     const took = acquireLock(file, { pid: 303, alive: () => false });
     assert.equal(took.ok, true); assert.equal(took.tookOver.pid, 101);
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, 303);
-    writeFileSync(file, 'not json');
-    const fromJunk = acquireLock(file, { pid: 404, alive: () => true });
-    assert.equal(fromJunk.ok, true); assert.equal(fromJunk.tookOver.unreadable, true);
+    assert.ok(!existsSync(file + '.takeover'), 'the takeover sidecar is removed afterwards');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const age = (file, seconds) => { const t = new Date(Date.now() - seconds * 1000); utimesSync(file, t, t); };
+
+test('race 1: an empty or unreadable lock that is still young is refused, never unlinked; only an old one is taken over', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gh22-unit-')), file = join(dir, 'bridge.lock');
+  try {
+    for (const content of ['', '{"pid":']) {   // a lock caught mid-write by an older bridge, or truncated
+      writeFileSync(file, content);
+      const young = acquireLock(file, { pid: 202 });
+      assert.deepEqual([young.ok, young.reason], [false, 'starting']);
+      assert.equal(readFileSync(file, 'utf8'), content, 'the young lock is left exactly as it was');
+      age(file, 10);
+      const old = acquireLock(file, { pid: 202 });
+      assert.equal(old.ok, true); assert.equal(old.tookOver.unreadable, true);
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, 202);
+      rmSync(file);
+    }
+    // And a fresh lock is never visible empty: it is linked into place already written.
+    assert.equal(acquireLock(file, { pid: 303 }).ok, true);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, 303);
+    assert.deepEqual(readdirSync(dir).sort(), ['bridge.lock'], 'no temp files left behind');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('race 2: a stale takeover is serialised by the sidecar; a crashed sidecar is recovered; the lock is re-read under it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gh22-unit-')), file = join(dir, 'bridge.lock'), side = file + '.takeover';
+  try {
+    writeFileSync(file, JSON.stringify({ pid: 101 }));
+    writeFileSync(side, JSON.stringify({ pid: 555 }));   // another bridge is taking over right now
+    const busy = acquireLock(file, { pid: 202, alive: () => false });
+    assert.deepEqual([busy.ok, busy.reason], [false, 'takeover-in-progress']);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, 101, 'the lock is untouched');
+
+    age(side, 10);   // that bridge crashed mid-takeover
+    const recovered = acquireLock(file, { pid: 202, alive: () => false });
+    assert.equal(recovered.ok, true); assert.equal(recovered.tookOver.pid, 101);
+    assert.ok(!existsSync(side));
+
+    // Another bridge finishes its takeover between our first look and our sidecar: the re-read sees it live.
+    writeFileSync(file, JSON.stringify({ pid: 101 }));
+    const fs = { ...nodeFs, linkSync: (from, to) => { nodeFs.linkSync(from, to); if (to === side) nodeFs.writeFileSync(file, JSON.stringify({ pid: 777 })); } };
+    const lost = acquireLock(file, { pid: 202, alive: (p) => p === 777, fs });
+    assert.deepEqual([lost.ok, lost.reason, lost.holder?.pid], [false, 'live', 777]);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, 777, 'the winner keeps its lock');
+    assert.ok(!existsSync(side), 'our sidecar is removed even when we lose');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Windows sharing errors: a brief EPERM/EBUSY is retried; one that persists refuses cleanly instead of crashing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gh22-unit-')), file = join(dir, 'bridge.lock');
+  const failing = (n, code) => { let left = n; return (...a) => { if (left-- > 0) throw Object.assign(new Error(code), { code }); return nodeFs.readFileSync(...a); }; };
+  try {
+    writeFileSync(file, JSON.stringify({ pid: 101 }));
+    const brief = acquireLock(file, { pid: 202, alive: () => true, fs: { ...nodeFs, readFileSync: failing(2, 'EBUSY') } });
+    assert.deepEqual([brief.ok, brief.reason, brief.holder?.pid], [false, 'live', 101]);
+    const stuck = acquireLock(file, { pid: 202, alive: () => true, fs: { ...nodeFs, readFileSync: failing(1e9, 'EPERM') } });
+    assert.deepEqual([stuck.ok, stuck.reason], [false, 'busy']);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, 101);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('real race: 8 processes taking over the same dead-pid lock at once, 5 rounds, exactly one wins each time', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gh22-race-')), file = join(dir, 'bridge.lock');
+  const child = join(dir, 'child.mjs');
+  writeFileSync(child, `import { existsSync, writeFileSync } from 'node:fs';
+import { acquireLock } from ${JSON.stringify(pathToFileURL(join(here, 'lock.mjs')).href)};
+const [go, out, done] = process.argv.slice(2);
+while (!existsSync(go)) await new Promise((r) => setTimeout(r, 2));
+writeFileSync(out, JSON.stringify(acquireLock(${JSON.stringify(file)})));
+while (!existsSync(done)) await new Promise((r) => setTimeout(r, 10));   // stay alive so a winner's pid stays live
+`);
+  try {
+    for (let round = 0; round < 5; round++) {
+      writeFileSync(file, JSON.stringify({ pid: await deadPid(), startedAt: 'x' }));
+      const go = join(dir, `go${round}`), done = join(dir, `done${round}`);
+      const kids = Array.from({ length: 8 }, (_, i) => {
+        const out = join(dir, `r${round}-${i}.json`);
+        const p = spawn(process.execPath, [child, go, out, done], { stdio: 'ignore' });
+        return { out, exited: new Promise((r) => p.on('exit', r)) };
+      });
+      let results;
+      try {
+        await new Promise((r) => setTimeout(r, 400));   // let all 8 reach the starting line
+        writeFileSync(go, '');
+        assert.ok(await waitFor(() => kids.every((k) => existsSync(k.out)), 15000), 'every process answered');
+        results = kids.map((k) => JSON.parse(readFileSync(k.out, 'utf8')));
+      } finally {
+        writeFileSync(done, '');   // always release the children, even when an assertion above fails
+        await Promise.all(kids.map((k) => k.exited));
+      }
+      assert.equal(results.filter((r) => r.ok).length, 1, `round ${round}: ${JSON.stringify(results.map((r) => r.ok ? 'ok' : r.reason))}`);
+      rmSync(file, { force: true });
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -123,7 +218,7 @@ test('bridge: a stale lock left by a crashed bridge is taken over, and a clean s
 
 function preBridgeFiles(dir) {
   try {
-    for (const f of ['bridge.mjs', 'unanswered.mjs']) writeFileSync(join(dir, f), execFileSync('git', ['show', `${PRE_161}:carbon-buzz/${f}`], { cwd: here, maxBuffer: 1 << 24 }));
+    for (const f of ['bridge.mjs', 'unanswered.mjs']) writeFileSync(join(dir, f), execFileSync('git', ['show', `${PRE_161}:carbon-buzz/${f}`], { cwd: here, maxBuffer: 1 << 24, stdio: ['ignore', 'pipe', 'ignore'] }));
     return join(dir, 'bridge.mjs');
   } catch { return null; }
 }

@@ -150,6 +150,7 @@ test('size trigger: at the turn limit the old chat is asked for a handover, a ne
     assert.ok(nc[0].args.includes('--model=pro'), 'keeps the configured model');
     assert.equal(nc[0].project, 'proj-conv-1', 'new chat goes in the old chat\'s project');
     const prompt = nc[0].args.at(-1);
+    assert.ok(prompt.startsWith('[BRIDGE ROLLOVER, not typed by Warwick]'), 'the new chat\'s first prompt is marked as the bridge\'s, not Warwick\'s');
     assert.ok(prompt.includes('read C:\\Staple\\AGENTS.md') && prompt.includes('Task: GH-84 on PR 999'), 'preamble plus the note');
     const st = h.state(); assert.ok(st.active.conversationId.startsWith('conv-new-'));
     assert.ok(h.wakes()[2].args.includes(st.active.conversationId) && h.wakes()[2].args.at(-1).includes('three'), 'next message routed to the new chat');
