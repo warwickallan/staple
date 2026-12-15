@@ -3655,6 +3655,13 @@
       "when": 1797280633593,
       "tag": "0523_lead_user_goal_links",
       "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1797349323459,
+      "tag": "0524_narrow_ceo_manage_permissions_grant",
+      "breakpoints": true
     }
   ]
 }
