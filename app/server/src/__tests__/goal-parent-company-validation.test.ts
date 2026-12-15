@@ -236,7 +236,7 @@ describeDatabase("goal parent company validation", () => {
     }
   });
 
-  it("allows concurrent parent edits without conflicting with foreign-key checks", async () => {
+  it("serialises concurrent parent edits: no foreign-key conflict, and a two-goal cycle is refused (GH-14)", async () => {
     const companyId = await company();
     const service = goalService(db);
     const first = await service.create(companyId, { title: "First" });
@@ -271,15 +271,24 @@ describeDatabase("goal parent company validation", () => {
           from pg_locks where locktype = 'advisory' and not granted
           and ${ownerPid} = any(pg_blocking_pids(pid))`);
         return waiting.count;
-      }, { timeout: 5_000 }).toBe(2);
+      }, { timeout: 5_000 }).toBe(1);
+      // the other edit queues behind the per-company goal-parent lock, not the gate
+      const [queued] = await db.execute<{ count: number }>(sql`select count(*)::int as count
+        from pg_locks where locktype = 'advisory' and not granted`);
+      expect(queued.count).toBe(2);
       release();
       await gate;
-      const failures = (await edits).flatMap((result) => result.status === "rejected"
-        ? [result.reason?.cause?.code ?? result.reason?.code ?? String(result.reason)]
+      const settled = await edits;
+      const failures = settled.flatMap((result) => result.status === "rejected"
+        ? [result.reason?.cause?.code ?? result.reason?.code ?? String(result.reason?.message ?? result.reason)]
         : []);
-      expect(failures).toEqual([]);
-      expect(await service.getById(first.id)).toMatchObject({ parentId: second.id });
-      expect(await service.getById(second.id)).toMatchObject({ parentId: first.id });
+      expect(settled.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).not.toMatch(/^(23503|40P01)$/);
+      const rejected = settled.find((result) => result.status === "rejected") as PromiseRejectedResult;
+      expect(String(rejected.reason?.message)).toMatch(/cycle/);
+      const parents = [(await service.getById(first.id))?.parentId, (await service.getById(second.id))?.parentId];
+      expect(parents.filter(Boolean)).toHaveLength(1);
     } finally {
       release();
       await Promise.allSettled([gate, ...(edits ? [edits] : [])]);

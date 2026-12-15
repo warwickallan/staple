@@ -15,6 +15,7 @@ import {
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { companySkills } from "./company_skills.js";
+import { goals } from "./goals.js";
 import { issues } from "./issues.js";
 import { projects } from "./projects.js";
 import { routines } from "./routines.js";
@@ -144,6 +145,8 @@ export const responsibilityLinks = pgTable(
     routineId: uuid("routine_id").references(() => routines.id, { onDelete: "cascade" }),
     /** A company skill filed here by hand, beside the skills of the agents doing the work. */
     skillId: uuid("skill_id").references(() => companySkills.id, { onDelete: "cascade" }),
+    /** A goal this responsibility serves (GH-14). */
+    goalId: uuid("goal_id").references(() => goals.id, { onDelete: "cascade" }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
@@ -164,9 +167,13 @@ export const responsibilityLinks = pgTable(
     issueIdx: index("responsibility_links_issue_idx").on(table.issueId),
     routineIdx: index("responsibility_links_routine_idx").on(table.routineId),
     skillIdx: index("responsibility_links_skill_idx").on(table.skillId),
+    goalUq: uniqueIndex("responsibility_links_responsibility_goal_uq")
+      .on(table.responsibilityId, table.goalId)
+      .where(sql`${table.goalId} is not null`),
+    goalIdx: index("responsibility_links_goal_idx").on(table.goalId),
     singleTargetCheck: check(
       "responsibility_links_single_target_check",
-      sql`(${table.projectId} is not null)::int + (${table.issueId} is not null)::int + (${table.routineId} is not null)::int + (${table.skillId} is not null)::int = 1`,
+      sql`(${table.projectId} is not null)::int + (${table.issueId} is not null)::int + (${table.routineId} is not null)::int + (${table.skillId} is not null)::int + (${table.goalId} is not null)::int = 1`,
     ),
   }),
 );

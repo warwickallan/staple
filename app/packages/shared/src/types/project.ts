@@ -144,6 +144,8 @@ export interface Project {
   privacyOwnerUserId?: string | null;
   status: ProjectStatus;
   leadAgentId: string | null;
+  /** GH-14: a human project lead; at most one of this and leadAgentId. */
+  leadUserId?: string | null;
   /**
    * PAP-749 task 1d: the project's decision owner. A Needs You card on this
    * project's work that names no person goes to this user's "For you" list,
