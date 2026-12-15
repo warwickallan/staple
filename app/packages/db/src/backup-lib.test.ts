@@ -2,10 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import postgres from "postgres";
-import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
-import { ensurePostgresDatabase } from "./client.js";
+import { createBufferedTextFileWriter, formatDatabaseBackupResult, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
+import { applyPendingMigrations, ensurePostgresDatabase } from "./client.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
@@ -37,6 +38,77 @@ async function createSiblingDatabase(connectionString: string, databaseName: str
   const targetUrl = new URL(connectionString);
   targetUrl.pathname = `/${databaseName}`;
   return targetUrl.toString();
+}
+
+async function readBackupSchemaCatalog(sql: ReturnType<typeof postgres>) {
+  return {
+    tables: await sql<{ schema: string; name: string; kind: string; persistence: string; rls: boolean; forceRls: boolean }[]>`
+      SELECT n.nspname AS schema, c.relname AS name, c.relkind AS kind, c.relpersistence AS persistence,
+             c.relrowsecurity AS rls, c.relforcerowsecurity AS "forceRls"
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_%'
+      ORDER BY n.nspname, c.relname
+    `,
+    columns: await sql<{ schema: string; table: string; name: string; type: string; udtSchema: string; udtName: string; nullable: string; default: string | null; identity: string; generated: string; characterLength: number | null; precision: number | null; scale: number | null; datetimePrecision: number | null; generation: string | null }[]>`
+      SELECT table_schema AS schema, table_name AS table, column_name AS name, data_type AS type,
+             udt_schema AS "udtSchema", udt_name AS "udtName", is_nullable AS nullable,
+             column_default AS "default", is_identity AS identity, is_generated AS generated,
+             character_maximum_length AS "characterLength", numeric_precision AS precision,
+             numeric_scale AS scale, datetime_precision AS "datetimePrecision", generation_expression AS generation
+      FROM information_schema.columns
+      WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_schema NOT LIKE 'pg_%'
+      ORDER BY table_schema, table_name, ordinal_position
+    `,
+    constraints: await sql<{ schema: string; table: string; name: string; type: string; definition: string; validated: boolean }[]>`
+      SELECT n.nspname AS schema, t.relname AS table, c.conname AS name, c.contype AS type,
+             pg_get_constraintdef(c.oid, true) AS definition, c.convalidated AS validated
+      FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_%'
+      ORDER BY n.nspname, t.relname, c.conname
+    `,
+    indexes: await sql<{ schema: string; table: string; name: string; definition: string }[]>`
+      SELECT schemaname AS schema, tablename AS table, indexname AS name, indexdef AS definition
+      FROM pg_indexes WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname NOT LIKE 'pg_%'
+      ORDER BY schemaname, tablename, indexname
+    `,
+    routines: await sql<{ schema: string; name: string; arguments: string; definition: string }[]>`
+      SELECT n.nspname AS schema, p.proname AS name, pg_get_function_identity_arguments(p.oid) AS arguments,
+             replace(pg_get_functiondef(p.oid), E'\\r\\n', E'\\n') AS definition
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE p.prokind IN ('f', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_%'
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+      ORDER BY n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
+    `,
+    triggers: await sql<{ schema: string; table: string; name: string; definition: string; enabled: string }[]>`
+      SELECT n.nspname AS schema, c.relname AS table, t.tgname AS name, pg_get_triggerdef(t.oid, true) AS definition,
+             t.tgenabled AS enabled
+      FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE NOT t.tgisinternal AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_%'
+      ORDER BY n.nspname, c.relname, t.tgname
+    `,
+    views: await sql<{ schema: string; name: string; definition: string }[]>`
+      SELECT schemaname AS schema, viewname AS name, definition FROM pg_views
+      WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname NOT LIKE 'pg_%'
+      ORDER BY schemaname, viewname
+    `,
+    sequences: await sql<{ schema: string; name: string; type: string; start: string; minimum: string; maximum: string; increment: string; cycle: boolean }[]>`
+      SELECT schemaname AS schema, sequencename AS name, data_type AS type, start_value::text AS start,
+             min_value::text AS minimum, max_value::text AS maximum, increment_by::text AS increment,
+             cycle AS cycle
+      FROM pg_sequences WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname NOT LIKE 'pg_%'
+      ORDER BY schemaname, sequencename
+    `,
+    enums: await sql<{ schema: string; name: string; labels: string[] }[]>`
+      SELECT n.nspname AS schema, t.typname AS name, array_agg(e.enumlabel ORDER BY e.enumsortorder) AS labels
+      FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace JOIN pg_enum e ON e.enumtypid = t.oid
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_%'
+      GROUP BY n.nspname, t.typname ORDER BY n.nspname, t.typname
+    `,
+    extensions: await sql<{ name: string; schema: string }[]>`
+      SELECT e.extname AS name, n.nspname AS schema FROM pg_extension e
+      JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname <> 'plpgsql' ORDER BY e.extname
+    `,
+  };
 }
 
 afterEach(async () => {
@@ -76,6 +148,229 @@ describe("createBufferedTextFileWriter", () => {
 });
 
 describeEmbeddedPostgres("runDatabaseBackup", () => {
+  it("round-trips the migrated catalogue and applies migration 0523 after restore", async () => {
+    const source = await createTempDatabase();
+    const target = await createSiblingDatabase(source, "migration_0523_restore_target");
+    const migrationTarget = await createSiblingDatabase(source, "migration_0523_pending_restore_target");
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    const targetSql = postgres(target, { max: 1, onnotice: () => {} });
+    const migrationTargetSql = postgres(migrationTarget, { max: 1, onnotice: () => {} });
+    const migration = fs.readFileSync(new URL("./migrations/0523_lead_user_goal_links.sql", import.meta.url), "utf8");
+    const migrationHash = createHash("sha256").update(migration).digest("hex");
+    try {
+      const migratedSourceCatalog = await readBackupSchemaCatalog(sourceSql);
+      const backup = await runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("migrated-db-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      await runDatabaseRestore({ connectionString: target, backupFile: backup.backupFile });
+      const restoredCatalog = await readBackupSchemaCatalog(targetSql);
+      for (const section of Object.keys(migratedSourceCatalog) as Array<keyof typeof migratedSourceCatalog>) {
+        expect(restoredCatalog[section], `catalogue section ${section}`).toEqual(migratedSourceCatalog[section]);
+      }
+
+      await sourceSql.unsafe(`
+        ALTER TABLE public.responsibility_links DROP CONSTRAINT responsibility_links_single_target_check;
+        ALTER TABLE public.responsibility_links DROP CONSTRAINT responsibility_links_goal_id_goals_id_fk;
+        DROP INDEX public.responsibility_links_responsibility_goal_uq;
+        DROP INDEX public.responsibility_links_goal_idx;
+        ALTER TABLE public.responsibility_links DROP COLUMN goal_id;
+        ALTER TABLE public.projects DROP COLUMN lead_user_id;
+        ALTER TABLE public.responsibility_links ADD CONSTRAINT responsibility_links_single_target_check
+          CHECK ((project_id IS NOT NULL)::int + (issue_id IS NOT NULL)::int + (routine_id IS NOT NULL)::int + (skill_id IS NOT NULL)::int = 1);
+        DELETE FROM drizzle.__drizzle_migrations WHERE hash = '${migrationHash}';
+      `);
+      const pendingMigrationCatalog = await readBackupSchemaCatalog(sourceSql);
+      const pendingMigrationBackup = await runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("migration-0523-pending-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      await runDatabaseRestore({ connectionString: migrationTarget, backupFile: pendingMigrationBackup.backupFile });
+      const restoredPendingCatalog = await readBackupSchemaCatalog(migrationTargetSql);
+      for (const section of Object.keys(pendingMigrationCatalog) as Array<keyof typeof pendingMigrationCatalog>) {
+        expect(restoredPendingCatalog[section], `pre-0523 catalogue section ${section}`).toEqual(pendingMigrationCatalog[section]);
+      }
+      await applyPendingMigrations(migrationTarget);
+      const migratedCatalog = await readBackupSchemaCatalog(migrationTargetSql);
+      for (const section of Object.keys(migratedSourceCatalog) as Array<keyof typeof migratedSourceCatalog>) {
+        expect(migratedCatalog[section], `post-0523 catalogue section ${section}`).toEqual(migratedSourceCatalog[section]);
+      }
+      const restoredCheck = await migrationTargetSql<{ definition: string }[]>`
+        SELECT pg_get_constraintdef(oid, true) AS definition
+        FROM pg_constraint
+        WHERE conrelid = 'public.responsibility_links'::regclass
+          AND conname = 'responsibility_links_single_target_check'
+      `;
+      expect(restoredCheck).toHaveLength(1);
+      expect(restoredCheck[0]?.definition).toContain("goal_id");
+      expect(await migrationTargetSql`SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations WHERE hash = ${migrationHash}`)
+        .toEqual([{ count: 1 }]);
+    } finally {
+      await sourceSql.end();
+      await targetSql.end();
+      await migrationTargetSql.end();
+    }
+  }, 180_000);
+
+  it("round-trips CHECK and NULLS NOT DISTINCT constraints in JavaScript backups", async () => {
+    const source = await createTempDatabase();
+    const target = await createSiblingDatabase(source, "constraint_restore_target");
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    const targetSql = postgres(target, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`
+        CREATE TABLE public.constraint_restore_fixture (
+          id integer PRIMARY KEY,
+          scope text,
+          value integer,
+          CONSTRAINT constraint_restore_fixture_check CHECK (value >= 0),
+          CONSTRAINT constraint_restore_fixture_unique UNIQUE NULLS NOT DISTINCT (scope)
+        );
+        INSERT INTO public.constraint_restore_fixture VALUES (1, NULL, 3);
+      `);
+      const backup = await runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("constraint-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      await runDatabaseRestore({ connectionString: target, backupFile: backup.backupFile });
+
+      const sourceConstraints = await sourceSql<{ name: string; definition: string }[]>`
+        SELECT conname AS name, pg_get_constraintdef(oid, true) AS definition
+        FROM pg_constraint
+        WHERE conrelid = 'public.constraint_restore_fixture'::regclass
+        ORDER BY conname
+      `;
+      const restoredConstraints = await targetSql<{ name: string; definition: string }[]>`
+        SELECT conname AS name, pg_get_constraintdef(oid, true) AS definition
+        FROM pg_constraint
+        WHERE conrelid = 'public.constraint_restore_fixture'::regclass
+        ORDER BY conname
+      `;
+      expect(restoredConstraints).toEqual(sourceConstraints);
+    } finally {
+      await sourceSql.end();
+      await targetSql.end();
+    }
+  }, 30_000);
+
+  it("fails loudly with the name of a view the JavaScript engine cannot export", async () => {
+    const source = await createTempDatabase();
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe("CREATE VIEW public.js_backup_unsupported_view AS SELECT 1 AS value");
+      await expect(runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("unsupported-view-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      })).rejects.toThrow("view public.js_backup_unsupported_view");
+    } finally {
+      await sourceSql.end();
+    }
+  }, 30_000);
+
+  it("rejects user-defined window functions in JavaScript backups", async () => {
+    const source = await createTempDatabase();
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`CREATE FUNCTION public.js_backup_window() RETURNS bigint
+        LANGUAGE internal WINDOW AS 'window_row_number'`);
+      await expect(runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("window-function-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      })).rejects.toThrow("window function public.js_backup_window");
+    } finally {
+      await sourceSql.end();
+    }
+  }, 30_000);
+
+  it("skips unsupported relations owned by extensions", async () => {
+    const source = await createTempDatabase();
+    const target = await createSiblingDatabase(source, "extension_relation_restore_target");
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    const targetSql = postgres(target, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`CREATE EXTENSION pg_stat_statements`);
+      const backup = await runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("extension-relation-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      await runDatabaseRestore({ connectionString: target, backupFile: backup.backupFile });
+      expect(await targetSql`SELECT extname FROM pg_extension WHERE extname = 'pg_stat_statements'`)
+        .toEqual([{ extname: "pg_stat_statements" }]);
+      expect(await targetSql`SELECT relname FROM pg_class WHERE relname = 'pg_stat_statements'`)
+        .toContainEqual({ relname: "pg_stat_statements" });
+    } finally {
+      await sourceSql.end();
+      await targetSql.end();
+    }
+  }, 30_000);
+
+  it.each([
+    ["missing", path.join(os.tmpdir(), `missing-pg-dump-${process.pid}-${Date.now()}.exe`), "pg_dump is unavailable"],
+    ["failing", process.execPath, "pg_dump failed (exit code 9)"],
+  ] as const)("falls back to JavaScript when pg_dump is %s", async (_mode, binary, reason) => {
+    const connectionString = await createTempDatabase();
+    const originalPgDumpPath = process.env.PAPERCLIP_PG_DUMP_PATH;
+    process.env.PAPERCLIP_PG_DUMP_PATH = binary;
+    try {
+      const backup = await runDatabaseBackup({
+        connectionString,
+        backupDir: createTempDir("pg-dump-fallback-"),
+        backupEngine: "auto",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      expect(backup.engine).toBe("javascript");
+      expect(backup.fallbackReason).toBe(reason);
+      const summary = formatDatabaseBackupResult(backup);
+      expect(summary).toContain(`fallback: ${reason}`);
+      expect(summary).not.toContain(binary);
+      expect(summary).not.toContain(connectionString);
+      expect(gunzipSync(await fs.promises.readFile(backup.backupFile)).toString("utf8"))
+        .toContain(`(fallback: ${reason})`);
+    } finally {
+      if (originalPgDumpPath === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
+      else process.env.PAPERCLIP_PG_DUMP_PATH = originalPgDumpPath;
+    }
+  }, 60_000);
+
+  it("quotes embedded double quotes in JavaScript backup column names", async () => {
+    const source = await createTempDatabase();
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`CREATE TABLE public.js_backup_quoted_columns ("say""hello" text); INSERT INTO public.js_backup_quoted_columns VALUES ('hello')`);
+      const backup = await runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("quoted-column-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      const sqlText = gunzipSync(await fs.promises.readFile(backup.backupFile)).toString("utf8");
+      expect(sqlText).toContain('"say""hello"');
+      const restore = await createSiblingDatabase(source, "quoted_column_restore_target");
+      await runDatabaseRestore({ connectionString: restore, backupFile: backup.backupFile });
+      const restoreSql = postgres(restore, { max: 1, onnotice: () => {} });
+      try {
+        const rows = await restoreSql`SELECT "say""hello" FROM public.js_backup_quoted_columns`;
+        expect(rows).toEqual([{ 'say"hello': "hello" }]);
+      } finally {
+        await restoreSql.end();
+      }
+    } finally {
+      await sourceSql.end();
+    }
+  }, 60_000);
+
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("checkpoint-pg-dump-");
@@ -551,7 +846,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
       const restoreSql = postgres(restoreConnectionString, { max: 1, onnotice: () => {} });
       const originalPgDumpPath = process.env.PAPERCLIP_PG_DUMP_PATH;
       const originalPsqlPath = process.env.PAPERCLIP_PSQL_PATH;
-      process.env.PAPERCLIP_PG_DUMP_PATH = "/bin/false";
+      process.env.PAPERCLIP_PG_DUMP_PATH = process.execPath;
       process.env.PAPERCLIP_PSQL_PATH = "/bin/false";
 
       try {
@@ -584,11 +879,25 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
         });
 
         const backupSql = gunzipSync(await fs.promises.readFile(result.backupFile)).toString("utf8");
+        expect(result.engine).toBe("javascript");
+        expect(result.fallbackReason).toBe("pg_dump failed (exit code 9)");
+        expect(formatDatabaseBackupResult(result)).toContain("fallback: pg_dump failed (exit code 9)");
+        expect(backupSql).toContain("-- Backup engine: javascript (fallback: pg_dump failed (exit code 9))");
         expect(backupSql.indexOf("-- Data for: public.aaa_child_records")).toBeGreaterThan(-1);
         expect(backupSql.indexOf("-- Data for: public.aaa_child_records")).toBeLessThan(
           backupSql.indexOf("-- Data for: public.zzz_parent_records"),
         );
         expect(backupSql).not.toContain(" FROM stdin;");
+
+        const transformed = await runDatabaseBackup({
+          connectionString: sourceConnectionString,
+          backupDir: createTempDir("paperclip-copy-fk-transform-backup-"),
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          backupEngine: "auto",
+          excludeTables: ["public.not_present"],
+        });
+        expect(transformed.engine).toBe("javascript");
+        expect(transformed.fallbackReason).toBe("data filters or transforms require the JavaScript engine");
 
         await runDatabaseRestore({
           connectionString: restoreConnectionString,
