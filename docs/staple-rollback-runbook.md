@@ -102,9 +102,14 @@ How you know it worked:
 
 ## 4. Roll forward (#23 step 8) — needs Warwick's yes
 
+If the card-sync plugin is installed, it must be linked to NEW's own SDK before NEW starts, or it keeps running on OLD's. `link_sdk` does that and fails if NEW has no SDK. Without a plugin, leave `link_sdk $NEW &&` out of the chain.
+
 ```sh
+P=<the unpacked plugin package, the same path as --plugin-dir>
+link_sdk() { local s=$1/node_modules/@paperclipai/plugin-sdk l=$P/node_modules/@paperclipai/plugin-sdk
+  test -d "$P" && test -f "$s/package.json" && mkdir -p "$(dirname "$l")" && ln -sfn "$s" "$l" && test "$(readlink -f "$l")" = "$(readlink -f "$s")"; }
 ~/stop-test.sh && test -z "$(find $I -name postmaster.pid -print -quit)" && test ! -e $I.rolledback \
- && mv $I $I.rolledback && mv $I.post-$RC $I && ln -sfn $NEW ~/pc && ~/start-test.sh \
+ && mv $I $I.rolledback && mv $I.post-$RC $I && ln -sfn $NEW ~/pc && link_sdk $NEW && ~/start-test.sh \
  && node $H health-version "$V" "$STAPLE_TEST_LOGIN" && node $H no-login && node $H smoke "$STAPLE_TEST_LOGIN"
 node $D companies http://127.0.0.1:3200 "$STAPLE_TEST_LOGIN"; readlink -f ~/pc; stat -c '%a' $I $I/.env
 ```
@@ -114,6 +119,7 @@ How you know it worked:
 - `no-login` prints `PASS unauthenticated ... refused with HTTP 401` (or 403), then `smoke` prints its `PASS` line.
 - `companies: N`, the same as the step 0 count. The post-backup companies are back.
 - `readlink` prints `$NEW`. `stat` prints `700 600`.
+- With the plugin: `readlink -f $P/node_modules/@paperclipai/plugin-sdk` is inside `$NEW`, and the plugin shows as ready.
 
 ## 5. Cleanup
 
@@ -127,10 +133,10 @@ Before any later install, remember the installer prunes `staple-pre-*.tgz` beyon
 
 ## 6. If something fails
 
-Stop, change nothing else, and post on the card: the step, the command, and the output. Nothing is deleted, so the instance you moved aside is the known-good state.
+Stop, change nothing else, and post on the card: the step, the command, and the output. Nothing is deleted, so the instance you moved aside is the known-good state. `link_sdk` and `P` are defined in step 4; leave `link_sdk` out if no plugin is installed.
 
-- Failed in step 3 (after `mv $I $I.post-$RC`): `~/stop-test.sh; mv $I $I.failed-rollback; mv $I.post-$RC $I; ln -sfn $NEW ~/pc; ~/start-test.sh; node $H health-version "$V" "$STAPLE_TEST_LOGIN"`. That is back on the RC with its own data.
-- Failed in step 4 (after `mv $I $I.rolledback`): `~/stop-test.sh; mv $I $I.failed-forward; mv $I.rolledback $I; ln -sfn $OLD ~/pc; ~/start-test.sh; node $H health-version "$OLDV" "$STAPLE_TEST_LOGIN"`. That is back on the rolled-back OLD.
+- Failed in step 3 (after `mv $I $I.post-$RC`): `~/stop-test.sh; mv $I $I.failed-rollback; mv $I.post-$RC $I; ln -sfn $NEW ~/pc; link_sdk $NEW; ~/start-test.sh; node $H health-version "$V" "$STAPLE_TEST_LOGIN"`. That is back on the RC with its own data.
+- Failed in step 4 (after `mv $I $I.rolledback`): `~/stop-test.sh; mv $I $I.failed-forward; mv $I.rolledback $I; ln -sfn $OLD ~/pc; link_sdk $OLD; ~/start-test.sh; node $H health-version "$OLDV" "$STAPLE_TEST_LOGIN"`. That is back on the rolled-back OLD.
 - If a `mv` fails because the target exists, the earlier step left a dir behind. Do not overwrite it. Report it.
 - If recovery also fails, leave the service stopped and report. Do not edit `config.json`, `.env` or `secrets/`.
 
