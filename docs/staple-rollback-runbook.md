@@ -22,6 +22,9 @@ test -d "$OLD" && test "$OLD" != "$NEW" && echo OLD-OK
 node $H health-version "$NEWV" "$STAPLE_TEST_LOGIN"; echo "exit=$?"
 node $D companies http://127.0.0.1:3200 "$STAPLE_TEST_LOGIN"
 stat -c '%a' $I $I/.env
+# start-test.sh returns before the server is ready; a check straight after it fails with "fetch failed"
+wait_version() { local end=$((SECONDS + 300)); until node $H health-version "$1" "$STAPLE_TEST_LOGIN" 2>/dev/null; do
+  ((SECONDS < end)) || { node $H health-version "$1" "$STAPLE_TEST_LOGIN"; return 1; }; sleep 2; done; }
 ```
 
 How you know it worked:
@@ -80,7 +83,7 @@ Manual chain (what the script runs):
 ~/stop-test.sh && test -z "$(find $I -name postmaster.pid -print -quit)" && test ! -e $I.post-$RC \
  && mv $I $I.post-$RC && (umask 077; mkdir -m 700 $I) && tar -C $I -xzpf $A --no-same-owner \
  && ln -sfn $OLD ~/pc && ~/start-test.sh \
- && node $H health-version "$OLDV" "$STAPLE_TEST_LOGIN" && node $H smoke "$STAPLE_TEST_LOGIN"
+ && wait_version "$OLDV" && node $H smoke "$STAPLE_TEST_LOGIN"
 ```
 
 If `$I` is not the instance dir your `config.json` lives in, or the archive lists `external-db/`, stop: the layout is not the installer default.
@@ -94,7 +97,7 @@ node $D companies http://127.0.0.1:3200 "$STAPLE_TEST_LOGIN"
 ```
 
 How you know it worked:
-- `smoke` prints `PASS health and authenticated board API read on :3200`. `health-version` printed nothing and the chain went on, so the running version is `OLDV`.
+- `smoke` prints `PASS health and authenticated board API read on :3200`. `wait_version` printed nothing and the chain went on, so the running version is `OLDV`.
 - `readlink` prints `$OLD`. `stat` prints `700 600`.
 - `no-login` prints `PASS unauthenticated GET /api/companies refused with HTTP 401` (or 403).
 - Startup doctor clean: the service log that `start-test.sh` writes has none of these strings: `PAPERCLIP_AGENT_JWT_SECRET missing`, `Secrets key file does not exist`, `Invalid key material`, `Could not read secrets key file`, `Doctor found blocking issues`. For example `grep -aE '<those strings>' <log> || echo CLEAN`.
@@ -110,12 +113,12 @@ link_sdk() { local s=$1/node_modules/@paperclipai/plugin-sdk l=$P/node_modules/@
   test -d "$P" && test -f "$s/package.json" && mkdir -p "$(dirname "$l")" && ln -sfn "$s" "$l" && test "$(readlink -f "$l")" = "$(readlink -f "$s")"; }
 ~/stop-test.sh && test -z "$(find $I -name postmaster.pid -print -quit)" && test ! -e $I.rolledback \
  && mv $I $I.rolledback && mv $I.post-$RC $I && ln -sfn $NEW ~/pc && link_sdk $NEW && ~/start-test.sh \
- && node $H health-version "$V" "$STAPLE_TEST_LOGIN" && node $H no-login && node $H smoke "$STAPLE_TEST_LOGIN"
+ && wait_version "$V" && node $H no-login && node $H smoke "$STAPLE_TEST_LOGIN"
 node $D companies http://127.0.0.1:3200 "$STAPLE_TEST_LOGIN"; readlink -f ~/pc; stat -c '%a' $I $I/.env
 ```
 
 How you know it worked:
-- `health-version "$V"` printed nothing and the chain went on, so the RC version is running.
+- `wait_version "$V"` printed nothing and the chain went on, so the RC version is running.
 - `no-login` prints `PASS unauthenticated ... refused with HTTP 401` (or 403), then `smoke` prints its `PASS` line.
 - `companies: N`, the same as the step 0 count. The post-backup companies are back.
 - `readlink` prints `$NEW`. `stat` prints `700 600`.
@@ -133,10 +136,10 @@ Before any later install, remember the installer prunes `staple-pre-*.tgz` beyon
 
 ## 6. If something fails
 
-Stop, change nothing else, and post on the card: the step, the command, and the output. Nothing is deleted, so the instance you moved aside is the known-good state. `link_sdk` and `P` are defined in step 4; leave `link_sdk` out if no plugin is installed.
+Stop, change nothing else, and post on the card: the step, the command, and the output. Nothing is deleted, so the instance you moved aside is the known-good state. `wait_version` is defined in step 0, `link_sdk` and `P` in step 4; leave `link_sdk` out if no plugin is installed.
 
-- Failed in step 3 (after `mv $I $I.post-$RC`): `~/stop-test.sh; mv $I $I.failed-rollback; mv $I.post-$RC $I; ln -sfn $NEW ~/pc; link_sdk $NEW; ~/start-test.sh; node $H health-version "$V" "$STAPLE_TEST_LOGIN"`. That is back on the RC with its own data.
-- Failed in step 4 (after `mv $I $I.rolledback`): `~/stop-test.sh; mv $I $I.failed-forward; mv $I.rolledback $I; ln -sfn $OLD ~/pc; link_sdk $OLD; ~/start-test.sh; node $H health-version "$OLDV" "$STAPLE_TEST_LOGIN"`. That is back on the rolled-back OLD.
+- Failed in step 3 (after `mv $I $I.post-$RC`): `~/stop-test.sh; mv $I $I.failed-rollback; mv $I.post-$RC $I; ln -sfn $NEW ~/pc; link_sdk $NEW; ~/start-test.sh; wait_version "$V"`. That is back on the RC with its own data.
+- Failed in step 4 (after `mv $I $I.rolledback`): `~/stop-test.sh; mv $I $I.failed-forward; mv $I.rolledback $I; ln -sfn $OLD ~/pc; link_sdk $OLD; ~/start-test.sh; wait_version "$OLDV"`. That is back on the rolled-back OLD.
 - If a `mv` fails because the target exists, the earlier step left a dir behind. Do not overwrite it. Report it.
 - If recovery also fails, leave the service stopped and report. Do not edit `config.json`, `.env` or `secrets/`.
 
