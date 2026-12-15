@@ -76,6 +76,49 @@ describe("createBufferedTextFileWriter", () => {
 });
 
 describeEmbeddedPostgres("runDatabaseBackup", () => {
+  it("round-trips CHECK and NULLS NOT DISTINCT constraints in JavaScript backups", async () => {
+    const source = await createTempDatabase();
+    const target = await createSiblingDatabase(source, "constraint_restore_target");
+    const sourceSql = postgres(source, { max: 1, onnotice: () => {} });
+    const targetSql = postgres(target, { max: 1, onnotice: () => {} });
+    try {
+      await sourceSql.unsafe(`
+        CREATE TABLE public.constraint_restore_fixture (
+          id integer PRIMARY KEY,
+          scope text,
+          value integer,
+          CONSTRAINT constraint_restore_fixture_check CHECK (value >= 0),
+          CONSTRAINT constraint_restore_fixture_unique UNIQUE NULLS NOT DISTINCT (scope)
+        );
+        INSERT INTO public.constraint_restore_fixture VALUES (1, NULL, 3);
+      `);
+      const backup = await runDatabaseBackup({
+        connectionString: source,
+        backupDir: createTempDir("constraint-backup-"),
+        backupEngine: "javascript",
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      });
+      await runDatabaseRestore({ connectionString: target, backupFile: backup.backupFile });
+
+      const sourceConstraints = await sourceSql<{ name: string; definition: string }[]>`
+        SELECT conname AS name, pg_get_constraintdef(oid, true) AS definition
+        FROM pg_constraint
+        WHERE conrelid = 'public.constraint_restore_fixture'::regclass
+        ORDER BY conname
+      `;
+      const restoredConstraints = await targetSql<{ name: string; definition: string }[]>`
+        SELECT conname AS name, pg_get_constraintdef(oid, true) AS definition
+        FROM pg_constraint
+        WHERE conrelid = 'public.constraint_restore_fixture'::regclass
+        ORDER BY conname
+      `;
+      expect(restoredConstraints).toEqual(sourceConstraints);
+    } finally {
+      await sourceSql.end();
+      await targetSql.end();
+    }
+  }, 30_000);
+
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("checkpoint-pg-dump-");
