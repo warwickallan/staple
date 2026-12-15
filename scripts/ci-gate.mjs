@@ -11,9 +11,11 @@ import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 // The same paths the two workflows used to filter on, plus the gate itself, so a change to the gate runs both.
+// carbon-buzz/ needs the tests job because a listed app test (buzz-work-link-acceptance) runs the real bridge; PR 161
+// changed only the bridge, skipped that test and left main red unseen. The job does not run carbon-buzz's own suites.
 const GATE = ['.github/workflows/staple-gate.yml', 'scripts/ci-gate.mjs', 'scripts/ci-gate.test.mjs'];
 export const CHECKS = Object.freeze({
-  tests: [/^app\//, '.github/workflows/staple-tests.yml', ...GATE],
+  tests: [/^app\//, /^carbon-buzz\//, '.github/workflows/staple-tests.yml', ...GATE],
   package: [/^app\//, '.github/workflows/staple-package.yml', /^scripts\/staple-package[^/]*\.mjs$/, ...GATE],
 });
 
