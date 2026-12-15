@@ -69,6 +69,9 @@ const fail = process.env.FAIL_FILE || '';
 if (fail && existsSync(fail)) { console.error('busy'); process.exit(1); }
 const woke = process.env.WOKE;
 appendFileSync(woke, JSON.stringify(process.argv.at(-1)) + '\\n');
+// Flake repro (GH-84 / STA-96): AGENT_LINGER_MS keeps send-message running after the wake is recorded, as a loaded PC does.
+// A test that kills the bridge in that gap sees the wake replayed after the restart (by design: never lost, not exactly once).
+if (+process.env.AGENT_LINGER_MS > 0) await new Promise((r) => setTimeout(r, +process.env.AGENT_LINGER_MS));
 `;
 
 let seq = 0;
@@ -137,6 +140,10 @@ function createHarness({ maxWakes = 1, wakeWindowMs = 600000, maxPerDay = 30, ma
     root, data, failFile,
     stderr: () => err,
     state: () => JSON.parse(readFileSync(join(data, 'state.json'), 'utf8')),
+    // Before a restart: wait until the bridge has SAVED the last delivered wake as done. Seeing it in woke.jsonl is not
+    // enough: send-message is still running then, and a stop in that gap replays the wake after the restart (by design).
+    // This was the flake under load (GH-84 / STA-96); AGENT_LINGER_MS=500 reproduces it every time.
+    delivered: () => waitFor(() => h.state().pending.length === 0),
     writeState: (st) => writeFileSync(join(data, 'state.json'), JSON.stringify(st)),
     logs: () => existsSync(join(data, 'log.jsonl'))
       ? readFileSync(join(data, 'log.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
@@ -212,6 +219,7 @@ test('daily cap hit queues mentions and delivers once a daily slot frees', async
 
     const q = h.say('day-3-queued', A);
     await waitFor(() => h.logs().some((l) => l.ev === 'capped' && l.id === q.id));
+    await h.delivered();
     await pause(200);
     assert.equal(h.wakes().length, 2, 'daily cap must be respected');
     assert.equal(h.state().queued.map((x) => x.id).includes(q.id), true);
@@ -284,6 +292,7 @@ test('persisted across restart and delivered oldest-first (FIFO) without new men
     h.say('fifo-1', A);
     h.say('fifo-2', B);
     await waitFor(() => h.state().queued.length === 2);
+    await h.delivered();
 
     // Restart bridge while both are queued.
     await h.stop();
@@ -359,6 +368,7 @@ test('cap remains strictly enforced during draining: 5 queued with 2 free slots 
 
     for (let i = 1; i <= 5; i++) h.say('batch-' + i, A);
     await waitFor(() => h.state().queued.length === 5);
+    await h.delivered();
 
     // Expire the initial 2 wakes so exactly 2 slots free on restart.
     await h.stop();

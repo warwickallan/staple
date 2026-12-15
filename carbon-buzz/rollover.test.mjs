@@ -74,6 +74,9 @@ else if (cmd === 'send-message') {
     writeFileSync(join(process.env.OUTBOX, 'handover.json'), JSON.stringify({ token: tok, handover: readFileSync(process.env.NOTE_FILE, 'utf8') || 'Task: GH-84 on PR 999. Next step: run the tests.' }));
   }
   console.log('{}');
+  // Flake repro (GH-84 / STA-96): AGENT_LINGER_MS keeps send-message running after the wake is recorded, as a loaded PC
+  // does, so the chat's reply can land before send-message returns.
+  if (+process.env.AGENT_LINGER_MS > 0) await new Promise((r) => setTimeout(r, +process.env.AGENT_LINGER_MS));
 }
 `;
 
@@ -296,6 +299,22 @@ test('overlapping wakes: a late reply to an earlier wake does not end the turn t
     h.say('four'); await waitFor(() => h.wakes().length === 4);
     assert.equal(h.news().length, 1, 'the running wake answered: now it rolls');
     assert.ok(h.wakes()[3].args.includes(h.state().active.conversationId));
+  } finally { await h.cleanup(); }
+});
+
+// STA-96 flake: under load the chat's reply can land while send-message is still running. That reply must end the turn
+// (and the older, unanswered wake's busy mark must not outlive it), or the rollover waits busyMinutes for nothing.
+test('a reply that lands before send-message returns still ends that turn, so the rollover is not held up', async () => {
+  const h = harness({ ...fast, turns: 1, busyMinutes: 10 });
+  try {
+    h.start({ env: { AGENT_LINGER_MS: '700' } }); await h.listening();
+    h.say('one'); await waitFor(() => h.wakes().length === 1); await waitFor(() => h.state().pending.length === 0);
+    h.say('two'); await waitFor(() => h.wakes().length === 2);
+    h.reply(h.wakes()[1]); await waitFor(() => h.posts().some((p) => p.content === 'ok'));   // send-message is still running
+    await waitFor(() => h.state().pending.length === 0);
+    assert.equal(h.state().active.busySince, 0, 'the answered wake is the running one, and it has answered');
+    h.say('three'); await waitFor(() => h.wakes().length === 3);
+    assert.equal(h.news().length, 1, 'rolled over without waiting busyMinutes');
   } finally { await h.cleanup(); }
 });
 

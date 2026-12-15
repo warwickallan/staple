@@ -273,9 +273,10 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
       await agentapi(['send-message', '--title=Buzz message', to, wakeText(m) + (stayed ? carryOn : '')]); st.pending.shift(); st.wakes.push(now());
       if (stayed) delete st.active.stayed;
       // PR 163 check (Gravity, finding 2): the turn belongs to THIS wake's token, so a late reply to an earlier wake
-      // cannot clear it while this one is still running.
+      // cannot clear it while this one is still running. STA-96: if this wake was already answered while send-message was
+      // still running (its token is spent), its turn is over too, and the earlier wake's busy mark goes with it.
       if (ro) { const a = activeChat(st, cfg, now()); a.turns += 1; a.lastWakeAt = now();
-        if (Object.hasOwn(st.tokens, m.token)) { a.busySince = now(); a.busyToken = m.token; } }
+        if (Object.hasOwn(st.tokens, m.token)) { a.busySince = now(); a.busyToken = m.token; } else { a.busySince = 0; delete a.busyToken; } }
       // Who/where only, never the text (GH-21): stall-watch uses these to say who has not answered what.
       log({ ev: 'woke', id: m.id, agent: cfg.name, channel: m.channel, root: m.root || m.id, from: m.from, wokeAt: new Date().toISOString() });
     }
