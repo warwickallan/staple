@@ -37,6 +37,10 @@ let port, cfg, base;
 if (role === 'run') {
   const cfgPath = E.PAPERCLIP_CONFIG; if (!cfgPath) bad('no PAPERCLIP_CONFIG');
   if (!process.argv.includes('--no-repair')) bad('start without --no-repair');
+  // The real `paperclipai run` exits at once on an option it doesn't know, so the fake does too.
+  const known = ['--config', '--no-repair'];
+  const unknown = process.argv.slice(3).find((a) => a.startsWith('-') && !known.includes(a));
+  if (unknown) bad(`unknown option '${unknown}'`);
   const text = fs.readFileSync(cfgPath, 'utf8'); cfg = JSON.parse(text);
   if (E.FAKE_LIVE_DIR && text.includes(E.FAKE_LIVE_DIR)) bad('live path in scratch config');
   if (E.DATABASE_URL || E.PAPERCLIP_AGENT_JWT_SECRET) bad('inherited secret env');
