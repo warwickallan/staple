@@ -165,9 +165,7 @@ if (rollOff) { delete st.roll; log({ ev: 'rollover-off', why: rollOff }); }
 // limitMs is the bridge's own clock: execFile's timeout kills the process but then waits for its output to close, which a
 // process it started can hold open for ever.
 const agentapi = (args, env = {}, limitMs = 300000) => new Promise((ok, no) => {
-  const childEnv = { ...process.env, ...env };
-  if (Object.hasOwn(env, 'ANTIGRAVITY_PROJECT_ID') && !env.ANTIGRAVITY_PROJECT_ID) delete childEnv.ANTIGRAVITY_PROJECT_ID;
-  const child = execFile(cfg.agentExe, [...cfg.agentArgs, 'agentapi', ...args], { windowsHide: true, env: childEnv },
+  const child = execFile(cfg.agentExe, [...cfg.agentArgs, 'agentapi', ...args], { windowsHide: true, env: { ...process.env, ...env } },
     (e, out, err) => { clearTimeout(t); if (e) no(new Error(String(err || e.message).slice(0, 300))); else ok(out); });
   const t = setTimeout(() => { no(new Error('no answer within ' + limitMs / 1000 + ' s')); child.kill(); }, limitMs);
 });
@@ -213,7 +211,9 @@ async function rollover() {
     const scrub = [...Object.keys(st.tokens), R.token, R.readyToken].filter(Boolean);
     const note = R.note == null ? null : scrub.reduce((t, k) => t.replaceAll(k, '[token removed]'), R.note);
     const proj = typeof R.project === 'string' ? R.project.trim() : '';
-    const env = proj && proj !== 'outside-of-project' ? { ANTIGRAVITY_PROJECT_ID: proj } : { ANTIGRAVITY_PROJECT_ID: undefined };
+    // No project on the old chat: leave the bridge's own ANTIGRAVITY_PROJECT_ID alone. Antigravity sets it for every sidecar,
+    // and that project holds the permission to write to the outbox (Gravity, 15 Dec: without it the new chat can't reply).
+    const env = proj && proj !== 'outside-of-project' ? { ANTIGRAVITY_PROJECT_ID: proj } : {};
     const out = await agentapi(['new-conversation', '--model=' + ro.model, '--title=' + cfg.name + ' (continued)', firstPrompt(cfg.name, ro, cfg.outbox, note, R.readyToken)],
       env, limit);
     const made = conversationIdFrom(out);

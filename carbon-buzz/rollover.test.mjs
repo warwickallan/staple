@@ -124,7 +124,7 @@ function harness(rollover, { note = true, ready = true, project = null, roomName
       writeFileSync(join(outbox, 'r' + (++seq) + '.json'), JSON.stringify({ token: tok, text }));
     },
     start({ args = [], env = {} } = {}) {
-      proc = spawn(process.execPath, [...args, bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, READY_FILE: readyFile, PROJECT_FILE: projectFile, ...(roomName ? { ROOM_NAME: roomName } : {}), OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile, ...env }, stdio: ['ignore', 'ignore', 'inherit'] });
+      proc = spawn(process.execPath, [...args, bridgePath, cfgPath], { env: { ...process.env, ANTIGRAVITY_PROJECT_ID: 'bridge-project', INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, READY_FILE: readyFile, PROJECT_FILE: projectFile, ...(roomName ? { ROOM_NAME: roomName } : {}), OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile, ...env }, stdio: ['ignore', 'ignore', 'inherit'] });
       return proc;
     },
     async listening() { const n = ++listens; await waitFor(() => h.logs().filter((l) => l.ev === 'listening').length >= n); },
@@ -461,7 +461,7 @@ const readyTokenOf = (nc) => {
   return m ? m[1] : null;
 };
 
-test('projectFromMetadata treats outside-of-project and blank projectId as null, and rollover omits ANTIGRAVITY_PROJECT_ID', async () => {
+test('projectFromMetadata treats outside-of-project and blank projectId as null, and rollover then uses the bridge\'s own project', async () => {
   const meta = (projectId) => JSON.stringify({ response: { conversationMetadata: { metadata: { projectId } } } });
   assert.equal(projectFromMetadata(meta('outside-of-project')), null);
   assert.equal(projectFromMetadata(meta('   ')), null);
@@ -474,7 +474,7 @@ test('projectFromMetadata treats outside-of-project and blank projectId as null,
     h.say('one'); await waitFor(() => h.wakes().length === 1); await h.turnOver();
     h.say('two'); await waitFor(() => h.wakes().length === 2);
     assert.equal(h.news().length, 1);
-    assert.equal(h.news()[0].project, null, 'ANTIGRAVITY_PROJECT_ID must not be set for outside-of-project');
+    assert.equal(h.news()[0].project, 'bridge-project', 'the new chat must start in the project Antigravity gave the bridge');
     assert.ok(h.wakes()[1].args.includes(h.state().active.conversationId));
   } finally { await h.cleanup(); }
 });
