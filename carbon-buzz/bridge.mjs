@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { minutesFromConfig, recordUnanswered } from './unanswered.mjs';
 import { acquireLock, releaseLock } from './lock.mjs';
-import { activeChat, carryOn, conversationIdFrom, firstPrompt, handoverRequest, planModelFromMetadata, projectFromMetadata, rolloverConfig, rolloverReason, standDown, tokensFromMetadata, turnRunning } from './rollover.mjs';
+import { NEW_CHAT_TRIES, activeChat, carryOn, conversationIdFrom, firstPrompt, handoverRequest, planModelFromMetadata, projectFromMetadata, rolloverConfig, rolloverReason, standDown, tokensFromMetadata, turnRunning } from './rollover.mjs';
 
 const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, maxQueue: 50, retryMs: 5000, maxRetryMs: 300000,
   reconnectMs: 5000, confirmMs: 30000, refusedRetryMs: 300000, tickMs: 1000, quietMs: 0, agentArgs: [], agentExe: process.env.ANTIGRAVITY_AGENTAPI_EXE,
@@ -153,8 +153,13 @@ Copy the token exactly: it's single-use, lasts 24 hours, and without it the repl
 let rollOff = ro && !ro.planModel ? 'rollover.planModel is not set' : null;
 if (rollOff) { delete st.roll; log({ ev: 'rollover-off', why: rollOff }); }
 
-const agentapi = (args, env = {}) => new Promise((ok, no) => execFile(cfg.agentExe, [...cfg.agentArgs, 'agentapi', ...args],
-  { timeout: 300000, windowsHide: true, env: { ...process.env, ...env } }, (e, out, err) => (e ? no(new Error(String(err || e.message).slice(0, 300))) : ok(out))));
+// limitMs is the bridge's own clock: execFile's timeout kills the process but then waits for its output to close, which a
+// process it started can hold open for ever.
+const agentapi = (args, env = {}, limitMs = 300000) => new Promise((ok, no) => {
+  const child = execFile(cfg.agentExe, [...cfg.agentArgs, 'agentapi', ...args], { windowsHide: true, env: { ...process.env, ...env } },
+    (e, out, err) => { clearTimeout(t); if (e) no(new Error(String(err || e.message).slice(0, 300))); else ok(out); });
+  const t = setTimeout(() => { no(new Error('no answer within ' + limitMs / 1000 + ' s')); child.kill(); }, limitMs);
+});
 const backoff = (tries) => now() + Math.min(cfg.maxRetryMs, cfg.retryMs * 2 ** Math.min(tries - 1, 10));
 
 // GH-84. Runs before a wake is sent. True while a rollover is in progress, so the wake waits and then goes to the NEW chat.
@@ -162,12 +167,21 @@ const backoff = (tries) => now() + Math.min(cfg.maxRetryMs, cfg.retryMs * 2 ** M
 async function rollover() {
   const a = activeChat(st, cfg, now());
   if (rollOff) return false;
+  const limit = ro.callSeconds * 1000;
+  // Give up on this rollover: the old chat carries on, and gets the messages that are waiting, in order, once each.
+  const stay = (why, details) => {
+    const R = st.roll; rollOff = why;
+    delete st.roll; st.active.stayed = true; save();
+    log({ ev: 'rollover-rejected', from: R.from, chat: R.to ?? null, want: ro.planModel, got: null, why, ...details });
+    if (R.to) agentapi(['send-message', '--title=Cancelled', R.to, standDown(cfg.name)], {}, limit).catch((e) => log({ ev: 'rollover-standdown-failed', chat: R.to, err: e.message }));
+    return false;
+  };
   if (!st.roll) {
     if (turnRunning(a, ro, now())) return false;   // never move a chat on in the middle of a turn
     let meta = null;
     // PR 163 check (Gravity, finding 1): fail closed. Without metadata there is no project id, and Antigravity may be
     // unhealthy, so this wake goes to the current chat and the rollover is tried again before the next one.
-    try { meta = await agentapi(['get-conversation-metadata', a.conversationId]); } catch (e) { log({ ev: 'rollover-meta-failed', err: e.message }); return false; }
+    try { meta = await agentapi(['get-conversation-metadata', a.conversationId], {}, limit); } catch (e) { log({ ev: 'rollover-meta-failed', err: e.message }); return false; }
     const reason = rolloverReason(a, ro, now(), tokensFromMetadata(meta));
     if (!reason) return false;
     st.roll = { from: a.conversationId, reason, token: randomBytes(16).toString('hex'), project: projectFromMetadata(meta), asked: false, askedAt: 0, note: null, tries: 0 };
@@ -175,7 +189,7 @@ async function rollover() {
   }
   const R = st.roll;
   if (!R.asked) {
-    try { await agentapi(['send-message', '--title=Handover', R.from, handoverRequest(cfg.name, R.reason, cfg.outbox, R.token)]); R.asked = true; R.askedAt = now(); log({ ev: 'rollover-asked', from: R.from }); }
+    try { await agentapi(['send-message', '--title=Handover', R.from, handoverRequest(cfg.name, R.reason, cfg.outbox, R.token)], {}, limit); R.asked = true; R.askedAt = now(); log({ ev: 'rollover-asked', from: R.from }); }
     catch (e) { R.asked = true; R.askedAt = now() - ro.noteWaitMinutes * 60000; log({ ev: 'rollover-ask-failed', err: e.message }); }   // can't ask: preamble only
     save(); return true;
   }
@@ -185,25 +199,23 @@ async function rollover() {
     // The note is the old chat's own words. A live reply token quoted in it would let a rejected chat post, so it goes.
     const note = R.note == null ? null : [...Object.keys(st.tokens), R.token].reduce((t, k) => t.replaceAll(k, '[token removed]'), R.note);
     const out = await agentapi(['new-conversation', '--model=' + ro.model, '--title=' + cfg.name + ' (continued)', firstPrompt(cfg.name, ro, cfg.outbox, note)],
-      R.project ? { ANTIGRAVITY_PROJECT_ID: R.project } : {});
+      R.project ? { ANTIGRAVITY_PROJECT_ID: R.project } : {}, limit);
     const made = conversationIdFrom(out);
     if (!made) throw new Error('no conversation id in: ' + String(out).slice(0, 200));
     R.to = made; save();
-  } catch (e) { R.tries += 1; nextTry = backoff(R.tries); save(); log({ ev: 'rollover-new-failed', tries: R.tries, err: e.message }); return true; }
+  } catch (e) {
+    R.tries += 1; log({ ev: 'rollover-new-failed', tries: R.tries, err: e.message });
+    if (R.tries >= NEW_CHAT_TRIES) return stay('a new chat could not be made', { tries: R.tries, err: e.message });
+    nextTry = backoff(R.tries); save(); return true;
+  }
   const nid = R.to;
   // Did it come up on the right model? A few quick tries, in case a chat this new can't be read yet.
   let got = null, err = null;
   for (let i = 0; i < 3 && got == null; i++) {
     if (i) await new Promise((r) => setTimeout(r, Math.min(1000, cfg.retryMs)));
-    try { got = planModelFromMetadata(await agentapi(['get-conversation-metadata', nid])); err = null; } catch (e) { err = e.message; }
+    try { got = planModelFromMetadata(await agentapi(['get-conversation-metadata', nid], {}, limit)); err = null; } catch (e) { err = e.message; }
   }
-  if (got !== ro.planModel) {
-    rollOff = 'the new chat did not come up on the right model';
-    delete st.roll; st.active.stayed = true; save();   // the waiting message now goes to the old chat, once
-    log({ ev: 'rollover-rejected', from: R.from, chat: nid, want: ro.planModel, got: got == null ? null : got.slice(0, 80), ...(err ? { err } : {}) });
-    try { await agentapi(['send-message', '--title=Cancelled', nid, standDown(cfg.name)]); } catch (e) { log({ ev: 'rollover-standdown-failed', chat: nid, err: e.message }); }
-    return false;
-  }
+  if (got !== ro.planModel) return stay('the new chat did not come up on the right model', { got: got == null ? null : got.slice(0, 80), ...(err ? { err } : {}) });
   // The old chat is kept as it is (agentapi has no archive command; nothing here deletes a chat).
   st.previous = [...(st.previous || []), { conversationId: R.from, until: now(), reason: R.reason }].slice(-20);
   st.active = { conversationId: nid, seed: cfg.conversationId, startedAt: now(), turns: 1, lastWakeAt: now(), busySince: now() };

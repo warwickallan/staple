@@ -13,8 +13,13 @@
 // the bridge moves, it reads the new chat's planModel (fixed when a chat is created) and compares it with
 // rollover.planModel. Any other answer, or none, means: stay on the old chat, log it, and don't try again until the bridge
 // restarts (the config is only read at a start). An app update can change these numbers, and then staying put is right too.
+// The same goes for a new chat that can't be made: after NEW_CHAT_TRIES failures the waiting messages go to the old chat.
+// A call that never returns counts as a failure after callSeconds (making a chat took under a second on the HP).
 
-export const ROLLOVER_DEFAULTS = { tokens: 150000, turns: 40, idleHours: 4, noteWaitMinutes: 5, busyMinutes: 10, noteMaxChars: 2400 };
+export const ROLLOVER_DEFAULTS = { tokens: 150000, turns: 40, idleHours: 4, noteWaitMinutes: 5, busyMinutes: 10, noteMaxChars: 2400, callSeconds: 60 };
+
+// How often making the new chat may fail before the bridge gives up and stays on the old one.
+export const NEW_CHAT_TRIES = 3;
 
 // Returns the rollover settings, or null when rollover is off. `model` is required: it is the name a new chat is asked for.
 // `planModel` is how the metadata of a chat on that model names it. Without it the bridge runs but never rolls over.
@@ -27,7 +32,7 @@ export function rolloverConfig(cfg) {
   if (!files.length || files.some((f) => typeof f !== 'string' || !f.trim())) throw new Error('rollover needs agentsFile (the AGENTS.md the new chat reads, or a list)');
   r.agentsFiles = files;
   r.planModel = typeof r.planModel === 'string' && r.planModel.trim() ? r.planModel.trim() : null;
-  for (const k of ['tokens', 'turns', 'idleHours', 'noteWaitMinutes', 'busyMinutes', 'noteMaxChars'])
+  for (const k of ['tokens', 'turns', 'idleHours', 'noteWaitMinutes', 'busyMinutes', 'noteMaxChars', 'callSeconds'])
     if (!Number.isFinite(r[k]) || r[k] <= 0) throw new Error('rollover.' + k + ' must be a positive number');
   return r;
 }

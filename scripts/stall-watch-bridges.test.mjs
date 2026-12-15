@@ -225,6 +225,8 @@ test('a refused chat rollover gives one notice to the owner, with both models, h
     w.say(started(20), up(21)); assert.match(await w.go(25), /; bridges: Carbon listening$/); assert.equal(w.calls.length, 1, 'settled by the restart');
     w.say(refusedRoll(30, null)); await w.go(35);
     assert.equal(w.calls.length, 2, 'a new refusal is a new notice'); assert.match(w.calls[1].text, /its model could not be confirmed \(expected MODEL_PLACEHOLDER_M534\)/);
+    w.say({ ...refusedRoll(40, null), chat: null, why: 'a new chat could not be made', tries: 3 }); await w.go(45);
+    assert.equal(w.calls.length, 3); assert.match(w.calls[2].text, /stayed on its old chat at .* A new chat could not be made\. Carbon still answers/);
   });
 });
 

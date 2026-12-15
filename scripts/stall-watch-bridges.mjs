@@ -8,7 +8,7 @@
 // The notice is a Buzz DM, which can't arrive while Buzz itself is down. Nothing is lost then: the deaf notice is tried again
 // on every run, and if the bridge recovers first, ONE held notice covering the whole episode goes out instead of two.
 //
-// It also gives one notice when a bridge refused a chat rollover because the new chat came up on the wrong model (GH-84). The
+// It also gives one notice when a bridge gave up on a chat rollover: the new chat couldn't be made or had the wrong model (GH-84). The
 // bridge stays on its old chat until it is restarted, so someone has to look. It is held and retried in the same way; a
 // restart of the bridge settles it.
 //
@@ -59,14 +59,14 @@ export function refusedRollover(text) {
   for (const raw of String(text).split(/\r?\n/)) {
     let e; try { e = JSON.parse(raw); } catch { continue; }
     if (e?.ev === 'start') last = null;
-    else if (e?.ev === 'rollover-rejected' && Number.isFinite(Date.parse(e.at))) last = { at: new Date(Date.parse(e.at)).toISOString(), want: clean(e.want), got: e.got == null ? null : clean(e.got) };
+    else if (e?.ev === 'rollover-rejected' && Number.isFinite(Date.parse(e.at))) last = { at: new Date(Date.parse(e.at)).toISOString(), want: clean(e.want), got: e.got == null ? null : clean(e.got), made: e.chat != null };
   }
   return last;
 }
 
 export function rolloverText(name, r) {
-  const came = r.got == null ? `its model could not be confirmed (expected ${r.want})` : `it came up on ${r.got}, not ${r.want}`;
-  return `Staple bridge for owner: ${name} stayed on its old chat at ${r.at}. A new chat was made, but ${came}. ${name} still answers, and won't try a new chat again until its bridge is restarted. Check rollover.model and rollover.planModel.`;
+  const came = !r.made ? 'A new chat could not be made' : r.got == null ? `A new chat was made, but its model could not be confirmed (expected ${r.want})` : `A new chat was made, but it came up on ${r.got}, not ${r.want}`;
+  return `Staple bridge for owner: ${name} stayed on its old chat at ${r.at}. ${came}. ${name} still answers, and won't try a new chat again until its bridge is restarted. Check rollover.model and rollover.planModel.`;
 }
 
 function age(ms) {
