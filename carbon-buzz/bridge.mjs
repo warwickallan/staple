@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { minutesFromConfig, recordUnanswered } from './unanswered.mjs';
+import { activeChat, conversationIdFrom, firstPrompt, handoverRequest, projectFromMetadata, rolloverConfig, rolloverReason, tokensFromMetadata, turnRunning } from './rollover.mjs';
 
 const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30, maxQueue: 50, retryMs: 5000, maxRetryMs: 300000,
   reconnectMs: 5000, tickMs: 1000, quietMs: 0, agentArgs: [], agentExe: process.env.ANTIGRAVITY_AGENTAPI_EXE,
@@ -14,6 +15,7 @@ const cfg = { name: 'Carbon', maxWakes: 12, wakeWindowMs: 600000, maxPerDay: 30,
 const { loadIdentity, connect, publish, query } = await import(pathToFileURL(join(cfg.buzzDir, 'lib.mjs')));
 for (const k of ['identity', 'conversationId', 'dataDir', 'outbox', 'agentExe']) if (!cfg[k]) throw new Error('config needs ' + k);
 mkdirSync(cfg.dataDir, { recursive: true }); mkdirSync(cfg.outbox, { recursive: true });
+const ro = rolloverConfig(cfg);   // GH-84: null (off) unless the config has a rollover block
 
 const id = loadIdentity(cfg.identity);
 const stateFile = join(cfg.dataDir, 'state.json');
@@ -28,7 +30,12 @@ const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], queued: []
   ...(existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {}) };
 st.tokens ??= {}; st.used ??= {}; st.inflight ??= {}; st.queued ??= []; st.queuedNoticed ??= {};
 if (st.held) { if (!st.queued.some((q) => q.id === st.held.id)) st.queued.unshift(st.held); delete st.held; }
-const save = () => { st.seen = st.seen.slice(-1000); writeFileSync(stateFile + '.tmp', JSON.stringify(st)); renameSync(stateFile + '.tmp', stateFile); };
+// On Windows the rename fails (EPERM/EBUSY/EACCES) while anything else has state.json open for a moment (a reader, antivirus,
+// the indexer), and the throw used to kill the bridge. Retry briefly. Found by the GH-84 tests, which read state.json often.
+const pauseSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const save = () => { st.seen = st.seen.slice(-1000); writeFileSync(stateFile + '.tmp', JSON.stringify(st));
+  for (let i = 0; ; i++) try { renameSync(stateFile + '.tmp', stateFile); return; }
+    catch (e) { if (i >= 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e; pauseSync(10); } };
 const log = (o) => appendFileSync(join(cfg.dataDir, 'log.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\n');
 const mention = new RegExp('@' + cfg.name + '\\b', 'i');
 let ws = null, channels = {}, sending = false, nextTry = 0, posting = false, catchingUp = true, ahead = 0;
@@ -127,33 +134,86 @@ To reply, write ONE file in ${cfg.outbox} named <anything>.json containing:
 ${JSON.stringify({ channel: m.channel, replyTo: m.id, token: m.token, text: 'your reply' })}
 Copy the token exactly: it's single-use, lasts 24 hours, and without it the reply is refused. It is posted for you. Keep it short. Only write @Name if you need that agent to act. If no reply is needed, write nothing.`;
 
-const agentapi = (args) => new Promise((ok, no) => execFile(cfg.agentExe, [...cfg.agentArgs, 'agentapi', ...args],
-  { timeout: 300000, windowsHide: true, env: process.env }, (e, out, err) => (e ? no(new Error(String(err || e.message).slice(0, 300))) : ok(out))));
+const agentapi = (args, env = {}) => new Promise((ok, no) => execFile(cfg.agentExe, [...cfg.agentArgs, 'agentapi', ...args],
+  { timeout: 300000, windowsHide: true, env: { ...process.env, ...env } }, (e, out, err) => (e ? no(new Error(String(err || e.message).slice(0, 300))) : ok(out))));
+const backoff = (tries) => now() + Math.min(cfg.maxRetryMs, cfg.retryMs * 2 ** Math.min(tries - 1, 10));
+
+// GH-84. Runs before a wake is sent. True while a rollover is in progress, so the wake waits and then goes to the NEW chat.
+// Steps are saved as they happen, so a restart picks up where it stopped (and never asks the old chat twice).
+async function rollover() {
+  const a = activeChat(st, cfg, now());
+  if (!st.roll) {
+    if (turnRunning(a, ro, now())) return false;   // never move a chat on in the middle of a turn
+    let meta = null;
+    // PR 163 check (Gravity, finding 1): fail closed. Without metadata there is no project id, and Antigravity may be
+    // unhealthy, so this wake goes to the current chat and the rollover is tried again before the next one.
+    try { meta = await agentapi(['get-conversation-metadata', a.conversationId]); } catch (e) { log({ ev: 'rollover-meta-failed', err: e.message }); return false; }
+    const reason = rolloverReason(a, ro, now(), tokensFromMetadata(meta));
+    if (!reason) return false;
+    st.roll = { from: a.conversationId, reason, token: randomBytes(16).toString('hex'), project: projectFromMetadata(meta), asked: false, askedAt: 0, note: null, tries: 0 };
+    save(); log({ ev: 'rollover-start', from: a.conversationId, reason });
+  }
+  const R = st.roll;
+  if (!R.asked) {
+    try { await agentapi(['send-message', '--title=Handover', R.from, handoverRequest(cfg.name, R.reason, cfg.outbox, R.token)]); R.asked = true; R.askedAt = now(); log({ ev: 'rollover-asked', from: R.from }); }
+    catch (e) { R.asked = true; R.askedAt = now() - ro.noteWaitMinutes * 60000; log({ ev: 'rollover-ask-failed', err: e.message }); }   // can't ask: preamble only
+    save(); return true;
+  }
+  if (R.note == null && now() - R.askedAt < ro.noteWaitMinutes * 60000) return true;   // still waiting for the note
+  let nid = null;
+  try {
+    const out = await agentapi(['new-conversation', '--model=' + ro.model, '--title=' + cfg.name + ' (continued)', firstPrompt(cfg.name, ro, cfg.outbox, R.note)],
+      R.project ? { ANTIGRAVITY_PROJECT_ID: R.project } : {});
+    nid = conversationIdFrom(out);
+    if (!nid) throw new Error('no conversation id in: ' + String(out).slice(0, 200));
+  } catch (e) { R.tries += 1; nextTry = backoff(R.tries); save(); log({ ev: 'rollover-new-failed', tries: R.tries, err: e.message }); return true; }
+  // The old chat is kept as it is (agentapi has no archive command; nothing here deletes a chat).
+  st.previous = [...(st.previous || []), { conversationId: R.from, until: now(), reason: R.reason }].slice(-20);
+  st.active = { conversationId: nid, seed: cfg.conversationId, startedAt: now(), turns: 1, lastWakeAt: now(), busySince: now() };
+  delete st.roll; save();
+  log({ ev: 'rolled-over', from: R.from, to: nid, reason: R.reason, note: !!R.note });
+  return false;
+}
 
 async function pump() {   // one wake at a time, oldest first, kept on disk until delivered
   drainQueue();
   if (sending || !st.pending.length || now() < nextTry) return;
-  sending = true; const m = st.pending[0];
-  await learnName(m.from);   // at most one 3 s lookup per sender per run; a failure just leaves "unrecognised member"
-  // A wake queued before tokens existed gets one. A retry never brings back a consumed token: it gets a fresh one.
-  if (!m.token || Object.hasOwn(st.used, m.token)) m.token = randomBytes(16).toString('hex');
-  // Live BEFORE the agent can see it, so a fast reply written while send-message is still running is accepted
-  // (PR 66 review, finding 1).
-  if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now() }; save(); }
+  sending = true;
   try {
-    await agentapi(['send-message', '--title=Buzz message', cfg.conversationId, wakeText(m)]); st.pending.shift();
-    // Who/where only, never the text (GH-21): stall-watch uses these to say who has not answered what.
-    log({ ev: 'woke', id: m.id, agent: cfg.name, channel: m.channel, root: m.root || m.id, from: m.from, wokeAt: new Date().toISOString() });
-  }
-  catch (e) {
-    m.tries += 1; nextTry = now() + Math.min(cfg.maxRetryMs, cfg.retryMs * 2 ** Math.min(m.tries - 1, 10)); log({ ev: 'wake-failed', id: m.id, tries: m.tries, err: e.message });
-  }
-  save(); sending = false;
+    if (ro && await rollover()) return;
+    const m = st.pending[0], to = ro ? activeChat(st, cfg, now()).conversationId : cfg.conversationId;
+    await learnName(m.from);   // at most one 3 s lookup per sender per run; a failure just leaves "unrecognised member"
+    // A wake queued before tokens existed gets one. A retry never brings back a consumed token: it gets a fresh one.
+    if (!m.token || Object.hasOwn(st.used, m.token)) m.token = randomBytes(16).toString('hex');
+    // Live BEFORE the agent can see it, so a fast reply written while send-message is still running is accepted
+    // (PR 66 review, finding 1).
+    if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now(), conv: to }; save(); }
+    try {
+      await agentapi(['send-message', '--title=Buzz message', to, wakeText(m)]); st.pending.shift();
+      // PR 163 check (Gravity, finding 2): the turn belongs to THIS wake's token, so a late reply to an earlier wake
+      // cannot clear it while this one is still running.
+      if (ro) { const a = activeChat(st, cfg, now()); a.turns += 1; a.lastWakeAt = now();
+        if (Object.hasOwn(st.tokens, m.token)) { a.busySince = now(); a.busyToken = m.token; } }
+      // Who/where only, never the text (GH-21): stall-watch uses these to say who has not answered what.
+      log({ ev: 'woke', id: m.id, agent: cfg.name, channel: m.channel, root: m.root || m.id, from: m.from, wokeAt: new Date().toISOString() });
+    }
+    catch (e) {
+      m.tries += 1; nextTry = backoff(m.tries); log({ ev: 'wake-failed', id: m.id, tries: m.tries, err: e.message });
+    }
+    save();
+  } finally { sending = false; }
 }
 
 async function post() {
-  if (posting || !ws || ws.readyState !== 1) return;
+  // PR 163 check (Gravity, finding 3): the outbox is read even while Buzz is down, so a handover note (local only) is
+  // never lost to a dropped connection. Only the Buzz publishes below wait for the connection.
+  if (posting) return;
   posting = true;
+  try { await postFiles(); } finally { posting = false; }
+}
+const online = () => !!ws && ws.readyState === 1;
+
+async function postFiles() {
   // Claim each reply under its own name first, so a newer reply saved under the same name is never deleted unsent.
   for (const f of readdirSync(cfg.outbox).filter((x) => x.endsWith('.json')))
     try { renameSync(join(cfg.outbox, f), join(cfg.outbox, `${f}.${now()}.sending`)); } catch { /* still being written */ }
@@ -163,6 +223,17 @@ async function post() {
     try {
       if (statSync(p).size > 20000) { reject('too big'); continue; }
       try { o = JSON.parse(readFileSync(p, 'utf-8').replace(/^\uFEFF/, '')); } catch { if (now() - statSync(p).mtimeMs > 5000) reject('not JSON'); continue; }
+      // GH-84: a handover note is never posted. Only the live rollover's own token is accepted, once. The token is live from
+      // the moment it is saved, before the request is sent, so a note written while send-message is still running counts
+      // (same race as PR 66 review, finding 1).
+      if (!o || typeof o !== 'object' || Array.isArray(o)) { reject('not an object'); continue; }   // PR 163 check: null guard
+      if (Object.hasOwn(o, 'handover')) {
+        if (!ro || !st.roll || st.roll.note != null || typeof o.token !== 'string' || o.token !== st.roll.token || typeof o.handover !== 'string') { reject('no live handover token'); continue; }
+        st.roll.note = o.handover.trim().slice(0, ro.noteMaxChars); unlinkSync(p); save();
+        log({ ev: 'handover-received', from: st.roll.from, chars: st.roll.note.length });
+        continue;
+      }
+      if (!online()) continue;   // a Buzz reply waits, claimed, until the connection is back (PR 163 check, finding 3)
       if (typeof o.text !== 'string' || !o.text.trim() || o.text.length > 4000) { reject('bad text'); continue; }
       for (const m of [st.tokens, st.used]) for (const [k, v] of Object.entries(m)) if (now() - (v.at ?? v) > TOKEN_TTL_MS) delete m[k];
       for (const k of Object.keys(st.inflight)) if (!existsSync(join(cfg.outbox, k))) delete st.inflight[k];
@@ -173,7 +244,7 @@ async function post() {
         if (!ok) { reject('no live wake token'); continue; }
         if (!channels[st.tokens[o.token].channel]) { reject('unknown channel'); continue; }
         // Consume BEFORE posting and save it, so a crash after the relay accepts can never leave the token usable.
-        wake = { ...st.tokens[o.token], createdAt: Math.floor(now() / 1000) };
+        wake = { ...st.tokens[o.token], token: o.token, createdAt: Math.floor(now() / 1000) };
         delete st.tokens[o.token]; st.used[o.token] = now(); st.inflight[f] = wake; save();
       }
       // Exactly once (PR 66 review, finding 3): the event's created_at is fixed and saved before the first publish. A retry of
@@ -185,11 +256,13 @@ async function post() {
       const r = await publish(ws, id, { kind: 9, content: o.text, tags, created_at: wake.createdAt });
       // NIP-01 relays answer a repeat of a stored event with "duplicate:" (some with OK false): either way it's already posted.
       const dup = /^duplicate:/i.test(String(r.msg || ''));
-      if (r.ok || dup) { unlinkSync(p); delete st.inflight[f]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id, ...(dup ? { duplicate: true } : {}) }); }
+      if (r.ok || dup) {
+        // GH-84: the active chat answered THE wake that is running, so its turn is over (PR 163 check, finding 2).
+        if (ro && st.active && st.active.busyToken && wake.token === st.active.busyToken) { st.active.busySince = 0; delete st.active.busyToken; }
+        unlinkSync(p); delete st.inflight[f]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id, ...(dup ? { duplicate: true } : {}) }); }
       else log({ ev: 'post-failed', msg: r.msg });
     } catch (e) { log({ ev: 'post-error', file: f, err: String(e.message).slice(0, 200) }); }
   }
-  posting = false;
 }
 
 function rooms(s) {   // one lookup, then close it, so lookups never pile up on the server

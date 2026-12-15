@@ -5,3 +5,10 @@ Someone writes @Carbon in Buzz -> Carbon's existing Antigravity conversation wak
 - Carbon never sees a key. Buzz messages arrive as another agent's, never as Warwick. At most 4 wakes in 10 minutes and 30 a day.
 - Pause: create an empty file called `PAUSED` in the data folder. A crash mid-delivery can repeat a message, never lose it.
 - Not installed yet: needs Carbon's Buzz identity (Mack). Design: Carbon and Marley, 10 Dec 2026.
+
+## Fresh chat instead of compaction (GH-84)
+Off unless the config has a `rollover` block: `{ "model": "<the agent's current model>", "agentsFile": "C:\\Staple\\AGENTS.md" }`, plus optional `turns` (40), `tokens` (150000), `idleHours` (4), `noteWaitMinutes` (5), `busyMinutes` (10). `model` has to be written down because Antigravity's metadata doesn't report it.
+- Before the next Buzz message, never mid-turn, the chat moves on if it has had `turns` wakes, or `tokens` context tokens if Antigravity ever reports a count (it reports none today), or no message for `idleHours`.
+- The old chat is asked for a handover of 300 words or fewer, written as `{"token":"...","handover":"..."}` in the outbox. It's never posted. After `noteWaitMinutes` with no note, the new chat starts without one.
+- The new chat starts in the old chat's project with a fixed preamble plus the note. Every later message goes to it, and the active chat is kept in `state.json` across restarts. Changing `conversationId` in the config re-seeds it.
+- The old chat stays as it is: agentapi has no archive command, and nothing here deletes a chat. `node --test rollover.test.mjs` covers both triggers, the missing note, restarts and the mid-turn rule.
