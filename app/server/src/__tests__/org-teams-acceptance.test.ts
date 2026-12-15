@@ -15,6 +15,7 @@ import {
   companyMemberships,
   createDb,
   goals,
+  heartbeatRuns,
   issues,
   orgTeamResponsibilities,
   projects,
@@ -61,17 +62,18 @@ describePostgres("GH-15 outcome acceptance: real teams with a shared specialist,
     goalA: randomUUID(), goalB: randomUUID(), foreignGoal: randomUUID(),
     projectA: randomUUID(), projectB: randomUUID(),
     channel: randomUUID(), foreignChannel: randomUUID(),
-    responsibility: randomUUID(),
+    responsibility: randomUUID(), ownerResponsibility: randomUUID(), foreignResponsibility: randomUUID(),
+    ownerChat: randomUUID(), operatorTask: randomUUID(), ownerRun: randomUUID(), operatorRun: randomUUID(),
     openA: randomUUID(), doneA: randomUUID(), privateA: randomUUID(), openB: randomUUID(),
   };
   const key: Record<string, string> = {};
   let teamA = "";
   let teamB = "";
 
-  async function call(who: string, method: string, path: string, body?: unknown) {
+  async function call(who: string, method: string, path: string, body?: unknown, extraHeaders: Record<string, string> = {}) {
     const res = await fetch(`${api}${path}`, {
       method,
-      headers: { Authorization: `Bearer ${key[who]}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+      headers: { Authorization: `Bearer ${key[who]}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...extraHeaders },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
@@ -121,6 +123,15 @@ describePostgres("GH-15 outcome acceptance: real teams with a shared specialist,
       key[name] = `pcp_${name}_${randomUUID()}`;
       await db.insert(agentApiKeys).values({ companyId: company, agentId, name: `${name}-key`, keyHash: hash(key[name]!), responsibleUserId: operatorUser });
     }
+    // Team A's lead working for the owner (a key whose responsible user is the owner), and the shared
+    // specialist on a scoped task-bridge key: an ordinary trust agent whose key is denied company scope.
+    key.leadAForOwner = `pcp_leadAForOwner_${randomUUID()}`;
+    await db.insert(agentApiKeys).values({ companyId, agentId: id.leadA, name: "leadA-owner-key", keyHash: hash(key.leadAForOwner), responsibleUserId: ownerUser });
+    key.specialistBridge = `pcp_specialistBridge_${randomUUID()}`;
+    await db.insert(agentApiKeys).values({
+      companyId, agentId: id.specialist, name: "specialist-bridge-key", keyHash: hash(key.specialistBridge), responsibleUserId: operatorUser,
+      scopeConfig: { kind: "task_bridge", projectId: id.projectA },
+    } as never);
     for (const [name, userId] of [["owner", ownerUser], ["operator", operatorUser]] as const) {
       key[name] = `pcp_board_${name}_${randomUUID()}`;
       await db.insert(boardApiKeys).values({ userId, name: `${name}-board`, keyHash: hash(key[name]!) });
@@ -151,11 +162,22 @@ describePostgres("GH-15 outcome acceptance: real teams with a shared specialist,
         title: "Private agent task", scope: "agent", createdByAgentId: id.leadA, visibility: "private", privacyRootIssueId: id.privateA,
       }),
       issueRow(id.openB, id.projectB, 4, { title: "Open support task" }),
+      // The owner's own chat task with Lead A (no project, so it is no team's workload), and a task the operator made.
+      issueRow(id.ownerChat, null as never, 5, { title: "Owner chat with Lead A", createdByUserId: ownerUser, assigneeAgentId: id.leadA }),
+      issueRow(id.operatorTask, null as never, 6, { title: "Operator task for Lead A", createdByUserId: operatorUser, assigneeAgentId: id.leadA }),
+    ] as never);
+    await db.insert(heartbeatRuns).values([
+      { id: id.ownerRun, companyId, agentId: id.leadA, scopeKind: "issue", issueId: id.ownerChat, status: "running" },
+      { id: id.operatorRun, companyId, agentId: id.leadA, scopeKind: "issue", issueId: id.operatorTask, status: "running" },
     ] as never);
     await db.insert(responsibilities).values({
       id: id.responsibility, companyId, ownerUserId: ownerUser, title: "Platform uptime", status: "active",
       metricKind: "percentage", metricName: "uptime", metricUnit: "%", metricDirection: "at_least", metricTarget: 99.9, metricCurrent: 99.95,
     } as never);
+    await db.insert(responsibilities).values([
+      { id: id.ownerResponsibility, companyId, ownerUserId: ownerUser, title: "Release quality", status: "active" },
+      { id: id.foreignResponsibility, companyId: otherCompanyId, ownerUserId: ownerUser, title: "Other company's metric", status: "active" },
+    ] as never);
     await setResponsibilities(true);
 
     app = await createApp(db, {
@@ -309,5 +331,59 @@ describePostgres("GH-15 outcome acceptance: real teams with a shared specialist,
     expect(await titles("operator")).not.toContain(id.privateA);   // another board member may not
     expect(await titles("specialist")).not.toContain(id.privateA); // nor a team member's agent acting for that member
     expect(await titles("specialist")).toContain(id.openA);        // ordinary work is still there
+  });
+
+  it("9. a team member denied issue:read gets the team summary but no task ids or titles (Kimbal, PR 171)", async () => {
+    const seen = await workload("lowTrust", teamA);   // a low-trust member of Team A: no issue:read outside its boundary
+    expect(seen.status, JSON.stringify(seen.body)).toBe(200);
+    expect(seen.body.items).toEqual([]);
+    expect(JSON.stringify(seen.body)).not.toContain("Private agent task");
+    expect(JSON.stringify(seen.body)).not.toContain("Open platform task");
+    expect(((await workload("specialist", teamA)).body.items as Array<{ id: string }>).map((i) => i.id)).toContain(id.openA);
+  });
+
+  it("10. linking another company's responsibility is 422, even for its owner", async () => {
+    const res = await call("owner", "POST", `/org-teams/${teamA}/responsibilities`, { responsibilityId: id.foreignResponsibility });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect((await db.select().from(orgTeamResponsibilities).where(eq(orgTeamResponsibilities.responsibilityId, id.foreignResponsibility)))).toEqual([]);
+  });
+
+  it("11. an agent whose run the owner directed can link the owner's responsibility; other runs cannot", async () => {
+    const link = (run?: string) => call("leadAForOwner", "POST", `/org-teams/${teamA}/responsibilities`, { responsibilityId: id.ownerResponsibility },
+      run ? { "X-Paperclip-Run-Id": run } : {});
+    expect((await link()).status).toBe(403);                  // no run: nothing shows the owner asked
+    expect((await link(id.operatorRun)).status).toBe(403);    // a run on a task the owner did not make
+    const linked = await link(id.ownerRun);                   // a run in the owner's own chat
+    expect(linked.status, JSON.stringify(linked.body)).toBe(201);
+    const [row] = await db.select().from(orgTeamResponsibilities)
+      .where(and(eq(orgTeamResponsibilities.teamId, teamA), eq(orgTeamResponsibilities.responsibilityId, id.ownerResponsibility)));
+    expect(row?.linkedByUserId).toBe(ownerUser);              // the consent recorded is the owner's
+    expect((await workload("specialist", teamA)).body.responsibilities).toEqual([expect.objectContaining({ id: id.ownerResponsibility })]);
+  });
+
+  it("12. a scope-denied agent that is not low-trust never sees the responsibility summary", async () => {
+    const scoped = await workload("specialistBridge", teamA);  // same agent as test 11's viewer, on a task-bridge key
+    if (scoped.status === 200) {
+      expect(scoped.body.responsibilities).toEqual([]);
+      expect(JSON.stringify(scoped.body)).not.toContain("Release quality");
+    } else {
+      expect(scoped.status).toBe(403);
+    }
+    expect((await workload("specialist", teamA)).body.responsibilities).toHaveLength(1);   // the standard key still does
+  });
+
+  it("13. the existing responsibilities APIs and owner_user_id are unchanged by team links", async () => {
+    const detail = await call("owner", "GET", `/responsibilities/${id.ownerResponsibility}`);
+    expect(detail.status, JSON.stringify(detail.body)).toBe(200);
+    expect(detail.body).toMatchObject({ id: id.ownerResponsibility, ownerUserId: ownerUser, title: "Release quality" });
+    const list = await call("owner", "GET", `/companies/${companyId}/responsibilities`);
+    expect(list.status, JSON.stringify(list.body)).toBe(200);
+    expect(JSON.stringify(list.body)).toContain(id.ownerResponsibility);
+    const [stored] = await db.select().from(responsibilities).where(eq(responsibilities.id, id.ownerResponsibility));
+    expect(stored?.ownerUserId).toBe(ownerUser);                // linking did not move or copy ownership
+    expect((await call("leadA", "DELETE", `/org-teams/${teamA}/responsibilities/${id.ownerResponsibility}`)).status).toBe(200);
+    const [after] = await db.select().from(responsibilities).where(eq(responsibilities.id, id.ownerResponsibility));
+    expect(after?.ownerUserId).toBe(ownerUser);                 // nor did unlinking
+    expect((await call("owner", "GET", `/responsibilities/${id.ownerResponsibility}`)).status).toBe(200);
   });
 });

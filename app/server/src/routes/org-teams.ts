@@ -125,11 +125,19 @@ export function orgTeamRoutes(db: Db) {
           resource: { type: "company", companyId: team.companyId },
         })).allowed
       : true;
-    // Team membership never widens task privacy: the items are filtered by the viewer's own read condition (#13).
+    // Team membership never widens task privacy (#13). A viewer denied issue:read in this company gets no
+    // task items at all; everyone else gets only the items their own read condition allows.
+    const canReadIssues = (await access.decide({
+      actor: req.actor,
+      action: "issue:read",
+      resource: { type: "issue", companyId: team.companyId },
+    })).allowed;
     res.json(await svc.workload(
       baseActor.kind === "agent" ? { ...baseActor, hasCompanyScopeRead } : baseActor,
       team.id,
-      { issueReadCondition: await issueReadSqlCondition(db, req.actor) },
+      canReadIssues
+        ? { issueReadCondition: await issueReadSqlCondition(db, req.actor) }
+        : { issueReadDenied: true },
     ));
   });
 

@@ -660,6 +660,7 @@ async function workload(
   actor: OrgTeamActor,
   responsibilitiesEnabled: boolean,
   issueReadCondition?: SQL<boolean>,
+  issueReadDenied = false,
 ): Promise<OrgTeamWorkload> {
   const agentImpliesLowTrust = actor.kind === "agent"
     ? await repo.isLowTrustAgent(team.companyId, actor.agentId)
@@ -677,7 +678,8 @@ async function workload(
       ? repo.linkedResponsibilities(team.companyId, team.id)
       : Promise.resolve([]),
   ]);
-  const items = await repo.openIssues(team.companyId, projectIds, issueReadCondition);
+  // A viewer without issue:read sees no task ids or titles, whatever the read condition would allow.
+  const items = issueReadDenied ? [] : await repo.openIssues(team.companyId, projectIds, issueReadCondition);
   return {
     ...team,
     memberAgentIds: [...memberAgentIds].sort(),
@@ -856,10 +858,14 @@ export function orgTeamService(repo: OrgTeamRepository, opts: OrgTeamServiceOpti
       return { teamId: team.id, memberAgentIds };
     },
 
-    workload: async (actor: OrgTeamActor, teamId: string, opts: { issueReadCondition?: SQL<boolean> } = {}) => {
+    workload: async (
+      actor: OrgTeamActor,
+      teamId: string,
+      opts: { issueReadCondition?: SQL<boolean>; issueReadDenied?: boolean } = {},
+    ) => {
       const team = await requireTeam(repo, actor, teamId);
       await assertMember(repo, actor, team);
-      return workload(repo, team, actor, await isResponsibilitiesEnabled(), opts.issueReadCondition);
+      return workload(repo, team, actor, await isResponsibilitiesEnabled(), opts.issueReadCondition, opts.issueReadDenied === true);
     },
   };
 }

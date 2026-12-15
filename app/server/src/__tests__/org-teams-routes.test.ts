@@ -936,14 +936,14 @@ describe("org-teams routes", () => {
     expect(specialistWork.status).toBe(200);
     expect((specialistWork.body as { responsibilities: unknown[] }).responsibilities).toHaveLength(1);
 
-    // Low-trust member sees team items/members, but sees NO linked responsibilities
+    // Low-trust member sees the team, but no task items (issue:read denied, PR 171) and no linked responsibilities
     const lowTrustWork = await dispatch(router, "GET", `/org-teams/${platform.id}/workload`, {
       actor: agentActor(LOW_TRUST_MEMBER),
     });
     expect(lowTrustWork.status).toBe(200);
     expect(lowTrustWork.body).toMatchObject({
       id: platform.id,
-      items: [{ id: "issue-a" }],
+      items: [],
       responsibilities: [],
     });
 
