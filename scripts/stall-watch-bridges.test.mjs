@@ -211,3 +211,34 @@ test('the time limit is a flag, and a badly written --bridge stops the run', asy
     await assert.rejects(w.go(10, { extra: ['--bridge', `Carbon=${w.file}`, '--bridge', `Carbon=${w.file}`] }), /given twice/);
   });
 });
+
+const refusedRoll = (min, got = 'MODEL_PLACEHOLDER_M404') => ({ at: at(min), ev: 'rollover-rejected', from: 'conv-1', chat: 'conv-2', want: 'MODEL_PLACEHOLDER_M534', got });
+const started = (min) => ({ at: at(min), ev: 'start', pid: 1, queued: 0, pending: 0 });
+
+test('a refused chat rollover gives one notice to the owner, with both models, however often the watcher runs', async () => {
+  await withWatcher([started(-70), up(-60), refusedRoll(0)], async (w) => {
+    assert.match(await w.go(5), /; bridges: Carbon listening, rollover refused$/);
+    await w.go(10); await w.go(15);
+    assert.equal(w.calls.length, 1); assert.equal(w.calls[0].recipientPubkey, OWNER);
+    assert.equal(w.calls[0].text, `Staple bridge for owner: Carbon stayed on its old chat at ${at(0)}. A new chat was made, but it came up on MODEL_PLACEHOLDER_M404, not MODEL_PLACEHOLDER_M534. Carbon still answers, and won't try a new chat again until its bridge is restarted. Check rollover.model and rollover.planModel.`);
+    assert.deepEqual(conditions(w), ['bridge-rollover-refused sent']);
+    w.say(started(20), up(21)); assert.match(await w.go(25), /; bridges: Carbon listening$/); assert.equal(w.calls.length, 1, 'settled by the restart');
+    w.say(refusedRoll(30, null)); await w.go(35);
+    assert.equal(w.calls.length, 2, 'a new refusal is a new notice'); assert.match(w.calls[1].text, /its model could not be confirmed \(expected MODEL_PLACEHOLDER_M534\)/);
+    w.say({ ...refusedRoll(40, null), chat: null, why: 'a new chat could not be made', tries: 3 }); await w.go(45);
+    assert.equal(w.calls.length, 3); assert.match(w.calls[2].text, /stayed on its old chat at .* A new chat could not be made\. Carbon still answers/);
+  });
+});
+
+test('a refused rollover while Buzz is down is logged once and sent when Buzz is back; in shadow mode it is only logged', async () => {
+  await withWatcher([up(-60), refusedRoll(0)], async (w) => {
+    w.buzzDown = true; await w.go(5); await w.go(10);
+    assert.deepEqual(conditions(w), ['bridge-rollover-refused not sent']);
+    w.buzzDown = false; await w.go(15); await w.go(20);
+    assert.equal(w.calls.length, 3); assert.deepEqual(conditions(w), ['bridge-rollover-refused not sent', 'bridge-rollover-refused sent']);
+  });
+  await withWatcher([up(-60), refusedRoll(0)], async (w) => {
+    await w.go(5, { notify: false }); await w.go(10, { notify: false });
+    assert.equal(w.calls.length, 0); assert.deepEqual(conditions(w), ['bridge-rollover-refused not sent']);
+  });
+});

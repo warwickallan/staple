@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { conversationIdFrom, rolloverConfig, rolloverReason, tokensFromMetadata } from './rollover.mjs';
+import { conversationIdFrom, planModelFromMetadata, rolloverConfig, rolloverReason, tokensFromMetadata } from './rollover.mjs';
 
 const bridgePath = join(import.meta.dirname, 'bridge.mjs');
 const A = '22'.repeat(32);
@@ -39,18 +39,28 @@ export async function connect(_id, { onEvent }) {
 `;
 
 // Pretend Antigravity. Records every agentapi call. With NOTE_FILE present it answers a handover request with a note.
-const AGENT = `import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+// NEW_FILE, if present, is "REFUSE n" or "HANG n": the next n new-conversation calls fail that way.
+// PLAN_FILE, if present, says what a NEW chat's metadata holds: a planModel, MISSING, FAIL (can't be read) or FAIL-ONCE.
+const AGENT = `import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const a = process.argv.slice(2), i = a.indexOf('agentapi'), cmd = a[i + 1];
+const plan = existsSync(process.env.PLAN_FILE) && a.at(-1).startsWith('conv-new') ? readFileSync(process.env.PLAN_FILE, 'utf8') : 'PLAN_PRO';
 appendFileSync(process.env.WOKE, JSON.stringify({ cmd, args: a.slice(i + 1), project: process.env.ANTIGRAVITY_PROJECT_ID || null }) + '\\n');
 if (cmd === 'get-conversation-metadata' && existsSync(process.env.META_FAIL)) { console.error('language server unavailable'); process.exit(1); }
-else if (cmd === 'get-conversation-metadata') console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { projectId: 'proj-' + a.at(-1), staticConfig: { maxOutputTokens: 999999 } } } } }));
+else if (cmd === 'get-conversation-metadata' && plan.startsWith('FAIL')) { if (plan === 'FAIL-ONCE') unlinkSync(process.env.PLAN_FILE); console.error('not ready'); process.exit(1); }
+else if (cmd === 'get-conversation-metadata') console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { projectId: 'proj-' + a.at(-1), staticConfig: { maxOutputTokens: 999999, cascadeConfig: { plannerConfig: plan === 'MISSING' ? {} : { planModel: plan } } } } } } }));
+else if (cmd === 'new-conversation' && existsSync(process.env.NEW_FILE) && +readFileSync(process.env.NEW_FILE, 'utf8').split(' ')[1] > 0) {
+  const [how, left] = readFileSync(process.env.NEW_FILE, 'utf8').split(' '); writeFileSync(process.env.NEW_FILE, how + ' ' + (left - 1));
+  if (how === 'REFUSE') { console.error('model not available'); process.exit(1); }
+  // HANG: never answers, and a process it started keeps the output open even after this one is killed.
+  const { spawn } = await import('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'inherit' }); setInterval(() => {}, 1000);
+}
 else if (cmd === 'new-conversation') console.log(JSON.stringify({ response: { newConversation: { prompt: 'x', conversationId: 'conv-new-' + process.hrtime.bigint() } } }));
 else if (cmd === 'send-message') {
   const text = a.at(-1);
   if (text.startsWith('[HANDOVER REQUEST') && existsSync(process.env.NOTE_FILE)) {
     const tok = text.match(/"token":"([0-9a-f]{32})"/)[1];
-    writeFileSync(join(process.env.OUTBOX, 'handover.json'), JSON.stringify({ token: tok, handover: 'Task: GH-84 on PR 999. Next step: run the tests.' }));
+    writeFileSync(join(process.env.OUTBOX, 'handover.json'), JSON.stringify({ token: tok, handover: readFileSync(process.env.NOTE_FILE, 'utf8') || 'Task: GH-84 on PR 999. Next step: run the tests.' }));
   }
   console.log('{}');
 }
@@ -69,7 +79,7 @@ let seq = 0;
 function harness(rollover, { note = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'carbon-roll-'));
   const inject = join(root, 'inject'), data = join(root, 'data'), outbox = join(root, 'outbox'), buzz = join(root, 'buzz');
-  const woke = join(root, 'woke.jsonl'), posts = join(root, 'posts.jsonl'), noteFile = join(root, 'note-on'), metaFail = join(root, 'meta-fail'), down = join(root, 'down');
+  const woke = join(root, 'woke.jsonl'), posts = join(root, 'posts.jsonl'), noteFile = join(root, 'note-on'), metaFail = join(root, 'meta-fail'), down = join(root, 'down'), planFile = join(root, 'plan'), newFile = join(root, 'new');
   for (const d of [inject, data, outbox, buzz]) mkdirSync(d, { recursive: true });
   writeFileSync(join(buzz, 'lib.mjs'), LIB); writeFileSync(join(root, 'agent.mjs'), AGENT); writeFileSync(join(root, 'id.txt'), 'fixture');
   if (note) writeFileSync(noteFile, '');
@@ -80,7 +90,7 @@ function harness(rollover, { note = true } = {}) {
   let proc = null, listens = 0;
   const lines = (f) => (existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
   const h = {
-    outbox, metaFail, down,
+    outbox, metaFail, down, planFile, newFile, noteFile, stateFile: join(data, 'state.json'),
     calls: () => lines(woke),
     wakes: () => lines(woke).filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[BUZZ MESSAGE')),
     asks: () => lines(woke).filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[HANDOVER REQUEST')),
@@ -101,7 +111,7 @@ function harness(rollover, { note = true } = {}) {
       writeFileSync(join(outbox, 'r' + (++seq) + '.json'), JSON.stringify({ token: tok, text }));
     },
     start() {
-      proc = spawn(process.execPath, [bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down }, stdio: ['ignore', 'ignore', 'inherit'] });
+      proc = spawn(process.execPath, [bridgePath, cfgPath], { env: { ...process.env, INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile }, stdio: ['ignore', 'ignore', 'inherit'] });
     },
     async listening() { const n = ++listens; await waitFor(() => h.logs().filter((l) => l.ev === 'listening').length >= n); },
     async stop() { if (proc && proc.exitCode == null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); } proc = null; },
@@ -110,7 +120,7 @@ function harness(rollover, { note = true } = {}) {
   return h;
 }
 
-const fast = { model: 'pro', agentsFile: 'C:\\Staple\\AGENTS.md', busyMinutes: 0.005, noteWaitMinutes: 0.03 };   // busy 0.3 s, note wait 1.8 s
+const fast = { model: 'pro', planModel: 'PLAN_PRO', agentsFile: 'C:\\Staple\\AGENTS.md', busyMinutes: 0.005, noteWaitMinutes: 0.03 };   // busy 0.3 s, note wait 1.8 s
 const only = (calls) => calls.every((c) => ['send-message', 'new-conversation', 'get-conversation-metadata'].includes(c.cmd));
 
 test('config: rollover is off without a block, and needs the model and AGENTS.md path', () => {
@@ -301,3 +311,131 @@ test('a reply file that is JSON null is refused, not retried forever', async () 
     assert.ok(h.logs().some((l) => l.ev === 'rejected' && l.why === 'not an object'));
   } finally { await h.cleanup(); }
 });
+
+// ---- the model check: agentapi can fall back to another model without saying so -------------------------------------
+
+const tokenOf = (wake) => JSON.parse(wake.args.at(-1).match(/\{"channel".*?"text":"your reply"\}/)[0]).token;
+const standDowns = (h) => h.calls().filter((c) => c.cmd === 'send-message' && c.args.at(-1).startsWith('[BRIDGE ROLLOVER CANCELLED'));
+// Two messages answered by conv-1, then a third that triggers a rollover (turns: 2).
+async function toTrigger(h) {
+  h.start(); await h.listening();
+  h.say('one'); await waitFor(() => h.wakes().length === 1); await h.turnOver();
+  h.say('two'); await waitFor(() => h.wakes().length === 2); await h.turnOver();
+}
+
+test('planModel is read from its one exact place, and anything else is null', () => {
+  const at = (plannerConfig) => JSON.stringify({ response: { conversationMetadata: { metadata: { staticConfig: { cascadeConfig: { plannerConfig } } } } } });
+  assert.equal(planModelFromMetadata(at({ planModel: 'MODEL_PLACEHOLDER_M534', modelName: 'x' })), 'MODEL_PLACEHOLDER_M534');
+  for (const bad of [at({}), at({ planModel: '' }), at({ planModel: 534 }), at(null), '{"planModel":"MODEL_PLACEHOLDER_M534"}', 'not json', '', null, undefined]) assert.equal(planModelFromMetadata(bad), null);
+});
+
+for (const [what, plan, got] of [['another model', 'PLAN_FLASH', 'PLAN_FLASH'], ['no model in its metadata', 'MISSING', null], ['metadata that cannot be read', 'FAIL', null]]) {
+  test(`new chat with ${what}: the bridge stays on the old chat, which gets the waiting message once, and does not try again until a restart`, async () => {
+    const h = harness({ ...fast, turns: 2 });
+    try {
+      await toTrigger(h); writeFileSync(h.planFile, plan);
+      h.say('three'); await waitFor(() => h.wakes().length === 3);
+      const w = h.wakes()[2];
+      assert.ok(w.args.includes('conv-1') && w.args.at(-1).includes('three'), 'the old chat gets the message');
+      assert.ok(w.args.at(-1).startsWith('[BUZZ MESSAGE, not typed by Warwick]') && /Carry on in this chat/.test(w.args.at(-1)), 'and is told its handover was not used');
+      const rejected = h.logs().filter((l) => l.ev === 'rollover-rejected');
+      assert.equal(rejected.length, 1); assert.equal(rejected[0].want, 'PLAN_PRO'); assert.equal(rejected[0].got, got); assert.equal(rejected[0].from, 'conv-1');
+      assert.equal('err' in rejected[0], plan === 'FAIL');
+      await waitFor(() => standDowns(h).length === 1); assert.ok(standDowns(h)[0].args.includes(rejected[0].chat), 'the rejected chat is told to stop');
+      await h.turnOver(); h.reply(w, 'answer to three'); await waitFor(() => h.posts().length === 1);
+      h.say('four'); await waitFor(() => h.wakes().length === 4); await h.turnOver(); await pause(300);
+      assert.ok(h.wakes()[3].args.includes('conv-1') && !/Carry on in this chat/.test(h.wakes()[3].args.at(-1)), 'told only once');
+      assert.equal(h.news().length, 1, 'no second new chat'); assert.equal(h.asks().length, 1, 'no second handover request');
+      assert.equal(h.wakes().filter((c) => c.args.at(-1).includes('three')).length, 1, 'the message was delivered once');
+      assert.equal(h.posts().length, 1); assert.equal(h.state().active.conversationId, 'conv-1'); assert.equal(h.state().roll, undefined);
+      assert.ok(!h.logs().some((l) => l.ev === 'rolled-over')); assert.ok(only(h.calls()));
+      await h.stop(); rmSync(h.planFile, { force: true });   // the right model is available again
+      h.start(); await h.listening(); h.say('five'); await waitFor(() => h.wakes().length === 5);
+      assert.equal(h.news().length, 2, 'a restart tries again'); assert.ok(h.wakes()[4].args.includes(h.state().active.conversationId) && h.state().active.conversationId.startsWith('conv-new-'));
+    } finally { await h.cleanup(); }
+  });
+}
+
+test('a new chat whose metadata is not ready at first is checked again, then used', async () => {
+  const h = harness({ ...fast, turns: 2 });
+  try {
+    await toTrigger(h); writeFileSync(h.planFile, 'FAIL-ONCE');
+    h.say('three'); await waitFor(() => h.wakes().length === 3);
+    assert.ok(h.wakes()[2].args.includes(h.state().active.conversationId) && h.state().active.conversationId.startsWith('conv-new-'));
+    assert.ok(!h.logs().some((l) => l.ev === 'rollover-rejected')); assert.equal(standDowns(h).length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test('a rejected chat cannot post: live tokens quoted in the handover note are removed, and its files are refused', async () => {
+  const h = harness({ ...fast, turns: 2 });
+  try {
+    await toTrigger(h); const live = tokenOf(h.wakes()[1]);   // "two" was never answered, so its token is still live
+    writeFileSync(h.noteFile, 'Still owed: reply to two with token ' + live + '. Commit 0123456789abcdef0123456789abcdef01234567.');
+    writeFileSync(h.planFile, 'PLAN_FLASH');
+    h.say('three'); await waitFor(() => h.logs().some((l) => l.ev === 'rollover-rejected') && h.wakes().length === 3 && standDowns(h).length === 1);
+    const prompt = h.news()[0].args.at(-1), handover = h.asks()[0].args.at(-1).match(/"token":"([0-9a-f]{32})"/)[1];
+    assert.ok(prompt.includes('Still owed') && !prompt.includes(live) && prompt.includes('[token removed]'), 'the note goes over, its token does not');
+    assert.ok(prompt.includes('0123456789abcdef0123456789abcdef01234567'), 'a commit id is left alone');
+    assert.ok(!prompt.includes(handover) && !standDowns(h)[0].args.at(-1).match(/[0-9a-f]{32}/));
+    const tries = { 'a.json': { text: 'from the wrong model' }, 'b.json': { token: '[token removed]', text: 'x' }, 'c.json': { token: handover, text: 'x' }, 'd.json': { token: handover, handover: 'x' } };
+    for (const [name, body] of Object.entries(tries)) writeFileSync(join(h.outbox, name), JSON.stringify(body));
+    await waitFor(() => h.logs().filter((l) => l.ev === 'rejected').length === 4);
+    assert.equal(h.posts().length, 0);
+    h.reply(h.wakes()[1], 'old chat answers two'); await waitFor(() => h.posts().length === 1);   // the old chat's own token still works
+  } finally { await h.cleanup(); }
+});
+
+test('no planModel in the config: the bridge runs, says rollover is off, and stays on the chat it is using', async () => {
+  const h = harness({ ...fast, planModel: undefined, turns: 1 });
+  try {
+    const at = Date.now() - 24 * 3600000;   // rolled over once already, and idle for a day
+    writeFileSync(h.stateFile, JSON.stringify({ cursor: Math.floor(Date.now() / 1000) - 5, active: { conversationId: 'conv-second', seed: 'conv-1', startedAt: at, turns: 9, lastWakeAt: at, busySince: 0 } }));
+    h.start(); await h.listening(); h.say('one'); await waitFor(() => h.wakes().length === 1);
+    assert.ok(h.wakes()[0].args.includes('conv-second'), 'not sent back to the first chat');
+    assert.equal(h.logs().filter((l) => l.ev === 'rollover-off' && /planModel is not set/.test(l.why)).length, 1);
+    assert.equal(h.news().length + h.asks().length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test('a restart between making the new chat and checking it checks that same chat, not another', async () => {
+  const h = harness({ ...fast, turns: 2 });
+  try {
+    const at = Date.now() - 60000;
+    writeFileSync(h.stateFile, JSON.stringify({ cursor: Math.floor(Date.now() / 1000) - 5, active: { conversationId: 'conv-1', seed: 'conv-1', startedAt: at, turns: 2, lastWakeAt: at, busySince: 0 },
+      roll: { from: 'conv-1', reason: 'size: 2 turns', token: 'a'.repeat(32), project: null, asked: true, askedAt: at, note: 'n', tries: 0, to: 'conv-new-saved' } }));
+    h.start(); await h.listening(); h.say('one'); await waitFor(() => h.wakes().length === 1);
+    assert.equal(h.news().length, 0); assert.ok(h.wakes()[0].args.includes('conv-new-saved'));
+  } finally { await h.cleanup(); }
+});
+
+// ---- the new chat can't be made -------------------------------------------------------------------------------------
+
+for (const how of ['REFUSE', 'HANG']) {
+  test(`new chat ${how === 'HANG' ? 'never answers' : 'is refused'} three times: every waiting message goes to the old chat, in order, once, and the bridge stops trying`, async () => {
+    const h = harness({ ...fast, turns: 2, callSeconds: how === 'HANG' ? 1.5 : 60 });
+    try {
+      await toTrigger(h); writeFileSync(h.newFile, how + ' 9');
+      h.say('three'); h.say('four'); h.say('five');
+      await waitFor(() => h.wakes().length === 5, 20000); await h.turnOver(); await pause(400);
+      assert.deepEqual(h.wakes().slice(2).map((w) => w.args.at(-1).match(/@Carbon (\w+)/)[1]), ['three', 'four', 'five']);
+      assert.ok(h.wakes().every((w) => w.args.includes('conv-1'))); assert.equal(h.wakes().length, 5, 'each once');
+      assert.deepEqual(h.wakes().map((w) => /Carry on in this chat/.test(w.args.at(-1))), [false, false, true, false, false]);
+      assert.equal(h.news().length, 3, 'three tries, no more'); assert.equal(h.asks().length, 1); assert.equal(standDowns(h).length, 0, 'there is no chat to stop');
+      const rejected = h.logs().filter((l) => l.ev === 'rollover-rejected');
+      assert.equal(rejected.length, 1); assert.equal(rejected[0].chat, null); assert.equal(rejected[0].tries, 3); assert.match(rejected[0].why, /could not be made/);
+      assert.match(rejected[0].err, how === 'HANG' ? /no answer within 1\.5 s/ : /model not available/);
+      assert.equal(h.state().active.conversationId, 'conv-1'); assert.equal(h.state().roll, undefined);
+    } finally { await h.cleanup(); }
+  });
+
+  for (const fails of [1, 2]) test(`new chat ${how === 'HANG' ? 'never answers' : 'is refused'} ${fails === 1 ? 'once' : 'twice'}, then works: the bridge moves as usual`, async () => {
+    const h = harness({ ...fast, turns: 2, callSeconds: how === 'HANG' ? 1.5 : 60 });
+    try {
+      await toTrigger(h); writeFileSync(h.newFile, how + ' ' + fails);
+      h.say('three'); await waitFor(() => h.wakes().length === 3, 20000); await h.turnOver();
+      assert.equal(h.news().length, fails + 1); assert.ok(h.state().active.conversationId.startsWith('conv-new-'));
+      assert.ok(h.wakes()[2].args.includes(h.state().active.conversationId) && !/Carry on in this chat/.test(h.wakes()[2].args.at(-1)));
+      assert.ok(!h.logs().some((l) => l.ev === 'rollover-rejected')); assert.equal(h.wakes().length, 3);
+    } finally { await h.cleanup(); }
+  });
+}
