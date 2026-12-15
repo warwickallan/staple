@@ -147,7 +147,7 @@ describe("legacy continuation persisted authority", () => {
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     expect(await f.runs()).toHaveLength(2);
     const repair = (await f.runs()).find(r => r.id !== f.runId)!;
-    expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } });
+    expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 5 } });
   });
   it("does not schedule another repair when the first finishes before enqueue returns", async () => {
     const f = await fixture();
@@ -163,6 +163,13 @@ describe("legacy continuation persisted authority", () => {
   });
   it("escalates after one unsuccessful repair despite a prose comment", async () => {
     const f = await fixture();
+    // Stamp a genuine pre-upgrade episode on the source run: this test
+    // pins the legacy bounded behavior, which now applies only to runs
+    // that carry a legacy episode (marker-less runs get the documented
+    // five-attempt budget instead).
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: { issueId: f.issueId, legacyDispositionEpisode: { id: f.runId, attempt: 0, maxAttempts: 2 } },
+    }).where(eq(heartbeatRuns.id, f.runId));
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
     // Staple GH-9: the episode ends at its first repair.
@@ -178,6 +185,11 @@ describe("legacy continuation persisted authority", () => {
   });
   it.each(["silent", "comments", "tool-calls"])("ACCT-02 full recovery sweep cannot replenish a finished follow-up with %s", async noise => {
     const f = await fixture();
+    // Stamp a genuine pre-upgrade episode: exhaustion finality is pinned
+    // here under the legacy bound (marker-less runs now get five attempts).
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: { issueId: f.issueId, legacyDispositionEpisode: { id: f.runId, attempt: 0, maxAttempts: 2 } },
+    }).where(eq(heartbeatRuns.id, f.runId));
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
     await f.finish(first);

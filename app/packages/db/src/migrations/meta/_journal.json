@@ -3662,6 +3662,55 @@
       "when": 1797349323459,
       "tag": "0524_narrow_ceo_manage_permissions_grant",
       "breakpoints": true
+    },
+    {
+      "idx": 525,
+      "version": "7",
+      "when": 1797349324459,
+      "tag": "0525_lame_ricochet",
+      "breakpoints": true
+    },
+    {
+      "idx": 526,
+      "version": "7",
+      "when": 1797349325459,
+      "tag": "0526_fixed_grandmaster",
+      "breakpoints": true
+    },
+    {
+      "idx": 527,
+      "version": "7",
+      "when": 1797349326459,
+      "tag": "0527_exotic_spectrum",
+      "breakpoints": true
+    },
+    {
+      "idx": 528,
+      "version": "7",
+      "when": 1797349327459,
+      "tag": "0528_happy_luminals",
+      "breakpoints": true
+    },
+    {
+      "idx": 529,
+      "version": "7",
+      "when": 1797349328459,
+      "tag": "0529_yielding_dracula",
+      "breakpoints": true
+    },
+    {
+      "idx": 530,
+      "version": "7",
+      "when": 1797349329459,
+      "tag": "0530_serious_earthquake",
+      "breakpoints": true
+    },
+    {
+      "idx": 531,
+      "version": "7",
+      "when": 1797349330459,
+      "tag": "0531_fuzzy_rafael_vega",
+      "breakpoints": true
     }
   ]
 }
