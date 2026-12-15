@@ -23,6 +23,18 @@ test('an app change needs both checks', () => {
   assert.deepEqual(neededChecks(['docs/x.md', 'app/server/src/routes/issues.ts']), { tests: true, package: true });
 });
 
+test('a carbon-buzz change needs the tests, not the package (PR 161 skipped them and broke main)', () => {
+  assert.deepEqual(neededChecks(['carbon-buzz/bridge.mjs', 'carbon-buzz/capped-queue.test.mjs']), { tests: true, package: false });
+  assert.deepEqual(neededChecks(['carbon-buzz-notes/x.md', 'docs/carbon-buzz/x.md']), { tests: false, package: false });
+});
+
+test('buzz-thread-link.mjs needs the tests; its own test files and other scripts do not', () => {
+  assert.deepEqual(neededChecks(['scripts/buzz-thread-link.mjs']), { tests: true, package: false });
+  for (const f of ['scripts/buzz-thread-link.test.mjs', 'scripts/buzz-thread-link-hardening.test.mjs', 'scripts/trace.mjs', 'docs/scripts/buzz-thread-link.mjs']) {
+    assert.deepEqual(neededChecks([f]), { tests: false, package: false }, f);
+  }
+});
+
 test('each workflow file and the package scripts trigger only their own check', () => {
   assert.deepEqual(neededChecks(['.github/workflows/staple-tests.yml']), { tests: true, package: false });
   assert.deepEqual(neededChecks(['.github/workflows/staple-package.yml']), { tests: false, package: true });
@@ -140,6 +152,14 @@ test('end to end: a docs-only PR skips both checks and the gate passes', () => {
   const r = runGate(needs(o.tests, o.package, 'skipped', 'skipped'));
   assert.equal(r.status, 0, r.stdout);
   assert.match(r.stdout, /gate: PASS/);
+});
+
+test('end to end: a bridge-only PR needs the tests; the gate fails if they were skipped or failed', () => {
+  const o = runChanges(['carbon-buzz/bridge.mjs']);
+  assert.deepEqual(o, { tests: 'true', package: 'false' });
+  assert.equal(runGate(needs(o.tests, o.package, 'success', 'skipped')).status, 0);
+  assert.equal(runGate(needs(o.tests, o.package, 'skipped', 'skipped')).status, 1);
+  assert.equal(runGate(needs(o.tests, o.package, 'failure', 'skipped')).status, 1);
 });
 
 test('end to end: moving an app file out of app/ still runs both checks (rename, Rook, PR 106)', () => {
