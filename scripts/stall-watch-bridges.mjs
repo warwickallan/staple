@@ -8,6 +8,10 @@
 // The notice is a Buzz DM, which can't arrive while Buzz itself is down. Nothing is lost then: the deaf notice is tried again
 // on every run, and if the bridge recovers first, ONE held notice covering the whole episode goes out instead of two.
 //
+// It also gives one notice when a bridge gave up on a chat rollover: the new chat couldn't be made or had the wrong model (GH-84). The
+// bridge stays on its old chat until it is restarted, so someone has to look. It is held and retried in the same way; a
+// restart of the bridge settles it.
+//
 // Limits: only logs on this machine; a bridge whose process has died logs nothing, so it keeps its last state.
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 
@@ -49,6 +53,22 @@ export function bridgeEpisodes(text, knownSince = null) {
   return { state: !events.length ? 'unknown' : open ? 'down' : 'listening', episodes };
 }
 
+// The last refused rollover the bridge hasn't been restarted since, or null.
+export function refusedRollover(text) {
+  let last = null;
+  for (const raw of String(text).split(/\r?\n/)) {
+    let e; try { e = JSON.parse(raw); } catch { continue; }
+    if (e?.ev === 'start') last = null;
+    else if (e?.ev === 'rollover-rejected' && Number.isFinite(Date.parse(e.at))) last = { at: new Date(Date.parse(e.at)).toISOString(), want: clean(e.want), got: e.got == null ? null : clean(e.got), made: e.chat != null };
+  }
+  return last;
+}
+
+export function rolloverText(name, r) {
+  const came = !r.made ? 'A new chat could not be made' : r.got == null ? `A new chat was made, but its model could not be confirmed (expected ${r.want})` : `A new chat was made, but it came up on ${r.got}, not ${r.want}`;
+  return `Staple bridge for owner: ${name} stayed on its old chat at ${r.at}. ${came}. ${name} still answers, and won't try a new chat again until its bridge is restarted. Check rollover.model and rollover.planModel.`;
+}
+
 function age(ms) {
   const minutes = Math.max(0, Math.floor(ms / 60_000)), hours = Math.floor(minutes / 60);
   return hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
@@ -68,6 +88,7 @@ export function bridgeText(name, episode, nowMs, held) {
 // bridges: [{name, text}] (text null = unreadable). state: {<name>: {settled, episodes}}, changed in place.
 //   settled:  start of the last episode that needs nothing more
 //   episodes: {<start>: {deafLogged, deafSent, recoveredLogged, attempts}}
+//   rollover: {at, sent} of the last refused rollover told
 // send(text) resolves to {ok} or {ok: false, error}; null means shadow mode (log only). save() follows every change.
 // Returns one summary word per bridge, and the notices sent or tried.
 export async function watchBridges({ bridges, state, nowMs, deafMs, send, record, save }) {
@@ -85,6 +106,18 @@ export async function watchBridges({ bridges, state, nowMs, deafMs, send, record
       const over = episodes.filter((e) => e.until != null).at(-1);
       mine.settled = over ? iso(over.since) : null;
       state[name] = mine; save();
+    }
+    const refused = refusedRollover(text);
+    if (refused) summary[summary.length - 1] += ', rollover refused';
+    if (refused && (mine.rollover?.at !== refused.at || (send && !mine.rollover.sent))) {
+      const first = mine.rollover?.at !== refused.at, message = rolloverText(name, refused), result = send ? await send(message) : null;
+      mine.rollover = { at: refused.at, sent: result?.ok === true };
+      if (first || result?.ok) {
+        record({ at: iso(nowMs), wouldWake: 'owner', why: message, condition: 'bridge-rollover-refused', bridge: name, episode: refused.at,
+          sent: result?.ok === true, ...(result && !result.ok ? { error: result.error } : {}) });
+      }
+      save();
+      if (result) notices.push({ bridge: name, condition: 'bridge-rollover-refused', sent: result.ok, ...(result.ok ? {} : { error: result.error }) });
     }
     for (const episode of episodes) {
       if ((episode.until ?? nowMs) - episode.since < deafMs) continue;
