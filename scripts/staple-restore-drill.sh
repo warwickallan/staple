@@ -239,7 +239,7 @@ mkdir -p -- "$scratch/h/.paperclip"
     -u PAPERCLIP_PUBLIC_URL -u PAPERCLIP_AUTH_PUBLIC_BASE_URL -u BETTER_AUTH_URL -u BETTER_AUTH_BASE_URL \
     -u PAPERCLIP_BIND_HOST -u PAPERCLIP_TAILNET_BIND_HOST -u PAPERCLIP_ALLOWED_HOSTNAMES \
     HOME="$scratch/h" PAPERCLIP_SERVICE_MANAGED=1 PORT="$port" HOST=127.0.0.1 \
-    node "$server_js" run --config "$scratch/config.json" --no-repair --yes > "$scratch/drill.log" 2>&1 9>&-
+    node "$server_js" run --config "$scratch/config.json" --no-repair > "$scratch/drill.log" 2>&1 9>&-
 ) &
 server_pid=$!
 base="http://127.0.0.1:$port"
