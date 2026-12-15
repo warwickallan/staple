@@ -55,11 +55,20 @@
 // is retried each run while the row is open. The DM never holds message text, full ids or keys:
 //   "Staple delivery for owner: <agent|unknown> has not <answered|taken> a message for <age> (channel <8>, from <name|8>, wake <8>)."
 // The printed count line is the same with or without --notify-buzz. Tests use --now as the clock.
+//
+// Deaf bridges (GH-21, off unless asked; the rules are in stall-watch-bridges.mjs):
+//   --bridge NAME=LOG               a Buzz bridge and its log.jsonl on this machine; repeat for each bridge
+//   --bridge-deaf-minutes N         default 10
+// A bridge not listening that long gives one line in the shadow log, and one more when it recovers. With --notify-buzz the
+// same two go to the owner pubkey as Buzz DMs. Without an owner pubkey they are only logged, never sent to Crumpet instead.
+// While Buzz is down the DM is held and retried every run; after a recovery one DM covers the whole episode.
+// Followed in <out>.bridges.json. The printed line then adds "bridges: Carbon listening, Gravity DEAF 25m".
 
 import { readFileSync, appendFileSync, existsSync, writeFileSync, renameSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { sendBuzzDm } from '../lib/buzz-dm.mjs';
+import { readTail, watchBridges } from './stall-watch-bridges.mjs';
 
 export const DEFAULTS = Object.freeze({
   assignedMinutes: 15,
@@ -473,6 +482,8 @@ export function options(argv) {
     '--delivery-owner-minutes': 'deliveryOwnerMinutes',
     '--delivery-warwick-minutes': 'deliveryWarwickMinutes',
     '--bridge-config': 'bridgeConfig',
+    '--bridge': 'bridge',
+    '--bridge-deaf-minutes': 'bridgeDeafMinutes',
   };
   const result = { paperclip: 'http://127.0.0.1:3100', out: 'shadow-log.jsonl' };
   for (let i = 0; i < argv.length; i++) {
@@ -484,6 +495,14 @@ export function options(argv) {
     if (!name) throw new Error('Invalid command-line arguments');
     const value = argv[++i];
     if (!value || value.startsWith('--')) throw new Error(`${argv[i - 1]} needs a value`);
+    if (name === 'bridge') {
+      const [, bridge, file] = /^([\w .-]{1,32})=(.+)$/.exec(value) ?? [];
+      if (!file) throw new Error('--bridge needs NAME=LOG');
+      result.bridges ??= [];
+      if (result.bridges.some(b => b.name === bridge)) throw new Error(`--bridge ${bridge} is given twice`);
+      result.bridges.push({ name: bridge, file });
+      continue;
+    }
     result[name] = value;
   }
   if (!result.cards && !(result.key && result.company)) throw new Error('Required: --cards FILE, or --company ID --key FILE');
@@ -918,10 +937,25 @@ export async function run(argv, { fetcher = fetch, log = console.log, cwd = proc
   const deliveryNotices = notify && delivery
     ? await notifyDelivery({ delivery, now, config, notify, sender, statePath: `${out}.notified.json`, names: bridgeNames(opts.bridgeConfig) })
     : [];
+  let bridges = null;
+  if (opts.bridges) {
+    const statePath = `${out}.bridges.json`;
+    const state = readNotified(statePath);
+    bridges = await watchBridges({
+      bridges: opts.bridges.map(({ name, file }) => ({ name, text: readTail(isAbsolute(file) ? file : join(cwd, file)) })),
+      state,
+      nowMs: now.getTime(),
+      deafMs: numberOption(opts.bridgeDeafMinutes ?? 10, '--bridge-deaf-minutes') * MINUTE,
+      send: notify?.ownerPubkey ? text => attempt(sender, { ...notify, recipientPubkey: notify.ownerPubkey }, text) : null,
+      record: entry => appendLog(out, [entry]),
+      save: () => writeNotified(statePath, state),
+    });
+  }
   const base = notified ? summarise(alerts, notified.sent) : summarise(alerts);
-  const summary = delivery ? `${base}; ${summariseDelivery(delivery)}` : base;
+  const summary = [base, delivery && summariseDelivery(delivery), bridges?.summary].filter(Boolean).join('; ');
   log(summary);
-  return notified ? { alerts, summary, delivery, notified: notified.sent, deliveryNotices } : { alerts, summary, delivery };
+  const bridgeNotices = bridges ? { bridgeNotices: bridges.notices } : {};
+  return notified ? { alerts, summary, delivery, notified: notified.sent, deliveryNotices, ...bridgeNotices } : { alerts, summary, delivery, ...bridgeNotices };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
