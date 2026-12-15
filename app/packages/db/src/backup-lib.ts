@@ -37,6 +37,8 @@ export type RunDatabaseBackupResult = {
   backupFile: string;
   sizeBytes: number;
   prunedCount: number;
+  engine?: "pg_dump" | "javascript";
+  fallbackReason?: string;
 };
 
 export type RunDatabaseRestoreOptions = {
@@ -89,6 +91,12 @@ function sanitizeRestoreErrorMessage(error: unknown): string {
     return severity ? `${severity}: ${message}` : message;
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+function classifyPgDumpFallback(error: unknown): string {
+  return error && typeof error === "object" && (error as Record<string, unknown>).code === "ENOENT"
+    ? "pg_dump is unavailable"
+    : "pg_dump failed";
 }
 
 function timestamp(date: Date = new Date()): string {
@@ -537,6 +545,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const connectTimeout = Math.max(1, Math.trunc(opts.connectTimeoutSeconds ?? 5));
   const backupEngine = opts.backupEngine ?? "auto";
   let effectiveBackupEngine = backupEngine;
+  let fallbackReason: string | undefined;
   const canUsePgDump = !hasBackupTransforms(opts);
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
@@ -556,6 +565,10 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const writer = createBufferedTextFileWriter(sqlFile);
 
   try {
+    if (backupEngine === "auto" && !canUsePgDump) {
+      effectiveBackupEngine = "javascript";
+      fallbackReason = "data filters or transforms require the JavaScript engine";
+    }
     if (backupEngine === "pg_dump" || (backupEngine === "auto" && canUsePgDump)) {
       await sql`SELECT 1`;
       let dumped = false;
@@ -575,6 +588,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           throw error;
         }
         effectiveBackupEngine = "javascript";
+        fallbackReason = classifyPgDumpFallback(error);
         sql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         sqlClosed = false;
       }
@@ -586,7 +600,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         const sizeBytes = statSync(backupFile).size;
         await opts.verifyBeforePrune?.(backupFile);
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
-        return { backupFile, sizeBytes, prunedCount };
+        return { backupFile, sizeBytes, prunedCount, engine: "pg_dump" };
       }
     }
 
@@ -603,6 +617,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     emit("-- Paperclip database backup");
     emit(`-- Created: ${new Date().toISOString()}`);
+    emit(`-- Backup engine: javascript${fallbackReason ? ` (fallback: ${fallbackReason})` : ""}`);
     emit("");
     emitStatement("BEGIN;");
     emitStatement("SET LOCAL session_replication_role = replica;");
@@ -619,7 +634,103 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     `;
     const tables = allTables;
     const includedTableNames = new Set(tables.map(({ schema_name, tablename }) => tableKey(schema_name, tablename)));
-    const includedSchemas = new Set(tables.map(({ schema_name }) => schema_name));
+    const schemaRows = await sql<{ schema_name: string }[]>`
+      SELECT nspname AS schema_name FROM pg_namespace
+      WHERE ${sql.unsafe(nonSystemSchemaPredicate("nspname"))}
+      ORDER BY nspname
+    `;
+    const includedSchemas = new Set(schemaRows.map(({ schema_name }) => schema_name));
+
+    const unsupportedRelations = await sql<{ kind: string; name: string }[]>`
+      SELECT CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view'
+                  WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table'
+                  WHEN 'c' THEN 'composite type' END AS kind,
+             format('%I.%I', n.nspname, c.relname) AS name
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind IN ('v', 'm', 'f', 'p', 'c')
+        AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+      ORDER BY n.nspname, c.relname
+    `;
+    const unsupportedTypes = await sql<{ name: string; kind: string }[]>`
+      SELECT format('%I.%I', n.nspname, t.typname) AS name,
+             CASE t.typtype WHEN 'd' THEN 'domain' WHEN 'r' THEN 'range' WHEN 'm' THEN 'multirange'
+                  WHEN 'c' THEN 'composite type' ELSE 'type' END AS kind
+      FROM pg_type t
+      JOIN pg_namespace n ON n.oid = t.typnamespace
+      WHERE (t.typtype NOT IN ('b', 'p', 'e') OR (t.typtype = 'b' AND t.typelem = 0))
+        AND t.typrelid = 0
+        AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d
+          WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e'
+        )
+      ORDER BY n.nspname, t.typname
+    `;
+    const unsupportedConstraints = await sql<{ name: string; type: string }[]>`
+      SELECT format('%I.%I.%I', n.nspname, t.relname, c.conname) AS name, c.contype AS type
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE c.contype NOT IN ('p', 'u', 'f', 'c', 'x', 'n', 't')
+        AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+      ORDER BY n.nspname, t.relname, c.conname
+    `;
+    const unsupportedFeatures = await sql<{ name: string; kind: string }[]>`
+      SELECT format('%I.%I', n.nspname, c.relname) AS name,
+             CASE
+               WHEN c.relrowsecurity OR c.relforcerowsecurity THEN 'row-level security'
+               WHEN c.relpersistence = 'u' THEN 'unlogged table'
+               WHEN c.relispartition OR EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)
+                 THEN 'table inheritance or partition'
+             END AS kind
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'r'
+        AND (c.relrowsecurity OR c.relforcerowsecurity OR c.relpersistence = 'u' OR c.relispartition
+          OR EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid))
+        AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+      UNION ALL
+      SELECT format('%I.%I.%I', col_info.table_schema, col_info.table_name, col_info.column_name) AS name,
+             'generated column' AS kind
+      FROM information_schema.columns col_info
+      WHERE col_info.is_generated = 'ALWAYS'
+        AND ${sql.unsafe(nonSystemSchemaPredicate("col_info.table_schema"))}
+      UNION ALL
+      SELECT format('%I.%I', n.nspname, c.relname) AS name, 'row-level security policy' AS kind
+      FROM pg_policy p
+      JOIN pg_class c ON c.oid = p.polrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+      UNION ALL
+      SELECT format('%I.%I', n.nspname, c.relname) AS name, 'nondefault trigger state' AS kind
+      FROM pg_trigger t
+      JOIN pg_class c ON c.oid = t.tgrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE NOT t.tgisinternal AND t.tgenabled <> 'O'
+        AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+      UNION ALL
+      SELECT format('%I.%I', n.nspname, p.proname) AS name, 'aggregate' AS kind
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE p.prokind = 'a'
+        AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d
+          WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
+        )
+      ORDER BY kind, name
+    `;
+    const unsupported = [
+      ...unsupportedRelations.map(({ kind, name }) => `${kind} ${name}`),
+      ...unsupportedTypes.map(({ kind, name }) => `${kind} ${name}`),
+      ...unsupportedConstraints.map(({ name, type }) => `constraint ${name} (type ${type})`),
+      ...unsupportedFeatures.map(({ kind, name }) => `${kind} ${name}`),
+    ];
+    if (unsupported.length > 0) {
+      const fallback = fallbackReason ? ` after ${fallbackReason}` : "";
+      throw new Error(`JavaScript backup cannot export${fallback}: ${unsupported.join(", ")}`);
+    }
 
     // Get all enums
     const enums = await sql<{ schema_name: string; typname: string; labels: string[] }[]>`
@@ -743,12 +854,20 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         character_maximum_length: number | null;
         numeric_precision: number | null;
         numeric_scale: number | null;
+        not_null_constraint_name: string | null;
       }[]>`
-        SELECT column_name, data_type, udt_schema, udt_name, is_nullable, column_default, is_identity, identity_generation,
-               character_maximum_length, numeric_precision, numeric_scale
-        FROM information_schema.columns
-        WHERE table_schema = ${schema_name} AND table_name = ${tablename}
-        ORDER BY ordinal_position
+        SELECT col_info.column_name, col_info.data_type, col_info.udt_schema, col_info.udt_name, col_info.is_nullable,
+               col_info.column_default, col_info.is_identity, col_info.identity_generation,
+               col_info.character_maximum_length, col_info.numeric_precision, col_info.numeric_scale,
+               not_null.conname AS not_null_constraint_name
+        FROM information_schema.columns col_info
+        JOIN pg_namespace namespace ON namespace.nspname = col_info.table_schema
+        JOIN pg_class table_class ON table_class.relnamespace = namespace.oid AND table_class.relname = col_info.table_name
+        JOIN pg_attribute attribute ON attribute.attrelid = table_class.oid AND attribute.attname = col_info.column_name
+        LEFT JOIN pg_constraint not_null ON not_null.conrelid = table_class.oid
+          AND not_null.contype = 'n' AND not_null.conkey = ARRAY[attribute.attnum]::smallint[]
+        WHERE col_info.table_schema = ${schema_name} AND col_info.table_name = ${tablename}
+        ORDER BY col_info.ordinal_position
       `;
 
       emit(`-- Table: ${schema_name}.${tablename}`);
@@ -784,24 +903,24 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           if (!sequence || !col.identity_generation) throw new Error(`Missing identity sequence for ${schema_name}.${tablename}.${col.column_name}`);
           def += ` GENERATED ${col.identity_generation} AS IDENTITY (SEQUENCE NAME ${quoteQualifiedName(sequence.sequence_schema, sequence.sequence_name)} START WITH ${sequence.start_value} INCREMENT BY ${sequence.increment} MINVALUE ${sequence.minimum_value} MAXVALUE ${sequence.maximum_value} ${sequence.cycle_option === "YES" ? "CYCLE" : "NO CYCLE"})`;
         } else if (col.column_default != null) def += ` DEFAULT ${col.column_default}`;
-        if (col.is_nullable === "NO") def += " NOT NULL";
+        if (col.is_nullable === "NO") {
+          def += col.not_null_constraint_name
+            ? ` CONSTRAINT ${quoteIdentifier(col.not_null_constraint_name)} NOT NULL`
+            : " NOT NULL";
+        }
         colDefs.push(def);
       }
 
       // Primary key
-      const pk = await sql<{ constraint_name: string; column_names: string[] }[]>`
-        SELECT c.conname AS constraint_name,
-               array_agg(a.attname ORDER BY array_position(c.conkey, a.attnum)) AS column_names
+      const pk = await sql<{ constraint_name: string; definition: string }[]>`
+        SELECT c.conname AS constraint_name, pg_get_constraintdef(c.oid, true) AS definition
         FROM pg_constraint c
         JOIN pg_class t ON t.oid = c.conrelid
         JOIN pg_namespace n ON n.oid = t.relnamespace
-        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
         WHERE n.nspname = ${schema_name} AND t.relname = ${tablename} AND c.contype = 'p'
-        GROUP BY c.conname
       `;
       for (const p of pk) {
-        const cols = p.column_names.map((c) => `"${c}"`).join(", ");
-        colDefs.push(`  CONSTRAINT "${p.constraint_name}" PRIMARY KEY (${cols})`);
+        colDefs.push(`  CONSTRAINT ${quoteIdentifier(p.constraint_name)} ${p.definition}`);
       }
 
       emit(`CREATE TABLE ${qualifiedTableName} (`);
@@ -827,19 +946,18 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       constraint_name: string;
       schema_name: string;
       tablename: string;
-      column_names: string[];
+      definition: string;
     }[]>`
       SELECT c.conname AS constraint_name,
              n.nspname AS schema_name,
              t.relname AS tablename,
-             array_agg(a.attname ORDER BY array_position(c.conkey, a.attnum)) AS column_names
+             pg_get_constraintdef(c.oid, true) AS definition
       FROM pg_constraint c
       JOIN pg_class t ON t.oid = c.conrelid
       JOIN pg_namespace n ON n.oid = t.relnamespace
-      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
       WHERE c.contype = 'u'
         AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
-      GROUP BY c.conname, n.nspname, t.relname
+        AND t.relkind IN ('r', 'p')
       ORDER BY n.nspname, t.relname, c.conname
     `;
     const uniques = allUniqueConstraints.filter((entry) => includedTableNames.has(tableKey(entry.schema_name, entry.tablename)));
@@ -847,8 +965,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     if (uniques.length > 0) {
       emit("-- Unique constraints");
       for (const u of uniques) {
-        const cols = u.column_names.map((c) => `"${c}"`).join(", ");
-        emitStatement(`ALTER TABLE ${quoteQualifiedName(u.schema_name, u.tablename)} ADD CONSTRAINT "${u.constraint_name}" UNIQUE (${cols});`);
+        emitStatement(`ALTER TABLE ${quoteQualifiedName(u.schema_name, u.tablename)} ADD CONSTRAINT ${quoteIdentifier(u.constraint_name)} ${u.definition};`);
       }
       emit("");
     }
@@ -860,40 +977,52 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       constraint_name: string;
       source_schema: string;
       source_table: string;
-      source_columns: string[];
       target_schema: string;
       target_table: string;
-      target_columns: string[];
-      update_rule: string;
-      delete_rule: string;
+      definition: string;
     }[]>`
       SELECT
         c.conname AS constraint_name,
         srcn.nspname AS source_schema,
         src.relname AS source_table,
-        array_agg(sa.attname ORDER BY key_columns.ordinal_position) AS source_columns,
         tgtn.nspname AS target_schema,
         tgt.relname AS target_table,
-        array_agg(ta.attname ORDER BY key_columns.ordinal_position) AS target_columns,
-        CASE c.confupdtype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' END AS update_rule,
-        CASE c.confdeltype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' END AS delete_rule
+        pg_get_constraintdef(c.oid, true) AS definition
       FROM pg_constraint c
       JOIN pg_class src ON src.oid = c.conrelid
       JOIN pg_namespace srcn ON srcn.oid = src.relnamespace
       JOIN pg_class tgt ON tgt.oid = c.confrelid
       JOIN pg_namespace tgtn ON tgtn.oid = tgt.relnamespace
-      JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS key_columns(source_attnum, target_attnum, ordinal_position) ON true
-      JOIN pg_attribute sa ON sa.attrelid = src.oid AND sa.attnum = key_columns.source_attnum
-      JOIN pg_attribute ta ON ta.attrelid = tgt.oid AND ta.attnum = key_columns.target_attnum
       WHERE c.contype = 'f'
         AND ${sql.unsafe(nonSystemSchemaPredicate("srcn.nspname"))}
-      GROUP BY c.conname, srcn.nspname, src.relname, tgtn.nspname, tgt.relname, c.confupdtype, c.confdeltype
+        AND src.relkind IN ('r', 'p')
       ORDER BY srcn.nspname, src.relname, c.conname
     `;
     const fks = allForeignKeys.filter(
       (fk) => includedTableNames.has(tableKey(fk.source_schema, fk.source_table))
         && includedTableNames.has(tableKey(fk.target_schema, fk.target_table)),
     );
+
+    const allDeferredConstraints = await sql<{
+      constraint_name: string;
+      schema_name: string;
+      tablename: string;
+      definition: string;
+    }[]>`
+      SELECT c.conname AS constraint_name,
+             n.nspname AS schema_name,
+             t.relname AS tablename,
+             pg_get_constraintdef(c.oid, true) AS definition
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE c.contype IN ('c', 'x')
+        AND ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+        AND t.relkind IN ('r', 'p')
+      ORDER BY n.nspname, t.relname, c.conname
+    `;
+    const deferredConstraints = allDeferredConstraints.filter((entry) =>
+      includedTableNames.has(tableKey(entry.schema_name, entry.tablename)));
 
     // JavaScript backups are used when a worktree seed filters or transforms
     // table data. Preserve user-defined routines before indexes because an
@@ -928,9 +1057,13 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       FROM pg_indexes
       WHERE ${sql.unsafe(nonSystemSchemaPredicate("schemaname"))}
         AND indexname NOT IN (
-          SELECT conname FROM pg_constraint c
-          JOIN pg_namespace n ON n.oid = c.connamespace
-          WHERE n.nspname = pg_indexes.schemaname
+          SELECT idx.relname
+          FROM pg_class idx
+          JOIN pg_namespace index_namespace ON index_namespace.oid = idx.relnamespace
+          JOIN pg_index backing ON backing.indexrelid = idx.oid
+          JOIN pg_constraint owner ON owner.conindid = backing.indexrelid AND owner.contype IN ('p', 'u', 'x')
+          WHERE index_namespace.nspname = pg_indexes.schemaname
+            AND idx.relname = pg_indexes.indexname
         )
       ORDER BY schemaname, tablename, indexname
     `;
@@ -947,10 +1080,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     if (fks.length > 0) {
       emit("-- Foreign keys");
       for (const fk of fks) {
-        const srcCols = fk.source_columns.map((c) => `"${c}"`).join(", ");
-        const tgtCols = fk.target_columns.map((c) => `"${c}"`).join(", ");
         emitStatement(
-          `ALTER TABLE ${quoteQualifiedName(fk.source_schema, fk.source_table)} ADD CONSTRAINT "${fk.constraint_name}" FOREIGN KEY (${srcCols}) REFERENCES ${quoteQualifiedName(fk.target_schema, fk.target_table)} (${tgtCols}) ON UPDATE ${fk.update_rule} ON DELETE ${fk.delete_rule};`,
+          `ALTER TABLE ${quoteQualifiedName(fk.source_schema, fk.source_table)} ADD CONSTRAINT ${quoteIdentifier(fk.constraint_name)} ${fk.definition};`,
         );
       }
       emit("");
@@ -1044,6 +1175,16 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       emit("");
     }
 
+    if (deferredConstraints.length > 0) {
+      emit("-- Check and exclusion constraints");
+      for (const constraint of deferredConstraints) {
+        emitStatement(
+          `ALTER TABLE ${quoteQualifiedName(constraint.schema_name, constraint.tablename)} ADD CONSTRAINT ${quoteIdentifier(constraint.constraint_name)} ${constraint.definition};`,
+        );
+      }
+      emit("");
+    }
+
     // Sequence values
     if (sequences.length > 0) {
       emit("-- Sequence values");
@@ -1081,6 +1222,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       backupFile,
       sizeBytes,
       prunedCount,
+      engine: "javascript",
+      ...(fallbackReason ? { fallbackReason } : {}),
     };
   } catch (error) {
     await writer.abort();
@@ -1137,5 +1280,7 @@ export async function runDatabaseRestore(opts: RunDatabaseRestoreOptions): Promi
 export function formatDatabaseBackupResult(result: RunDatabaseBackupResult): string {
   const size = formatBackupSize(result.sizeBytes);
   const pruned = result.prunedCount > 0 ? `; pruned ${result.prunedCount} old backup(s)` : "";
-  return `${result.backupFile} (${size}${pruned})`;
+  const engine = result.engine ? `; engine ${result.engine}` : "";
+  const fallback = result.fallbackReason ? ` (fallback: ${result.fallbackReason})` : "";
+  return `${result.backupFile} (${size}${pruned}${engine}${fallback})`;
 }
