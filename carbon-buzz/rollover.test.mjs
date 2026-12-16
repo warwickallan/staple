@@ -74,6 +74,9 @@ else if (cmd === 'send-message') {
     writeFileSync(join(process.env.OUTBOX, 'handover.json'), JSON.stringify({ token: tok, handover: readFileSync(process.env.NOTE_FILE, 'utf8') || 'Task: GH-84 on PR 999. Next step: run the tests.' }));
   }
   console.log('{}');
+  // Flake repro (GH-84 / STA-96): AGENT_LINGER_MS keeps send-message running after the wake is recorded, as a loaded PC
+  // does, so the chat's reply can land before send-message returns.
+  if (+process.env.AGENT_LINGER_MS > 0) await new Promise((r) => setTimeout(r, +process.env.AGENT_LINGER_MS));
 }
 `;
 
@@ -123,8 +126,8 @@ function harness(rollover, { note = true, ready = true, project = null, roomName
       const tok = JSON.parse(wake.args.at(-1).match(/\{"channel".*?"text":"your reply"\}/)[0]).token;
       writeFileSync(join(outbox, 'r' + (++seq) + '.json'), JSON.stringify({ token: tok, text }));
     },
-    start({ args = [], env = {} } = {}) {
-      proc = spawn(process.execPath, [...args, bridgePath, cfgPath], { env: { ...process.env, ANTIGRAVITY_PROJECT_ID: 'bridge-project', INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, READY_FILE: readyFile, PROJECT_FILE: projectFile, ...(roomName ? { ROOM_NAME: roomName } : {}), OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile, ...env }, stdio: ['ignore', 'ignore', 'inherit'] });
+    start({ args = [], env = {}, stdio = 'inherit' } = {}) {
+      proc = spawn(process.execPath, [...args, bridgePath, cfgPath], { env: { ...process.env, ANTIGRAVITY_PROJECT_ID: 'bridge-project', INJECT_DIR: inject, WOKE: woke, POSTS: posts, NOTE_FILE: noteFile, READY_FILE: readyFile, PROJECT_FILE: projectFile, ...(roomName ? { ROOM_NAME: roomName } : {}), OUTBOX: outbox, META_FAIL: metaFail, DOWN_FILE: down, PLAN_FILE: planFile, NEW_FILE: newFile, ...env }, stdio: ['ignore', 'ignore', stdio] });
       return proc;
     },
     async listening() { const n = ++listens; await waitFor(() => h.logs().filter((l) => l.ev === 'listening').length >= n); },
@@ -296,6 +299,22 @@ test('overlapping wakes: a late reply to an earlier wake does not end the turn t
     h.say('four'); await waitFor(() => h.wakes().length === 4);
     assert.equal(h.news().length, 1, 'the running wake answered: now it rolls');
     assert.ok(h.wakes()[3].args.includes(h.state().active.conversationId));
+  } finally { await h.cleanup(); }
+});
+
+// STA-96 flake: under load the chat's reply can land while send-message is still running. That reply must end the turn
+// (and the older, unanswered wake's busy mark must not outlive it), or the rollover waits busyMinutes for nothing.
+test('a reply that lands before send-message returns still ends that turn, so the rollover is not held up', async () => {
+  const h = harness({ ...fast, turns: 1, busyMinutes: 10 });
+  try {
+    h.start({ env: { AGENT_LINGER_MS: '700' } }); await h.listening();
+    h.say('one'); await waitFor(() => h.wakes().length === 1); await waitFor(() => h.state().pending.length === 0);
+    h.say('two'); await waitFor(() => h.wakes().length === 2);
+    h.reply(h.wakes()[1]); await waitFor(() => h.posts().some((p) => p.content === 'ok'));   // send-message is still running
+    await waitFor(() => h.state().pending.length === 0);
+    assert.equal(h.state().active.busySince, 0, 'the answered wake is the running one, and it has answered');
+    h.say('three'); await waitFor(() => h.wakes().length === 3);
+    assert.equal(h.news().length, 1, 'rolled over without waiting busyMinutes');
   } finally { await h.cleanup(); }
 });
 
@@ -476,6 +495,53 @@ test('projectFromMetadata treats outside-of-project and blank projectId as null,
     assert.equal(h.news().length, 1);
     assert.equal(h.news()[0].project, 'bridge-project', 'the new chat must start in the project Antigravity gave the bridge');
     assert.ok(h.wakes()[1].args.includes(h.state().active.conversationId));
+  } finally { await h.cleanup(); }
+});
+
+// ---- rollover.projectId: the project new chats start in (GH-84, STA-96) ---------------------------------------------
+
+test('config: rollover.projectId is optional, trimmed, and an invalid value stops the bridge at load instead of falling back', () => {
+  const base = { model: 'pro', agentsFile: 'x' };
+  assert.equal(rolloverConfig({ rollover: base }).projectId, null, 'not set: null, so the old behaviour holds');
+  assert.equal(rolloverConfig({ rollover: { ...base, projectId: undefined } }).projectId, null);
+  assert.equal(rolloverConfig({ rollover: { ...base, projectId: 'carbon-proj' } }).projectId, 'carbon-proj');
+  assert.equal(rolloverConfig({ rollover: { ...base, projectId: '  carbon-proj ' } }).projectId, 'carbon-proj');
+  for (const bad of ['outside-of-project', ' outside-of-project ', '', '   ', null, 42, true, {}, ['p']])
+    assert.throws(() => rolloverConfig({ rollover: { ...base, projectId: bad } }), /rollover\.projectId/, 'rejects ' + JSON.stringify(bad));
+});
+
+test('a bridge whose rollover.projectId is invalid refuses to start and says why', async () => {
+  const h = harness({ ...fast, turns: 1, projectId: 'outside-of-project' });
+  try {
+    const proc = h.start({ stdio: 'pipe' }); let err = '';
+    proc.stderr.on('data', (d) => { err += d; });
+    const code = await Promise.race([new Promise((r) => proc.once('exit', r)), h.listening().then(() => 'listening', () => 'still running')]);
+    assert.notEqual(code, 'listening', 'the bridge started anyway'); assert.notEqual(code, 'still running', 'the bridge neither started nor stopped');
+    assert.notEqual(code, 0); assert.match(err, /rollover\.projectId/);
+    assert.equal(h.calls().length, 0, 'nothing was sent to Antigravity');
+  } finally { await h.cleanup(); }
+});
+
+for (const [what, project] of [['has its own project', null], ['is outside any project', 'outside-of-project']])
+  test(`rollover.projectId set: the new chat starts in that project even when the old chat ${what}`, async () => {
+    const h = harness({ ...fast, turns: 1, projectId: 'carbon-proj' }, { project });
+    try {
+      h.start(); await h.listening();
+      h.say('one'); await waitFor(() => h.wakes().length === 1); await h.turnOver();
+      h.say('two'); await waitFor(() => h.wakes().length === 2);
+      assert.equal(h.news().length, 1);
+      assert.equal(h.news()[0].project, 'carbon-proj', 'the configured project wins');
+      assert.ok(h.wakes()[1].args.includes(h.state().active.conversationId));
+    } finally { await h.cleanup(); }
+  });
+
+test('rollover.projectId not set: the new chat starts in the old chat\'s project, exactly as before', async () => {
+  const h = harness({ ...fast, turns: 1 });
+  try {
+    h.start(); await h.listening();
+    h.say('one'); await waitFor(() => h.wakes().length === 1); await h.turnOver();
+    h.say('two'); await waitFor(() => h.wakes().length === 2);
+    assert.equal(h.news().length, 1); assert.equal(h.news()[0].project, 'proj-conv-1');
   } finally { await h.cleanup(); }
 });
 
