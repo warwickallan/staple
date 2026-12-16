@@ -2953,7 +2953,12 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      log.error({ method, err: errorMessage }, "host handler error");
+      if (errorCodeForWorkerHostError(err) === PLUGIN_RPC_ERROR_CODES.ISSUE_NOT_IDLE) {
+        // The caller asked for this condition, so a refusal is an ordinary answer.
+        log.info({ method, reason: errorMessage }, "host refused a conditional update");
+      } else {
+        log.error({ method, err: errorMessage }, "host handler error");
+      }
       try {
         sendMessage(
           createErrorResponse(
