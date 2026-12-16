@@ -3,7 +3,7 @@
 # step 3 as a script, with the installer's target flags. It needs Warwick's yes first (runbook step 3), so it refuses
 # without --confirm-rollback. Run step 2's restore drill on the archive before this.
 #   staple-rollback.sh --rc <40-char sha> --archive <staple-pre-<rc>-*.tgz> --old <installs/<version>> --confirm-rollback
-#     [--target live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]
+#     [--target live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH] [--health-timeout-seconds N]
 # With no target flags it is the :3200 test copy as staple-test. On a failure after the instance is moved aside, it puts
 # the post-RC instance and the RC install back (runbook step 6) and exits non-zero.
 set -Eeuo pipefail
@@ -35,7 +35,7 @@ service_base_restarts=0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 
-usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback|--check-only [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH]' >&2; }
+usage() { echo 'Usage: staple-rollback.sh --rc SHA --archive FILE --old DIR --confirm-rollback|--check-only [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH] [--health-timeout-seconds N]' >&2; }
 flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
 while (($#)); do
   case "$1" in
