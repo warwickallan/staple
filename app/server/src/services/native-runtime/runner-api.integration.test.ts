@@ -406,12 +406,11 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
   });
 
   // Staple (GH-8): exporting a company needs the company:manage_settings grant; a CEO role alone is not enough.
-  async function grantCompanySettings(companyId: string, agentId: string, userId: string) {
+  // These runs have no responsible person, so only the agent needs the grant.
+  async function grantCompanySettings(companyId: string, agentId: string) {
     await server.db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId, status: "active", membershipRole: "member" });
-    await server.db.insert(principalPermissionGrants).values([
-      { companyId, principalType: "agent", principalId: agentId, permissionKey: "company:manage_settings" },
-      { companyId, principalType: "user", principalId: userId, permissionKey: "company:manage_settings" },
-    ]);
+    await server.db.insert(principalPermissionGrants).values(
+      { companyId, principalType: "agent", principalId: agentId, permissionKey: "company:manage_settings" });
   }
 
   it.each(["POST /api/companies/{companyId}/exports", "POST /api/companies/{companyId}/export"])(
@@ -424,7 +423,7 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       const refused = await exportAs("export-without-grant");
       expect(refused).toMatchObject({ ok: false, status: 403 });
       expect(JSON.stringify(refused)).toContain("company:manage_settings");
-      await grantCompanySettings(fixture.companyId, fixture.agentId, fixture.responsibleUserId!);
+      await grantCompanySettings(fixture.companyId, fixture.agentId);
       expect(await exportAs("export-with-grant")).toMatchObject({ ok: true, status: 200 });
     },
   );
@@ -454,7 +453,7 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       operationId: "POST /api/companies/{companyId}/issues/{issueId}/attachments", pathParams: { issueId: fixture.blockerId },
       files: [{ artifactId: saved.artifact.artifactId }],
     } })).rejects.toThrow("Artifact is not available to this actor");
-    await grantCompanySettings(fixture.companyId, peer.id, fixture.responsibleUserId!);
+    await grantCompanySettings(fixture.companyId, peer.id);
     const exported = await peerAuthority.execute({ tool: "call_api", callId: "peer-snapshot-export", arguments: {
       operationId: "POST /api/companies/{companyId}/exports", body: { include: { issues: true }, issues: [fixture.blockerId] },
     } }) as any;
@@ -674,7 +673,7 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
   ])("keeps authorized company export credentials private and replayable for %s", async (operationId, repeats) => {
     const fixture = await server.fixture();
     await server.db.update(agents).set({ role: "ceo" }).where(eq(agents.id, fixture.agentId));
-    await grantCompanySettings(fixture.companyId, fixture.agentId, fixture.responsibleUserId!);
+    await grantCompanySettings(fixture.companyId, fixture.agentId);
     const credential = "disposable-export-credential-".repeat(repeats);
     const [httpAgent] = await server.db.insert(agents).values({
       companyId: fixture.companyId, name: "Exported HTTP fixture", adapterType: "http",
