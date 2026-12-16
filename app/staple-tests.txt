@@ -55,6 +55,7 @@ packages/plugins/github-card-sync/src/packaging.test.ts
 server/src/services/recovery/pr-open-card-status.test.ts
 # The card sync must not close a card whose agent has just started, or that a person has just taken (GH-206).
 server/src/__tests__/card-sync-close-race.test.ts
+server/src/__tests__/plugin-worker-manager-refusal.test.ts
 # The rest of the tests Staple wrote or edited. CI runs a test when a change edits it, so a Paperclip upgrade
 # could break these without anyone seeing it (GH-32). Add a test here when you write or edit one.
 cli/src/__tests__/company-delete.test.ts
