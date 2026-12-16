@@ -41,9 +41,37 @@ scripts/staple-test-install.sh $L --key-file "$KEY" \
 
 It backs up the whole instance first (`.env`, `config.json`, `secrets/`, the embedded database and `data/storage/`), verified, mode 600 with a `.sha256`, into `~/backups/staple-pre-$RC-*.tgz`, then switches `~/pc`, starts, and checks health, unauthenticated refusal and an authenticated board read. Last line: `PASS installed <V> on :3100 from <sha>; old install retained at /home/paperclip/installs/legacy-2026.1207.0`. Any failure after the stop restores the old install.
 
-## 4. Plugin (live has none yet)
+## 4. Plugin
 
 Install the plugin package through the board API, then link its SDK to this release's own `@paperclipai/plugin-sdk`. The installer does this with `--plugin-dir <unpacked plugin package>` on a later install; for the first link, check that `<install>/node_modules/@paperclipai/plugin-sdk/package.json` has the release's version, then `ln -sfn <that SDK dir> <plugin>/node_modules/@paperclipai/plugin-sdk`. Never an SDK from another version, and never a bundled swap. Enable the plugin and confirm its first scheduled tick.
+
+### Swapping an installed plugin for a newer one
+
+Do this after the release install, as its own step. Never use the product's plugin "upgrade" call for it: when the new package asks for a new permission, that call stops the plugin, then refuses, and the status still reads "ready".
+
+1. Build the package from the release's own SHA. The script refuses a release that doesn't match the source, and prints a sha256:
+   `node scripts/staple-plugin-package.mjs --sha <full sha> --source <checkout at that sha> --release <release folder> --out <dir>`
+2. Copy it to the service user's plugin folder, check the sha256 there, and unpack it into a new folder named after the SHA. Keep the old folder: it is the way back.
+3. Set the plugin to practice mode (`dryRun`) in its settings, so its first run only lists what it would close.
+4. Check, changing nothing. `--approve` must name exactly the permissions that are new:
+   `STAPLE_INSTALL_TARGET=live STAPLE_INSTALL_BASE=http://127.0.0.1:3100 STAPLE_BOARD_AUTH=key node scripts/staple-plugin-install.mjs --to <new folder> --login "$KEY" --approve issue.subtree.read --check-only`
+5. Run the same command without `--check-only`. If any step fails it installs the old package again and checks that it is running.
+6. Read the practice run's list, then turn practice mode off.
+7. Use the new folder as `--plugin-dir` in later installs.
+
+Way back: the same command with `--to <old folder>` and no `--approve`.
+
+## 4a. Let the server shut down before its database
+
+The service must stop with `KillMode=mixed`. With systemd's default, the embedded database is killed at the same moment as the server, so running agents can't be recorded as interrupted and take about a minute to come back instead of seconds. Once, before a release's stop:
+
+```sh
+mkdir -p ~/.config/systemd/user/paperclipai.service.d
+printf '[Service]\nKillMode=mixed\n' > ~/.config/systemd/user/paperclipai.service.d/50-killmode.conf
+systemctl --user daemon-reload && systemctl --user show paperclipai -p KillMode
+```
+
+After the stop, the log should say `graceful heartbeat run drain complete`.
 
 ## 5. Roll back (needs Warwick's yes)
 
