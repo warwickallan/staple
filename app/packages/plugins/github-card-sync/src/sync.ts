@@ -20,7 +20,7 @@ type Config = {
 export type Action =
   | { type: "duplicate"; number: number; cards: string[] }
   | { type: "unlabelled" | "reopened"; number: number; card: string }
-  | { type: "assigned-skip"; number: number; card: string; desired: "done" | "cancelled" }
+  | { type: "assigned-skip" | "live-run-skip"; number: number; card: string; desired: "done" | "cancelled" }
   | { type: "create"; number: number; title: string; description: string; status: "backlog" | "done" | "cancelled" }
   | { type: "update"; number: number; card: string; status: "done" | "cancelled" };
 
@@ -80,7 +80,8 @@ export function plan(issues: GitHubIssue[], cards: Card[], config: Config): Acti
     const card = group[0]!;
     if (issue.state === "open" && card.status === "done") { actions.push({ type: "reopened", number: issue.number, card: card.id }); continue; }
     if (!desired || card.status === "done" || card.status === "cancelled") continue;
-    if (card.assigneeAgentId || card.assigneeUserId) actions.push({ type: "assigned-skip", number: issue.number, card: card.id, desired });
+    // A person's card is theirs to close; an agent's card is finished here (sync() waits out a live run).
+    if (card.assigneeUserId) actions.push({ type: "assigned-skip", number: issue.number, card: card.id, desired });
     else actions.push({ type: "update", number: issue.number, card: card.id, status: desired });
   }
   return actions;
@@ -113,11 +114,19 @@ export async function sync(ctx: PluginContext, config: Config): Promise<Action[]
     if (action.type === "create") {
       await ctx.issues.create({ companyId: config.company, title: action.title, description: action.description, status: action.status, assigneeUserId: null });
     } else if (action.type === "update") {
-      // Recheck immediately before mutation; never change a newly assigned or terminal card.
+      // Recheck immediately before mutation; never change a person's card or a terminal card.
       const card = await ctx.issues.get(action.card, config.company);
-      if (!card || card.assigneeAgentId || card.assigneeUserId || card.status === "done" || card.status === "cancelled") {
+      if (!card || card.assigneeUserId || card.status === "done" || card.status === "cancelled") {
         ctx.logger.warn("github-card-sync update skipped after card changed", { card: action.card, number: action.number });
         continue;
+      }
+      if (card.assigneeAgentId) {
+        // Leave the card to its agent's live run; a later pass finishes it.
+        const { activeRuns } = await ctx.issues.getSubtree(card.id, config.company, { includeActiveRuns: true });
+        if ((activeRuns?.[card.id] ?? []).some(run => run.agentId === card.assigneeAgentId)) {
+          ctx.logger.info("github-card-sync", { action: { type: "live-run-skip", number: action.number, card: card.id, desired: action.status } });
+          continue;
+        }
       }
       await ctx.issues.update(card.id, { status: action.status }, config.company);
     }
