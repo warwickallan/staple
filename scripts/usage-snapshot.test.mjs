@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { defaultUsageDir } from './usage-dir.mjs';
 import {
-  DEFAULT_USAGE_DIR, DEFAULT_USAGE_HISTORY, POOLS, STALE_AFTER_MS, USAGE_HISTORY_FILENAME,
+  DEFAULT_USAGE_DIR, DEFAULT_USAGE_HISTORY, POOLS, PRICES_GBP_PER_MONTH, STALE_AFTER_MS, USAGE_HISTORY_FILENAME,
   appendUsageHistory, buildHistoryEntry, buildSnapshot, parseSnapshotArgs, runSnapshot,
   usageDir, valueLeftGBP, writeSnapshot,
 } from './usage-snapshot.mjs';
@@ -15,6 +15,17 @@ import {
 const script = fileURLToPath(new URL('./usage-snapshot.mjs', import.meta.url));
 const repoRoot = dirname(dirname(script));
 const NOW = new Date('2026-12-12T15:00:00.000Z');
+
+test('monthly prices: Claude £200, OpenAI £20, Grok £30, and one £80 Antigravity plan shared by its two allowances', () => {
+  assert.equal(PRICES_GBP_PER_MONTH.anthropic, 200);
+  assert.equal(PRICES_GBP_PER_MONTH.openai, 20);
+  assert.equal(PRICES_GBP_PER_MONTH.grok, 30);
+  assert.equal(PRICES_GBP_PER_MONTH['meta-muse'], 0);
+  // google-gemini and google-thirdparty (Claude/GPT) are two allowances on ONE £80 plan: together £80, never £160.
+  assert.equal(PRICES_GBP_PER_MONTH['google-gemini'] + PRICES_GBP_PER_MONTH['google-thirdparty'], 80);
+  assert.equal(PRICES_GBP_PER_MONTH['google-gemini'], 40);
+  assert.equal(PRICES_GBP_PER_MONTH['google-thirdparty'], 40);
+});
 
 function tempDir() {
   return mkdtempSync(join(tmpdir(), 'usage-snapshot-'));
@@ -133,7 +144,7 @@ test('a stale manual figure is kept and marked stale', () => {
     assert.equal(row.stale, true);
     assert.equal(row.source, 'manual');
     assert.equal(row.confidence, 'manual-entry');
-    assert.equal(row.valueLeftGBP, valueLeftGBP(20, 47));
+    assert.equal(row.valueLeftGBP, valueLeftGBP(30, 47));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
