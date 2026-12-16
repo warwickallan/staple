@@ -11,6 +11,8 @@ server/src/__tests__/heartbeat-self-wake-only.test.ts
 server/src/__tests__/preauthorised-peer-wake.test.ts
 server/src/__tests__/agent-write-without-run-routes.test.ts
 server/src/__tests__/heartbeat-follow-up-limit.test.ts
+server/src/__tests__/heartbeat-restart-follow-up.test.ts
+server/src/__tests__/project-lead-mine-inbox.test.ts
 server/src/__tests__/legacy-continuation-authority.test.ts
 server/src/services/heartbeat/run-completion.test.ts
 server/src/__tests__/project-lead-goal-routes.test.ts

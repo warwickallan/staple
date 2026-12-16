@@ -290,7 +290,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 })).toMatchObject({ outcome: "scheduled" });
   });
 
-  it.each(["restore_unsafe_archive", "restore_lock_timeout"])("keeps the existing retry budget for %s", async (classification) => {
+  it.each(["restore_unsafe_archive", "restore_lock_timeout"])("allows at most one retry for %s", async (classification) => {
     const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
     const now = new Date("2026-04-20T12:00:00.000Z");
     await seedRetryFixture({ runId, companyId, agentId, now, errorCode: "workspace_restore_failed", resultJson: {
@@ -309,7 +309,10 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       await db.update(heartbeatRuns).set({ status: "failed", errorCode: "workspace_restore_failed", scheduledRetryAttempt: 2,
         resultJson: { workspaceRestoreFailure: classification, conversationContinuation: "continue_conversation_v1", errorFamily: "transient_upstream" },
       }).where(eq(heartbeatRuns.id, result.run.id));
-      expect(await heartbeat.scheduleBoundedRetry(result.run.id, { now, random: () => 0 })).toMatchObject({ outcome: "retry_exhausted" });
+      // Staple (GH-9): an event wake gets one automatic follow-up, so a failed retry is not retried.
+      expect(await heartbeat.scheduleBoundedRetry(result.run.id, { now, random: () => 0 }))
+        .toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, result.run.id))).toHaveLength(0);
     }
   });
 
@@ -343,7 +346,10 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     if (scheduled.outcome !== "scheduled") throw new Error("Expected a bounded retry");
     await db.update(heartbeatRuns).set({ status: "failed", errorCode: "overloaded",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, scheduled.run!.id));
-    expect(await heartbeat.scheduleBoundedRetry(scheduled.run!.id, { now, random: () => 0 })).toMatchObject({ outcome: "retry_exhausted" });
+    // Staple (GH-9): an event wake gets one automatic follow-up, so a failed retry is not retried.
+    expect(await heartbeat.scheduleBoundedRetry(scheduled.run!.id, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, scheduled.run!.id))).toHaveLength(0);
   });
   it("records pre-provider quota rejection, schedules the reset-time retry, and leaves the agent idle", async () => {
     const companyId = randomUUID();
@@ -520,7 +526,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     return { companyId, agentId, issueId, runId, now };
   }
 
-  it.each(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed", "remote_workspace_restore_failed", "reviewed_chat_execution_binding_not_ready", "workspace_storage_pending"].flatMap(errorCode =>
+  it.each(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed", "remote_workspace_restore_failed", "reviewed_chat_execution_binding_not_ready", "workspace_storage_pending", "workspace_storage_incomplete"].flatMap(errorCode =>
     (["resume", "paused", "Stop", "dependency"] as const).map(action => [errorCode, action] as const)))("bounds %s bootstrap retries across restart and honors %s", async (errorCode, action) => {
     const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture();
     await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } })
@@ -528,7 +534,8 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     const resultJson = { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } };
     await db.update(heartbeatRuns).set({ errorCode, resultJson }).where(eq(heartbeatRuns.id, runId));
     let predecessor = runId;
-    for (const attempt of [1, 2]) {
+    // Staple (GH-9): an event wake gets one automatic follow-up, so a failed retry is not retried.
+    for (const attempt of [1]) {
       const restarted = heartbeatService(db);
       const outcomes = await Promise.all([
         restarted.scheduleBoundedRetry(predecessor, { now, random: () => 0 }),
@@ -557,9 +564,10 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       await db.update(heartbeatRuns).set({ status: "failed", errorCode, resultJson, finishedAt: now })
         .where(eq(heartbeatRuns.id, predecessor));
     }
-    expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now })).toMatchObject({ outcome: "retry_exhausted" });
+    expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now }))
+      .toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
     await heartbeatService(db).reconcileStrandedAssignedIssues();
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(3);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(2);
   });
 
   it("re-queues a native pre-dispatch database failure without charging an attempt, until its lane is spent", async () => {
@@ -847,40 +855,36 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(scheduled).toMatchObject({ outcome: "scheduled", attempt: 1 });
   });
 
-  it("ACCT-01 alternating failures, productive continuations and waits preserve both allowances after restart", async () => {
+  // Staple (GH-9): an event wake gets one automatic follow-up, so a failed retry is not retried.
+  // Paperclip allows alternating failures, continuations and waits to keep going within separate allowances.
+  it.each([
+    ["transient_failure", 1, 0],
+    [MAX_TURN_CONTINUATION_RETRY_REASON, 0, 1],
+    ["workspace_busy", 0, 0],
+    ["ai_connection_busy", 0, 0],
+  ] as const)("ACCT-01 after one %s follow-up, no other automatic lane starts another, even after restart", async (reason, failures, continuations) => {
     const f = await seedMaxTurnFixture();
-    let current = (await heartbeat.getRun(f.runId))!;
-    for (const [reason, attempt, failures, continuations] of [
-      ["transient_failure", 1, 1, 0],
-      [MAX_TURN_CONTINUATION_RETRY_REASON, 1, 1, 1],
-      ["workspace_busy", 1, 1, 1],
-      ["transient_failure", 2, 2, 1],
-      [MAX_TURN_CONTINUATION_RETRY_REASON, 2, 2, 2],
-      ["ai_connection_busy", 1, 2, 2],
-    ] as const) {
-      // Exercise the typed terminal outcome that requests each lane.
-      const waiting = reason === "workspace_busy" || reason === "ai_connection_busy";
-      await db.update(heartbeatRuns).set({
-        status: waiting ? "cancelled" : "failed", errorCode: waiting ? reason : "adapter_failed",
-        resultJson: { ...(reason === MAX_TURN_CONTINUATION_RETRY_REASON ? { stopReason: "max_turns_exhausted" } : {}),
-          executionRecovery: { kind: waiting ? (reason === "workspace_busy" ? "workspace_wait" : "ai_connection_wait") : "bootstrap", providerWorkStarted: false } },
-      }).where(eq(heartbeatRuns.id, current.id));
-      const restarted = heartbeatService(db);
-      const result = await restarted.scheduleBoundedRetry(current.id, { now: f.now, retryReason: reason, maxAttempts: 2, delayMs: 1 });
-      expect(result, JSON.stringify({ reason, result })).toMatchObject({ outcome: "scheduled", attempt });
-      if (result.outcome !== "scheduled") throw new Error("Missing successor");
-      expect(result.run.contextSnapshot?.executionRetryAccounting).toEqual({ version: 1, failureRetries: failures, maxTurnContinuations: continuations });
-      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: f.now,
-        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
-      }).where(eq(heartbeatRuns.id, result.run.id));
-      await db.update(issues).set({ executionRunId: result.run.id }).where(eq(issues.id, f.issueId));
-      current = (await restarted.getRun(result.run.id))!;
+    // The typed terminal outcome that requests each lane.
+    const outcomeFor = (lane: string) => {
+      const waiting = lane === "workspace_busy" || lane === "ai_connection_busy";
+      return {
+        status: waiting ? "cancelled" : "failed", errorCode: waiting ? lane : "adapter_failed",
+        resultJson: { ...(lane === MAX_TURN_CONTINUATION_RETRY_REASON ? { stopReason: "max_turns_exhausted" } : {}),
+          executionRecovery: { kind: waiting ? (lane === "workspace_busy" ? "workspace_wait" : "ai_connection_wait") : "bootstrap", providerWorkStarted: false } },
+      };
+    };
+    await db.update(heartbeatRuns).set(outcomeFor(reason)).where(eq(heartbeatRuns.id, f.runId));
+    const first = await heartbeatService(db).scheduleBoundedRetry(f.runId, { now: f.now, retryReason: reason, maxAttempts: 2, delayMs: 1 });
+    expect(first, JSON.stringify({ reason, first })).toMatchObject({ outcome: "scheduled", attempt: 1 });
+    if (first.outcome !== "scheduled") throw new Error("Missing successor");
+    expect(first.run.contextSnapshot?.executionRetryAccounting).toEqual({ version: 1, failureRetries: failures, maxTurnContinuations: continuations });
+    await db.update(issues).set({ executionRunId: first.run.id }).where(eq(issues.id, f.issueId));
+    for (const next of ["transient_failure", MAX_TURN_CONTINUATION_RETRY_REASON, "workspace_busy", "ai_connection_busy"]) {
+      await db.update(heartbeatRuns).set({ ...outcomeFor(next), finishedAt: f.now }).where(eq(heartbeatRuns.id, first.run.id));
+      const result = await heartbeatService(db).scheduleBoundedRetry(first.run.id, { now: f.now, retryReason: next, maxAttempts: 2, delayMs: 1 });
+      expect(result, JSON.stringify({ reason, next, result })).toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
     }
-    for (const retryReason of ["transient_failure", MAX_TURN_CONTINUATION_RETRY_REASON]) {
-      expect(await heartbeatService(db).scheduleBoundedRetry(current.id, { now: f.now, retryReason, maxAttempts: 2, delayMs: 1 }))
-        .toMatchObject({ outcome: "retry_exhausted", attempt: 3 });
-    }
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(7);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(2);
   });
 
   it.each(["silent", "comments-and-tools"])("ACCT-02 exhausted infrastructure retries remain exhausted after %s and restart", async variant => {
@@ -2070,6 +2074,14 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       updatedAt: now,
       createdAt: now,
     });
+
+    // Staple (GH-9): an event wake gets one automatic follow-up, so a failed retry is not retried.
+    // That stops this run before Paperclip's own hard cap does, without recording an exhausted retry.
+    expect(await heartbeat.scheduleBoundedRetry(cappedRunId, { now, random: () => 0.5 }))
+      .toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
+    expect(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, cappedRunId))).toHaveLength(0);
+    // Paperclip's hard cap still applies to a run that Staple does not count as a follow-up.
+    await db.update(heartbeatRuns).set({ contextSnapshot: { wakeReason: "issue_assigned" } }).where(eq(heartbeatRuns.id, cappedRunId));
 
     const exhausted = await heartbeat.scheduleBoundedRetry(cappedRunId, {
       now,

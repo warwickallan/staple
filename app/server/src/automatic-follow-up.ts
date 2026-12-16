@@ -43,6 +43,8 @@ const RESUMPTION_REASONS = new Set([
   "runner_revision_retry",
   "storage_unavailable_retry",
   "native_safe_replacement",
+  // WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts in services/workspace-provider-failure.ts.
+  "runtime_update_wait", "runtime_update_retry",
 ]);
 
 export function isResumptionReason(reason: string): boolean {
@@ -54,6 +56,8 @@ export function isAutomaticFollowUp(context: Record<string, unknown> | null | un
   // provider-limit preflight uses the shared pool retry reason, but its evidence
   // expires at NATIVE_PROVIDER_LIMIT_WINDOW_MS (services/native-runtime/native-startup-retry.ts).
   if (context.wakeReason === "provider_limit_retry" && context.retryReason === "ai_connection_pool_wait") return false;
+  // Paperclip wakes every plain retry as transient_failure_retry. When the specific reason has its own limit, that decides.
+  if (context.wakeReason === "transient_failure_retry" && isResumptionReason(String(context.retryReason ?? ""))) return false;
   return FOLLOW_UP_REASONS.has(String(context.retryReason ?? "")) ||
     FOLLOW_UP_REASONS.has(String(context.wakeReason ?? "")) ||
     (context.wakeReason === "goal_control" && typeof context.goalRolloverFromRunId === "string");
