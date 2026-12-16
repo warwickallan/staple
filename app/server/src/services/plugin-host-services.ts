@@ -21,7 +21,7 @@ import {
   principalPermissionGrants,
   projects as projectsTable,
 } from "@paperclipai/db";
-import { eq, and, like, desc, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
+import { eq, and, or, like, desc, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
 import type {
   HostServices,
   Company,
@@ -96,7 +96,7 @@ import {
 } from "./authorization.js";
 import { redactEventPayload, sanitizeRecord } from "../redaction.js";
 import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
-import { WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
+import { PLUGIN_RPC_ERROR_CODES, WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
 import {
   normalizeProviderFamily,
   SANDBOX_STARTUP_SPAN_ATTRS,
@@ -1326,6 +1326,28 @@ export function buildHostServices(
     }));
   };
 
+  /**
+   * Runs inside the issue update, after it has locked the issue row. Inserting a
+   * run for the issue, checking it out and reassigning it all need that row, so
+   * each one either is visible here or waits until this update has committed.
+   */
+  const assertIssueIdle = async (tx: Db, issue: typeof issuesTable.$inferSelect) => {
+    const refuse = (why: string) => {
+      throw Object.assign(new Error(`Issue update refused: ${why}`), { code: PLUGIN_RPC_ERROR_CODES.ISSUE_NOT_IDLE });
+    };
+    if (issue.status === "done" || issue.status === "cancelled") refuse(`the issue is already ${issue.status}`);
+    if (issue.assigneeUserId) refuse("the issue belongs to a person");
+    if (!issue.assigneeAgentId) return;
+    const heldRunIds = [issue.executionRunId, issue.checkoutRunId].filter((id): id is string => id !== null);
+    const [liveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId),
+      eq(heartbeatRuns.agentId, issue.assigneeAgentId),
+      inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      or(eq(heartbeatRuns.issueId, issue.id), inArray(heartbeatRuns.id, heldRunIds)),
+    )).limit(1);
+    if (liveRun) refuse("its agent has a live run");
+  };
+
   const setBlockedByWithActivity = async (params: {
     issueId: string;
     companyId: string;
@@ -2220,6 +2242,7 @@ export function buildHostServices(
           ...(patch as any),
           actorAgentId,
           actorUserId,
+          ...(params.onlyIfIdle ? { beforeLockedUpdate: assertIssueIdle } : {}),
         })) as Issue;
         await logPluginActivity({
           companyId,

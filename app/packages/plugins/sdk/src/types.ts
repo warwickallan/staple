@@ -1634,6 +1634,16 @@ export interface PluginIssuesClient {
     },
     companyId: string,
     actor?: PluginIssueMutationActor,
+    options?: {
+      /**
+       * Refuse the update, changing nothing, if the issue is done or cancelled,
+       * belongs to a person, or its agent has a queued, running or
+       * scheduled-retry run on it. The host checks this in the same locked step
+       * as the write and rejects with code `PLUGIN_RPC_ERROR_CODES.ISSUE_NOT_IDLE`.
+       * A host older than this option ignores it.
+       */
+      onlyIfIdle?: boolean;
+    },
   ): Promise<Issue>;
   assertCheckoutOwner(input: {
     issueId: string;

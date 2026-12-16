@@ -12,6 +12,7 @@ import {
   isJsonRpcRequest,
   isJsonRpcResponse,
   parseMessage,
+  PLUGIN_RPC_ERROR_CODES,
   serializeMessage,
   startWorkerRpcHost,
   type JsonRpcResponse,
@@ -25,7 +26,7 @@ import { buildHostServices } from "../services/plugin-host-services.js";
 const support = await getEmbeddedPostgresTestSupport();
 const describeDb = support.supported ? describe : describe.skip;
 const repo = "warwickallan/staple";
-const eventBus = { forPlugin: () => ({ emit: async () => {}, subscribe: () => {} }) } as any;
+const eventBus = { forPlugin: () => ({ emit: async () => {}, subscribe: () => {}, clear: () => {} }) } as any;
 
 describeDb("card sync closing a card while something changes", () => {
   let db!: ReturnType<typeof createDb>;
@@ -134,5 +135,31 @@ describeDb("card sync closing a card while something changes", () => {
     const sync = await startSync(companyId);
     await sync.pass();
     expect(await card()).toMatchObject({ status: "in_progress" });
+  });
+
+  it("waits for a run that is still being saved, then refuses the close", async () => {
+    const { companyId, cardId, run, card } = await seed();
+    const services = buildHostServices(db, "plugin-record-id", manifest.id, eventBus);
+    stops.push(async () => services.dispose());
+    let settled = false;
+    let close!: Promise<unknown>;
+    await db.transaction(async tx => {
+      await tx.insert(heartbeatRuns).values(run("queued"));
+      close = services.issues.update({ issueId: cardId, companyId, patch: { status: "done" }, onlyIfIdle: true })
+        .then(() => null, (error: unknown) => error).finally(() => { settled = true; });
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect(settled).toBe(false);
+    });
+    expect(await close).toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.ISSUE_NOT_IDLE });
+    expect(await card()).toMatchObject({ status: "in_progress" });
+  });
+
+  it("changes nothing for a caller that doesn't ask for the check", async () => {
+    const { companyId, cardId, run, card } = await seed();
+    await db.insert(heartbeatRuns).values(run("queued"));
+    const services = buildHostServices(db, "plugin-record-id", manifest.id, eventBus);
+    stops.push(async () => services.dispose());
+    await services.issues.update({ issueId: cardId, companyId, patch: { status: "done" } });
+    expect(await card()).toMatchObject({ status: "done" });
   });
 });

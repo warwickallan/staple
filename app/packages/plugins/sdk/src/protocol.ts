@@ -274,6 +274,8 @@ export const PLUGIN_RPC_ERROR_CODES = {
    * `multiCompanyConfig: true` on its definition.
    */
   CROSS_TENANT_CONFIG: -32006,
+  /** An `issues.update` with `onlyIfIdle` was refused; nothing was changed. */
+  ISSUE_NOT_IDLE: -32007,
   /** A catch-all for errors that do not fit other categories. */
   UNKNOWN: -32099,
 } as const;
@@ -2034,6 +2036,7 @@ export interface WorkerToHostMethods {
       issueId: string;
       patch: Record<string, unknown>;
       companyId: string;
+      onlyIfIdle?: boolean;
     },
     result: Issue,
   ];

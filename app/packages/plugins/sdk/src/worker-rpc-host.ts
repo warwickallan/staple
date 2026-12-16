@@ -940,7 +940,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           });
         },
 
-        async update(issueId: string, patch, companyId: string, actor) {
+        async update(issueId: string, patch, companyId: string, actor, options) {
           return callHost("issues.update", {
             issueId,
             patch: {
@@ -950,6 +950,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
               actorRunId: actor?.actorRunId,
             },
             companyId,
+            ...(options?.onlyIfIdle ? { onlyIfIdle: true } : {}),
           });
         },
 
