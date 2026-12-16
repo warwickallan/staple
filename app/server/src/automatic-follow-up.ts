@@ -43,6 +43,8 @@ const RESUMPTION_REASONS = new Set([
   "runner_revision_retry",
   "storage_unavailable_retry",
   "native_safe_replacement",
+  // WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts in services/workspace-provider-failure.ts.
+  "runtime_update_wait", "runtime_update_retry",
 ]);
 
 export function isResumptionReason(reason: string): boolean {
