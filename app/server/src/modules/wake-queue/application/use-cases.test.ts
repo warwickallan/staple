@@ -837,10 +837,12 @@ describe("releaseIssueExecution", () => {
     expect(transaction.queueImmediateRecoveryRun).not.toHaveBeenCalled();
   });
 
+  // Staple (GH-9): a continuation is already the event wake's one automatic follow-up, so its release starts nothing more.
+  // Paperclip would block and escalate the second case here.
   it.each([
-    ["retries a continuation that lost its controller lease before provider work through the bounded sweep", true, "released"],
-    ["still blocks a continuation whose automatic retry failed after provider work could have started", false, "blocked"],
-  ] as const)("%s", async (_label, retryableBeforeProviderWork, expected) => {
+    ["releases a continuation that lost its controller lease before provider work without another run", true],
+    ["releases a continuation whose automatic retry failed after provider work could have started without another run", false],
+  ] as const)("%s", async (_label, retryableBeforeProviderWork) => {
     const transaction = createFakeTransaction();
     const recovery = createFakeRecovery();
     const release = createReleaseIssueExecution({
@@ -850,9 +852,9 @@ describe("releaseIssueExecution", () => {
       recovery,
     });
     const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
-    expect(result.outcome.kind).toBe(expected);
+    expect(result.outcome.kind).toBe("released");
     expect(transaction.queueImmediateRecoveryRun).not.toHaveBeenCalled();
-    expect(recovery.escalateStrandedAssignedIssue).toHaveBeenCalledTimes(expected === "blocked" ? 1 : 0);
+    expect(recovery.escalateStrandedAssignedIssue).not.toHaveBeenCalled();
   });
 
   it("leaves a failed interrupted-preparation successor of a continuation to its bounded lane instead of queuing a fresh continuation", async () => {

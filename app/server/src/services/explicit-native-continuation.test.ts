@@ -992,27 +992,24 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await heartbeat.scheduleBoundedRetry(f.parent.id)).toMatchObject({ outcome: "scheduled" });
   });
 
-  it("binds each bounded explicit retry to its immediate parent without replacing prior receipts", async () => {
+  it("binds the one automatic explicit retry to its parent, then starts no more, without replacing prior receipts", async () => {
     const f = await seedTimedOutExplicitTurn();
     const heartbeat = heartbeatService(db);
     const first = await heartbeat.scheduleBoundedRetry(f.parent.id, { now: f.now });
     expect(first.outcome).toBe("scheduled");
     if (first.outcome !== "scheduled") return;
+    expect(first.run).toMatchObject({ retryOfRunId: f.parent.id, scheduledRetryAttempt: 1 });
+    await expect(dispatchExplicitRetry(f, first.run)).resolves.toMatchObject({ interruptedRunId: f.parent.id });
     const nextNow = new Date(f.now.getTime() + 2000);
     await db.update(heartbeatRuns).set({ status: "timed_out", errorCode: "timeout", startedAt: f.now,
       finishedAt: nextNow }).where(eq(heartbeatRuns.id, first.run.id));
-    const second = await heartbeat.scheduleBoundedRetry(first.run.id, { now: nextNow });
-    expect(second.outcome).toBe("scheduled");
-    if (second.outcome !== "scheduled") return;
-    expect(second.run).toMatchObject({ retryOfRunId: first.run.id, scheduledRetryAttempt: 2 });
-    await expect(dispatchExplicitRetry(f, second.run)).resolves.toMatchObject({ interruptedRunId: first.run.id });
+    // Staple (GH-9): an event wake gets one automatic follow-up, so a failed retry is not retried.
+    expect(await heartbeat.scheduleBoundedRetry(first.run.id, { now: nextNow }))
+      .toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, first.run.id))).toHaveLength(0);
     const receipts = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
-    expect(receipts).toHaveLength(3);
+    expect(receipts).toHaveLength(2);
     expect(receipts.find(row => row.id === f.receipt.id)?.evidence).toEqual(f.receipt.evidence);
-    await db.update(heartbeatRuns).set({ status: "timed_out", errorCode: "timeout", startedAt: nextNow,
-      finishedAt: nextNow }).where(eq(heartbeatRuns.id, second.run.id));
-    expect(await heartbeat.scheduleBoundedRetry(second.run.id, { now: nextNow })).toMatchObject({ outcome: "retry_exhausted" });
-    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(3);
   });
 
   it("keeps sub-millisecond source ordering when authorizing a timeout retry", async () => {

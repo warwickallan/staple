@@ -1854,6 +1854,8 @@ describe("issue comment reopen routes", () => {
   });
 
   it("derives compact presentation for comments from source-scoped recovery runs", async () => {
+    // Staple (GH-49) ignores run ids that are not UUIDs, as real ones always are.
+    const runId = "66666666-6666-4666-8666-666666666666";
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
     mockDbSelectWhere.mockImplementation(() => ({
       then: (
@@ -1862,7 +1864,7 @@ describe("issue comment reopen routes", () => {
       ) =>
         Promise.resolve([
           {
-            id: "run-1",
+            id: runId,
             companyId: "company-1",
             agentId: "22222222-2222-4222-8222-222222222222",
             contextSnapshot: {
@@ -1873,7 +1875,7 @@ describe("issue comment reopen routes", () => {
         ]).then(onFulfilled, onRejected),
     }));
 
-    const res = await request(await installActor(createApp(), agentActor()))
+    const res = await request(await installActor(createApp(), { ...agentActor(), runId }))
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
       .send({
         body: "Recovered the execution path.\nHanded back to the original owner.",
@@ -1886,7 +1888,7 @@ describe("issue comment reopen routes", () => {
       {
         agentId: "22222222-2222-4222-8222-222222222222",
         userId: undefined,
-        runId: "run-1",
+        runId,
         onBehalfOfUserId: null,
       },
       expect.objectContaining({
@@ -1927,6 +1929,8 @@ describe("issue comment reopen routes", () => {
   });
 
   it("keeps successful-run missing-state recovery comments fully visible", async () => {
+    // Staple (GH-49) ignores run ids that are not UUIDs, as real ones always are.
+    const runId = "66666666-6666-4666-8666-666666666666";
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
     mockDbSelectWhere.mockImplementation(() => ({
       then: (
@@ -1935,7 +1939,7 @@ describe("issue comment reopen routes", () => {
       ) =>
         Promise.resolve([
           {
-            id: "run-1",
+            id: runId,
             companyId: "company-1",
             agentId: "22222222-2222-4222-8222-222222222222",
             contextSnapshot: {
@@ -1946,7 +1950,7 @@ describe("issue comment reopen routes", () => {
         ]).then(onFulfilled, onRejected),
     }));
 
-    const res = await request(await installActor(createApp(), agentActor()))
+    const res = await request(await installActor(createApp(), { ...agentActor(), runId }))
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
       .send({ body: "The run completed; here is the required summary." });
 
@@ -1957,7 +1961,7 @@ describe("issue comment reopen routes", () => {
       {
         agentId: "22222222-2222-4222-8222-222222222222",
         userId: undefined,
-        runId: "run-1",
+        runId,
         onBehalfOfUserId: null,
       },
       expect.objectContaining({ attachmentIds: undefined, presentation: null }),
