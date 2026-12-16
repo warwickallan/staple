@@ -39,14 +39,16 @@ export const DEFAULT_USAGE_HISTORY = join(DEFAULT_USAGE_DIR, USAGE_HISTORY_FILEN
 export const POOLS = Object.freeze([
   'anthropic', 'openai', 'grok', 'google-gemini', 'google-thirdparty', 'meta-muse',
 ]);
-// Monthly prices from the GH-52 brief. £20 is the stated approximate price, not a live quote.
-// Meta Muse is a free plan.
+// Monthly prices (Marley, 16 Dec 2026): Claude £200, OpenAI £20, Grok £30, Antigravity £80. Stated prices, not live quotes.
+// Antigravity is ONE £80 plan with two allowances: google-gemini (Gemini) and google-thirdparty (Claude/GPT). The table
+// is per pool, so the plan is split £40 + £40: each allowance's money left is half the plan's, and adding the two
+// pools never counts £160. Meta Muse is a free plan.
 export const PRICES_GBP_PER_MONTH = Object.freeze({
   anthropic: 200,
   openai: 20,
-  grok: 20,
-  'google-gemini': 20,
-  'google-thirdparty': 20,
+  grok: 30,
+  'google-gemini': 40,
+  'google-thirdparty': 40,
   'meta-muse': 0,
 });
 export const STALE_AFTER_MS = 2 * 60 * 60 * 1000;

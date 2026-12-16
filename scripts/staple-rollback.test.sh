@@ -127,4 +127,7 @@ check 'restore fails after the move: the RC instance and pc come back' '[[ $rc !
 fn() { sed -n '/^plugin_sdk_of() {/,/^}/p;/^plugin_sdk_link() {/,/^}/p' "$1"; }
 check 'installer and rollback use the identical SDK link functions' '[[ -n "$(fn "$here/staple-rollback.sh")" && "$(fn "$here/staple-test-install.sh")" == "$(fn "$here/staple-rollback.sh")" ]]'
 
+out=$(bash "$here/staple-rollback.sh" --no-such-flag 2>&1) && rc=0 || rc=$?
+check 'the usage text lists every flag the parser accepts, including --health-timeout-seconds' '[[ $rc == 2 && $out == *"--health-timeout-seconds N"* ]]'
+
 ((fails == 0)) && echo 'PASS all' || { echo "FAIL $fails case(s)"; exit 1; }
