@@ -16,7 +16,9 @@ import { pathToFileURL } from 'node:url';
 // The job does not run carbon-buzz's own suites.
 const GATE = ['.github/workflows/staple-gate.yml', 'scripts/ci-gate.mjs', 'scripts/ci-gate.test.mjs'];
 export const CHECKS = Object.freeze({
-  tests: [/^app\//, /^carbon-buzz\//, 'scripts/buzz-thread-link.mjs', '.github/workflows/staple-tests.yml', ...GATE],
+  // scripts/staple-tests*.mjs: the tests job runs that script and its tests, so changing either needs the job (GH-201).
+  tests: [/^app\//, /^carbon-buzz\//, 'scripts/buzz-thread-link.mjs', /^scripts\/staple-tests(\.test)?\.mjs$/,
+    '.github/workflows/staple-tests.yml', ...GATE],
   package: [/^app\//, '.github/workflows/staple-package.yml', /^scripts\/staple-package[^/]*\.mjs$/, ...GATE],
 });
 

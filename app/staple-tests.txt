@@ -92,3 +92,24 @@ ui/src/lib/peer-hire.test.ts
 ui/src/lib/start-human-led.test.ts
 ui/src/lib/task-side-panel-state.test.ts
 ui/src/pages/org-chart/layout.test.ts
+# More tests Staple wrote or edited that the list had missed; scripts/staple-tests.mjs ours now fails CI when one is (GH-201).
+packages/db/src/backup-lib.test.ts
+packages/db/src/paperclip-1214-migrations.test.ts
+packages/shared/src/issue-write-denial.test.ts
+server/src/__tests__/agent-hire-auth-inheritance-routes.test.ts
+server/src/__tests__/agent-permissions-routes.test.ts
+server/src/__tests__/company-portability-routes.test.ts
+server/src/__tests__/company-portability.test.ts
+server/src/__tests__/heartbeat-retry-scheduling.test.ts
+server/src/__tests__/issue-agent-mutation-ownership-routes.test.ts
+server/src/__tests__/issue-comment-reopen-routes.test.ts
+server/src/__tests__/native-status-arbiter-corpus.test.ts
+server/src/__tests__/privacy-production-review.test.ts
+server/src/modules/wake-queue/application/use-cases.test.ts
+server/src/services/agent-interaction-delivery.test.ts
+server/src/services/attention-audience.test.ts
+server/src/services/explicit-native-continuation.test.ts
+server/src/services/heartbeat/workspace-preparation.test.ts
+server/src/services/native-runtime/runner-api.integration.test.ts
+tests/runner-e2e/chat-catalog-domains/identity-new-company-native.test.ts
+ui/src/lib/inbox.test.ts
