@@ -3111,11 +3111,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     const [issue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
     expect(card).toMatchObject({ status: "cancelled", result: { outcome: "withdrawn", reason: "automatic_completion_review_removed" } });
     expect(issue!.status).toBe("done");
-    const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId));
+    const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId)).orderBy(statusDecisions.decisionVersion);
     expect(decisions).toHaveLength(2);
     expect(decisions.some((entry) => entry.reasonCode === "completion_claim_policy_accepted")).toBe(true);
     await reconcileNativeFinalizations(db, [seeded.runId]);
-    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId))).toEqual(decisions);
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId)).orderBy(statusDecisions.decisionVersion)).toEqual(decisions);
   }, 30_000);
 
   it.each(["queued", "claimed", "deferred_issue_execution", "current_run", "current_intent", "consumed"])(
@@ -3139,14 +3139,14 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       const unread = ["queued", "claimed", "deferred_issue_execution"].includes(delivery);
       await reconcileNativeFinalizations(db, [seeded.runId]);
       expect((await issueService(db).getById(seeded.issueId))!.status).toBe(unread ? "in_progress" : "done");
-      const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId));
+      const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId)).orderBy(statusDecisions.decisionVersion);
       expect(decisions).toHaveLength(2);
       expect(decisions.some((entry) => entry.reasonCode === (unread
         ? "native_child_completion_pending" : "completion_claim_policy_accepted"))).toBe(true);
       expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, intentId)))
         .toMatchObject([{ status: delivery.startsWith("current_") ? "claimed" : delivery }]);
       await reconcileNativeFinalizations(db, [seeded.runId]);
-      expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId))).toEqual(decisions);
+      expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId)).orderBy(statusDecisions.decisionVersion)).toEqual(decisions);
     }, 30_000,
   );
 
@@ -3521,11 +3521,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     const [issue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
     expect(interaction).toMatchObject({ status: "cancelled", result: { outcome: "withdrawn" } });
     expect(issue).toMatchObject({ status: "in_progress", statusVersion: 2, lastStatusDecisionId: null });
-    const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId));
+    const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId)).orderBy(statusDecisions.decisionVersion);
     expect(decisions.find((row) => row.id === seeded.decision.id)).toEqual(seeded.decision);
     await reconcileNativeFinalizations(db, [seeded.runId]);
     expect(await db.select().from(issues).where(eq(issues.id, seeded.issueId))).toEqual([issue]);
-    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId))).toEqual(decisions);
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId)).orderBy(statusDecisions.decisionVersion)).toEqual(decisions);
   }, 30_000);
 
   it.each(["accepted", "rejected"])("leaves an already %s review untouched", async (status) => {
