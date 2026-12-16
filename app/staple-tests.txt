@@ -49,3 +49,5 @@ server/src/__tests__/gh16-human-led-orgs-routes.test.ts
 packages/plugins/github-card-sync/src/parent-matching.test.ts
 packages/plugins/github-card-sync/src/worker.test.ts
 packages/plugins/github-card-sync/src/packaging.test.ts
+# Builders park a card in backlog while its PR is open; this proves nothing restarts it (GH-199).
+server/src/services/recovery/pr-open-card-status.test.ts
