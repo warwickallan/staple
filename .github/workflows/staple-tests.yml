@@ -9,6 +9,12 @@ jobs:
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    # Four jobs share the list, so a change that touches hundreds of tests (a Paperclip upgrade) still finishes.
+    # The caller's `gate` sees one result: it fails if any of the four fails or is cancelled.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     defaults:
       run:
         working-directory: app
@@ -21,10 +27,13 @@ jobs:
         with: { node-version-file: app/.nvmrc, cache: pnpm, cache-dependency-path: app/pnpm-lock.yaml }
       - run: pnpm install --frozen-lockfile
       - run: node scripts/ensure-workspace-package-links.mjs && node scripts/ensure-plugin-build-deps.mjs
-      - run: pnpm --filter @paperclipai/server typecheck
+      - if: matrix.part == 1
+        run: pnpm --filter @paperclipai/server typecheck
       - name: Run the tests
         env:
           BASE_REF: ${{ github.base_ref }}
+          PART: ${{ matrix.part }}
+          PARTS: ${{ strategy.job-total }}
         run: |
           # Lists are read line by line and passed as separate arguments, so names are never split or globbed.
           mapfile -t changed < <(git -c core.quotePath=false diff --name-only --diff-filter=d --relative "origin/$BASE_REF...HEAD" -- '*.test.ts' '*.test.tsx')
@@ -32,5 +41,12 @@ jobs:
           mapfile -t files < <(printf '%s\n' "${changed[@]}" "${listed[@]}" | grep -v '^$' | sort -u)
           # An empty list would make vitest run every test in the app; fail instead.
           if [ "${#files[@]}" -eq 0 ]; then echo "No tests to run: staple-tests.txt is empty"; exit 1; fi
-          printf '%s\n' "${files[@]}"
-          npx vitest run "${files[@]}"
+          # Every PARTS-th file, starting at this job's number: each file lands in exactly one job.
+          # Not vitest's --shard, which stops with an error when there are fewer files than jobs.
+          mine=()
+          for i in "${!files[@]}"; do if [ $(( i % PARTS + 1 )) -eq "$PART" ]; then mine+=("${files[$i]}"); fi; done
+          echo "Job $PART of $PARTS: ${#mine[@]} of ${#files[@]} test files"
+          # With no arguments vitest would run everything, so a job with nothing to do stops here.
+          if [ "${#mine[@]}" -eq 0 ]; then exit 0; fi
+          printf '%s\n' "${mine[@]}"
+          npx vitest run "${mine[@]}"
