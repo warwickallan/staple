@@ -340,6 +340,8 @@ describe.skipIf(!support.supported)("pending agent interaction delivery", () => 
     const f = await seed(); await wake(f);
     await restriction(f.recipient, { canReceiveAssignmentsFromAgents: false });
     const callbacks = createHeartbeatQueueTestDependencies(db);
+    // Staple looks the agent up before every start, so that an agent set to wake only itself is never started by others.
+    callbacks.getAgent.mockImplementation(async id => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
     callbacks.setWakeupStatus.mockImplementation(async (id, status, values) => {
       if (id) await db.update(agentWakeupRequests).set({ ...values, status }).where(eq(agentWakeupRequests.id, id));
     });

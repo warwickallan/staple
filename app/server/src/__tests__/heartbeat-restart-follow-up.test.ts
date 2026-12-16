@@ -95,7 +95,7 @@ describe.skipIf(!support.supported)("follow-ups after a server restart", () => {
   it("stops a restart loop at Paperclip's own limit", async () => {
     const f = await seed();
     expect(SERVER_RESTART_RETRY_MAX_ATTEMPTS).toBe(6);
-    let runId = f.runId;
+    let runId: string = f.runId;
     for (let attempt = 1; attempt <= SERVER_RESTART_RETRY_MAX_ATTEMPTS; attempt += 1) {
       runId = await successorAfter(runId, interrupted, { scheduledRetryReason: "server_restart", scheduledRetryAttempt: attempt });
     }
