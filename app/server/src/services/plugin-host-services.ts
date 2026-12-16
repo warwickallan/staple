@@ -1336,16 +1336,20 @@ export function buildHostServices(
       throw Object.assign(new Error(`Issue update refused: ${why}`), { code: PLUGIN_RPC_ERROR_CODES.ISSUE_NOT_IDLE });
     };
     if (issue.status === "done" || issue.status === "cancelled") refuse(`the issue is already ${issue.status}`);
-    if (issue.assigneeUserId) refuse("the issue belongs to a person");
-    if (!issue.assigneeAgentId) return;
+    if (issue.assigneeUserId || issue.claimHolderUserId) refuse("the issue belongs to a person");
+    // A run holding the issue counts whoever owns it: a reviewer's run holds it while the builder stays assigned.
     const heldRunIds = [issue.executionRunId, issue.checkoutRunId].filter((id): id is string => id !== null);
     const [liveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, issue.companyId),
-      eq(heartbeatRuns.agentId, issue.assigneeAgentId),
       inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-      or(eq(heartbeatRuns.issueId, issue.id), inArray(heartbeatRuns.id, heldRunIds)),
+      or(
+        inArray(heartbeatRuns.id, heldRunIds),
+        issue.assigneeAgentId
+          ? and(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.agentId, issue.assigneeAgentId))
+          : undefined,
+      ),
     )).limit(1);
-    if (liveRun) refuse("its agent has a live run");
+    if (liveRun) refuse("a live run holds it, or its agent has one on it");
   };
 
   const setBlockedByWithActivity = async (params: {

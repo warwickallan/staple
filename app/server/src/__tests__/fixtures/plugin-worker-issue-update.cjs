@@ -10,7 +10,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
   if (message.method === "initialize") send({ id: message.id, result: { ok: true, supportedMethods: ["configChanged", "health"] } });
   else if (message.method === "configChanged") {
     waiting = message.id;
-    send({ id: 9001, method: "issues.update", params: { issueId: "issue-1", companyId: "company-1", patch: {}, onlyIfIdle: true } });
+    send({ id: 9001, method: "issues.update", paperclipInvocationId: message.paperclipInvocation?.id, params: { issueId: "issue-1", companyId: "company-1", patch: {}, onlyIfIdle: true } });
   } else if (message.id === 9001 && !message.method) {
     error = message.error ?? null;
     send({ id: waiting, result: {} });
