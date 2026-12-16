@@ -32,6 +32,12 @@ export function rolloverConfig(cfg) {
   if (!files.length || files.some((f) => typeof f !== 'string' || !f.trim())) throw new Error('rollover needs agentsFile (the AGENTS.md the new chat reads, or a list)');
   r.agentsFiles = files;
   r.planModel = typeof r.planModel === 'string' && r.planModel.trim() ? r.planModel.trim() : null;
+  // STA-96: the Antigravity project new chats start in. It wins over the old chat's project. Not set: as before (the old
+  // chat's project, else the bridge's own). A wrong value stops the bridge here rather than quietly using another project.
+  if (r.projectId === undefined) r.projectId = null;
+  else if (typeof r.projectId !== 'string' || !r.projectId.trim() || r.projectId.trim() === 'outside-of-project')
+    throw new Error('rollover.projectId must be a project id (not blank, not outside-of-project), or left out');
+  else r.projectId = r.projectId.trim();
   for (const k of ['tokens', 'turns', 'idleHours', 'noteWaitMinutes', 'readyWaitMinutes', 'busyMinutes', 'noteMaxChars', 'callSeconds'])
     if (!Number.isFinite(r[k]) || r[k] <= 0) throw new Error('rollover.' + k + ' must be a positive number');
   return r;

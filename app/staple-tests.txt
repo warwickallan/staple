@@ -45,3 +45,7 @@ server/src/__tests__/buzz-work-link-acceptance.test.ts
 ui/src/components/BuzzThreadSideBySide.test.tsx
 server/src/__tests__/gh8-authority-acceptance-routes.test.ts
 server/src/__tests__/gh16-human-led-orgs-routes.test.ts
+# GitHub card sync is in use, so these run on every app change (GH-192).
+packages/plugins/github-card-sync/src/parent-matching.test.ts
+packages/plugins/github-card-sync/src/worker.test.ts
+packages/plugins/github-card-sync/src/packaging.test.ts
