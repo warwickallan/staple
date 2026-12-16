@@ -5,10 +5,10 @@ const manifest: PaperclipPluginManifestV1 = {
   apiVersion: 1,
   version: "0.1.0",
   displayName: "GitHub Card Sync",
-  description: "Reconcile labelled GitHub issues with unassigned Paperclip cards.",
+  description: "Reconcile labelled GitHub issues with Paperclip cards and finish cards whose issue has closed.",
   author: "Staple",
   categories: ["automation", "connector"],
-  capabilities: ["issues.read", "issues.create", "issues.update", "http.outbound", "jobs.schedule", "secrets.read-ref"],
+  capabilities: ["issues.read", "issue.subtree.read", "issues.create", "issues.update", "http.outbound", "jobs.schedule", "secrets.read-ref"],
   entrypoints: { worker: "./dist/worker.js" },
   instanceConfigSchema: {
     type: "object",
