@@ -7,6 +7,8 @@ on:
     branches: [main]
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 concurrency:
   group: staple-gate-${{ github.ref }}
   cancel-in-progress: true
@@ -24,6 +26,12 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: node scripts/ci-gate.mjs changes "$BASE_REF"
+      # GH-215: the programme's own tests, then its rules on this PR. A refusal fails this job, and so the gate.
+      - run: node --test scripts/programme.test.mjs
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: node scripts/programme.mjs pr "$PR"
   tests:
     needs: changes
     if: needs.changes.outputs.tests == 'true'
