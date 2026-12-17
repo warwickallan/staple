@@ -1,6 +1,6 @@
 # Staple live install (GH-36, part of #36)
 
-How a tested release goes onto live :3100. Mack runs every step in WSL Ubuntu-24.04 as `paperclip` (HOME `/home/paperclip`), from a Staple checkout inside `/home/paperclip`. A release goes live only after it passes its test-copy checks and independent verification, and Warwick, GPT or Crumpet says yes to it (see `AGENTS.md`). A rollback still needs Warwick's yes, because it hides work written since the install. Each step that stops or starts the service is its own step: check health and login before the next one.
+How a tested release goes onto live :3100. Mack runs every step in WSL Ubuntu-24.04 as `paperclip` (HOME `/home/paperclip`), from a Staple checkout inside `/home/paperclip`. A release goes live only after it passes its test-copy checks and independent verification, and Warwick, GPT or Crumpet says yes to it (see `AGENTS.md`). A rollback needs the same yes, even if live is down. If it would lose work written since the install, that is destructive, so the yes must come from Warwick. Each step that stops or starts the service is its own step: check health and login before the next one.
 
 The same scripts run the :3200 test copy with no target flags. On live, every run names its target: `--target live` with `--user`, `--home` and `--port` (and, for the installer and rollback, `--key-file`, `--start-script` and `--stop-script`) typed out. Port 3200 is refused for live, and a target-changing flag without `--target live` is refused, so a live command can't fall back to test defaults and a test command can't reach live.
 
@@ -73,6 +73,6 @@ systemctl --user daemon-reload && systemctl --user show paperclipai -p KillMode
 
 After the stop, the log should say `graceful heartbeat run drain complete`.
 
-## 5. Roll back (needs Warwick's yes)
+## 5. Roll back (needs a yes first, see `AGENTS.md`)
 
 First a rollback dry run that changes nothing: the same command with `--check-only` in place of `--confirm-rollback` must print `CHECK-ONLY PASS: ... nothing changed.` Then `docs/staple-rollback-runbook.md` steps 1-3, with `scripts/staple-rollback.sh $L --key-file "$KEY" --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh --rc "$RC" --archive <staple-pre-$RC-*.tgz> --old /home/paperclip/installs/legacy-2026.1207.0 --confirm-rollback [--plugin-dir <plugin>]`.
