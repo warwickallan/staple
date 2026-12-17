@@ -1,6 +1,6 @@
 # Staple live install (GH-36, part of #36)
 
-How a tested release goes onto live :3100. Mack runs every step in WSL Ubuntu-24.04 as `paperclip` (HOME `/home/paperclip`), from a Staple checkout inside `/home/paperclip`. A release of agreed work that passed its test-copy checks and independent verification goes live without a separate yes (see `AGENTS.md`). A rollback still needs Warwick's yes, because it hides work written since the install. Each step that stops or starts the service is its own step: check health and login before the next one.
+How a tested release goes onto live :3100. Mack runs every step in WSL Ubuntu-24.04 as `paperclip` (HOME `/home/paperclip`), from a Staple checkout inside `/home/paperclip`. A release goes live only after it passes its test-copy checks and independent verification, and Warwick, GPT or Crumpet says yes to it (see `AGENTS.md`). A rollback still needs Warwick's yes, because it hides work written since the install. Each step that stops or starts the service is its own step: check health and login before the next one.
 
 The same scripts run the :3200 test copy with no target flags. On live, every run names its target: `--target live` with `--user`, `--home` and `--port` (and, for the installer and rollback, `--key-file`, `--start-script` and `--stop-script`) typed out. Port 3200 is refused for live, and a target-changing flag without `--target live` is refused, so a live command can't fall back to test defaults and a test command can't reach live.
 
