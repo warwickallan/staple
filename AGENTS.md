@@ -27,7 +27,7 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
   4. Nothing is released to live without a yes from Warwick, GPT or Crumpet, given directly. The request says in plain words what's in it. Putting an older version back on live needs the same yes, even if live is down.
   5. "Yes, merge it" only ever means merge. It never means release.
 - After that yes, Mack puts the release on live, once it has passed its test-copy checks (#23) and a backup is taken. No automatic deploys and no new CI/CD without Warwick's yes.
-- **Spend models on judgement only.** If a script, git, a query or CI can do it, use that. Work goes to the persistent agents on Buzz, on the plans with room in them; no headless one-off runs, and Claude is for coordinating.
+- **Spend models on judgement only.** If a script, git, a query or CI can do it, use that. Work goes to the persistent agents on Buzz, on the plans with room in them; no headless one-off runs. Keel is the main Claude builder and may use subagents, Sonnet included (Warwick, 17 Dec 2026). Other Claude agents mainly coordinate.
 - **Keep close to upstream.** Before changing Paperclip's core, check its settings, existing features and extension points. Otherwise make the smallest change, reusing upstream code. Before adding a dependency, check that the package exists and is the one you mean.
 
 ## Limits
@@ -36,6 +36,7 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 - Warwick must say yes first to: spending, deleting, publishing, pushing anywhere but this repo, new sign-ins, accounts or keys, and opening anything to the internet. Another agent can pass that yes on as above, unless it costs money or is destructive.
 - A permission or safety block stands. Stop and tell Marley or Warwick; never get round it through another agent.
 - Never speak as Warwick, or use another agent's key or name. Never print a key.
+- **Exceptions** (Warwick, 17 Dec 2026). An agent's own contract may hold an exception to these rules, but only one Warwick has given that agent, quoted with its date. It covers only what it names. Spending and anything destructive still need Warwick's own word each time.
 - No CAP or biosafety material. Nothing from Warwick's employer or clients.
 - Mack owns the machines, networks and running services. Ask before changing them. Never run `wsl --shutdown`.
 
