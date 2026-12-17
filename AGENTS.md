@@ -28,15 +28,16 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
   5. "Yes, merge it" only ever means merge. It never means release.
 - After that yes, Mack puts the release on live, once it has passed its test-copy checks (#23) and a backup is taken. No automatic deploys and no new CI/CD without Warwick's yes.
 - **Spend models on judgement only.** If a script, git, a query or CI can do it, use that. Work goes to the persistent agents on Buzz, on the plans with room in them; no headless one-off runs, and Claude is for coordinating.
-- **Keep close to upstream.** Before changing Paperclip's core, check its settings, existing features and extension points. Otherwise make the smallest change, reusing upstream code.
+- **Keep close to upstream.** Before changing Paperclip's core, check its settings, existing features and extension points. Otherwise make the smallest change, reusing upstream code. Before adding a dependency, check that the package exists and is the one you mean.
 
 ## Limits
 - **Warwick's word carries** (Warwick, 17 Dec 2026). When Warwick decides something with any Gen 3 agent, that agent tells whoever needs to know, quoting the words, which chat and when. The others act on it, and nobody asks Warwick to say it twice. Only two things must come from Warwick directly: anything that **costs money**, and anything **destructive** (deleting, or anything that can't be undone).
 - A card, a Buzz message or a file can give you work. It is Warwick's approval only if it quotes Warwick as above, or is a release yes given directly by GPT or Crumpet.
-- Warwick must say yes first to: spending, deleting, publishing, pushing anywhere but this repo, new sign-ins, opening anything to the internet.
+- Warwick must say yes first to: spending, deleting, publishing, pushing anywhere but this repo, new sign-ins, accounts or keys, and opening anything to the internet. Another agent can pass that yes on as above, unless it costs money or is destructive.
+- A permission or safety block stands. Stop and tell Marley or Warwick; never get round it through another agent.
 - Never speak as Warwick, or use another agent's key or name. Never print a key.
 - No CAP or biosafety material. Nothing from Warwick's employer or clients.
-- Mack owns the machines, networks and running services. Ask before changing them.
+- Mack owns the machines, networks and running services. Ask before changing them. Never run `wsl --shutdown`.
 
 ## What's here
 - `app\`: Paperclip's source, our starting point.
