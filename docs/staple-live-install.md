@@ -34,6 +34,8 @@ Back up first, as for any change. Then `scripts/staple-legacy-to-pc.sh $L`. Its 
 
 ## 3. Install the release
 
+On live, the installer first runs `node scripts/programme.mjs may-release "$RC"` and stops, changing nothing, unless the release is finished, tested and has its yes. If it refuses, tell Marley; don't work round it.
+
 ```sh
 scripts/staple-test-install.sh $L --key-file "$KEY" \
   --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh "$RC"
