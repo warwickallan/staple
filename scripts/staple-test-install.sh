@@ -173,6 +173,12 @@ if $dry_run; then
   exit 0
 fi
 
+# GH-215: live takes only a commit whose release is finished, tested and has a go-live yes. Nothing has been touched yet.
+if [[ $target == live ]]; then
+  [[ -n $requested_sha ]] || { echo '--target live needs the release commit typed out; refusing.' >&2; exit 2; }
+  node "$repo_root/scripts/programme.mjs" may-release "$requested_sha" || { echo 'The programme check refused this release; nothing changed.' >&2; exit 2; }
+fi
+
 required_commands=(npm node readlink tar gzip sha256sum flock df du awk sort)
 if [[ -z "$artifact_dir" ]]; then required_commands+=(gh); fi
 for command in "${required_commands[@]}"; do command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 2; }; done

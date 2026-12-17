@@ -39,6 +39,13 @@ expect '--login and --key-file together refuse' 2 'alternatives; give one' -- --
 expect '--key-file then --login refuses' 2 'alternatives; give one' -- --key-file "$scratch/login" --login "$scratch/login" --dry-run
 expect 'live with a password --login refuses (key file only)' 2 'needs --key-file' -- --target live --user "$me" --home "$HOME" --port 3100 --login "$scratch/login" --start-script "$scratch/start" --stop-script "$scratch/stop" --dry-run
 expect 'live with --repro refuses' 2 '--repro .*refused with --target live' -- "${live[@]}" --repro --dry-run
+sha=$(printf 'a%.0s' {1..40})
+expect 'live install without a commit refuses' 2 'needs the release commit typed out' -- "${live[@]}"
+expect 'live install refuses when the programme check is missing' 2 'programme check refused' -- "${live[@]}" "$sha"
+echo 'console.log("stub", ...process.argv.slice(2)); process.exit(1)' > "$scratch/repo/scripts/programme.mjs"
+expect 'live install refuses when the programme check refuses' 2 "stub may-release $sha.*programme check refused" -- "${live[@]}" "$sha"
+printf '#!/bin/sh\n' > "$scratch/start"; chmod 600 "$scratch/start"; echo 'console.log("stub ok")' > "$scratch/repo/scripts/programme.mjs"
+expect 'live install goes on past an allowed release (stops at the next check)' 2 'stub ok.*(Missing executable|Missing )' -- "${live[@]}" "$sha"
 expect 'test (no flags) as the wrong user still refuses as before' 2 'Run as staple-test with HOME=/home/staple-test' -- --dry-run
 
 ((fails == 0)) && echo 'PASS all' || { echo "FAIL $fails case(s)"; exit 1; }

@@ -100,3 +100,6 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 - **Each full `pnpm install` costs about 3 GB on the HP.** Reuse one installed worktree, and delete `node_modules` when the PR merges. *(12 Dec: C: dropped from 7.4 GB to 3.2 GB.)*
 - **Size work around outcomes, not steps.** A finding on an open PR is fixed in that PR, not as a new job; nice-to-haves wait to be bundled. *(14 Dec audit: 53 overnight merges, 9 under 100 lines, chains like PR 126/128/130 and 145/147; Warwick's decision, PR #152.)*
 - **Remove a PR's worktree when it merges.** *(14 Dec: 46 worktrees left in `.worktrees`, about 9.8 GB of C:.)*
+
+## The release list alone doesn't show a release is ready (GH-215)
+- The first version of `scripts/programme.mjs` called release 4 ready. Its items were all merged, but that commit had never run on the test copy and was on hold. Run a new check against a real case you already know the answer to, not only its own tests.
