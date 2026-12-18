@@ -188,7 +188,7 @@ export function checkProblems({ pr, files, issue, comments, compare }) {
   const head = pr.head.sha, verdicts = [];
   for (const c of comments.filter(c => TRUSTED.has(c.user?.login))) {
     const ruling = /^\s*Ruling at `([0-9a-f]{7,40})`: \*\*MERGE\*\* \S/i.exec(c.body ?? '');
-    if (ruling && c.user.login === 'marley-wa[bot]' && verdicts.length >= RULES.checksBeforeRuling && head.startsWith(ruling[1].toLowerCase())) return [];
+    if (ruling && c.user.login === 'marley-wa[bot]' && verdicts.filter(v => v.verdict === 'FAIL').length >= RULES.checksBeforeRuling && head.startsWith(ruling[1].toLowerCase())) return [];
     const v = parseVerdict(c, head);
     if (v) verdicts.push({ ...v, body: c.body, poster: agentOf(c.user.login), who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(c.body)?.[1] ?? '', blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
   }
@@ -198,14 +198,15 @@ export function checkProblems({ pr, files, issue, comments, compare }) {
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
   if (!checker) return ['the verdict must name the checker\'s model, e.g. "(Carbon, Gemini 3 Pro, at `<sha>`)"'];
   if (!/\d/.test(last.who)) return ['the verdict must name the checker\'s exact model, e.g. "(Carbon, Gemini 3 Pro, at `<sha>`)"'];
-  const fresh = /\bfresh\b/i.test(last.who);
-  if (verdicts.length > 1 && !fresh) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
+  // A re-check answers a FAIL. A new check after a PASS, on changed code, is a first check again.
+  const fresh = /\bfresh\b/i.test(last.who), recheck = verdicts.at(-2)?.verdict === 'FAIL', fails = verdicts.filter(v => v.verdict === 'FAIL').length;
+  if (recheck && !fresh) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
   if (builder === checker) {
     if (risk === 'high') return [`high risk needs a checker from another provider; builder and checker are both ${builder}`];
     if (!fresh) return [`builder and checker are both ${builder}: use another provider, or a fresh checker whose verdict says "fresh"`];
     if (!builtModel(built)) return ['for a same-provider check the "Built by:" line must name the exact model, e.g. claude-opus-5-5'];
     if (!sameModel(built, last.who)) return [`a checker from the builder's own provider must run the builder's exact model (${builtModel(built)}), named in the verdict`];
-    if (verdicts.length === 1 && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return ['a fresh checker lists the tests it ran, and any it couldn\'t, on a "Ran:" line'];
+    if (!recheck && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return ['a fresh checker lists the tests it ran, and any it couldn\'t, on a "Ran:" line'];
     if (last.poster === /[a-z]+/i.exec(built)?.[0].toLowerCase()) return ['a fresh checker is started and posted by someone other than the builder'];
   }
   if (!last.sha || last.sha.length < 7) return ['the last verdict names no commit; ask the checker to restate it'];
@@ -216,7 +217,7 @@ export function checkProblems({ pr, files, issue, comments, compare }) {
   }
   if (last.verdict === 'PASS') return [];
   if (!BLOCKERS.some(b => last.blocks?.toLowerCase().includes(b))) return [`the FAIL names none of the allowed reasons on a "Blocks:" line (${BLOCKERS.join('; ')}); ask the checker to restate it`];
-  return [verdicts.length < RULES.checksBeforeRuling ? `checker failed it: ${last.blocks}` : `failed twice: ${last.blocks}. Marley fixes it, drops it from the release, or rules`];
+  return [fails < RULES.checksBeforeRuling ? `checker failed it: ${last.blocks}` : `failed twice: ${last.blocks}. Marley fixes it, drops it from the release, or rules`];
 }
 
 // done: [{number, live}] of earlier releases; merged: [{number, files, issue}] between live and this commit.

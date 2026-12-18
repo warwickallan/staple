@@ -191,3 +191,10 @@ test('only one release is planned beyond the one going live; hot fixes and live 
   has(planProblems([m(4), m(5), m(6)]), /3 feature releases are open/);
   assert.deepEqual(planProblems([m(3, 'Purpose: p\nLive: 2026-12-15'), m(4), m(5), m(2, 'Purpose: p', { title: 'Hot fix 2: X' })]), []);
 });
+
+test('a new check after a PASS on older code is a first check, not a re-check (PR 204, 18 Dec)', () => {
+  const c = comments => checkProblems({ ...job(), comments });
+  assert.deepEqual(c([verdict('PASS', '', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS')]), []);
+  has(c([verdict('PASS', '', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('FAIL', 'Blocks: leak: x')]), /checker failed it/);
+  has(c([verdict('FAIL', 'Blocks: leak: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS')]), /fresh session/);
+});
