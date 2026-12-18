@@ -24,8 +24,8 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 - **Commit, push, merge, release** (Warwick, 17 Dec 2026).
   1. Any agent may commit, and push to their own branch, without asking. Nobody pushes straight to `main`.
   2. Only Marley (Staple) and Bossman (Fusion OS) may merge PRs into `main`, once the checks pass, without asking. In Staple that is `programme.mjs merge`, never by hand.
-  3. They may keep merging until a release package is ready. Merging never puts anything live.
-  4. Nothing is released to live without a yes from Warwick, GPT or Crumpet, given directly. The request says in plain words what's in it. Putting an older version back on live needs the same yes, even if live is down.
+  3. Merging never changes the app on live. Tool work (CI, scripts, bridges, skills) goes into use when it merges, in no release (Warwick, 18 Dec 2026); if a running bridge or service needs restarting for it, Mack does that.
+  4. Nothing goes onto the live app without a yes from Warwick, GPT or Crumpet, given directly. A release holds only app changes and goes out when they're merged and tested, with no item limit or schedule. The request says in plain words what's in it. Putting an older version back on live needs the same yes, even if live is down.
   5. "Yes, merge it" only ever means merge. It never means release.
 - After that yes, Mack puts the release on live, once it has passed its test-copy checks (#23) and a backup is taken. No automatic deploys and no new CI/CD without Warwick's yes.
 - **Spend models on judgement only.** If a script, git, a query or CI can do it, use that. Work goes to the persistent agents on Buzz, on the plans with room in them; no headless one-off runs. Keel is the main Claude builder and may use subagents, Sonnet included (Warwick, 17 Dec 2026). Other Claude agents mainly coordinate.

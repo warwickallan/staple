@@ -22,11 +22,9 @@ import { issueOfPr, parseVerdict, summariseCi, traceLine } from './trace.mjs';
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
   start: '2026-12-17T13:00:00Z', // PRs opened before this are not judged by it
-  maxItems: 5,                   // issues in a release
   maxHotfixItems: 1,
   maxDoneWhen: 5,                // acceptance points on an issue
   maxPrs: 3,                     // PRs per issue
-  maxPlanned: 1,                 // feature releases planned beyond the one going live (Warwick, 18 Dec 2026)
   checksBeforeRuling: 2,         // one check and one re-check, then Marley rules
   sameProviderReview: '2027-01-18', // STA-111: compare same-provider and other-provider checks; status flags it from then
 });
@@ -139,14 +137,17 @@ export function releaseOf(milestone) {
   return { hotfix: m[1] === 'Hot fix', number: Number(m[2]), title: milestone.title, purpose: line('Purpose'), commit: line('Commit'), yes: line('Yes'), live: line('Live'), tested: line('Tested'), reviewed: line('Reviewed'), hold: line('On hold'), open: milestone.state === 'open' };
 }
 
+// Only changes to the app are released (Warwick, 18 Dec 2026). Tool work goes into use when it merges, in no release.
 export function issueProblems(issue) {
   const out = [], l = names(issue), type = typed(issue, TYPES), risk = typed(issue, RISKS);
   if (type.length !== 1) out.push(`#${issue.number} needs exactly one type label (${TYPES.join(', ')})`);
   if (risk.length !== 1) out.push(`#${issue.number} needs exactly one risk label (${RISKS.join(', ')})`);
+  if (!issue.milestone) return out;
+  const r = releaseOf(issue.milestone);
+  if (!r) return [...out, `#${issue.number} is in milestone "${issue.milestone.title}", which is not a release`];
   if (l.includes('parked')) out.push(`#${issue.number} is both parked and in a release`);
   if (l.includes('decision')) out.push(`#${issue.number} is still a decision, so it can't be in a release`);
-  const r = releaseOf(issue.milestone);
-  if (!r) out.push(`#${issue.number} is not in a release`);
+  if (type[0] === 'type:tool') out.push(`#${issue.number} is tool work, which goes into use when it merges; take it out of "${r.title}"`);
   else if (type.length === 1 && r.hotfix !== (type[0] === 'type:hotfix')) out.push(`#${issue.number} is ${type[0]} but sits in "${r.title}"`);
   return out;
 }
@@ -154,9 +155,9 @@ export function issueProblems(issue) {
 export function releaseProblems(milestone, issues) {
   const r = releaseOf(milestone);
   if (!r) return [`milestone "${milestone.title}" is not named "Release N: name" or "Hot fix N: name"`];
-  const max = r.hotfix ? RULES.maxHotfixItems : RULES.maxItems, out = [];
+  const out = [];
   if (!r.purpose) out.push(`"${r.title}" has no "Purpose:" line`);
-  if (issues.length > max) out.push(`"${r.title}" has ${issues.length} items; the most is ${max}`);
+  if (r.hotfix && issues.length > RULES.maxHotfixItems) out.push(`"${r.title}" has ${issues.length} items; the most is ${RULES.maxHotfixItems}`);
   return [...out, ...issues.flatMap(issueProblems)];
 }
 
@@ -168,6 +169,7 @@ export function prProblems({ pr, files, issue, issuePrs, siblings, comments = []
   if (!issue) return ['the PR names no issue: start the title "GH-<n>:" or write "Part of #<n>"'];
   const out = issueProblems(issue);
   if (issue.state !== 'open') out.push(`#${issue.number} is closed`);
+  if (files.some(inApp) && !releaseOf(issue.milestone)?.open) out.push(`this changes the app, so #${issue.number} must be feature, upgrade or hotfix work in an open release`);
   if (issue.milestone && issue.milestone.state !== 'open') out.push(`"${issue.milestone.title}" is closed`);
   if (!names(issue).includes('ready-to-build')) out.push(`#${issue.number} is not marked ready-to-build`);
   const points = doneWhen(issue.body);
@@ -245,12 +247,6 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   return out;
 }
 
-// One release at a time: the one going live, and at most RULES.maxPlanned after it. No gap between releases.
-export function planProblems(milestones) {
-  const ahead = milestones.map(releaseOf).filter(r => r && r.open && !r.hotfix && !r.live);
-  return ahead.length > RULES.maxPlanned + 1 ? [`${ahead.length} feature releases are open (${ahead.map(r => r.title).join('; ')}); plan only the next one after the one going live, and park the rest`] : [];
-}
-
 export function yesProblems(release, sha) {
   if (release.commit !== sha) return [`"${release.title}" names commit ${release.commit ?? '(none)'}, not ${sha}`];
   const yes = /^(Warwick|GPT|Crumpet), .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for ([0-9a-f]{40})$/.exec(release.yes ?? '');
@@ -310,9 +306,12 @@ export function rulesText() {
   const R = RULES;
   return `STAPLE: HOW WORK IS PLANNED, CHECKED AND RELEASED (printed from the checks themselves)
 
-1. PLAN. Every open issue is in a release, parked, or a decision. A release is a GitHub milestone named "Release N: name"
-   with a "Purpose:" line, agreed with Warwick before building. The issues in it are the list: at most ${R.maxItems}.
-2. TAG. Each issue in a release has one type (${TYPES.map(t => t.slice(5)).join(', ')}) and one risk (${RISKS.map(t => t.slice(5)).join(', ')}).
+1. PLAN. Every open issue has one type (${TYPES.map(t => t.slice(5)).join(', ')}) and one risk (${RISKS.map(t => t.slice(5)).join(', ')}).
+   Tool work (CI, scripts, bridges, skills) is in no release: it goes into use when it merges, and if a running
+   bridge or service needs restarting for it, Mack does that. App work (feature, upgrade, hot fix) is in a release,
+   parked, or a decision.
+2. RELEASES hold only app changes. A release is a GitHub milestone named "Release N: name" with a "Purpose:" line,
+   agreed with Warwick. It has no item limit and no schedule: it goes out when its work is merged and tested.
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
 4. CHECK by risk, which the script sets from the files and the type. A label may raise it; only Warwick may lower it.
    Low (nothing in the app changes): automatic tests.
@@ -327,9 +326,8 @@ export function rulesText() {
    diff block; if the builder applies it unchanged, no re-check. Otherwise one re-check by a fresh session given
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
-6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never releases.
-7. RELEASE one at a time, with no wait between them: plan at most ${R.maxPlanned} release after the one going live, and park
-   everything else. Test the exact commit once on the test copy
+6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
+7. RELEASE the app when its work is ready. Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
    prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
@@ -426,7 +424,7 @@ function main([command, a, b], gh = github()) {
     return 0;
   }
   if (command === 'status') {
-    const open = gh.list('milestones?state=open'), problems = planProblems(open);
+    const open = gh.list('milestones?state=open'), problems = [];
     for (const m of open) {
       const issues = issuesIn(gh, m);
       problems.push(...releaseProblems(m, issues));
@@ -437,7 +435,7 @@ function main([command, a, b], gh = github()) {
       }
     }
     for (const i of gh.list('issues?state=open').filter(i => !i.pull_request && !i.milestone)) {
-      if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map'].includes(l))) problems.push(`#${i.number} is in no release and not parked or a decision: ${i.title}`);
+      if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map', 'type:tool'].includes(l))) problems.push(`#${i.number} is app work in no release, and not parked or a decision: ${i.title}`);
     }
     if (new Date().toISOString() >= RULES.sameProviderReview) problems.push(`due since ${RULES.sameProviderReview}: compare same-provider and other-provider checks (STA-111), then change or keep the rule by PR`);
     return say(problems, 'Everything is in place.');
@@ -457,7 +455,7 @@ function main([command, a, b], gh = github()) {
     if (x.pr.state !== 'open' || x.pr.draft || x.pr.base.ref !== 'main') problems.push('not an open, finished PR to main');
     if (problems.length) return say(problems);
     gh.write(['pr', 'merge', a, '-R', REPO, '--merge', '--match-head-commit', x.pr.head.sha]);
-    console.log(`PR ${a} merged. Nothing has gone live.`);
+    console.log(`PR ${a} merged. The app on live is unchanged${x.files.some(inApp) ? ' until this is released' : ''}.`);
     return 0;
   }
   if ((command === 'release' && a && b) || (command === 'may-release' && a)) {
