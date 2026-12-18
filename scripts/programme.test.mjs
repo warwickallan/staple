@@ -2,7 +2,7 @@
 // Run: node --test scripts/programme.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, sameModel, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseOf, releaseProblems, riskOf, planProblems, rulesText, sameChanges, sameModel, wordsOnly, yesProblems } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
@@ -89,7 +89,7 @@ test('a release is ready only when finished, tested, on the list and not too soo
   has(ready({ prs: [{ number: 4, state: 'merged', problems: ['no checker'] }] }), /PR 4: no checker/);
   has(ready({ merged: [{ number: 5, files: ['app/server/src/x.ts'], issue: 77 }] }), /not on the list \(#77\)/);
   assert.deepEqual(ready({ merged: [{ number: 5, files: ['app/server/src/x.test.ts', 'app/staple-tests.txt', 'scripts/a.mjs'], issue: 77 }] }), []);
-  has(ready({ today: '2026-12-10' }), /under 14 days/);
+  assert.deepEqual(ready({ today: '2026-12-02' }), [], 'no wait between releases');
   has(ready({ milestone: ms({ description: `Purpose: p\nTested: Mack, 2026-12-30 10:00Z, for ${OLD}` }) }), /no pass on the test copy/);
   has(ready({ milestone: ms({ description: `${ms().description}\nOn hold: Warwick, 16 Dec` }) }), /on hold: Warwick/);
 });
@@ -125,7 +125,7 @@ test('parsers', () => {
 
 test('it never writes as Warwick, and the printed rules use the live limits', () => {
   assert.throws(() => github({}, () => '').write(['pr', 'merge', '1']), /STAPLE_GH/);
-  for (const n of [`at most ${RULES.maxItems}`, `1 to ${RULES.maxDoneWhen}`, `At most ${RULES.maxPrs} PRs`, `every ${RULES.daysBetweenReleases} days`, ...BLOCKERS]) assert.ok(rulesText().includes(n), n);
+  for (const n of [`at most ${RULES.maxItems}`, `1 to ${RULES.maxDoneWhen}`, `At most ${RULES.maxPrs} PRs`, `at most ${RULES.maxPlanned} release after`, 'new chat', ...BLOCKERS]) assert.ok(rulesText().includes(n), n);
 });
 
 test('normal risk: another provider, or a fresh session of the builder\'s exact model not posted by the builder', () => {
@@ -183,4 +183,11 @@ test('the brief comes from the issue, and after a FAIL it is the re-check brief'
   const r = briefText({ pr: pr(), files: [], issue: i, comments: [verdict('FAIL', 'Blocks: leak: y', 'Carbon', OLD.slice(0, 8))], fix: [{ filename: 'f', patch: '+z' }], ci: [{ name: 'gate', status: 'PASS' }] });
   for (const t of ['RE-CHECK', 'Blocks: leak: y', '+z', 'PASS  gate', 'fresh re-check', 'Raise nothing on unchanged code']) assert.ok(r.includes(t), t);
   assert.ok(!r.includes('1. a'), 'the re-check gets no more than the blocker, the fix and the tests');
+});
+
+test('only one release is planned beyond the one going live; hot fixes and live releases don\'t count', () => {
+  const m = (n, d = 'Purpose: p', o = {}) => ({ number: n, state: 'open', title: `Release ${n}: N`, description: d, ...o });
+  assert.deepEqual(planProblems([m(4), m(5)]), []);
+  has(planProblems([m(4), m(5), m(6)]), /3 feature releases are open/);
+  assert.deepEqual(planProblems([m(3, 'Purpose: p\nLive: 2026-12-15'), m(4), m(5), m(2, 'Purpose: p', { title: 'Hot fix 2: X' })]), []);
 });

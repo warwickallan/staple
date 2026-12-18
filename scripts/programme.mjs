@@ -26,8 +26,7 @@ export const RULES = Object.freeze({
   maxHotfixItems: 1,
   maxDoneWhen: 5,                // acceptance points on an issue
   maxPrs: 3,                     // PRs per issue
-  daysBetweenReleases: 14,       // feature releases, from release 5 on
-  firstPaced: 5,
+  maxPlanned: 1,                 // feature releases planned beyond the one going live (Warwick, 18 Dec 2026)
   checksBeforeRuling: 2,         // one check and one re-check, then Marley rules
   sameProviderReview: '2027-01-18', // STA-111: compare same-provider and other-provider checks; status flags it from then
 });
@@ -241,12 +240,14 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   if (tested?.[1] !== sha) out.push('this commit has no pass on the test copy. After one, add to the milestone: "Tested: <who>, <YYYY-MM-DD HH:MMZ>, for <full commit>"');
   const listed = new Set(issues.map(i => i.number));
   for (const p of merged.filter(p => p.files.some(inApp) && !listed.has(p.issue))) out.push(`PR ${p.number} changes the app but is not on the list${p.issue ? ` (#${p.issue})` : ''}`);
-  const last = earlier.filter(e => !e.hotfix && e.live).map(e => Date.parse(e.live)).filter(Number.isFinite).sort((a, b) => b - a)[0];
-  if (!r.hotfix && r.number >= RULES.firstPaced && last && (Date.parse(today) - last) / 864e5 < RULES.daysBetweenReleases) {
-    out.push(`the last feature release was under ${RULES.daysBetweenReleases} days ago`);
-  }
   if (!/^[0-9a-f]{40}$/.test(sha)) out.push('give the full 40-character commit');
   return out;
+}
+
+// One release at a time: the one going live, and at most RULES.maxPlanned after it. No gap between releases.
+export function planProblems(milestones) {
+  const ahead = milestones.map(releaseOf).filter(r => r && r.open && !r.hotfix && !r.live);
+  return ahead.length > RULES.maxPlanned + 1 ? [`${ahead.length} feature releases are open (${ahead.map(r => r.title).join('; ')}); plan only the next one after the one going live, and park the rest`] : [];
 }
 
 export function yesProblems(release, sha) {
@@ -319,14 +320,15 @@ export function rulesText() {
    and the code, and lists what it ran on a "Ran:" line.
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
    Every verdict names the checker's exact model; the provider comes from the model, not the app it runs in.
-   A fresh one says "fresh". A cross-check uses the provider's everyday model; its top model only for high risk.
+   A fresh one says "fresh": Marley asks the usual checker to start a new chat, never a one-off run. A cross-check uses the provider's everyday model; its top model only for high risk.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
    diff block; if the builder applies it unchanged, no re-check. Otherwise one re-check by a fresh session given
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never releases.
-7. RELEASE at most one feature release every ${R.daysBetweenReleases} days. Test the exact commit once on the test copy
+7. RELEASE one at a time, with no wait between them: plan at most ${R.maxPlanned} release after the one going live, and park
+   everything else. Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
    prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
@@ -423,8 +425,8 @@ function main([command, a, b], gh = github()) {
     return 0;
   }
   if (command === 'status') {
-    const problems = [];
-    for (const m of gh.list('milestones?state=open')) {
+    const open = gh.list('milestones?state=open'), problems = planProblems(open);
+    for (const m of open) {
       const issues = issuesIn(gh, m);
       problems.push(...releaseProblems(m, issues));
       console.log(`${m.title}\n  ${releaseOf(m)?.purpose ?? ''}`);
