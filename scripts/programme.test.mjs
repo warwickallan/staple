@@ -173,7 +173,8 @@ test('a feature release needs a whole-release review by a provider that built no
 test('the brief comes from the issue, and after a FAIL it is the re-check brief', () => {
   const i = issue({ body: 'Why it matters.\n\n## Done when\n1. a\n2. b\n## Risks\n- the gate', title: 'Thing' });
   const b = briefText({ pr: pr({ html_url: 'u' }), files: ['app/server/src/x.ts'], issue: i });
-  for (const t of ['Issue #9: Thing', 'Why it matters.', '1. a', '- the gate', 'Risk: normal', 'Ran:', ...BLOCKERS]) assert.ok(b.includes(t), t);
+  for (const t of ['Issue #9: Thing', 'Why it matters.', '1. a', '- the gate', 'Risk: normal', 'everyday model', 'Ran:', ...BLOCKERS]) assert.ok(b.includes(t), t);
+  assert.ok(briefText({ pr: pr(), files: ['scripts/programme.mjs'], issue: i }).includes('top model'), 'high risk gets the top model');
   const r = briefText({ pr: pr(), files: [], issue: i, comments: [verdict('FAIL', 'Blocks: leak: y', 'Carbon', OLD.slice(0, 8))], fix: [{ filename: 'f', patch: '+z' }], ci: [{ name: 'gate', status: 'PASS' }] });
   for (const t of ['RE-CHECK', 'Blocks: leak: y', '+z', 'PASS  gate', 'fresh re-check', 'Raise nothing on unchanged code']) assert.ok(r.includes(t), t);
   assert.ok(!r.includes('1. a'), 'the re-check gets no more than the blocker, the fix and the tests');

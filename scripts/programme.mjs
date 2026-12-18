@@ -261,6 +261,12 @@ const section = (body, name) => {
   return lines.slice(at + 1, end < 0 ? undefined : at + 1 + end).filter(l => l.trim());
 };
 
+// Which tier of model a cross-check uses (Warwick, 18 Dec 2026: the top models "Only when its life or death!").
+// Tiers, not names, so nothing here changes when models do.
+export const modelAdvice = risk => risk === 'high'
+  ? 'Model: high risk, so use your provider\'s top model.'
+  : 'Model: use your provider\'s everyday model, not its top one. The top model is for high risk only.';
+
 // The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
 export function briefText({ pr, files, issue, comments = [], fix, ci }) {
   const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments });
@@ -279,6 +285,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci }) {
     `CHECK of PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
     issue ? `Issue #${issue.number}: ${issue.title}` : 'No issue.', intro,
     '', `Risk: ${risk}, set by the script. ${risk === 'high' ? 'Only a checker from a provider other than the builder\'s counts.' : 'Another provider, or a fresh session of the builder\'s exact model, not started by the builder.'}`,
+    '', modelAdvice(risk),
     '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
     ...(risks.length ? ['', 'Look hardest at:', ...risks] : []),
     '', `Files changed (${files.length}):`, ...files.slice(0, 40).map(f => `  ${f}`), ...(files.length > 40 ? ['  ...'] : []),
@@ -305,7 +312,7 @@ export function rulesText() {
    and the code, and lists what it ran on a "Ran:" line.
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
    Every verdict names the checker's exact model; the provider comes from the model, not the app it runs in.
-   A fresh one says "fresh".
+   A fresh one says "fresh". A cross-check uses the provider's everyday model; its top model only for high risk.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
    diff block; if the builder applies it unchanged, no re-check. Otherwise one re-check by a fresh session given
