@@ -2,7 +2,7 @@
 // Run: node --test scripts/programme.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, topModel, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, sameModel, wordsOnly, yesProblems } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
@@ -11,7 +11,7 @@ const pr = (o = {}) => ({ number: 3, body: 'Built by: Keel / Claude Code / claud
 const job = (o = {}) => ({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), issuePrs: 1, siblings: [issue()], ...o });
 const has = (list, re) => assert.ok(list.some(p => re.test(p)), `${re} not in ${JSON.stringify(list)}`);
 const say = (body, login = 'carbon-wa[bot]') => ({ body, user: { login } });
-const verdict = (v, rest = '', who = 'Carbon', sha = SHA.slice(0, 8)) => say(`Cross-family check (${who}, at \`${sha}\`): **${v}**\n${rest}`);
+const verdict = (v, rest = '', who = 'Carbon, Gemini 3 Pro', sha = SHA.slice(0, 8)) => say(`Cross-family check (${who}, at \`${sha}\`): **${v}**\n${rest}`);
 
 test('a PR that follows the rules passes; words-only needs nothing', () => {
   assert.deepEqual(prProblems(job()), []);
@@ -58,7 +58,7 @@ test('the checker must be another family, on this version, and known to us', () 
   assert.deepEqual(c([verdict('PASS')]), []);
   has(c([]), /no checker/);
   has(c([say(verdict('PASS').body, 'stranger')]), /no checker/);
-  has(c([verdict('PASS', '', 'Carbon', OLD.slice(0, 8))]), /older version/);
+  has(c([verdict('PASS', '', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8))]), /older version/);
   has(c([verdict('PASS', '', 'Claude Opus 5.5')]), /both claude/);
   has(c([verdict('PASS', '', 'Mack')]), /name the checker's model/);
   has(c([verdict('PASS', '', 'Elon')]), /name the checker's model/);
@@ -72,8 +72,9 @@ test('a FAIL must give an allowed reason, and after two checks only Marley can r
   const c = comments => checkProblems({ ...job(), comments });
   has(c([verdict('FAIL', 'An odd edge case.')]), /none of the allowed reasons/);
   for (const b of BLOCKERS) has(c([verdict('FAIL', `Blocks: ${b}: how`)]), /checker failed it/);
-  const twice = [verdict('FAIL', 'Blocks: leak'), verdict('FAIL', 'Blocks: leak', 'Carbon, fresh re-check')], ruling = `Ruling at \`${SHA.slice(0, 8)}\`: **MERGE** because`;
+  const twice = [verdict('FAIL', 'Blocks: leak'), verdict('FAIL', 'Blocks: leak', 'Carbon, Gemini 3 Pro, fresh re-check')], ruling = `Ruling at \`${SHA.slice(0, 8)}\`: **MERGE** because`;
   has(c(twice), /failed twice/);
+  has(c([verdict('PASS', '', 'Carbon')]), /name the checker's model/);
   has(c([...twice, say(ruling, 'keel-wa[bot]')]), /failed twice/);
   has(c([twice[0], say(ruling, 'marley-wa[bot]')]), /checker failed it/);
   assert.deepEqual(c([...twice, say(ruling, 'marley-wa[bot]')]), []);
@@ -127,35 +128,44 @@ test('it never writes as Warwick, and the printed rules use the live limits', ()
   for (const n of [`at most ${RULES.maxItems}`, `1 to ${RULES.maxDoneWhen}`, `At most ${RULES.maxPrs} PRs`, `every ${RULES.daysBetweenReleases} days`, ...BLOCKERS]) assert.ok(rulesText().includes(n), n);
 });
 
-test('normal risk: another provider, or a fresh top model of the same one not posted by the builder', () => {
+test('normal risk: another provider, or a fresh session of the builder\'s exact model not posted by the builder', () => {
   const c = comments => checkProblems({ ...job(), comments }), ran = 'Ran: node --test scripts';
   const fresh = (who, rest = ran, login = 'marley-wa[bot]') => say(`Cross-family check (${who}, at \`${SHA.slice(0, 8)}\`): **PASS**\n${rest}`, login);
-  assert.deepEqual(c([fresh('Opus 5.5, fresh')]), []);
-  assert.deepEqual(c([fresh('Claude Fable 5.2, fresh')]), []);
-  has(c([fresh('Opus 5.5')]), /says "fresh"/);
-  has(c([fresh('Sonnet 5.5, fresh')]), /top model/);
-  has(c([fresh('Opus 5.5, fresh', 'All good.')]), /Ran:/);
-  has(c([fresh('Opus 5.5, fresh', ran, 'keel-wa[bot]')]), /other than the builder/);
+  assert.deepEqual(c([fresh('claude-opus-5-5, fresh')]), []);
+  assert.deepEqual(c([fresh('Claude Opus 5.5, fresh')]), []);
+  has(c([fresh('Claude Opus 5.5')]), /says "fresh"/);
+  has(c([fresh('Claude Sonnet 5.5, fresh')]), /exact model \(claude-opus-5-5\)/);
+  has(c([fresh('Claude Fable 5.2, fresh')]), /exact model/);
+  has(c([fresh('Opus, fresh')]), /exact model/);
+  has(c([fresh('claude-opus-5-5, fresh', 'All good.')]), /Ran:/);
+  has(c([fresh('claude-opus-5-5, fresh', ran, 'keel-wa[bot]')]), /other than the builder/);
+  has(checkProblems({ ...job({ pr: pr({ body: 'Built by: Keel / Claude Code' }) }), comments: [fresh('claude-opus-5-5, fresh')] }), /must name the exact model/);
+  assert.deepEqual(checkProblems({ ...job({ pr: pr({ body: 'Built by: Carbon / Antigravity / Gemini 3 Pro' }) }), comments: [verdict('PASS', '', 'Gravity, Antigravity, Claude Opus 5.5')] }), [], 'the provider comes from the model, not the app');
+  has(checkProblems({ ...job({ pr: pr({ body: 'Built by: Keel / claude-opus-5-5' }) }), comments: [verdict('PASS', '', 'Carbon, Antigravity, Claude Opus 5.5')] }), /both claude/);
   const high = job({ files: ['scripts/programme.mjs'], pr: pr({ body: 'Built by: Keel / claude-opus-5-5\nWay back: revert' }) });
-  has(checkProblems({ ...high, comments: [fresh('Opus 5.5, fresh')] }), /high risk needs a checker from another provider/);
+  has(checkProblems({ ...high, comments: [fresh('claude-opus-5-5, fresh')] }), /high risk needs a checker from another provider/);
   assert.deepEqual(checkProblems({ ...high, comments: [verdict('PASS', '', 'Carbon, Gemini 3 Pro')] }), []);
-  assert.equal(topModel('Gemini Hydrogen'), false);
-  assert.equal(topModel('Neon'), true);
-  assert.equal(modelFamily('Carbon'), 'gemini');
+  assert.equal(sameModel('Keel / Claude Code / claude-opus-5-5', 'Claude Opus 5.5 subagent, fresh'), true);
+  assert.equal(sameModel('Keel / Claude Code / claude-opus-5', 'Claude Opus 5.5, fresh'), false);
+  assert.equal(sameModel('Keel / Claude Code / claude-opus-5-5', 'claude-opus-5-5-mini, fresh'), false);
+  assert.equal(sameModel('Keel / Claude Code / claude-opus-5-5', 'claude-opus-5-50, fresh'), false);
+  assert.equal(sameModel('GPT / Codex / gpt-5', 'GPT-5-mini, fresh'), false);
+  has(c([verdict('PASS', '', 'Carbon, Gemini')]), /exact model/);
+  assert.equal(modelFamily('Carbon'), null, 'an agent name is not a model');
   assert.equal(modelFamily('Kimbal'), null);
 });
 
 test('a patch from the checker, applied unchanged, needs no re-check; anything else does, by a fresh session', () => {
   const patch = '```diff\n--- a/scripts/x.mjs\n+++ b/scripts/x.mjs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n```';
-  const failed = [verdict('FAIL', `Blocks: now broken: x\n${patch}`, 'Carbon', OLD.slice(0, 8))];
+  const failed = [verdict('FAIL', `Blocks: now broken: x\n${patch}`, 'Carbon, Gemini 3 Pro', OLD.slice(0, 8))];
   const applied = [{ filename: 'scripts/x.mjs', patch: '@@ -1,2 +1,2 @@\n keep\n-old\n+new' }];
   const c = (comments, files) => checkProblems({ ...job(), comments, compare: () => files });
   assert.deepEqual(c(failed, applied), []);
   has(c(failed, [{ ...applied[0], patch: applied[0].patch + '\n+more' }]), /older version/);
-  has(c([verdict('FAIL', 'Blocks: now broken: x', 'Carbon', OLD.slice(0, 8))], applied), /older version/);
+  has(c([verdict('FAIL', 'Blocks: now broken: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8))], applied), /older version/);
   assert.equal(sameChanges('--- a/f\n+++ b/f\n--- gone sql comment\n+x', [{ filename: 'f', patch: '@@\n--- gone sql comment\n+x' }]), true);
-  has(c([failed[0], verdict('PASS', '', 'Carbon, Gemini')]), /fresh session/);
-  assert.deepEqual(c([failed[0], verdict('PASS', '', 'Carbon, Gemini, fresh re-check')]), []);
+  has(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro')]), /fresh session/);
+  assert.deepEqual(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro, fresh re-check')]), []);
 });
 
 test('a feature release needs a whole-release review by a provider that built none of it', () => {
@@ -168,7 +178,8 @@ test('a feature release needs a whole-release review by a provider that built no
 test('the brief comes from the issue, and after a FAIL it is the re-check brief', () => {
   const i = issue({ body: 'Why it matters.\n\n## Done when\n1. a\n2. b\n## Risks\n- the gate', title: 'Thing' });
   const b = briefText({ pr: pr({ html_url: 'u' }), files: ['app/server/src/x.ts'], issue: i });
-  for (const t of ['Issue #9: Thing', 'Why it matters.', '1. a', '- the gate', 'Risk: normal', 'Ran:', ...BLOCKERS]) assert.ok(b.includes(t), t);
+  for (const t of ['Issue #9: Thing', 'Why it matters.', '1. a', '- the gate', 'Risk: normal', 'everyday model', 'Ran:', ...BLOCKERS]) assert.ok(b.includes(t), t);
+  assert.ok(briefText({ pr: pr(), files: ['scripts/programme.mjs'], issue: i }).includes('top model'), 'high risk gets the top model');
   const r = briefText({ pr: pr(), files: [], issue: i, comments: [verdict('FAIL', 'Blocks: leak: y', 'Carbon', OLD.slice(0, 8))], fix: [{ filename: 'f', patch: '+z' }], ci: [{ name: 'gate', status: 'PASS' }] });
   for (const t of ['RE-CHECK', 'Blocks: leak: y', '+z', 'PASS  gate', 'fresh re-check', 'Raise nothing on unchanged code']) assert.ok(r.includes(t), t);
   assert.ok(!r.includes('1. a'), 'the re-check gets no more than the blocker, the fix and the tests');

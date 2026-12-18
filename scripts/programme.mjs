@@ -39,7 +39,7 @@ export const LABELS = Object.freeze({
   'type:tool': ['0E8A16', 'Bridges, scripts, skills and tests around Staple'],
   'type:hotfix': ['D93F0B', 'Live is broken, losing data or leaking'],
   'risk:low': ['C2E0C6', 'Automatic tests are enough'],
-  'risk:normal': ['FBCA04', 'Another provider checks, or a fresh top model from the same one'],
+  'risk:normal': ['FBCA04', 'Another provider checks, or a fresh session of the builder\'s exact model'],
   'risk:high': ['B60205', 'Another provider checks, and the PR states the way back'],
   'ready-to-build': ['0E8A16', 'Agreed implementation scope; eligible for assignment, not an automatic wake'],
   'proof-on-live': ['BFD4F2', 'Built and merged; closes once seen working on live'],
@@ -52,10 +52,7 @@ const NEVER_LOW = [/^\.github\/workflows\//, /^app\/packages\/db\//, /(^|\/)(aut
   /^scripts\/(staple-|programme)(?!.*\.test\.)/, /^scripts\/ci-gate\.mjs$/];
 const TRUSTED = new Set(['warwickallan', ...['marley-wa', 'mack-wa', 'keel-wa', 'carbon-wa', 'gravity-wa', 'pax-wa', 'gpt-staple'].map(a => `${a}[bot]`)]);
 // Provider is the company that made the model (STA-111). A verdict must name the checker's model, matched here.
-const MODELS = [['claude', /claude|opus|sonnet|haiku|fable/i], ['gemini', /gemini|neon|carbon|hydrogen/i], ['gpt', /\bgpt|codex/i], ['grok', /grok/i], ['meta', /\bmuse|llama/i], ['kimi', /\bkimi/i]];
-// The strongest model of each provider that may check its own provider's work at normal risk. Others may not.
-const TOP = { claude: /opus|fable/i, gemini: /neon|carbon/i };
-const NOT_TOP = /sonnet|haiku|hydrogen/i;
+const MODELS = [['claude', /claude|opus|sonnet|haiku|fable/i], ['gemini', /gemini/i], ['gpt', /\bgpt|codex/i], ['grok', /grok/i], ['meta', /\bmuse|llama/i], ['kimi', /\bkimi/i]];
 const LEVELS = ['low', 'normal', 'high'];
 // For when only a name is given. Gravity runs more than one family, so must state the model.
 const NAMES = { marley: 'claude', mack: 'claude', keel: 'claude', pax: 'claude', silas: 'claude', carbon: 'gemini', elon: 'grok', kimbal: 'grok', gpt: 'gpt', booboo: 'gpt', beauty: 'gpt', rook: 'gpt', crumpet: 'meta' };
@@ -75,7 +72,17 @@ export function modelFamily(text) {
   for (const [name, re] of MODELS) if (re.test(String(text ?? ''))) return name;
   return null;
 }
-export const topModel = text => { const f = modelFamily(text); return !!(f && TOP[f]?.test(text) && !NOT_TOP.test(text)); };
+// The exact model, as written: lower case, spaces and dots as dashes ("Claude Opus 5.5" -> "claude-opus-5-5").
+// No list of models is kept, so nothing here changes when models do (Warwick, 18 Dec 2026).
+const norm = t => String(t ?? '').toLowerCase().replace(/[\s.]+/g, '-');
+export const builtModel = built => String(built ?? '').split(/\s*[\/,;]\s*/).map(norm).filter(x => modelFamily(x) && /\d/.test(x)).at(-1) ?? null;
+const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const sameModel = (built, who) => {
+  const m = builtModel(built);
+  if (!m) return false;
+  const pat = m.split('-').filter(Boolean).map(escRe).join('[\\s.-]+');
+  return new RegExp(`(?<![a-z0-9.-])${pat}(?![a-z0-9]|[.-][a-z0-9])`, 'i').test(String(who ?? ''));
+};
 
 // Risk is set by the script (STA-111): high for the never-low files, hot fixes and upgrades; normal when the app
 // changes; otherwise low. A risk label may raise it. Only a comment from Warwick ("Risk: low") may lower it.
@@ -191,12 +198,14 @@ export function checkProblems({ pr, files, issue, comments, compare }) {
   const built = traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim(), builder = family(built), checker = modelFamily(last.who);
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
   if (!checker) return ['the verdict must name the checker\'s model, e.g. "(Carbon, Gemini 3 Pro, at `<sha>`)"'];
+  if (!/\d/.test(last.who)) return ['the verdict must name the checker\'s exact model, e.g. "(Carbon, Gemini 3 Pro, at `<sha>`)"'];
   const fresh = /\bfresh\b/i.test(last.who);
   if (verdicts.length > 1 && !fresh) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
   if (builder === checker) {
     if (risk === 'high') return [`high risk needs a checker from another provider; builder and checker are both ${builder}`];
     if (!fresh) return [`builder and checker are both ${builder}: use another provider, or a fresh checker whose verdict says "fresh"`];
-    if (!topModel(last.who)) return ['a checker from the builder\'s own provider must be its top model (Opus or Fable; Neon or Carbon), named in the verdict'];
+    if (!builtModel(built)) return ['for a same-provider check the "Built by:" line must name the exact model, e.g. claude-opus-5-5'];
+    if (!sameModel(built, last.who)) return [`a checker from the builder's own provider must run the builder's exact model (${builtModel(built)}), named in the verdict`];
     if (verdicts.length === 1 && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return ['a fresh checker lists the tests it ran, and any it couldn\'t, on a "Ran:" line'];
     if (last.poster === /[a-z]+/i.exec(built)?.[0].toLowerCase()) return ['a fresh checker is started and posted by someone other than the builder'];
   }
@@ -259,6 +268,12 @@ const section = (body, name) => {
   return lines.slice(at + 1, end < 0 ? undefined : at + 1 + end).filter(l => l.trim());
 };
 
+// Which tier of model a cross-check uses (Warwick, 18 Dec 2026: the top models "Only when its life or death!").
+// Tiers, not names, so nothing here changes when models do.
+export const modelAdvice = risk => risk === 'high'
+  ? 'Model: high risk, so use your provider\'s top model.'
+  : 'Model: use your provider\'s everyday model, not its top one. The top model is for high risk only.';
+
 // The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
 export function briefText({ pr, files, issue, comments = [], fix, ci }) {
   const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments });
@@ -276,7 +291,8 @@ export function briefText({ pr, files, issue, comments = [], fix, ci }) {
   return [
     `CHECK of PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
     issue ? `Issue #${issue.number}: ${issue.title}` : 'No issue.', intro,
-    '', `Risk: ${risk}, set by the script. ${risk === 'high' ? 'Only a checker from a provider other than the builder\'s counts.' : 'Another provider, or a fresh top model of the same provider not started by the builder.'}`,
+    '', `Risk: ${risk}, set by the script. ${risk === 'high' ? 'Only a checker from a provider other than the builder\'s counts.' : 'Another provider, or a fresh session of the builder\'s exact model, not started by the builder.'}`,
+    '', modelAdvice(risk),
     '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
     ...(risks.length ? ['', 'Look hardest at:', ...risks] : []),
     '', `Files changed (${files.length}):`, ...files.slice(0, 40).map(f => `  ${f}`), ...(files.length > 40 ? ['  ...'] : []),
@@ -284,7 +300,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci }) {
     `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
     'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check.',
     'At most 5 findings, ranked; each note one line. Out of scope: style, naming, refactors, anything outside the diff.',
-    verdict(''), 'A new session from the builder\'s own provider adds ", fresh" after its model.',
+    verdict(''), 'Name your exact model. A new session of the builder\'s own model adds ", fresh".',
   ].join('\n');
 }
 
@@ -298,11 +314,12 @@ export function rulesText() {
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
 4. CHECK by risk, which the script sets from the files and the type. A label may raise it; only Warwick may lower it.
    Low (nothing in the app changes): automatic tests.
-   Normal (the app changes): a checker from another provider, or a fresh checker of the same provider's top model
-   (Opus or Fable; Neon or Carbon) that the builder didn't start or post. It gets only "programme.mjs brief <PR>"
+   Normal (the app changes): a checker from another provider, or a fresh session of the builder's exact model
+   (as on its "Built by:" line) that the builder didn't start or post. It gets only "programme.mjs brief <PR>"
    and the code, and lists what it ran on a "Ran:" line.
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
-   Every verdict names the checker's model; a fresh one says "fresh".
+   Every verdict names the checker's exact model; the provider comes from the model, not the app it runs in.
+   A fresh one says "fresh". A cross-check uses the provider's everyday model; its top model only for high risk.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
    diff block; if the builder applies it unchanged, no re-check. Otherwise one re-check by a fresh session given
