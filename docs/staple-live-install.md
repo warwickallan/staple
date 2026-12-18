@@ -1,6 +1,6 @@
 # Staple live install (GH-36, part of #36)
 
-How a tested release goes onto live :3100. Mack runs every step in WSL Ubuntu-24.04 as `paperclip` (HOME `/home/paperclip`), from a Staple checkout inside `/home/paperclip`. A release of agreed work that passed its test-copy checks and independent verification goes live without a separate yes (see `AGENTS.md`). A rollback still needs Warwick's yes, because it hides work written since the install. Each step that stops or starts the service is its own step: check health and login before the next one.
+How a tested release goes onto live :3100. Mack runs every step in WSL Ubuntu-24.04 as `paperclip` (HOME `/home/paperclip`), from a Staple checkout inside `/home/paperclip`. A release goes live only after it passes its test-copy checks and independent verification, and Warwick, GPT or Crumpet says yes to it (see `AGENTS.md`). A rollback needs the same yes, even if live is down. If it would lose work written since the install, that is destructive, so the yes must come from Warwick. Each step that stops or starts the service is its own step: check health and login before the next one.
 
 The same scripts run the :3200 test copy with no target flags. On live, every run names its target: `--target live` with `--user`, `--home` and `--port` (and, for the installer and rollback, `--key-file`, `--start-script` and `--stop-script`) typed out. Port 3200 is refused for live, and a target-changing flag without `--target live` is refused, so a live command can't fall back to test defaults and a test command can't reach live.
 
@@ -34,6 +34,8 @@ Back up first, as for any change. Then `scripts/staple-legacy-to-pc.sh $L`. Its 
 
 ## 3. Install the release
 
+On live, the installer first runs `node scripts/programme.mjs may-release "$RC"` and stops, changing nothing, unless the release is finished, tested and has its yes. If it refuses, tell Marley; don't work round it.
+
 ```sh
 scripts/staple-test-install.sh $L --key-file "$KEY" \
   --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh "$RC"
@@ -41,10 +43,38 @@ scripts/staple-test-install.sh $L --key-file "$KEY" \
 
 It backs up the whole instance first (`.env`, `config.json`, `secrets/`, the embedded database and `data/storage/`), verified, mode 600 with a `.sha256`, into `~/backups/staple-pre-$RC-*.tgz`, then switches `~/pc`, starts, and checks health, unauthenticated refusal and an authenticated board read. Last line: `PASS installed <V> on :3100 from <sha>; old install retained at /home/paperclip/installs/legacy-2026.1207.0`. Any failure after the stop restores the old install.
 
-## 4. Plugin (live has none yet)
+## 4. Plugin
 
 Install the plugin package through the board API, then link its SDK to this release's own `@paperclipai/plugin-sdk`. The installer does this with `--plugin-dir <unpacked plugin package>` on a later install; for the first link, check that `<install>/node_modules/@paperclipai/plugin-sdk/package.json` has the release's version, then `ln -sfn <that SDK dir> <plugin>/node_modules/@paperclipai/plugin-sdk`. Never an SDK from another version, and never a bundled swap. Enable the plugin and confirm its first scheduled tick.
 
-## 5. Roll back (needs Warwick's yes)
+### Swapping an installed plugin for a newer one
+
+Do this after the release install, as its own step. Never use the product's plugin "upgrade" call for it: when the new package asks for a new permission, that call stops the plugin, then refuses, and the status still reads "ready".
+
+1. Build the package from the release's own SHA. The script refuses a release that doesn't match the source, and prints a sha256:
+   `node scripts/staple-plugin-package.mjs --sha <full sha> --source <checkout at that sha> --release <release folder> --out <dir>`
+2. Copy it to the service user's plugin folder, check the sha256 there, and unpack it into a new folder named after the SHA. Keep the old folder: it is the way back.
+3. Set the plugin to practice mode (`dryRun`) in its settings, so its first run only lists what it would close.
+4. Check, changing nothing. `--approve` must name exactly the permissions that are new:
+   `STAPLE_INSTALL_TARGET=live STAPLE_INSTALL_BASE=http://127.0.0.1:3100 STAPLE_BOARD_AUTH=key node scripts/staple-plugin-install.mjs --to <new folder> --login "$KEY" --approve issue.subtree.read --check-only`
+5. Run the same command without `--check-only`. If any step fails it installs the old package again and checks that it is running.
+6. Read the practice run's list, then turn practice mode off.
+7. Use the new folder as `--plugin-dir` in later installs.
+
+Way back: the same command with `--to <old folder>` and no `--approve`.
+
+## 4a. Let the server shut down before its database
+
+The service must stop with `KillMode=mixed`. With systemd's default, the embedded database is killed at the same moment as the server, so running agents can't be recorded as interrupted and take about a minute to come back instead of seconds. Once, before a release's stop:
+
+```sh
+mkdir -p ~/.config/systemd/user/paperclipai.service.d
+printf '[Service]\nKillMode=mixed\n' > ~/.config/systemd/user/paperclipai.service.d/50-killmode.conf
+systemctl --user daemon-reload && systemctl --user show paperclipai -p KillMode
+```
+
+After the stop, the log should say `graceful heartbeat run drain complete`.
+
+## 5. Roll back (needs a yes first, see `AGENTS.md`)
 
 First a rollback dry run that changes nothing: the same command with `--check-only` in place of `--confirm-rollback` must print `CHECK-ONLY PASS: ... nothing changed.` Then `docs/staple-rollback-runbook.md` steps 1-3, with `scripts/staple-rollback.sh $L --key-file "$KEY" --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh --rc "$RC" --archive <staple-pre-$RC-*.tgz> --old /home/paperclip/installs/legacy-2026.1207.0 --confirm-rollback [--plugin-dir <plugin>]`.

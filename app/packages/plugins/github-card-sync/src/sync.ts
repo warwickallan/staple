@@ -1,4 +1,4 @@
-import type { PluginContext } from "@paperclipai/plugin-sdk";
+import { PLUGIN_RPC_ERROR_CODES, type PluginContext } from "@paperclipai/plugin-sdk";
 
 type Card = Awaited<ReturnType<PluginContext["issues"]["list"]>>[number];
 type GitHubIssue = {
@@ -114,7 +114,7 @@ export async function sync(ctx: PluginContext, config: Config): Promise<Action[]
     if (action.type === "create") {
       await ctx.issues.create({ companyId: config.company, title: action.title, description: action.description, status: action.status, assigneeUserId: null });
     } else if (action.type === "update") {
-      // Recheck immediately before mutation; never change a person's card or a terminal card.
+      // A cheap first look, so a busy card costs no refused update; never change a person's card or a terminal card.
       const card = await ctx.issues.get(action.card, config.company);
       if (!card || card.assigneeUserId || card.status === "done" || card.status === "cancelled") {
         ctx.logger.warn("github-card-sync update skipped after card changed", { card: action.card, number: action.number });
@@ -128,7 +128,13 @@ export async function sync(ctx: PluginContext, config: Config): Promise<Action[]
           continue;
         }
       }
-      await ctx.issues.update(card.id, { status: action.status }, config.company);
+      try {
+        // The host repeats the checks above in one locked step with the close (GH-206).
+        await ctx.issues.update(card.id, { status: action.status }, config.company, undefined, { onlyIfIdle: true });
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code !== PLUGIN_RPC_ERROR_CODES.ISSUE_NOT_IDLE) throw error;
+        ctx.logger.warn("github-card-sync close refused; a later pass tries again", { card: card.id, number: action.number, reason: (error as Error).message });
+      }
     }
   }
   return actions;

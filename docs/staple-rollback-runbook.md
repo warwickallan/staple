@@ -2,7 +2,7 @@
 
 For #23 steps 7-8. Mack runs it in WSL Ubuntu-24.04 as `staple-test`, on the test copy (:3200). Step 3 is scripted: `scripts/staple-rollback.sh` (GH-36); the same script rolls back live with `--target live` and every target flag typed out (`docs/staple-live-install.md`). Run it from the checkout in `/home/staple-test`. Steps 3 and 4 change the live test copy.
 
-**Needs Warwick's yes on the card before step 3 (rollback) and again before step 4 (roll-forward).** Steps 0 to 2 touch nothing live. Warwick's yes is a direct yes on the card, not relayed text.
+**Needs Warwick's yes on the card before step 3 (rollback) and again before step 4 (roll-forward).** Steps 0 to 2 touch nothing live. How a yes from Warwick counts is in `AGENTS.md`.
 
 If a command fails or its check does not match, stop and go to step 6. Never improvise, and never delete.
 
