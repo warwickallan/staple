@@ -1,0 +1,5 @@
+# Test files CI may be given but does not run, each with its reason (GH-201). scripts/staple-tests.mjs fails a job
+# when a changed or listed test file does not run and is not covered here. A folder entry ends in / and covers
+# everything under it. Keep this short: putting a file in a vitest project is better than excusing it.
+packages/paperclip-runner/  # own vitest config; its tests need generated protocol code first (pnpm test:typescript:prep) and some start Runner binaries; not set up in Staple CI
+tests/runner-e2e/  # own vitest config and runner (pnpm test:e2e:runner:unit); not set up in Staple CI

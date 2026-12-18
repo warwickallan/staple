@@ -40,6 +40,11 @@ test('each workflow file and the package scripts trigger only their own check', 
   assert.deepEqual(neededChecks(['.github/workflows/staple-package.yml']), { tests: false, package: true });
   assert.deepEqual(neededChecks(['scripts/staple-package.test.mjs']), { tests: false, package: true });
   assert.deepEqual(neededChecks(['scripts/staple-packages/x.mjs']), { tests: false, package: false });
+  // The tests job runs scripts/staple-tests.mjs and its own tests (GH-201).
+  for (const f of ['scripts/staple-tests.mjs', 'scripts/staple-tests.test.mjs']) {
+    assert.deepEqual(neededChecks([f]), { tests: true, package: false }, f);
+  }
+  assert.deepEqual(neededChecks(['scripts/staple-tests/x.mjs']), { tests: false, package: false });
 });
 
 test('a change to the gate itself runs both checks', () => {
