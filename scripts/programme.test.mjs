@@ -2,19 +2,21 @@
 // Run: node --test scripts/programme.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseOf, releaseProblems, riskOf, planProblems, rulesText, sameChanges, sameModel, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, sameModel, wordsOnly, yesProblems } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
-const issue = (o = {}) => ({ number: 9, state: 'open', title: 'T', labels: ['type:tool', 'risk:normal', 'ready-to-build'], body: '## Done when\n1. a\n2. b', milestone: ms(), ...o });
+const issue = (o = {}) => ({ number: 9, state: 'open', title: 'T', labels: ['type:tool', 'risk:normal', 'ready-to-build'], body: '## Done when\n1. a\n2. b', milestone: null, ...o });
 const pr = (o = {}) => ({ number: 3, body: 'Built by: Keel / Claude Code / claude-opus-5-5', head: { sha: SHA }, ...o });
-const job = (o = {}) => ({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), issuePrs: 1, siblings: [issue()], ...o });
+const feature = (o = {}) => issue({ labels: ['type:feature', 'risk:normal', 'ready-to-build'], milestone: ms(), ...o });
+const job = (o = {}) => ({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), issuePrs: 1, siblings: null, ...o });
 const has = (list, re) => assert.ok(list.some(p => re.test(p)), `${re} not in ${JSON.stringify(list)}`);
 const say = (body, login = 'carbon-wa[bot]') => ({ body, user: { login } });
 const verdict = (v, rest = '', who = 'Carbon, Gemini 3 Pro', sha = SHA.slice(0, 8)) => say(`Cross-family check (${who}, at \`${sha}\`): **${v}**\n${rest}`);
 
 test('a PR that follows the rules passes; words-only needs nothing', () => {
-  assert.deepEqual(prProblems(job()), []);
+  assert.deepEqual(prProblems(job()), [], 'tool work needs no release');
+  assert.deepEqual(prProblems(job({ files: ['app/server/src/x.ts'], issue: feature(), siblings: Array(9).fill(feature()) })), [], 'app work in an open release, with no item limit');
   assert.deepEqual(prProblems(job({ files: ['AGENTS.md', 'docs/x.md'], issue: null })), []);
   assert.equal(wordsOnly([]), false);
   assert.equal(wordsOnly(['a.md', 'b.mjs']), false);
@@ -26,16 +28,16 @@ test('a PR is refused for each rule it breaks', () => {
     [{ issue: issue({ labels: ['risk:normal', 'ready-to-build'] }) }, /one type label/],
     [{ issue: issue({ labels: ['type:tool', 'risk:low', 'risk:normal', 'ready-to-build'] }) }, /one risk label/],
     [{ issue: issue({ labels: ['type:tool', 'risk:normal'] }) }, /not marked ready-to-build/],
-    [{ issue: issue({ milestone: null }), siblings: null }, /not in a release/],
+    [{ files: ['app/server/src/x.ts'] }, /changes the app, so #9 must be feature, upgrade or hotfix work in an open release/],
+    [{ files: ['app/server/src/x.ts'], issue: feature({ milestone: ms({ state: 'closed' }) }) }, /open release/],
+    [{ issue: issue({ milestone: ms() }) }, /tool work, which goes into use when it merges/],
     [{ issue: issue({ state: 'closed' }) }, /is closed/],
-    [{ issue: issue({ milestone: ms({ state: 'closed' }) }) }, /is closed/],
     [{ issue: issue({ body: 'no list' }) }, /no "Done when"/],
     [{ issue: issue({ body: `## Done when\n${'1. x\n'.repeat(RULES.maxDoneWhen + 1)}` }) }, /the most is 5/],
     [{ issuePrs: RULES.maxPrs + 1 }, /the most is 3/],
-    [{ siblings: Array(RULES.maxItems + 1).fill(issue()) }, /6 items/],
     [{ pr: pr({ body: 'Built by:' }) }, /Built by/],
     [{ issue: issue({ labels: ['type:tool', 'risk:high', 'ready-to-build'] }) }, /Way back/],
-    [{ issue: issue({ labels: ['type:hotfix', 'risk:normal', 'ready-to-build'] }) }, /sits in/],
+    [{ issue: issue({ labels: ['type:hotfix', 'risk:normal', 'ready-to-build'], milestone: ms() }) }, /sits in/],
   ];
   for (const [o, re] of broken) has(prProblems(job(o)), re);
 });
@@ -80,11 +82,11 @@ test('a FAIL must give an allowed reason, and after two checks only Marley can r
   assert.deepEqual(c([...twice, say(ruling, 'marley-wa[bot]')]), []);
 });
 
-const ready = (o = {}) => readyProblems({ milestone: ms(), issues: [issue({ state: 'closed' })], prs: [], merged: [], earlier: [{ hotfix: false, live: '2026-12-01' }], sha: SHA, today: '2026-12-30', ...o });
+const ready = (o = {}) => readyProblems({ milestone: ms(), issues: [feature({ state: 'closed' })], prs: [], merged: [], earlier: [{ hotfix: false, live: '2026-12-01' }], sha: SHA, today: '2026-12-30', ...o });
 test('a release is ready only when finished, tested, on the list and not too soon', () => {
   assert.deepEqual(ready(), []);
-  assert.deepEqual(ready({ issues: [issue({ labels: ['type:tool', 'risk:normal', 'proof-on-live'] })] }), []);
-  has(ready({ issues: [issue()] }), /not finished/);
+  assert.deepEqual(ready({ issues: [feature({ labels: ['type:feature', 'risk:normal', 'proof-on-live'] })] }), []);
+  has(ready({ issues: [feature()] }), /not finished/);
   has(ready({ prs: [{ number: 4, state: 'open' }] }), /still open/);
   has(ready({ prs: [{ number: 4, state: 'merged', problems: ['no checker'] }] }), /PR 4: no checker/);
   has(ready({ merged: [{ number: 5, files: ['app/server/src/x.ts'], issue: 77 }] }), /not on the list \(#77\)/);
@@ -116,7 +118,7 @@ test('parsers', () => {
   assert.equal(doneWhen('text'), null);
   assert.equal(releaseOf({ title: 'Sprint 5' }), null);
   has(releaseProblems(ms({ title: 'Sprint 5' }), []), /not named/);
-  has(issueProblems(issue({ labels: ['type:tool', 'risk:low', 'parked'] })), /both parked/);
+  has(issueProblems(feature({ labels: ['type:feature', 'risk:low', 'parked'] })), /both parked/);
   assert.equal(family('Gravity / Antigravity / Claude Opus'), 'claude');
   assert.equal(family('Carbon / Antigravity'), 'gemini');
   assert.equal(inApp('app/server/src/__tests__/a.ts'), false);
@@ -125,7 +127,7 @@ test('parsers', () => {
 
 test('it never writes as Warwick, and the printed rules use the live limits', () => {
   assert.throws(() => github({}, () => '').write(['pr', 'merge', '1']), /STAPLE_GH/);
-  for (const n of [`at most ${RULES.maxItems}`, `1 to ${RULES.maxDoneWhen}`, `At most ${RULES.maxPrs} PRs`, `at most ${RULES.maxPlanned} release after`, 'new chat', ...BLOCKERS]) assert.ok(rulesText().includes(n), n);
+  for (const n of ['no item limit', `1 to ${RULES.maxDoneWhen}`, `At most ${RULES.maxPrs} PRs`, 'goes into use when it merges', 'new chat', ...BLOCKERS]) assert.ok(rulesText().includes(n), n);
 });
 
 test('normal risk: another provider, or a fresh session of the builder\'s exact model not posted by the builder', () => {
@@ -185,12 +187,6 @@ test('the brief comes from the issue, and after a FAIL it is the re-check brief'
   assert.ok(!r.includes('1. a'), 'the re-check gets no more than the blocker, the fix and the tests');
 });
 
-test('only one release is planned beyond the one going live; hot fixes and live releases don\'t count', () => {
-  const m = (n, d = 'Purpose: p', o = {}) => ({ number: n, state: 'open', title: `Release ${n}: N`, description: d, ...o });
-  assert.deepEqual(planProblems([m(4), m(5)]), []);
-  has(planProblems([m(4), m(5), m(6)]), /3 feature releases are open/);
-  assert.deepEqual(planProblems([m(3, 'Purpose: p\nLive: 2026-12-15'), m(4), m(5), m(2, 'Purpose: p', { title: 'Hot fix 2: X' })]), []);
-});
 
 test('a new check after a PASS on older code is a first check, not a re-check (PR 204, 18 Dec)', () => {
   const c = comments => checkProblems({ ...job(), comments });
