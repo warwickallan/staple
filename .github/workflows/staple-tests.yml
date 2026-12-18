@@ -29,24 +29,14 @@ jobs:
       - run: node scripts/ensure-workspace-package-links.mjs && node scripts/ensure-plugin-build-deps.mjs
       - if: matrix.part == 1
         run: pnpm --filter @paperclipai/server typecheck
+      # GH-201: the check's own tests, then fail if a test Staple wrote or edited is missing from staple-tests.txt.
+      - if: matrix.part == 1
+        run: node --test ../scripts/staple-tests.test.mjs && node ../scripts/staple-tests.mjs ours
       - name: Run the tests
         env:
           BASE_REF: ${{ github.base_ref }}
           PART: ${{ matrix.part }}
           PARTS: ${{ strategy.job-total }}
-        run: |
-          # Lists are read line by line and passed as separate arguments, so names are never split or globbed.
-          mapfile -t changed < <(git -c core.quotePath=false diff --name-only --diff-filter=d --relative "origin/$BASE_REF...HEAD" -- '*.test.ts' '*.test.tsx')
-          mapfile -t listed < <(grep -vE '^\s*(#|$)' staple-tests.txt || true)
-          mapfile -t files < <(printf '%s\n' "${changed[@]}" "${listed[@]}" | grep -v '^$' | sort -u)
-          # An empty list would make vitest run every test in the app; fail instead.
-          if [ "${#files[@]}" -eq 0 ]; then echo "No tests to run: staple-tests.txt is empty"; exit 1; fi
-          # Every PARTS-th file, starting at this job's number: each file lands in exactly one job.
-          # Not vitest's --shard, which stops with an error when there are fewer files than jobs.
-          mine=()
-          for i in "${!files[@]}"; do if [ $(( i % PARTS + 1 )) -eq "$PART" ]; then mine+=("${files[$i]}"); fi; done
-          echo "Job $PART of $PARTS: ${#mine[@]} of ${#files[@]} test files"
-          # With no arguments vitest would run everything, so a job with nothing to do stops here.
-          if [ "${#mine[@]}" -eq 0 ]; then exit 0; fi
-          printf '%s\n' "${mine[@]}"
-          npx vitest run "${mine[@]}"
+        # scripts/staple-tests.mjs takes this job's share of the changed and listed tests, runs them with vitest, prints how
+        # many it was given and how many ran, and fails when one didn't run without a reason in staple-tests-not-run.txt.
+        run: node ../scripts/staple-tests.mjs run --base "$BASE_REF" --part "$PART" --parts "$PARTS"
