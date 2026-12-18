@@ -76,7 +76,13 @@ export function modelFamily(text) {
 // No list of models is kept, so nothing here changes when models do (Warwick, 18 Dec 2026).
 const norm = t => String(t ?? '').toLowerCase().replace(/[\s.]+/g, '-');
 export const builtModel = built => String(built ?? '').split(/\s*[\/,;]\s*/).map(norm).filter(x => modelFamily(x) && /\d/.test(x)).at(-1) ?? null;
-export const sameModel = (built, who) => { const m = builtModel(built); return !!m && norm(who).includes(m); };
+const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const sameModel = (built, who) => {
+  const m = builtModel(built);
+  if (!m) return false;
+  const pat = m.split('-').filter(Boolean).map(escRe).join('[\\s.-]+');
+  return new RegExp(`(?<![a-z0-9.-])${pat}(?![a-z0-9]|[.-][a-z0-9])`, 'i').test(String(who ?? ''));
+};
 
 // Risk is set by the script (STA-111): high for the never-low files, hot fixes and upgrades; normal when the app
 // changes; otherwise low. A risk label may raise it. Only a comment from Warwick ("Risk: low") may lower it.
@@ -192,6 +198,7 @@ export function checkProblems({ pr, files, issue, comments, compare }) {
   const built = traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim(), builder = family(built), checker = modelFamily(last.who);
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
   if (!checker) return ['the verdict must name the checker\'s model, e.g. "(Carbon, Gemini 3 Pro, at `<sha>`)"'];
+  if (!/\d/.test(last.who)) return ['the verdict must name the checker\'s exact model, e.g. "(Carbon, Gemini 3 Pro, at `<sha>`)"'];
   const fresh = /\bfresh\b/i.test(last.who);
   if (verdicts.length > 1 && !fresh) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
   if (builder === checker) {

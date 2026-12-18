@@ -146,6 +146,11 @@ test('normal risk: another provider, or a fresh session of the builder\'s exact 
   has(checkProblems({ ...high, comments: [fresh('claude-opus-5-5, fresh')] }), /high risk needs a checker from another provider/);
   assert.deepEqual(checkProblems({ ...high, comments: [verdict('PASS', '', 'Carbon, Gemini 3 Pro')] }), []);
   assert.equal(sameModel('Keel / Claude Code / claude-opus-5-5', 'Claude Opus 5.5 subagent, fresh'), true);
+  assert.equal(sameModel('Keel / Claude Code / claude-opus-5', 'Claude Opus 5.5, fresh'), false);
+  assert.equal(sameModel('Keel / Claude Code / claude-opus-5-5', 'claude-opus-5-5-mini, fresh'), false);
+  assert.equal(sameModel('Keel / Claude Code / claude-opus-5-5', 'claude-opus-5-50, fresh'), false);
+  assert.equal(sameModel('GPT / Codex / gpt-5', 'GPT-5-mini, fresh'), false);
+  has(c([verdict('PASS', '', 'Carbon, Gemini')]), /exact model/);
   assert.equal(modelFamily('Carbon'), null, 'an agent name is not a model');
   assert.equal(modelFamily('Kimbal'), null);
 });
@@ -159,8 +164,8 @@ test('a patch from the checker, applied unchanged, needs no re-check; anything e
   has(c(failed, [{ ...applied[0], patch: applied[0].patch + '\n+more' }]), /older version/);
   has(c([verdict('FAIL', 'Blocks: now broken: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8))], applied), /older version/);
   assert.equal(sameChanges('--- a/f\n+++ b/f\n--- gone sql comment\n+x', [{ filename: 'f', patch: '@@\n--- gone sql comment\n+x' }]), true);
-  has(c([failed[0], verdict('PASS', '', 'Carbon, Gemini')]), /fresh session/);
-  assert.deepEqual(c([failed[0], verdict('PASS', '', 'Carbon, Gemini, fresh re-check')]), []);
+  has(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro')]), /fresh session/);
+  assert.deepEqual(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro, fresh re-check')]), []);
 });
 
 test('a feature release needs a whole-release review by a provider that built none of it', () => {
