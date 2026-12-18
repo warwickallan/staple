@@ -6,6 +6,7 @@
 //   node scripts/programme.mjs status               every open release, its items, and anything out of place
 //   node scripts/programme.mjs setup                create or repair the labels
 //   node scripts/programme.mjs pr <n>               may this PR be built and merged under the rules? (the gate runs this)
+//   node scripts/programme.mjs brief <n>            the checker's brief for this PR, or the re-check brief after a FAIL
 //   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge
 //   node scripts/programme.mjs release <n> <sha>    is it ready, and what is in it? Prints the go-live request
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
@@ -28,6 +29,7 @@ export const RULES = Object.freeze({
   daysBetweenReleases: 14,       // feature releases, from release 5 on
   firstPaced: 5,
   checksBeforeRuling: 2,         // one check and one re-check, then Marley rules
+  sameProviderReview: '2027-01-18', // STA-111: compare same-provider and other-provider checks; status flags it from then
 });
 export const TYPES = ['type:feature', 'type:upgrade', 'type:tool', 'type:hotfix'];
 export const RISKS = ['risk:low', 'risk:normal', 'risk:high'];
@@ -37,19 +39,24 @@ export const LABELS = Object.freeze({
   'type:tool': ['0E8A16', 'Bridges, scripts, skills and tests around Staple'],
   'type:hotfix': ['D93F0B', 'Live is broken, losing data or leaking'],
   'risk:low': ['C2E0C6', 'Automatic tests are enough'],
-  'risk:normal': ['FBCA04', 'One checker from another model family'],
-  'risk:high': ['B60205', 'One checker, and the PR states the way back'],
+  'risk:normal': ['FBCA04', 'Another provider checks, or a fresh top model from the same one'],
+  'risk:high': ['B60205', 'Another provider checks, and the PR states the way back'],
   'ready-to-build': ['0E8A16', 'Agreed implementation scope; eligible for assignment, not an automatic wake'],
   'proof-on-live': ['BFD4F2', 'Built and merged; closes once seen working on live'],
   parked: ['CFD3D7', 'Agreed as not now; in no release'],
 });
 // Only these reasons fail a build. A FAIL must name one on a "Blocks:" line.
 export const BLOCKERS = ['done-when', 'lost data', 'leak', 'now broken', 'no way back'];
-// Changing these can lose data, open access or stop us going back, so the issue cannot be tagged low risk.
+// Changing these can lose data, open access or stop us going back, so the change is always high risk (STA-111).
 const NEVER_LOW = [/^\.github\/workflows\//, /^app\/packages\/db\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i,
   /^scripts\/(staple-|programme)(?!.*\.test\.)/, /^scripts\/ci-gate\.mjs$/];
 const TRUSTED = new Set(['warwickallan', ...['marley-wa', 'mack-wa', 'keel-wa', 'carbon-wa', 'gravity-wa', 'pax-wa', 'gpt-staple'].map(a => `${a}[bot]`)]);
-const MODELS = [['claude', /claude|opus|sonnet|haiku|fable/i], ['gemini', /gemini/i], ['gpt', /\bgpt|codex/i], ['grok', /grok/i], ['meta', /\bmuse|llama/i], ['kimi', /\bkimi/i]];
+// Provider is the company that made the model (STA-111). A verdict must name the checker's model, matched here.
+const MODELS = [['claude', /claude|opus|sonnet|haiku|fable/i], ['gemini', /gemini|neon|carbon|hydrogen/i], ['gpt', /\bgpt|codex/i], ['grok', /grok/i], ['meta', /\bmuse|llama/i], ['kimi', /\bkimi/i]];
+// The strongest model of each provider that may check its own provider's work at normal risk. Others may not.
+const TOP = { claude: /opus|fable/i, gemini: /neon|carbon/i };
+const NOT_TOP = /sonnet|haiku|hydrogen/i;
+const LEVELS = ['low', 'normal', 'high'];
 // For when only a name is given. Gravity runs more than one family, so must state the model.
 const NAMES = { marley: 'claude', mack: 'claude', keel: 'claude', pax: 'claude', silas: 'claude', carbon: 'gemini', elon: 'grok', kimbal: 'grok', gpt: 'gpt', booboo: 'gpt', beauty: 'gpt', rook: 'gpt', crumpet: 'meta' };
 
@@ -63,6 +70,48 @@ export function family(text) {
   for (const [name, re] of MODELS) if (re.test(s)) return name;
   return NAMES[/[a-z]+/i.exec(s)?.[0].toLowerCase()] ?? null;
 }
+// The provider from a model named in the text; an agent's name alone isn't enough (STA-111).
+export function modelFamily(text) {
+  for (const [name, re] of MODELS) if (re.test(String(text ?? ''))) return name;
+  return null;
+}
+export const topModel = text => { const f = modelFamily(text); return !!(f && TOP[f]?.test(text) && !NOT_TOP.test(text)); };
+
+// Risk is set by the script (STA-111): high for the never-low files, hot fixes and upgrades; normal when the app
+// changes; otherwise low. A risk label may raise it. Only a comment from Warwick ("Risk: low") may lower it.
+export function riskOf({ files, issue, comments = [] }) {
+  const said = comments.filter(c => c.user?.login === 'warwickallan')
+    .map(c => /^[\s*]*Risk:\s*(low|normal|high)\b/im.exec(c.body ?? '')?.[1].toLowerCase()).filter(Boolean).at(-1);
+  if (said) return said;
+  const type = issue ? typed(issue, TYPES) : [];
+  const set = files.some(f => NEVER_LOW.some(re => re.test(f))) || type.some(t => t === 'type:hotfix' || t === 'type:upgrade') ? 2 : files.some(inApp) ? 1 : 0;
+  const label = Math.max(-1, ...(issue ? typed(issue, RISKS) : []).map(r => LEVELS.indexOf(r.slice(5))));
+  return LEVELS[Math.max(set, label)];
+}
+
+// The lines a diff adds and removes, by file. Takes a unified diff, or GitHub's [{filename, patch}].
+export function changesOf(diff) {
+  const out = new Map(), add = (f, l) => { if (!out.has(f)) out.set(f, []); if (l !== undefined) out.get(f).push(l.trimEnd()); };
+  if (Array.isArray(diff)) {
+    for (const f of diff) { add(f.filename); for (const l of String(f.patch ?? '').split('\n')) if (/^[+-]/.test(l)) add(f.filename, l); }
+    return out;
+  }
+  const lines = String(diff ?? '').replace(/\r/g, '').split('\n');
+  let file = null;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^--- /.test(l) && /^\+\+\+ /.test(lines[i + 1] ?? '')) { file = lines[++i].slice(4).replace(/^b\//, '').trim(); add(file); continue; }
+    if (file && /^[+-]/.test(l)) add(file, l);
+  }
+  return out;
+}
+export function sameChanges(a, b) {
+  const x = changesOf(a), y = changesOf(b);
+  return x.size > 0 && x.size === y.size && [...x].every(([f, l]) => JSON.stringify(y.get(f)) === JSON.stringify(l));
+}
+// The patch a checker attached to a FAIL, in ```diff or ```patch blocks.
+export const patchOf = body => [...String(body ?? '').replace(/\r/g, '').matchAll(/```(?:diff|patch)\n([\s\S]*?)```/g)].map(m => m[1]).join('\n') || null;
+const agentOf = login => String(login ?? '').replace(/(-wa)?\[bot\]$/, '').toLowerCase();
 
 // Top-level list items under a "Done when" or "Acceptance" heading. null when there is no such heading.
 export function doneWhen(body) {
@@ -81,7 +130,7 @@ export function releaseOf(milestone) {
   const m = /^(Release|Hot fix) (\d+): \S/.exec(milestone?.title ?? '');
   if (!m) return null;
   const line = key => new RegExp(`^${key}:[ \\t]*(.+)$`, 'im').exec(String(milestone.description ?? '').replace(/\r/g, ''))?.[1].trim() ?? null;
-  return { hotfix: m[1] === 'Hot fix', number: Number(m[2]), title: milestone.title, purpose: line('Purpose'), commit: line('Commit'), yes: line('Yes'), live: line('Live'), tested: line('Tested'), hold: line('On hold'), open: milestone.state === 'open' };
+  return { hotfix: m[1] === 'Hot fix', number: Number(m[2]), title: milestone.title, purpose: line('Purpose'), commit: line('Commit'), yes: line('Yes'), live: line('Live'), tested: line('Tested'), reviewed: line('Reviewed'), hold: line('On hold'), open: milestone.state === 'open' };
 }
 
 export function issueProblems(issue) {
@@ -108,7 +157,7 @@ export function releaseProblems(milestone, issues) {
 export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f));
 export const inApp = f => f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f);
 
-export function prProblems({ pr, files, issue, issuePrs, siblings }) {
+export function prProblems({ pr, files, issue, issuePrs, siblings, comments = [] }) {
   if (wordsOnly(files)) return [];
   if (!issue) return ['the PR names no issue: start the title "GH-<n>:" or write "Part of #<n>"'];
   const out = issueProblems(issue);
@@ -120,38 +169,59 @@ export function prProblems({ pr, files, issue, issuePrs, siblings }) {
   else if (points > RULES.maxDoneWhen) out.push(`#${issue.number} has ${points} "done when" points; the most is ${RULES.maxDoneWhen}`);
   if (issuePrs > RULES.maxPrs) out.push(`#${issue.number} would have ${issuePrs} PRs; the most is ${RULES.maxPrs}. Put fixes in the open PR`);
   if (issue.milestone && siblings) out.push(...releaseProblems(issue.milestone, siblings).filter(p => !out.includes(p) && !/^#/.test(p)));
-  const risky = files.find(f => NEVER_LOW.some(re => re.test(f)));
-  if (risky && names(issue).includes('risk:low')) out.push(`${risky} can't be low risk: use risk:normal or risk:high`);
   if (/MISSING|:\s*$/.test(traceLine(pr.body, 'Built by'))) out.push('the PR has no "Built by:" line');
-  if (names(issue).includes('risk:high') && /MISSING|:\s*$/.test(traceLine(pr.body, 'Way back'))) out.push('high risk: the PR needs a "Way back:" line');
+  if (riskOf({ files, issue, comments }) === 'high' && /MISSING|:\s*$/.test(traceLine(pr.body, 'Way back'))) out.push('high risk: the PR needs a "Way back:" line');
   return out;
 }
 
 // Comments oldest first. Only known authors count: the repo is public, so anyone can type "PASS".
-export function checkProblems({ pr, files, issue, comments }) {
-  if (wordsOnly(files) || (issue && names(issue).includes('risk:low'))) return [];
+// compare(sha) gives the change from that commit to the PR's head, as GitHub's [{filename, patch}].
+export function checkProblems({ pr, files, issue, comments, compare }) {
+  const risk = riskOf({ files, issue, comments });
+  if (wordsOnly(files) || risk === 'low') return [];
   const head = pr.head.sha, verdicts = [];
   for (const c of comments.filter(c => TRUSTED.has(c.user?.login))) {
     const ruling = /^\s*Ruling at `([0-9a-f]{7,40})`: \*\*MERGE\*\* \S/i.exec(c.body ?? '');
     if (ruling && c.user.login === 'marley-wa[bot]' && verdicts.length >= RULES.checksBeforeRuling && head.startsWith(ruling[1].toLowerCase())) return [];
     const v = parseVerdict(c, head);
-    if (v) verdicts.push({ ...v, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(c.body)?.[1] ?? '', blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
+    if (v) verdicts.push({ ...v, body: c.body, poster: agentOf(c.user.login), who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(c.body)?.[1] ?? '', blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
   }
   const last = verdicts.at(-1);
   if (!last) return ['no checker\'s verdict yet'];
-  if (!last.sha || last.sha.length < 7 || last.stale) return ['the last verdict is for an older version; ask for a re-check of the changes only'];
-  const builder = family(traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '')), checker = family(last.who);
-  if (!builder || !checker) return [`can't tell the model family of the ${builder ? 'checker' : 'builder'}; name the model`];
-  if (builder === checker) return [`builder and checker are both ${builder}`];
+  const built = traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim(), builder = family(built), checker = modelFamily(last.who);
+  if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
+  if (!checker) return ['the verdict must name the checker\'s model, e.g. "(Carbon, Gemini 3 Pro, at `<sha>`)"'];
+  const fresh = /\bfresh\b/i.test(last.who);
+  if (verdicts.length > 1 && !fresh) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
+  if (builder === checker) {
+    if (risk === 'high') return [`high risk needs a checker from another provider; builder and checker are both ${builder}`];
+    if (!fresh) return [`builder and checker are both ${builder}: use another provider, or a fresh checker whose verdict says "fresh"`];
+    if (!topModel(last.who)) return ['a checker from the builder\'s own provider must be its top model (Opus or Fable; Neon or Carbon), named in the verdict'];
+    if (verdicts.length === 1 && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return ['a fresh checker lists the tests it ran, and any it couldn\'t, on a "Ran:" line'];
+    if (last.poster === /[a-z]+/i.exec(built)?.[0].toLowerCase()) return ['a fresh checker is started and posted by someone other than the builder'];
+  }
+  if (!last.sha || last.sha.length < 7) return ['the last verdict names no commit; ask the checker to restate it'];
+  if (last.stale) {
+    const patch = last.verdict === 'FAIL' ? patchOf(last.body) : null;
+    if (patch && compare && sameChanges(patch, compare(last.sha))) return [];
+    return ['the last verdict is for an older version; ask for a re-check of the changes only ("programme.mjs brief")'];
+  }
   if (last.verdict === 'PASS') return [];
   if (!BLOCKERS.some(b => last.blocks?.toLowerCase().includes(b))) return [`the FAIL names none of the allowed reasons on a "Blocks:" line (${BLOCKERS.join('; ')}); ask the checker to restate it`];
   return [verdicts.length < RULES.checksBeforeRuling ? `checker failed it: ${last.blocks}` : `failed twice: ${last.blocks}. Marley fixes it, drops it from the release, or rules`];
 }
 
 // done: [{number, live}] of earlier releases; merged: [{number, files, issue}] between live and this commit.
-export function readyProblems({ milestone, issues, prs, merged, earlier, sha, today }) {
+// builders: the providers that built anything in it. A feature release as a whole is reviewed by another (STA-111).
+export function readyProblems({ milestone, issues, prs, merged, earlier, sha, today, builders = [] }) {
   const r = releaseOf(milestone), out = releaseProblems(milestone, issues);
   if (!r) return out;
+  if (!r.hotfix) {
+    const rev = /^(.+), \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for ([0-9a-f]{40})$/.exec(r.reviewed ?? ''), by = rev && modelFamily(rev[1]);
+    if (rev?.[2] !== sha) out.push('this commit has no whole-release review. After one, add to the milestone: "Reviewed: <who and model>, <YYYY-MM-DD HH:MMZ>, for <full commit>"');
+    else if (!by) out.push('the "Reviewed:" line must name the reviewer\'s model');
+    else if (builders.includes(by)) out.push(`the whole-release reviewer must be from a provider that built none of it, not ${by}`);
+  }
   for (const i of issues) {
     if (i.state === 'open' && !names(i).includes('proof-on-live')) out.push(`#${i.number} is not finished: ${i.title}`);
   }
@@ -177,6 +247,47 @@ export function yesProblems(release, sha) {
   return yes[2] === sha ? [] : ['the yes was for a different commit'];
 }
 
+// The last trusted FAIL, when the PR has moved on from it: then the brief is for the re-check.
+export function failToRecheck({ pr, comments = [] }) {
+  const v = comments.filter(c => TRUSTED.has(c.user?.login)).map(c => ({ c, v: parseVerdict(c, pr.head.sha) })).filter(x => x.v).at(-1);
+  return v && v.v.verdict === 'FAIL' && v.v.stale ? { sha: v.v.sha, body: v.c.body } : null;
+}
+const section = (body, name) => {
+  const lines = String(body ?? '').replace(/\r/g, '').split('\n'), at = lines.findIndex(l => new RegExp(`^\\s*(#{1,6}\\s+|\\*\\*)\\s*${name}\\b`, 'i').test(l));
+  if (at < 0) return [];
+  const end = lines.slice(at + 1).findIndex(l => /^#{1,6}\s/.test(l));
+  return lines.slice(at + 1, end < 0 ? undefined : at + 1 + end).filter(l => l.trim());
+};
+
+// The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
+export function briefText({ pr, files, issue, comments = [], fix, ci }) {
+  const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments });
+  const verdict = re => `Your verdict's first line: Cross-family check (<you, your model>${re}, at \`${at}\`): **PASS** or **FAIL**`;
+  if (fail) return [
+    `RE-CHECK of PR ${pr.number} (${pr.html_url ?? ''}): the fixes since \`${fail.sha}\`, now at \`${at}\`.`,
+    '', 'The FAIL being answered:', fail.body.trim(),
+    '', 'The fix:', ...(fix ?? []).map(f => `--- ${f.filename}\n${f.patch ?? '(no text diff)'}`),
+    '', 'Tests on this commit:', ...(ci ?? []).map(r => `  ${r.status}  ${r.name}`),
+    '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.',
+    `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'),
+  ].join('\n');
+  const intro = String(issue?.body ?? '').replace(/\r/g, '').split(/\n\s*\n|\n#/)[0].trim();
+  const done = section(issue?.body, '(done when|acceptance)'), risks = section(issue?.body, 'risks?');
+  return [
+    `CHECK of PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
+    issue ? `Issue #${issue.number}: ${issue.title}` : 'No issue.', intro,
+    '', `Risk: ${risk}, set by the script. ${risk === 'high' ? 'Only a checker from a provider other than the builder\'s counts.' : 'Another provider, or a fresh top model of the same provider not started by the builder.'}`,
+    '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
+    ...(risks.length ? ['', 'Look hardest at:', ...risks] : []),
+    '', `Files changed (${files.length}):`, ...files.slice(0, 40).map(f => `  ${f}`), ...(files.length > 40 ? ['  ...'] : []),
+    '', 'Run the tests that prove each point and the suites for these files. List what ran, and what you couldn\'t run, on a "Ran:" line.',
+    `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
+    'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check.',
+    'At most 5 findings, ranked; each note one line. Out of scope: style, naming, refactors, anything outside the diff.',
+    verdict(''), 'A new session from the builder\'s own provider adds ", fresh" after its model.',
+  ].join('\n');
+}
+
 export function rulesText() {
   const R = RULES;
   return `STAPLE: HOW WORK IS PLANNED, CHECKED AND RELEASED (printed from the checks themselves)
@@ -185,14 +296,22 @@ export function rulesText() {
    with a "Purpose:" line, agreed with Warwick before building. The issues in it are the list: at most ${R.maxItems}.
 2. TAG. Each issue in a release has one type (${TYPES.map(t => t.slice(5)).join(', ')}) and one risk (${RISKS.map(t => t.slice(5)).join(', ')}).
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
-4. CHECK by risk. Words-only and low: automatic tests. Normal: one checker from another model family.
-   High: the same, and the PR says "Way back:". Workflows, database, access, installer and these rules are never low.
+4. CHECK by risk, which the script sets from the files and the type. A label may raise it; only Warwick may lower it.
+   Low (nothing in the app changes): automatic tests.
+   Normal (the app changes): a checker from another provider, or a fresh checker of the same provider's top model
+   (Opus or Fable; Neon or Carbon) that the builder didn't start or post. It gets only "programme.mjs brief <PR>"
+   and the code, and lists what it ran on a "Ran:" line.
+   High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
+   Every verdict names the checker's model; a fresh one says "fresh".
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
-   Leaks and lost data count however unlikely.
-   One check, one re-check of the fixes, then Marley rules.
+   Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
+   diff block; if the builder applies it unchanged, no re-check. Otherwise one re-check by a fresh session given
+   only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
+   On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never releases.
 7. RELEASE at most one feature release every ${R.daysBetweenReleases} days. Test the exact commit once on the test copy
-   and record it on the milestone. "programme.mjs release <N> <commit>"
+   and record it on the milestone, with a review of the whole release by a provider that built none of it.
+   "programme.mjs release <N> <commit>"
    prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
 8. HOT FIX only when live is broken, losing data or leaking: "Hot fix N: name", one issue, from live's commit. Same yes, no waiting.
 The live installer refuses any commit that breaks these.`;
@@ -236,8 +355,9 @@ function loadPr(gh, n) {
   const pr = gh.get(`pulls/${n}`), files = filesOf(gh, pr), number = issueOfPr(pr);
   let issue = number ? gh.get(`issues/${number}`) : null;
   if (issue?.pull_request) issue = null;
-  return { pr, files, issue };
+  return { pr, files, issue, comments: gh.list(`issues/${n}/comments`) };
 }
+const compareTo = (gh, pr) => sha => gh.get(`compare/${sha}...${pr.head.sha}`).files ?? [];
 
 const recentPrs = gh => gh.list('pulls?state=all&sort=created&direction=desc').filter(p => p.created_at >= RULES.start && (p.state === 'open' || p.merged_at));
 
@@ -248,7 +368,7 @@ function judgePr(gh, n) {
   return { ...x, problems: prProblems({ ...x, issuePrs, siblings }) };
 }
 
-const checked = (gh, x) => checkProblems({ ...x, comments: gh.list(`issues/${x.pr.number}/comments`) });
+const checked = (gh, x) => checkProblems({ ...x, compare: compareTo(gh, x.pr) });
 
 function judgeRelease(gh, milestone, sha, run = exec) {
   const r = releaseOf(milestone), all = gh.list('milestones?state=all');
@@ -266,7 +386,8 @@ function judgeRelease(gh, milestone, sha, run = exec) {
     ...merged.filter(m => m.full.pr.created_at >= RULES.start).map(m => ({ number: m.number, state: 'merged', problems: checked(gh, m.full) })),
   ];
   const gate = gh.list(`commits/${sha}/check-runs`);
-  const problems = [...loose, ...readyProblems({ milestone, issues, prs, merged, earlier, sha, today: new Date().toISOString() })];
+  const builders = [...new Set(merged.map(m => family(traceLine(m.full.pr.body, 'Built by').replace(/^[^:]*:/, ''))).filter(Boolean))];
+  const problems = [...loose, ...readyProblems({ milestone, issues, prs, merged, earlier, sha, builders, today: new Date().toISOString() })];
   if (!gate.some(c => /package/.test(c.name) && c.conclusion === 'success')) problems.push('no package has been built from this commit');
   return { r, base, issues, merged, problems };
 }
@@ -298,7 +419,14 @@ function main([command, a, b], gh = github()) {
     for (const i of gh.list('issues?state=open').filter(i => !i.pull_request && !i.milestone)) {
       if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map'].includes(l))) problems.push(`#${i.number} is in no release and not parked or a decision: ${i.title}`);
     }
+    if (new Date().toISOString() >= RULES.sameProviderReview) problems.push(`due since ${RULES.sameProviderReview}: compare same-provider and other-provider checks (STA-111), then change or keep the rule by PR`);
     return say(problems, 'Everything is in place.');
+  }
+  if (command === 'brief' && /^\d+$/.test(a ?? '')) {
+    const x = loadPr(gh, a), fail = failToRecheck(x);
+    const extra = fail ? { fix: compareTo(gh, x.pr)(fail.sha), ci: summariseCi(gh.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
+    console.log(briefText({ ...x, ...extra }));
+    return 0;
   }
   if ((command === 'pr' || command === 'merge') && /^\d+$/.test(a ?? '')) {
     const x = judgePr(gh, a);
