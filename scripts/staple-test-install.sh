@@ -19,6 +19,7 @@ repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 repro=false
 dry_run=false
+token_stdin=false   # GH-249: read a short-lived read-only GitHub token from stdin for the release check
 health_timeout=300
 requested_sha=
 artifact_dir=
@@ -54,7 +55,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH] [MAIN_COMMIT_SHA]' >&2; }
+usage() { echo 'Usage: staple-test-install.sh [--dry-run] [--repro] [--health-timeout-seconds N] [--artifact-dir PATH] [--target test|live --user NAME --home PATH --port N --login FILE|--key-file FILE --start-script PATH --stop-script PATH [--instance PATH]] [--plugin-dir PATH] [--github-token-stdin] [MAIN_COMMIT_SHA]' >&2; }
 flag_value() { if (($# < 2)) || [[ -z $2 || $2 == -* ]]; then usage; exit 2; fi; }
 while (($#)); do
   case "$1" in
@@ -69,6 +70,7 @@ while (($#)); do
     --instance) flag_value "$@"; shift; instance_flag=$1; explicit+=(instance) ;;
     --plugin-dir) flag_value "$@"; shift; plugin_dir=$1 ;;
     --dry-run) dry_run=true ;;
+    --github-token-stdin) token_stdin=true ;;
     --repro) repro=true ;;
     --backup-done) usage; exit 2 ;;
     --artifact-dir)
@@ -84,6 +86,7 @@ while (($#)); do
   esac
   shift
 done
+[[ $token_stdin == false || ${target:-test} == live ]] || { echo '--github-token-stdin is only for --target live.' >&2; exit 2; }
 if [[ -n "$requested_sha" && ! "$requested_sha" =~ ^[a-f0-9]{40}$ ]]; then
   echo 'Use a full lowercase 40-character main commit SHA.' >&2; exit 2
 fi
@@ -176,7 +179,25 @@ fi
 # GH-215: live takes only a commit whose release is finished, tested and has a go-live yes. Nothing has been touched yet.
 if [[ $target == live ]]; then
   [[ -n $requested_sha ]] || { echo '--target live needs the release commit typed out; refusing.' >&2; exit 2; }
-  node "$repo_root/scripts/programme.mjs" may-release "$requested_sha" || { echo 'The programme check refused this release; nothing changed.' >&2; exit 2; }
+  # GH-249: say which GitHub route the check reads through. The token, if given, is only ever in this shell's memory and
+  # in the check's environment: never an argument, a file or output, and it is dropped as soon as the check is done.
+  gh_token=
+  if $token_stdin; then
+    IFS= read -r gh_token || true
+    [[ $gh_token =~ ^[A-Za-z0-9_]{20,255}$ ]] || { gh_token=; echo '--github-token-stdin: no usable token on stdin; nothing changed.' >&2; exit 2; }
+  fi
+  gh_read=(env "STAPLE_GH_READ=node $repo_root/scripts/gh-read.mjs")
+  if [[ -n $gh_token ]]; then
+    echo "GitHub route for the release check: read-only (scripts/gh-read.mjs, GET only), with the short-lived token from stdin."
+  elif [[ -n ${STAPLE_GH_READ:-} || -n ${STAPLE_GH:-} ]]; then
+    gh_read=(env); echo "GitHub route for the release check: the helper named in $([[ -n ${STAPLE_GH_READ:-} ]] && echo STAPLE_GH_READ || echo STAPLE_GH)."
+  elif command -v gh >/dev/null; then
+    gh_read=(env); echo "GitHub route for the release check: gh, signed in on this machine."
+  else
+    echo "GitHub route for the release check: read-only (scripts/gh-read.mjs, GET only), with no token: GitHub allows 60 reads an hour, so this may run out."
+  fi
+  STAPLE_GH_TOKEN=$gh_token "${gh_read[@]}" node "$repo_root/scripts/programme.mjs" may-release "$requested_sha" || { gh_token=; echo 'The programme check refused this release; nothing changed.' >&2; exit 2; }
+  gh_token=
 fi
 
 required_commands=(npm node readlink tar gzip sha256sum flock df du awk sort)

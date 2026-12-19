@@ -3,6 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
+import { REPO } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
@@ -191,4 +193,57 @@ test('#245: only app changes count as the release\'s builders', () => {
   const merged = [pr(['app/server/src/x.ts'], 'Keel / Claude Code / claude-opus-5-5'), pr(['scripts/staple-plugin-package.mjs'], 'Carbon / Antigravity / Gemini Neon')];
   assert.deepEqual(releaseBuilders(merged), ['claude']);
   assert.deepEqual(releaseBuilders([merged[1]]), []);
+});
+
+// ---- GH-249: live reads GitHub through scripts/gh-read.mjs: GET only, this repo only, token never shown ----------
+const TOKEN = 'ghs_' + 'x'.repeat(36);   // synthetic, never a real token
+const fakeFetch = (status, body, headers = {}) => {
+  const calls = [];
+  const impl = async (url, init) => { calls.push({ url, init }); return { ok: status < 300, status, text: async () => body, headers: { get: h => headers[h.toLowerCase()] ?? null } }; };
+  return { calls, impl };
+};
+
+test('gh-read allows only "api <path>" under this repo, and no flags (GH-249)', () => {
+  assert.equal(READ_REPO, REPO);
+  for (const ok of ['repos/warwickallan/staple/milestones?state=open&per_page=100&page=1', 'repos/warwickallan/staple/compare/abc...def', 'repos/warwickallan/staple/commits/abc/check-runs?per_page=100'])
+    assert.equal(readPath(['api', ok]), ok);
+  for (const bad of [['pr', 'merge', '1'], ['api', '-X', 'POST', 'repos/warwickallan/staple/labels'], ['api', '--method', 'PATCH'], ['api', 'repos/warwickallan/staple/labels', '-f', 'name=x'],
+    ['api', 'repos/other/repo/issues'], ['api', 'user'], ['api', 'https://evil.example/repos/warwickallan/staple/x'], ['api', 'repos/warwickallan/staple/../../other/repo'],
+    ['api', 'repos/warwickallan/staple/x y'], ['api'], []])
+    assert.throws(() => readPath(bad), Error, JSON.stringify(bad));
+});
+
+test('gh-read only ever GETs, refuses redirects, and sends the token only as a header (GH-249)', async () => {
+  const f = fakeFetch(200, '{"a":1}');
+  assert.equal(await ghGet('repos/warwickallan/staple/pulls/1', { token: TOKEN, fetchImpl: f.impl }), '{"a":1}');
+  assert.equal(f.calls[0].url, 'https://api.github.com/repos/warwickallan/staple/pulls/1');
+  assert.equal(f.calls[0].init.method, 'GET');
+  assert.equal(f.calls[0].init.redirect, 'error');
+  assert.equal(f.calls[0].init.headers.Authorization, `Bearer ${TOKEN}`);
+  assert.equal(f.calls[0].init.body, undefined);
+  const anon = fakeFetch(200, '[]');
+  await ghGet('repos/warwickallan/staple/issues', { fetchImpl: anon.impl });
+  assert.equal(anon.calls[0].init.headers.Authorization, undefined, 'no token, no header');
+});
+
+test('gh-read errors say what GitHub said and never show the token (GH-249)', async () => {
+  const denied = fakeFetch(401, '{"message":"Bad credentials"}');
+  await assert.rejects(ghGet('repos/warwickallan/staple/pulls/1', { token: TOKEN, fetchImpl: denied.impl }), e => e.message === 'GitHub answered 401: Bad credentials' && !e.message.includes(TOKEN));
+  const limited = fakeFetch(403, '{"message":"API rate limit exceeded"}', { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1797685000' });
+  await assert.rejects(ghGet('repos/warwickallan/staple/pulls/1', { fetchImpl: limited.impl }), /read limit ran out \(no token: 60 reads an hour\); try again after 1797685000/);
+  let written = '';
+  await assert.rejects(ghReadMain(['api', 'repos/warwickallan/staple/x', '-X'], { STAPLE_GH_TOKEN: TOKEN }, { write: t => { written += t; } }), e => !e.message.includes(TOKEN));
+  assert.equal(written, '');
+});
+
+test('programme reads through STAPLE_GH_READ, and that never lets it write (GH-249)', () => {
+  const seen = [];
+  const gh = github({ STAPLE_GH_READ: 'node scripts/gh-read.mjs' }, (cmd, args) => { seen.push([cmd, ...args]); return '{"ok":true}'; });
+  assert.deepEqual(gh.get('pulls/1'), { ok: true });
+  assert.deepEqual(seen[0], ['node', 'scripts/gh-read.mjs', 'api', `repos/${REPO}/pulls/1`]);
+  assert.throws(() => gh.write(['pr', 'merge', '1']), /STAPLE_GH/, 'a read-only route is never a write route');
+  const both = [];
+  const g2 = github({ STAPLE_GH_READ: 'node r.mjs', STAPLE_GH: 'node gh-as.mjs Marley gh' }, (cmd, args) => { both.push([cmd, ...args]); return '{}'; });
+  g2.get('issues/1'); g2.write(['pr', 'comment', '1']);
+  assert.deepEqual(both.map(c => c.slice(0, 2)), [['node', 'r.mjs'], ['node', 'gh-as.mjs']], 'reads via the reader, writes via the agent identity');
 });

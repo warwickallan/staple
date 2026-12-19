@@ -34,7 +34,7 @@ Back up first, as for any change. Then `scripts/staple-legacy-to-pc.sh $L`. Its 
 
 ## 3. Install the release
 
-On live, the installer first runs `node scripts/programme.mjs may-release "$RC"` and stops, changing nothing, unless the release is finished, tested and has its yes. If it refuses, tell Marley; don't work round it.
+On live, the installer first runs `node scripts/programme.mjs may-release "$RC"` and stops, changing nothing, unless the release is finished, tested and has its yes. If it refuses, tell Marley; don't work round it. Live has no `gh`, so give the check a short-lived, read-only GitHub App token on stdin: `<token source> | bash scripts/staple-test-install.sh --target live ... --github-token-stdin <RC>` (GH-249). The installer says which route it used. The token goes only into the check's environment, through `scripts/gh-read.mjs`, which makes GET requests to this repo and nothing else; it is never an argument, a file or output. Without a token the check falls back to GitHub's 60 reads an hour, which a release check outruns.
 
 ```sh
 scripts/staple-test-install.sh $L --key-file "$KEY" \

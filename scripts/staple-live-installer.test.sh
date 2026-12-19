@@ -46,6 +46,20 @@ echo 'console.log("stub", ...process.argv.slice(2)); process.exit(1)' > "$scratc
 expect 'live install refuses when the programme check refuses' 2 "stub may-release $sha.*programme check refused" -- "${live[@]}" "$sha"
 printf '#!/bin/sh\n' > "$scratch/start"; chmod 600 "$scratch/start"; echo 'console.log("stub ok")' > "$scratch/repo/scripts/programme.mjs"
 expect 'live install goes on past an allowed release (stops at the next check)' 2 'stub ok.*(Missing executable|Missing )' -- "${live[@]}" "$sha"
+# GH-249: the release check's GitHub route. The token comes on stdin, reaches the check only through its environment,
+# and never appears in the output.
+expect_in() {   # expect_in <stdin> <name> <exit code> <output regex> <must-not-appear> -- args...
+  local input=$1 name=$2 code=$3 re=$4 never=$5 out rc; shift 6
+  set +e; out=$(printf '%s\n' "$input" | bash "$inst" "$@" 2>&1); rc=$?; set -e
+  if [[ $rc == "$code" && $out =~ $re && ( -z $never || $out != *"$never"* ) ]]; then echo "PASS $name"; else echo "FAIL $name (exit $rc): $out"; fails=$((fails + 1)); fi
+}
+token="ghs_$(printf 'y%.0s' {1..36})"   # synthetic
+echo 'const t = process.env.STAPLE_GH_TOKEN || ""; console.log("stub", process.argv[3], "reader=" + (process.env.STAPLE_GH_READ || "none").split(" ").pop(), "token-length=" + t.length); process.exit(1)' > "$scratch/repo/scripts/programme.mjs"
+expect_in "$token" 'a token on stdin reaches the check, is named as the route, and is never shown' 2 "route for the release check: read-only .*token from stdin.*stub $sha reader=.*gh-read.mjs token-length=40.*programme check refused" "$token" -- "${live[@]}" --github-token-stdin "$sha"
+expect_in '' '--github-token-stdin with nothing on stdin refuses before the check' 2 'no usable token on stdin; nothing changed' '' -- "${live[@]}" --github-token-stdin "$sha"
+expect_in 'not a token; rm -rf /' '--github-token-stdin with junk on stdin refuses before the check' 2 'no usable token on stdin; nothing changed' 'rm -rf' -- "${live[@]}" --github-token-stdin "$sha"
+expect_in "$token" '--github-token-stdin is refused for the test target' 2 'only for --target live' "$token" -- --github-token-stdin --start-script "$HOME/x" "$sha"
+STAPLE_GH_READ="node /elsewhere/reader.mjs" expect_in '' 'a named STAPLE_GH_READ helper is used as given, and named' 2 'the helper named in STAPLE_GH_READ.*reader=reader.mjs token-length=0' '' -- "${live[@]}" "$sha"
 expect 'test (no flags) as the wrong user still refuses as before' 2 'Run as staple-test with HOME=/home/staple-test' -- --dry-run
 
 ((fails == 0)) && echo 'PASS all' || { echo "FAIL $fails case(s)"; exit 1; }
