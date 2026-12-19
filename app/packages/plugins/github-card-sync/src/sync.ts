@@ -87,12 +87,54 @@ export function plan(issues: GitHubIssue[], cards: Card[], config: Config): Acti
   return actions;
 }
 
-export async function sync(ctx: PluginContext, config: Config): Promise<Action[]> {
+// GH-225. GitHub refuses with 403 or 429 when a request limit is used up. A refusal counts as a limit only when GitHub says
+// so: a retry-after header, or x-ratelimit-remaining 0. Any other 403 is still an error. Returns when to try again, or null.
+export function rateLimitRetryAt(response: Pick<Response, "status" | "headers">, nowMs: number): number | null {
+  if (response.status !== 403 && response.status !== 429) return null;
+  const retryAfter = response.headers.get("retry-after")?.trim();
+  if (retryAfter && /^\d+$/.test(retryAfter)) return nowMs + Number(retryAfter) * 1000;
+  if (response.headers.get("x-ratelimit-remaining")?.trim() === "0") {
+    const reset = Number(response.headers.get("x-ratelimit-reset"));
+    // GitHub's reset is in seconds. Without one, wait a minute, as GitHub's guidance says.
+    return Number.isFinite(reset) && reset > 0 ? Math.max(nowMs, reset * 1000) : nowMs + 60_000;
+  }
+  return null;
+}
+
+// A reset this close is waited for in the same pass; a later one is waited for across passes, so a job never sleeps long.
+export const MAX_INLINE_WAIT_MS = 60_000;
+const RESET_MARGIN_MS = 1_000;
+export type SyncDeps = { now: () => number; sleep: (ms: number) => Promise<void>; waits: Map<string, number> };
+const defaultDeps: SyncDeps = { now: () => Date.now(), sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), waits: new Map() };
+
+export async function sync(ctx: PluginContext, config: Config, deps: SyncDeps = defaultDeps): Promise<Action[]> {
+  const { now, sleep, waits } = deps;
+  // A limit seen on an earlier pass: no GitHub call until it resets.
+  const waitUntil = waits.get(config.company);
+  if (waitUntil !== undefined && now() < waitUntil) {
+    ctx.logger.info("github-card-sync", { action: { type: "rate-limit-wait", until: new Date(waitUntil).toISOString() } });
+    return [];
+  }
   const headers: Record<string, string> = { "User-Agent": "staple-github-card-sync", Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
   if (config.githubTokenRef) headers.Authorization = `Bearer ${await ctx.secrets.resolve(config.githubTokenRef, { companyId: config.company, configPath: "githubTokenRef" })}`;
   const issuesByNumber = new Map<number, GitHubIssue>();
   for (let page = 1; ; page++) {
-    const response = await ctx.http.fetch(`https://api.github.com/repos/${config.repo}/issues?state=all&per_page=100&page=${page}`, { headers });
+    const url = `https://api.github.com/repos/${config.repo}/issues?state=all&per_page=100&page=${page}`;
+    let response = await ctx.http.fetch(url, { headers });
+    let retryAt = rateLimitRetryAt(response, now());
+    if (retryAt !== null && retryAt - now() <= MAX_INLINE_WAIT_MS) {
+      const ms = Math.max(0, retryAt - now()) + RESET_MARGIN_MS;
+      ctx.logger.warn("github-card-sync", { action: { type: "rate-limited", status: response.status, waitMs: ms, retry: "now" } });
+      await sleep(ms);
+      response = await ctx.http.fetch(url, { headers });
+      retryAt = rateLimitRetryAt(response, now());
+    }
+    if (retryAt !== null) {
+      // Not a failure: nothing is changed on this pass, and the first pass after the reset tries again.
+      waits.set(config.company, retryAt + RESET_MARGIN_MS);
+      ctx.logger.warn("github-card-sync", { action: { type: "rate-limited", status: response.status, retry: new Date(retryAt + RESET_MARGIN_MS).toISOString() } });
+      return [];
+    }
     if (!response.ok) throw new Error(`GitHub issues request failed: HTTP ${response.status}`);
     const body: unknown = await response.json();
     if (!Array.isArray(body)) throw new Error("Unexpected GitHub issues response");
@@ -101,6 +143,7 @@ export async function sync(ctx: PluginContext, config: Config): Promise<Action[]
     }
     if (body.length < 100) break;
   }
+  waits.delete(config.company);
   const cards: Card[] = [];
   for (let offset = 0; ; offset += 100) {
     const page = await ctx.issues.list({ companyId: config.company, limit: 100, offset });
