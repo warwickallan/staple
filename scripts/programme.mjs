@@ -261,7 +261,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci }) {
     '', 'The fix:', ...(fix ?? []).map(f => `--- ${f.filename}\n${f.patch ?? '(no text diff)'}`),
     '', 'Tests on this commit:', ...(ci ?? []).map(r => `  ${r.status}  ${r.name}`),
     '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.',
-    `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'),
+    `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), 'Then @mention Marley in Buzz #staple with the verdict.',
   ].join('\n');
   const intro = String(issue?.body ?? '').replace(/\r/g, '').split(/\n\s*\n|\n#/)[0].trim();
   const done = section(issue?.body, '(done when|acceptance)'), risks = section(issue?.body, 'risks?');
