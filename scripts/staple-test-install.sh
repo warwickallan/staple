@@ -184,7 +184,8 @@ if [[ $target == live ]]; then
   gh_token=
   if $token_stdin; then
     IFS= read -r gh_token || true
-    [[ $gh_token =~ ^[A-Za-z0-9_]{20,255}$ ]] || { gh_token=; echo '--github-token-stdin: no usable token on stdin; nothing changed.' >&2; exit 2; }
+    # GitHub App tokens can be long and dotted (390 characters seen, 19 Dec).
+    [[ $gh_token =~ ^[A-Za-z0-9_.-]{20,4096}$ ]] || { gh_token=; echo '--github-token-stdin: no usable token on stdin; nothing changed.' >&2; exit 2; }
   fi
   gh_read=(env "STAPLE_GH_READ=node $repo_root/scripts/gh-read.mjs")
   if [[ -n $gh_token ]]; then

@@ -56,6 +56,9 @@ expect_in() {   # expect_in <stdin> <name> <exit code> <output regex> <must-not-
 token="ghs_$(printf 'y%.0s' {1..36})"   # synthetic
 echo 'const t = process.env.STAPLE_GH_TOKEN || ""; console.log("stub", process.argv[3], "reader=" + (process.env.STAPLE_GH_READ || "none").split(" ").pop(), "token-length=" + t.length); process.exit(1)' > "$scratch/repo/scripts/programme.mjs"
 expect_in "$token" 'a token on stdin reaches the check, is named as the route, and is never shown' 2 "route for the release check: read-only .*token from stdin.*stub $sha reader=.*gh-read.mjs token-length=40.*programme check refused" "$token" -- "${live[@]}" --github-token-stdin "$sha"
+long="ghs_$(printf 'a%.0s' {1..200}).$(printf 'b%.0s' {1..100})-$(printf 'c%.0s' {1..40}).$(printf 'd%.0s' {1..43})"   # 390 chars, dotted, like the token GitHub issued on 19 Dec (synthetic)
+expect_in "$long" 'a long dotted token is accepted, reaches the check whole, and is never shown' 2 "token from stdin.*token-length=390.*programme check refused" "$long" -- "${live[@]}" --github-token-stdin "$sha"
+expect_in "ghs_$(printf 'z%.0s' {1..4093})" 'a token over 4096 characters refuses before the check' 2 'no usable token on stdin; nothing changed' 'zzzzzzzzzzzzzzzzzzzz' -- "${live[@]}" --github-token-stdin "$sha"
 expect_in '' '--github-token-stdin with nothing on stdin refuses before the check' 2 'no usable token on stdin; nothing changed' '' -- "${live[@]}" --github-token-stdin "$sha"
 expect_in 'not a token; rm -rf /' '--github-token-stdin with junk on stdin refuses before the check' 2 'no usable token on stdin; nothing changed' 'rm -rf' -- "${live[@]}" --github-token-stdin "$sha"
 expect_in "$token" '--github-token-stdin is refused for the test target' 2 'only for --target live' "$token" -- --github-token-stdin --start-script "$HOME/x" "$sha"
