@@ -5,9 +5,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const NAME = 'github-card-sync';
@@ -27,6 +27,46 @@ export function assertSameRelease(sdk, sha) {
   assert.match(sha, /^[a-f0-9]{40}$/, 'SHA must be 40 characters');
   assert.equal(sdk.name, '@paperclipai/plugin-sdk');
   assert.ok(String(sdk.version).endsWith(`-staple.g${sha.slice(0, 12)}`), `Plugin SDK ${sdk.version} is not from ${sha.slice(0, 12)}`);
+}
+
+/** Strip source-map pointers and build-folder-dependent module prefixes so the same commit builds the same bytes on any machine (GH-227). */
+export function normalizeBundle(text, { build, release, sdkDir } = {}) {
+  let out = text.replace(/\n\/\/# sourceMappingURL=.*\n?$/, '\n');
+  if (!build || !release) return out;
+  const real = p => { try { return realpathSync(p); } catch { return resolve(p); } };
+  const builds = [...new Set([resolve(build), real(build)])];
+  const releases = [...new Set([resolve(release), real(release)])];
+  const pairs = [];
+  for (const b of builds) {
+    for (const r of releases) {
+      const rel = relative(b, r).replaceAll('\\', '/');
+      if (rel && rel !== '.') pairs.push([`${rel}/node_modules/`, 'node_modules/']);
+    }
+    if (sdkDir) {
+      for (const s of new Set([resolve(sdkDir), real(sdkDir)])) {
+        const rel = relative(b, s).replaceAll('\\', '/');
+        if (rel && rel !== '.' && !rel.endsWith('/node_modules/@paperclipai/plugin-sdk')) {
+          pairs.push([`${rel}/`, 'node_modules/@paperclipai/plugin-sdk/']);
+        }
+      }
+    }
+  }
+  for (const r of releases) {
+    const abs = r.replaceAll('\\', '/');
+    if (abs && abs !== '/') pairs.push([`${abs}/node_modules/`, 'node_modules/']);
+  }
+  if (sdkDir) {
+    for (const s of new Set([resolve(sdkDir), real(sdkDir)])) {
+      const abs = s.replaceAll('\\', '/');
+      if (abs && abs !== '/' && !abs.endsWith('/node_modules/@paperclipai/plugin-sdk')) {
+        pairs.push([`${abs}/`, 'node_modules/@paperclipai/plugin-sdk/']);
+      }
+    }
+  }
+  // Replace longer prefixes first so a shorter prefix cannot partially match a longer one.
+  pairs.sort((a, b) => b[0].length - a[0].length);
+  for (const [from, to] of pairs) out = out.replaceAll(from, to);
+  return out;
 }
 
 function main(argv) {
@@ -51,16 +91,19 @@ function main(argv) {
     symlinkSync(join(tools, 'node_modules/esbuild'), join(build, 'node_modules/esbuild'), 'dir');
     run(process.execPath, ['esbuild.config.mjs'], build);
 
-    // No dependencies: the SDK is bundled. Source maps hold this machine's folders, so they stay out.
+    // No dependencies: the SDK is bundled. Source maps and build-folder paths stay out so any machine gets the same bytes.
     const stage = join(work, 'package'), manifest = JSON.parse(readFileSync(join(build, 'package.json'), 'utf8'));
     mkdirSync(join(stage, 'dist'), { recursive: true });
     for (const file of ['worker.js', 'manifest.js']) {
-      const text = readFileSync(join(build, 'dist', file), 'utf8').replace(/\n\/\/# sourceMappingURL=.*\n?$/, '\n');
-      writeFileSync(join(stage, 'dist', file), text);
+      const dest = join(stage, 'dist', file);
+      writeFileSync(dest, normalizeBundle(readFileSync(join(build, 'dist', file), 'utf8'), { build, release, sdkDir }));
+      chmodSync(dest, 0o644);
     }
     cpSync(join(build, 'README.md'), join(stage, 'README.md'));
+    chmodSync(join(stage, 'README.md'), 0o644);
     const { name, version, type, files, paperclipPlugin, engines } = manifest;
     writeFileSync(join(stage, 'package.json'), JSON.stringify({ name, version, private: true, type, files, paperclipPlugin, engines, stapleRelease: sha }, null, 2) + '\n');
+    chmodSync(join(stage, 'package.json'), 0o644);
     run('npm', ['pack', '--ignore-scripts', '--pack-destination', work], stage);
     const packed = readdirSync(work).filter(file => file.endsWith('.tgz'));
     assert.equal(packed.length, 1);
