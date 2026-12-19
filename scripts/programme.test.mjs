@@ -2,7 +2,7 @@
 // Run: node --test scripts/programme.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
@@ -184,4 +184,11 @@ test('a new check after a PASS on older code is a first check, not a re-check (P
   assert.deepEqual(c([verdict('PASS', '', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS')]), []);
   has(c([verdict('PASS', '', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('FAIL', 'Blocks: leak: x')]), /checker failed it/);
   has(c([verdict('FAIL', 'Blocks: leak: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS')]), /fresh session/);
+});
+
+test('#245: only app changes count as the release\'s builders', () => {
+  const pr = (files, built) => ({ full: { files, pr: { body: `Built by: ${built}` } } });
+  const merged = [pr(['app/server/src/x.ts'], 'Keel / Claude Code / claude-opus-5-5'), pr(['scripts/staple-plugin-package.mjs'], 'Carbon / Antigravity / Gemini Neon')];
+  assert.deepEqual(releaseBuilders(merged), ['claude']);
+  assert.deepEqual(releaseBuilders([merged[1]]), []);
 });

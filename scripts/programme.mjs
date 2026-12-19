@@ -368,6 +368,10 @@ function judgePr(gh, n) {
 
 const checked = (gh, x) => checkProblems({ ...x, compare: compareTo(gh, x.pr) });
 
+// Who built the release: only PRs that change the app count, since a release holds only app changes (Warwick, 18 Dec 2026).
+export const releaseBuilders = merged => [...new Set(merged.filter(m => (m.full?.files ?? m.files ?? []).some(f => inApp(f.filename ?? f)))
+  .map(m => family(traceLine(m.full?.pr?.body ?? '', 'Built by').replace(/^[^:]*:/, ''))).filter(Boolean))];
+
 function judgeRelease(gh, milestone, sha, run = exec) {
   const r = releaseOf(milestone), all = gh.list('milestones?state=all');
   const earlier = all.filter(m => m.number !== milestone.number).map(releaseOf).filter(Boolean);
@@ -384,7 +388,7 @@ function judgeRelease(gh, milestone, sha, run = exec) {
     ...merged.filter(m => m.full.pr.created_at >= RULES.start).map(m => ({ number: m.number, state: 'merged', problems: checked(gh, m.full) })),
   ];
   const gate = gh.list(`commits/${sha}/check-runs`);
-  const builders = [...new Set(merged.map(m => family(traceLine(m.full.pr.body, 'Built by').replace(/^[^:]*:/, ''))).filter(Boolean))];
+  const builders = releaseBuilders(merged);
   const problems = [...loose, ...readyProblems({ milestone, issues, prs, merged, earlier, sha, builders, today: new Date().toISOString() })];
   if (!gate.some(c => /package/.test(c.name) && c.conclusion === 'success')) problems.push('no package has been built from this commit');
   return { r, base, issues, merged, problems };
