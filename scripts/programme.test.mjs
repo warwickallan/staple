@@ -3,7 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan } from './disk-room.mjs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
@@ -383,95 +386,142 @@ test('GH-262: merge of a brain PR goes through every rule and merges with the ag
 });
 
 // ---- GH-278: the HP's disk ------------------------------------------------------------------------------------------
-// Fakes for every reading: the registry, the drive, the vhdx file and the root `du` report from inside WSL.
+// Fakes for every reading: the registry or the user's disk-local.json, the drive, the vhdx and the `du` report.
 const GB = 1e9;
 const GUID = '{11111111-2222-3333-4444-555555555555}';
-const REG = (base = 'D:\\Users\\someone\\AppData\\Local\\wsl\\' + GUID, distro = 'Ubuntu-24.04') => [
+const VHDX = `D:\\Users\\someone\\AppData\\Local\\wsl\\${GUID}\\ext4.vhdx`;
+const REG = (distro = 'Ubuntu-24.04') => [
   'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss',
-  `HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\\{99999999-0000-0000-0000-000000000000}`,
+  'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\\{99999999-0000-0000-0000-000000000000}',
   '    DistributionName    REG_SZ    docker-desktop', '    BasePath    REG_SZ    \\\\?\\D:\\elsewhere\\main', '    VhdFileName    REG_SZ    ext4.vhdx',
   `HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\\${GUID}`,
-  `    DistributionName    REG_SZ    ${distro}`, `    BasePath    REG_SZ    \\\\?\\${base}`, '    VhdFileName    REG_SZ    ext4.vhdx', ''].join('\r\n');
-const I = 'paperclip/installs/', T = '/home/staple-test/';
-const REPORT = ({ used = 42 * GB, pc = `/home/${I}r6`, extra = [] } = {}) => [
-  `used\t${used}`, `pc\t${pc ?? ''}`, `testpc\t${T}installs/t6`,
-  ...[['live-install', 2.9, 1, `/home/${I}r4`], ['live-install', 2.9, 3, `/home/${I}r5`], ['live-install', 2.9, 2, `/home/${I}r6`], ['live-install', 2.9, 4, `/home/${I}r7-trial`],
-    ['live-backup', 0.04, 1, '/home/paperclip/backups/staple-full-1.tgz'], ['live-backup', 0.04, 3, '/home/paperclip/backups/staple-full-3.tgz'], ['live-backup', 0.05, 2, '/home/paperclip/backups/staple-full-2.tgz'],
-    ['live-pre-backup', 0.04, 1, '/home/paperclip/backups/staple-pre-a.tgz'],
-    ['live-default', 2.3, 1, '/home/paperclip/.paperclip/instances/default'],
-    ['live-instance-copy', 2.2, 1, '/home/paperclip/.paperclip/instances/default.old'], ['live-instance-copy', 2.1, 5, '/home/paperclip/.paperclip/instances/default.new'],
-    ['test-install', 2.7, 1, `${T}installs/t4`], ['test-install', 2.7, 2, `${T}installs/t5`], ['test-install', 2.7, 3, `${T}installs/t6`],
-    ['test-instance-copy', 0.2, 1, `${T}.paperclip/instances/default.rolledback`],
-    ['test-artifact', 0.08, 1, `${T}artifact-in/aaa`], ['test-artifact', 0.08, 9, `${T}artifact-in/bbb`],
-    ['test-checkout', 0.3, 1, `${T}staple-main`], ['test-leftover', 0.04, 1, '/r4b'], ...extra,
-  ].map(([k, g, m, p]) => `${k}\t${Math.round(g * GB)}\t${m}\t${p}`), ''].join('\n');
-const machine = ({ free = 4.7 * GB, vhdx = 47.5 * GB, reg = REG(), report = REPORT(), docker = 13.7 * GB, fail = {} } = {}) => {
+  `    DistributionName    REG_SZ    ${distro}`, `    BasePath    REG_SZ    \\\\?\\${VHDX.replace(/\\ext4\.vhdx$/, '')}`, '    VhdFileName    REG_SZ    ext4.vhdx', ''].join('\r\n');
+const I = '/home/paperclip/installs/', T = '/home/staple-test/', B = '/home/paperclip/backups/';
+const ROWS = [['live-install', 2.9, 1, `${I}r4`], ['live-install', 2.9, 3, `${I}r5`], ['live-install', 2.9, 2, `${I}r6`], ['live-install', 2.9, 4, `${I}r7-trial`],
+  ['live-backup', 0.04, 1, `${B}staple-full-1.tgz`], ['live-backup', 0.04, 3, `${B}staple-full-3.tgz`], ['live-backup', 0.05, 2, `${B}staple-full-2.tgz`],
+  ['live-pre-backup', 0.04, 2, `${B}staple-pre-old.tgz`], ['live-pre-backup', 0.04, 8, `${B}staple-pre-new.tgz`],
+  ['live-default', 2.3, 1, '/home/paperclip/.paperclip/instances/default'],
+  ['live-instance-copy', 2.2, 1, '/home/paperclip/.paperclip/instances/default.old'], ['live-instance-copy', 2.1, 5, '/home/paperclip/.paperclip/instances/default.new'],
+  ['test-install', 2.7, 1, `${T}installs/t4`], ['test-install', 2.7, 2, `${T}installs/t5`], ['test-install', 2.7, 3, `${T}installs/t6`],
+  ['test-instance-copy', 0.2, 1, `${T}.paperclip/instances/default.rolledback`],
+  ['test-artifact', 0.08, 1, `${T}artifact-in/aaa`], ['test-artifact', 0.08, 9, `${T}artifact-in/bbb`],
+  ['test-checkout', 0.3, 1, `${T}staple-main`], ['test-leftover', 0.04, 1, '/r4b']];
+const REPORT = ({ used = 42 * GB, pc = `${I}r6`, rows = ROWS, head = [] } = {}) => [
+  `used\t${used}`, `pc\t${pc ?? ''}`, `testpc\t${T}installs/t6`, ...head,
+  ...rows.map(([k, g, m, p]) => `${k}\t${g === null ? 'unknown' : Math.round(g * GB)}\t${m}\t${p}`), ''].join('\n');
+const machine = ({ platform = 'win32', free = 4.7 * GB, vhdx = 47.5 * GB, reg = REG(), report = REPORT(), docker = 13.7 * GB, config = { wslDisk: VHDX }, fail = {} } = {}) => {
   const calls = [];
+  const boom = code => { throw Object.assign(new Error('x'), { code }); };
   return { calls, deps: {
-    exec: (cmd, args, input) => { calls.push({ cmd, args, input }); if (fail[cmd]) throw Object.assign(new Error('x'), { code: fail[cmd] }); return cmd === 'reg.exe' ? reg : report; },
-    statfs: d => { calls.push({ statfs: d }); if (fail.statfs) throw Object.assign(new Error('x'), { code: fail.statfs }); return { bavail: free, bsize: 1 }; },
-    stat: p => { calls.push({ stat: p }); if (/docker_data/.test(p)) return { size: docker }; if (fail.stat) throw Object.assign(new Error('x'), { code: fail.stat }); return { size: vhdx }; },
+    platform, user: 'staple-test', home: '/home/staple-test',
+    read: f => { calls.push({ read: f }); return config === null ? boom('ENOENT') : typeof config === 'string' ? config : JSON.stringify(config); },
+    exec: (cmd, args, input) => { calls.push({ cmd, args, input }); if (fail[cmd]) boom(fail[cmd]); return cmd === 'reg.exe' ? reg : report; },
+    statfs: d => { calls.push({ statfs: d }); if (fail.statfs) boom(fail.statfs); return { bavail: free, bsize: 1 }; },
+    stat: p => { calls.push({ stat: p }); if (/docker_data/.test(p)) return docker === null ? boom('ENOENT') : { size: docker }; if (fail.stat) boom(fail.stat); return { size: vhdx }; },
   } };
 };
-const ENV = { LOCALAPPDATA: 'D:\\Users\\someone\\AppData\\Local' };
+const NEED = Math.round(2.9 * GB) + Math.round(2.3 * GB) + Math.round(0.04 * GB);   // pc install + live default + newest full backup
 
-test('GH-278 1: room = free + unused inside the WSL disk; refused below need + margin, with the figures; passes at or above', () => {
-  assert.equal(DISK.marginGb, 3, 'the margin is set in one place');
-  // Mack's figures: 4.7 free + (47.5 - 42) = 10.2 GB of room; need 2.9 + 2.3 + 0.04 (newest full backup) + 3 margin = 8.24 GB.
-  const ok = machine();
-  assert.deepEqual(diskCheck(ENV, ok.deps), []);
-  assert.deepEqual(ok.calls.find(c => c.statfs), { statfs: 'D:\\' }, 'the drive comes from the registry, not a fixed C:');
-  assert.equal(ok.calls.find(c => c.stat)?.stat, `D:\\Users\\someone\\AppData\\Local\\wsl\\${GUID}\\ext4.vhdx`);
-  const [short] = diskCheck(ENV, machine({ free: 2 * GB }).deps);
-  assert.match(short, /only 7\.5 GB of room on D:\\ \(2\.0 GB free \+ 5\.5 GB unused inside the WSL disk\); a release needs 5\.2 GB \(install 2\.9 \+ live instance copy 2\.3 \+ backup 0\.04\) plus a 3 GB margin/);
-  assert.doesNotMatch(short, /someone|1111/, 'no account name or distro id in the output');
-  // Exactly need + margin passes; a byte less is refused.
-  const need = Math.round(2.9 * GB) + Math.round(2.3 * GB) + Math.round(0.04 * GB), edge = need + 3 * GB - 5.5 * GB;
-  assert.deepEqual(diskCheck(ENV, machine({ free: edge }).deps), []);
-  assert.equal(diskCheck(ENV, machine({ free: edge - 4096 }).deps).length, 1);
-  // A full disk inside WSL gives no extra room, and never negative room.
-  has(diskCheck(ENV, machine({ free: 6 * GB, report: REPORT({ used: 50 * GB }) }).deps), /6\.0 GB free \+ 0\.0 GB unused/);
-  assert.equal(parseLxss(REG('C:\\x'), 'Ubuntu-24.04'), 'C:\\x\\ext4.vhdx');
+test('GH-278 1: only real free space counts; refused below need + margin with the figures; WSL slack shown, never counted', () => {
+  assert.deepEqual([DISK.releaseGb, DISK.marginGb], [5.5, 3], 'set in one place');
+  const today = machine();
+  const [msg] = diskCheck({}, today.deps);
+  assert.match(msg, /^only 4\.7 GB free on D:; a release needs 5\.2 GB \(install 2\.9 \+ live instance copy 2\.3 \+ backup 0\.04\) plus a 3 GB margin\. Nothing was deleted/);
+  assert.match(msg, /5\.5 GB {2}reusable inside WSL \(not counted\)/);
+  assert.doesNotMatch(msg, /someone|1111/, 'no account name or distro id in the output');
+  assert.deepEqual(today.calls.find(c => c.statfs), { statfs: 'D:\\' }, 'the drive comes from the registry, not a fixed C:');
+  assert.deepEqual(diskCheck({}, machine({ free: NEED + 3 * GB }).deps), [], 'exactly need + margin passes');
+  assert.equal(diskCheck({}, machine({ free: NEED + 3 * GB - 1 }).deps).length, 1, 'a byte less is refused');
+  // Lots of reusable room inside WSL doesn't help: 7 GB free is short of 8.2, whatever the vhdx holds.
+  has(diskCheck({}, machine({ free: 7 * GB, vhdx: 200 * GB, report: REPORT({ used: 10 * GB }) }).deps), /only 7\.0 GB free.*\n[\s\S]*190\.0 GB {2}reusable inside WSL \(not counted\)/);
+  assert.equal(parseLxss(REG()), VHDX);
 });
 
-test('GH-278 2: the refusal lists Mack\'s removable items biggest first, keeps what he keeps, and only reads', () => {
-  const { removable } = plan(require_report());
+test('GH-278 2: Mack\'s keep-list, biggest first, unknown sizes never counted as 0, and it only reads', () => {
+  const { removable } = plan(parseWslReport(REPORT()));
   const where = removable.map(i => i.where);
-  for (const kept of [`/home/${I}r6`, `/home/${I}r7-trial`, '/home/paperclip/backups/staple-full-3.tgz', '/home/paperclip/backups/staple-full-2.tgz',
+  for (const kept of [`${I}r6`, `${I}r7-trial`, `${B}staple-full-3.tgz`, `${B}staple-full-2.tgz`, `${B}staple-pre-new.tgz`,
     '/home/paperclip/.paperclip/instances/default.new', '/home/paperclip/.paperclip/instances/default', `${T}installs/t6`, `${T}installs/t5`, `${T}artifact-in/bbb`]) {
     assert.ok(!where.includes(kept), `${kept} is kept`);
   }
-  assert.deepEqual(where.slice(0, 3), [`/home/${I}r5`, `/home/${I}r4`, `${T}installs/t4`], 'biggest first (equal sizes newest first)');
-  for (const gone of ['/home/paperclip/backups/staple-full-1.tgz', '/home/paperclip/backups/staple-pre-a.tgz', '/home/paperclip/.paperclip/instances/default.old',
+  for (const gone of [`${B}staple-full-1.tgz`, `${B}staple-pre-old.tgz`, '/home/paperclip/.paperclip/instances/default.old',
     `${T}.paperclip/instances/default.rolledback`, `${T}artifact-in/aaa`, `${T}staple-main`, '/r4b']) assert.ok(where.includes(gone), `${gone} is removable`);
-  // A live instance's `default` is never listed, even if it turns up under another kind.
-  assert.ok(!plan(require_report([['test-leftover', 1, 1, '/home/paperclip/.paperclip/instances/default']])).removable.some(i => /instances\/default$/.test(i.where)));
-  const m = machine({ free: 1 * GB });
-  const [msg] = diskCheck(ENV, m.deps);
-  assert.match(msg, /Nothing was deleted/);
+  assert.deepEqual(where.slice(0, 3), [`${I}r5`, `${I}r4`, `${T}installs/t4`], 'biggest first (equal sizes newest first)');
+  assert.ok(!plan(parseWslReport(REPORT({ rows: [...ROWS, ['test-leftover', 1, 1, '/home/paperclip/.paperclip/instances/default']] }))).removable.some(i => /instances\/default$/.test(i.where)), '`default` is never listed');
+  // A size that couldn't be read is unknown: listed last with "?", never as 0, and never dropped.
+  const odd = plan(parseWslReport(REPORT({ rows: [...ROWS, ['test-leftover', null, 1, `${T}r4-in`]] })));
+  assert.deepEqual(odd.removable.at(-1), { label: 'test leftover', where: `${T}r4-in`, bytes: null });
+  const m = machine({ free: 1 * GB, report: REPORT({ rows: [...ROWS, ['test-leftover', null, 1, `${T}r4-in`]] }) });
+  const [msg] = diskCheck({}, m.deps);
+  assert.match(msg, /\?\s+test leftover: \/home\/staple-test\/r4-in \(size unknown: no permission\)/);
   assert.match(msg, /13\.7 GB {2}Docker's disk on the same drive \(for information; not removable\)/);
-  assert.doesNotMatch(diskCheck({ LOCALAPPDATA: 'E:\\x' }, machine({ free: 1 * GB }).deps)[0], /Docker/, 'Docker on another drive is left out');
-  // Only reads: the registry is queried, WSL runs the read-only script as root, and the script has no way to change anything.
-  const runs = m.calls.filter(c => c.cmd);
-  assert.deepEqual(runs.map(c => [c.cmd, ...c.args]), [['reg.exe', 'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss', '/s'], ['wsl.exe', '-d', 'Ubuntu-24.04', '-u', 'root', '-e', 'bash', '-s']]);
-  assert.equal(runs[1].input, WSL_SCRIPT);
+  assert.doesNotMatch(diskCheck({}, machine({ free: 1 * GB, docker: null }).deps)[0], /Docker/);
+  // Only reads: from Windows, the registry is queried and WSL runs the read-only script as root.
+  assert.deepEqual(m.calls.filter(c => c.cmd).map(c => [c.cmd, ...c.args]), [['reg.exe', 'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss', '/s'], ['wsl.exe', '-d', 'Ubuntu-24.04', '-u', 'root', '-e', 'bash', '-s']]);
+  assert.equal(m.calls.find(c => c.cmd === 'wsl.exe').input, WSL_SCRIPT);
   assert.doesNotMatch(WSL_SCRIPT.replaceAll('2>/dev/null', '').replace(/live-install|test-install/g, ''), /\b(rm|rmdir|unlink|mv|cp|dd|truncate|tee|chmod|chown|ln|mkdir|touch|sed|find|xargs|eval|exec|sudo|apt|install|curl|wget)\b|>|\bsh\b|bash\s/, 'no command or redirect that could change a file');
 });
-function require_report(extra = []) { return parseWslReportFrom(REPORT({ extra })); }
-function parseWslReportFrom(text) { return parseWslReport(text); }
 
-test('GH-278 3: without any reading it refuses and asks Mack, never a silent pass', () => {
-  const refused = (opts, env = ENV) => has(diskCheck(env, machine(opts).deps), /Ask Mack before releasing/);
-  refused({ fail: { 'reg.exe': 'ENOENT' } });                       // not Windows, or no registry
-  refused({ reg: REG(undefined, 'Debian') });                        // the distro isn't there
+test('GH-278 3: inside WSL as staple-test: no registry, no wsl.exe, no root; reads its own disk-local.json and /mnt/<drive>', () => {
+  const locked = REPORT({ head: ['unreadable\t/home/paperclip'], rows: ROWS.filter(r => r[0].startsWith('test-')) });
+  const m = machine({ platform: 'linux', report: locked });
+  const [msg] = diskCheck({}, m.deps);
+  assert.deepEqual(m.calls.find(c => c.read), { read: '/home/staple-test/.staple/disk-local.json' });
+  assert.deepEqual(m.calls.find(c => c.statfs), { statfs: '/mnt/d' });
+  assert.equal(m.calls.find(c => c.stat).stat, `/mnt/d/Users/someone/AppData/Local/wsl/${GUID}/ext4.vhdx`);
+  assert.deepEqual(m.calls.filter(c => c.cmd).map(c => [c.cmd, ...c.args]), [['bash', '-s']], 'no reg.exe, no wsl.exe, no root');
+  assert.match(msg, /^only 4\.7 GB free on D: \(\/mnt\/d\); a release needs 5\.5 GB \(the default: the live install or instance couldn't be read as staple-test\) plus a 3 GB margin/);
+  assert.match(msg, /not readable as staple-test, so not measured: \/home\/paperclip/);
+  assert.match(msg, /old test install: \/home\/staple-test\/installs\/t4/, 'its own home is still listed');
+  assert.deepEqual(diskCheck({}, machine({ platform: 'linux', report: locked, free: 8.5 * GB }).deps), [], 'default need + margin = 8.5 GB');
+  assert.deepEqual(m.calls.find(c => c.read && c.read !== '/home/staple-test/.staple/disk-local.json'), undefined);
+  diskCheck({ STAPLE_DISK_LOCAL: '/etc/x.json' }, m.deps);
+  assert.ok(m.calls.some(c => c.read === '/etc/x.json'), 'STAPLE_DISK_LOCAL overrides');
+  assert.equal(toMnt('C:\\a\\b.vhdx'), '/mnt/c/a/b.vhdx');
+  assert.equal(toMnt('/mnt/e/x'), '/mnt/e/x');
+  assert.equal(toMnt('/home/x'), null);
+});
+
+test('GH-278 4: a missing free-space reading, or not knowing where the disk is, refuses and asks Mack; never a silent pass', () => {
+  const refused = (opts) => has(diskCheck({}, machine(opts).deps), /Ask Mack before releasing/);
+  refused({ fail: { 'reg.exe': 'ENOENT' } });
+  refused({ reg: REG('Debian') });
   refused({ fail: { statfs: 'ENOENT' } });
-  refused({ fail: { stat: 'EACCES' } });
-  refused({ fail: { 'wsl.exe': 'ETIMEDOUT' } });
-  refused({ report: REPORT().replace(/^used.*$/m, 'used\t') });     // no used figure from df
-  refused({ report: REPORT({ pc: null }) });                         // can't tell the live install
-  refused({ report: REPORT().replace(/^live-default.*\n/m, '') });  // no live instance
   refused({ free: NaN });
+  refused({ fail: { stat: 'ENOENT' } });                      // the disk moved
+  refused({ platform: 'linux', config: null });               // no disk-local.json
+  refused({ platform: 'linux', config: {} });                 // no wslDisk
+  refused({ platform: 'linux', config: 'not json' });
+  refused({ platform: 'linux', config: { wslDisk: '/home/x/ext4.vhdx' } });
+  // WSL can't be measured: the need falls back to the default, still judged on the real free space.
+  has(diskCheck({}, machine({ fail: { 'wsl.exe': 'ETIMEDOUT' } }).deps), /needs 5\.5 GB \(the default[\s\S]*not readable, so not measured: WSL \(could not be measured\)/);
+  assert.deepEqual(diskCheck({}, machine({ fail: { 'wsl.exe': 'ETIMEDOUT' }, free: 9 * GB }).deps), []);
   has(diskProblems({ error: 'x' }), /x\)\. Ask Mack/);
+});
+
+test('GH-278 5: the real script in bash: an unreadable folder and a failed du count as unknown, never 0', { skip: process.platform === 'win32' && 'bash on Windows may be WSL itself; CI runs this on Linux' }, () => {
+  const R = mkdtempSync(join(tmpdir(), 'disk-room-'));
+  const put = (rel, bytes) => { const p = join(R, rel); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, Buffer.alloc(bytes)); };
+  try {
+    put('home/paperclip/installs/a/app.bin', 3000); put('home/paperclip/installs/b/app.bin', 1000);
+    symlinkSync(join(R, 'home/paperclip/installs/a'), join(R, 'home/paperclip/pc'));
+    put('home/paperclip/.paperclip/instances/default/db.bin', 2000); put('home/paperclip/backups/staple-full-1.tgz', 50);
+    put('home/staple-test/installs/locked/secret.bin', 500); put('home/staple-test/artifact-in/x/a.bin', 10);
+    const before = execFileSync('ls', ['-laR', R], { encoding: 'utf8' });
+    chmodSync(join(R, 'home/staple-test/installs/locked'), 0o000); chmodSync(join(R, 'home/staple-test/artifact-in'), 0o000);
+    const r = parseWslReport(execFileSync('bash', ['-s'], { input: WSL_SCRIPT, encoding: 'utf8', env: { ...process.env, R } }));
+    chmodSync(join(R, 'home/staple-test/installs/locked'), 0o755); chmodSync(join(R, 'home/staple-test/artifact-in'), 0o755);
+    assert.ok(r.used > 0, 'df gave a used figure');
+    assert.equal(r.pc, join(R, 'home/paperclip/installs/a'));
+    const at = p => r.items.find(i => i.path === join(R, p));
+    assert.ok(at('home/paperclip/installs/a').bytes >= 3000);
+    assert.ok(at('home/paperclip/.paperclip/instances/default').bytes >= 2000);
+    if (process.getuid?.() !== 0) {
+      assert.equal(at('home/staple-test/installs/locked').bytes, null, 'a du that fails is unknown, not 0');
+      assert.ok(r.unreadable.includes(join(R, 'home/staple-test/artifact-in')), 'an unreadable folder is reported');
+    }
+    assert.equal(execFileSync('ls', ['-laR', R], { encoding: 'utf8' }), before, 'the script changed nothing');
+  } finally { rmSync(R, { recursive: true, force: true }); }
 });
 
 test('GH-278: release and may-release both carry the disk refusal (real git, this repo\'s own HEAD)', () => {
@@ -480,13 +530,13 @@ test('GH-278: release and may-release both carry the disk refusal (real git, thi
   const old = ms({ number: 1, state: 'closed', title: 'Release 5: Old', description: `Purpose: p\nCommit: ${head}\nLive: 2026-12-18 10:00Z` });
   const gh = { repo: REPO, get: () => null, write: () => { throw new Error('no writes'); },
     list: p => (p.startsWith('milestones?state=open') ? [rel] : p.startsWith('milestones') ? [old, rel] : p.startsWith('commits/') ? [{ name: 'package', conclusion: 'success' }] : []) };
-  const short = () => diskCheck(ENV, machine({ free: 1 * GB }).deps);
+  const short = () => diskCheck({}, machine().deps);
   const run = (args, disk) => { const logs = [], real = console.log; console.log = m => logs.push(String(m)); try { return { code: main(args, gh, undefined, disk), text: logs.join('\n') }; } finally { console.log = real; } };
   for (const args of [['may-release', head], ['release', '6', head]]) {
     const refused = run(args, short);
     assert.equal(refused.code, 1, refused.text);
-    assert.match(refused.text, /only 6\.5 GB of room on D:/);
-    assert.doesNotMatch(run(args, () => []).text, /GB of room/, 'enough room: no disk line');
+    assert.match(refused.text, /only 4\.7 GB free on D:/);
+    assert.doesNotMatch(run(args, () => []).text, /GB free on/, 'enough room: no disk line');
   }
-  assert.match(rulesText(), /plus a 3 GB margin/);
+  assert.match(rulesText(), /real free space[\s\S]*plus a 3 GB margin[\s\S]*never counted/);
 });

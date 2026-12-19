@@ -373,9 +373,10 @@ export function rulesText() {
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
    prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
-   Both it and the live installer refuse when the room for a release (free space on the WSL disk's drive, plus the unused
-   space inside that disk) is less than it needs (the live install, a copy of the live instance and a backup, measured)
-   plus a ${DISK.marginGb} GB margin, and list what Mack's keep-list would remove. They only read: deleting is Warwick's yes.
+   Both it and the live installer refuse when the real free space on the WSL disk's drive is less than a release needs
+   (the live install, a copy of the live instance and a backup, measured, else ${DISK.releaseGb} GB) plus a ${DISK.marginGb} GB margin,
+   and list what Mack's keep-list would remove. Space reusable inside WSL is shown, never counted. They only read:
+   deleting is Warwick's yes.
 8. HOT FIX only when live is broken, losing data or leaking: "Hot fix N: name", one issue, from live's commit. Same yes, no waiting.
 The live installer refuses any commit that breaks these.`;
 }
