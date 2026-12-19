@@ -10,6 +10,8 @@ A builder that has opened a PR ends its run by moving its own card to `backlog`,
 
 In the test copy's selected company plugin settings, set `repo` (`owner/name`), `label`, and `company` (the same Paperclip company ID). `interval` is an integer number of minutes, default 15; `dryRun` defaults to true. For a public repository, the GitHub token is optional. If GitHub authentication is needed, bind `githubTokenRef` to a company secret. The token is resolved only for a run and never logged.
 
+**GitHub's request limit (GH-225).** Without a token, card sync shares the machine's 60 unsigned GitHub calls an hour. When GitHub refuses because a limit is used up (403 or 429 with `retry-after`, or with `x-ratelimit-remaining: 0`), card sync doesn't fail. If the reset is within a minute, it waits and tries again in the same pass. Otherwise it changes nothing, makes no GitHub call until the reset, and tries again on the first pass after it. Both are logged as `rate-limited` (and skipped passes as `rate-limit-wait`). Any other 403 still fails the job.
+
 The host's scheduled job runs once a minute. The handler contacts GitHub only at UTC minute slots divisible by `interval`; a manual job run bypasses this gate. With no company configuration, the handler makes no network or issue calls. This periodic external reconciliation uses Paperclip's existing plugin job scheduler because GitHub changes have no webhook ingress in this plugin. The host job still fires once a minute even when there is no configuration.
 
 ## Build and install on a test copy
