@@ -59,7 +59,7 @@ expect_in "$token" 'a token on stdin reaches the check, is named as the route, a
 expect_in '' '--github-token-stdin with nothing on stdin refuses before the check' 2 'no usable token on stdin; nothing changed' '' -- "${live[@]}" --github-token-stdin "$sha"
 expect_in 'not a token; rm -rf /' '--github-token-stdin with junk on stdin refuses before the check' 2 'no usable token on stdin; nothing changed' 'rm -rf' -- "${live[@]}" --github-token-stdin "$sha"
 expect_in "$token" '--github-token-stdin is refused for the test target' 2 'only for --target live' "$token" -- --github-token-stdin --start-script "$HOME/x" "$sha"
-STAPLE_GH_READ="node /elsewhere/reader.mjs" expect_in '' 'a named STAPLE_GH_READ helper is used as given, and named' 2 'the helper named in STAPLE_GH_READ.*reader=reader.mjs token-length=0' '' -- "${live[@]}" "$sha"
+STAPLE_GH_READ="node /elsewhere/reader.mjs" expect_in '' 'a named STAPLE_GH_READ helper is used as given, and named' 2 'the helper named in STAPLE_GH_READ.*reader=/elsewhere/reader.mjs token-length=0' '' -- "${live[@]}" "$sha"
 expect 'test (no flags) as the wrong user still refuses as before' 2 'Run as staple-test with HOME=/home/staple-test' -- --dry-run
 
 ((fails == 0)) && echo 'PASS all' || { echo "FAIL $fails case(s)"; exit 1; }
