@@ -209,6 +209,9 @@ export function checkProblems({ pr, files, issue, comments, compare }) {
 
 // done: [{number, live}] of earlier releases; merged: [{number, files, issue}] between live and this commit.
 // builders: the providers that built anything in it. A feature release as a whole is reviewed by another (STA-111).
+// The date and time a release went live, wherever it sits on its "Live:" line ("Live: 2026-12-19 15:00Z" or "Live: Mack, 2026-12-19 15:00Z, for ...").
+export const liveAt = live => /\d{4}-\d{2}-\d{2} \d{2}:\d{2}Z/.exec(live ?? '')?.[0].replace(' ', 'T') ?? null;
+
 export function readyProblems({ milestone, issues, prs, merged, earlier, sha, today, builders = [] }) {
   const r = releaseOf(milestone), out = releaseProblems(milestone, issues);
   if (!r) return out;
@@ -224,6 +227,9 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   for (const p of prs.filter(p => p.state === 'open')) out.push(`PR ${p.number} is still open`);
   for (const p of prs.filter(p => p.problems?.length)) out.push(...p.problems.map(x => `PR ${p.number}: ${x}`));
   if (r.hold) out.push(`on hold: ${r.hold}`);
+  // At most one release a day (Warwick, 19 Dec 2026): each one costs a test run, a review, his yes, and a backup that fills the HP.
+  const sameDay = !r.hotfix && earlier.find(e => !e.hotfix && liveAt(e.live)?.slice(0, 10) === today.slice(0, 10));
+  if (sameDay) out.push(`one release a day: Release ${sameDay.number} went live today, so this one waits until tomorrow (UTC). Add any other ready work to it meanwhile.`);
   const tested = /^\S.*, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for ([0-9a-f]{40})$/.exec(r.tested ?? '');
   if (tested?.[1] !== sha) out.push('this commit has no pass on the test copy. After one, add to the milestone: "Tested: <who>, <YYYY-MM-DD HH:MMZ>, for <full commit>"');
   const listed = new Set(issues.map(i => i.number));
@@ -290,7 +296,7 @@ export function rulesText() {
    bridge or service needs restarting for it, Mack does that. App work (feature, upgrade, hot fix) is in a release,
    parked, or a decision.
 2. RELEASES hold only app changes. A release is a GitHub milestone named "Release N: name" with a "Purpose:" line,
-   agreed with Warwick. It has no item limit and no schedule: it goes out when its work is merged and tested.
+   agreed with Warwick. It has no item limit. At most one release goes live a day (hot fixes aside): ready work waits for the next one.
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
 4. CHECK by risk, which the script sets from the files and the type. A label may raise it; only Warwick may lower it.
    Low (nothing in the app changes): automatic tests.
@@ -377,7 +383,7 @@ export const releaseBuilders = merged => [...new Set(merged.filter(m => (m.full?
 function judgeRelease(gh, milestone, sha, run = exec) {
   const r = releaseOf(milestone), all = gh.list('milestones?state=all');
   const earlier = all.filter(m => m.number !== milestone.number).map(releaseOf).filter(Boolean);
-  const base = earlier.filter(e => e.live && e.commit).sort((a, b) => Date.parse(b.live) - Date.parse(a.live))[0];
+  const base = earlier.filter(e => liveAt(e.live) && e.commit).sort((a, b) => Date.parse(liveAt(b.live)) - Date.parse(liveAt(a.live)))[0];
   if (!base) throw new Error('no earlier release has "Live:" and "Commit:" lines, so what is new can\'t be worked out');
   const issues = issuesIn(gh, milestone), listed = new Set(issues.map(i => i.number));
   run('git', ['merge-base', '--is-ancestor', base.commit, sha]);
