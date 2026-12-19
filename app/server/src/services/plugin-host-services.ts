@@ -2993,6 +2993,10 @@ export function buildHostServices(
         if (!existing || existing.companyId !== companyId) {
           throw new Error(`Approval "${params.approvalId}" not found`);
         }
+        // #241: pairing a phone needs a signed-in board session; a plugin acting for a user can't approve one.
+        if (params.action === "approve" && existing.payload?.kind === "phone_pair") {
+          throw new Error("Phone pairing approvals must be approved from a signed-in board session");
+        }
         // Deciding an approval is a board-user action (the web app's approval
         // decision routes are board-only). Re-verify active membership at apply
         // time; never trust the plugin-supplied identity.
