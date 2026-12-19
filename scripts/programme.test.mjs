@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
+import { REPOS, agentsNamed, ciProblems, issueOf, main, parseTarget, stackProblems } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
@@ -263,4 +264,118 @@ test('one release a day: a second release the same UTC day is refused, the next 
   const hotfixToday = ready({ today, earlier: [{ number: 1, hotfix: true, live: '2026-12-19 10:00Z' }] });
   assert.ok(!hotfixToday.some(p => p.startsWith('one release a day')));
   assert.equal(liveAt('Mack, 2026-12-19 15:00Z, for abc'), '2026-12-19T15:00Z');
+});
+
+// ---- GH-262: the FusionOSv2 repos, under the same rules ----
+const BRAIN = 'FusionOSv2/brain', APP = 'FusionOSv2/staple-app';
+
+test('GH-262 Done when 1: brief, pr and merge take "<owner/name>#<n>" for the allow-listed repos; a plain number is still staple', () => {
+  assert.deepEqual(parseTarget('12'), { repo: REPO, number: 12 });
+  assert.deepEqual(parseTarget('FusionOSv2/brain#5'), { repo: BRAIN, number: 5 });
+  assert.deepEqual(parseTarget('fusionosv2/Staple-App#3'), { repo: APP, number: 3 });
+  assert.deepEqual(parseTarget('brain#7'), { repo: BRAIN, number: 7 });
+  for (const bad of ['other/brain#5', 'FusionOSv2/other#1', 'brain#', '#5', 'brain#5x', '../x#1', '']) assert.equal(parseTarget(bad), null, bad);
+  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, REPO].sort());
+  // Their issues live in staple: GH-<n> or an explicit staple reference; a bare "#n" there is that repo's own issue.
+  assert.equal(issueOf({ title: 'GH-259: rebuild', body: '' }, BRAIN), 259);
+  assert.equal(issueOf({ title: 'x', head: { ref: 'gh-261-lens' }, body: '' }, BRAIN), 261);
+  assert.equal(issueOf({ title: 'x', body: 'Requirement: https://github.com/warwickallan/staple/issues/260' }, BRAIN), 260);
+  assert.equal(issueOf({ title: 'x', body: 'Part of #5' }, BRAIN), null);
+  assert.equal(issueOf({ title: 'x', body: 'Part of #5' }), 5, 'in staple a bare #n is still its own issue');
+});
+
+test('GH-262 Done when 1: the same checks (verdict at the head SHA, checker allowed for the risk, Built by) apply there; risk starts at normal', () => {
+  const low = issue({ labels: ['type:tool', 'risk:low', 'ready-to-build'] });
+  assert.equal(riskOf({ files: ['src/core/x.mjs'], issue: low, repo: BRAIN }), 'normal', 'a risk:low label cannot take a governed repo below normal');
+  assert.equal(riskOf({ files: ['migrations/005.sql'], issue: low, repo: BRAIN }), 'high');
+  assert.equal(riskOf({ files: ['.github/workflows/build.yml'], issue: low, repo: APP }), 'high');
+  assert.equal(riskOf({ files: ['app/src/main/x.kt'], issue: low, repo: APP }), 'normal');
+  assert.equal(riskOf({ files: ['src/core/x.mjs'], issue: low, repo: BRAIN, comments: [say('Risk: low', 'warwickallan')] }), 'low', 'only Warwick lowers it');
+  // App files there aren't released through staple milestones.
+  assert.deepEqual(prProblems(job({ files: ['app/src/main/x.kt'], repo: APP })), []);
+  has(prProblems(job({ files: ['app/src/main/x.kt'], repo: APP, pr: pr({ body: 'no line' }) })), /Built by/);
+  const c = (comments, o = {}) => checkProblems({ ...job({ files: ['app/src/main/x.kt'], ...o }), comments, repo: APP });
+  assert.deepEqual(c([verdict('PASS', '', 'Gravity')]), []);
+  has(c([]), /no checker/);
+  has(c([verdict('PASS', '', 'Gravity', OLD.slice(0, 8))]), /older version/);
+  has(c([verdict('PASS', '', 'Veritas')]), /both claude/);
+  assert.deepEqual(c([verdict('PASS', '', 'Gravity')], { issue: issue({ labels: ['type:tool', 'risk:low', 'ready-to-build'] }) }), [], 'still checked at normal');
+  has(checkProblems({ ...job({ files: ['src/x.mjs'] }), comments: [], repo: BRAIN }), /no checker/, 'risk:normal there always needs a checker');
+  assert.throws(() => riskOf({ files: [], repo: 'other/repo' }), /not a repo these rules govern/);
+  assert.match(briefText({ ...job(), repo: BRAIN }), /^CHECK of FusionOSv2\/brain PR 3 /);
+});
+
+test('GH-262 Done when 2: a relayed verdict counts only if it starts "Cross-family check" and names the checker, not the relayer', () => {
+  const c = comments => checkProblems({ ...job({ files: ['src/x.mjs'] }), comments, repo: APP });
+  const relay = (body) => say(body, 'marley-wa[bot]');
+  const at = `at \`${SHA.slice(0, 8)}\``;
+  assert.deepEqual(c([relay(`Cross-family check (Gravity, ${at}): **PASS**\nRelayed by Marley; Gravity can't reach this repo.`)]), [], 'a relay naming the checker counts, as the checker');
+  has(c([relay(`Relaying Gravity's verdict:\nCross-family check (Gravity, ${at}): **PASS**`)]), /no checker/, 'not first: it does not count');
+  has(c([relay(`Gravity says: Cross-family check (Gravity, ${at}): **PASS**`)]), /no checker/);
+  has(c([relay(`Cross-family check (Marley for Gravity, ${at}): **PASS**`)]), /names marley and gravity/);
+  has(c([relay(`Cross-family check (Gravity via Marley, ${at}): **PASS**`)]), /names gravity and marley/);
+  has(c([relay(`Cross-family check (Marley, ${at}): **PASS**`)]), /both claude/, 'naming the relayer makes it the relayer\'s own check');
+  assert.deepEqual(agentsNamed('Gravity / Antigravity / Gemini 4'), ['gravity'], 'Antigravity is a product, not a second agent');
+  assert.deepEqual(agentsNamed('Veritas, fresh'), ['veritas']);
+});
+
+test('GH-262 Done when 3: a stacked PR refuses to merge until its base PR has merged', () => {
+  const stacked = { number: 5, base: { ref: 'gh-258-canonicaliser' } };
+  assert.deepEqual(stackProblems({ pr: { base: { ref: 'main' } } }), []);
+  has(stackProblems({ pr: stacked, basePrs: [{ number: 3, state: 'open', merged_at: null }] }), /stacked on PR 3 \(gh-258-canonicaliser\), which hasn't merged/);
+  has(stackProblems({ pr: stacked, basePrs: [{ number: 3, state: 'closed', merged_at: '2026-12-20T00:00:00Z' }] }), /PR 3, has merged: retarget this PR to main/);
+  has(stackProblems({ pr: stacked, basePrs: [] }), /not a PR to main/);
+  assert.deepEqual(stackProblems({ pr: { base: { ref: 'trunk' } }, defaultBranch: 'trunk' }), []);
+});
+
+test('GH-262 Done when 4: a repo with no CI needs the checker\'s own test run on the PASS; the others need their CI', () => {
+  const c = rest => checkProblems({ ...job({ files: ['src/x.mjs'] }), comments: [verdict('PASS', rest, 'Gravity')], repo: BRAIN });
+  has(c('Looks good.'), /FusionOSv2\/brain has no CI, so the PASS must state the checker's own test run on a "Ran:" line/);
+  has(c('Ran:'), /"Ran:" line/, 'an empty Ran: line is not a run');
+  assert.deepEqual(c('Ran: npm test, 115/115 pass'), []);
+  assert.deepEqual(checkProblems({ ...job({ files: ['app/x.kt'] }), comments: [verdict('PASS', 'Looks good.', 'Gravity')], repo: APP }), [], 'a repo with CI relies on its CI');
+  assert.match(briefText({ ...job(), repo: BRAIN }), /has no CI: run its tests yourself/);
+  assert.doesNotMatch(briefText({ ...job(), repo: APP }), /has no CI/);
+  assert.deepEqual(ciProblems(BRAIN, { status: 'no CI', runs: [] }), []);
+  has(ciProblems(APP, { status: 'no CI', runs: [] }), /CI is no CI/);
+  assert.deepEqual(ciProblems(APP, { status: 'PASS', runs: [{}] }), []);
+  has(ciProblems(REPO, { status: 'PASS', name: 'build', runs: [{}] }), /the gate is PASS/, 'staple still needs its gate job');
+  assert.deepEqual(ciProblems(REPO, { status: 'PASS', name: 'staple-gate / gate', runs: [{}] }), []);
+});
+
+test('GH-262 Done when 5: writes go through the caller\'s own identity, told which repo, and never as Warwick', () => {
+  const seen = [], run = (cmd, args) => { seen.push([cmd, ...args]); return '{}'; };
+  const env = { STAPLE_GH: 'node C:/x/85-gh-as.mjs Marley gh', STAPLE_GH_READ: 'node scripts/gh-read.mjs' };
+  const brain = github(env, run, BRAIN);
+  brain.get('pulls/5'); brain.write(['pr', 'merge', '5', '-R', BRAIN]);
+  assert.deepEqual(seen[0], ['node', 'C:/x/85-gh-as.mjs', 'Marley', '--repo', BRAIN, 'gh', 'api', `repos/${BRAIN}/pulls/5`], 'gh-read serves staple only, so reads use the agent too');
+  assert.deepEqual(seen[1], ['node', 'C:/x/85-gh-as.mjs', 'Marley', '--repo', BRAIN, 'gh', 'pr', 'merge', '5', '-R', BRAIN]);
+  github(env, run).write(['pr', 'merge', '1']);
+  assert.deepEqual(seen[2], ['node', 'C:/x/85-gh-as.mjs', 'Marley', 'gh', 'pr', 'merge', '1'], 'staple is unchanged');
+  assert.throws(() => github({}, run, BRAIN).write(['pr', 'merge', '5']), /STAPLE_GH/);
+  assert.throws(() => github(env, run, 'evil/repo'), /not a repo these rules govern/);
+});
+
+test('GH-262: merge of a brain PR goes through every rule and merges with the agent identity at the head SHA', () => {
+  const head = SHA, writes = [], logs = [], real = console.log;
+  const staple = { repo: REPO, get: p => (p === 'issues/259' ? issue({ number: 259 }) : null), list: () => [], write: () => { throw new Error('staple write'); } };
+  const brainPr = { number: 5, title: 'GH-259: rebuild', body: 'Built by: Keel / Claude Code / claude-opus-5-5', state: 'open', draft: false, changed_files: 1, created_at: '2026-12-19T18:00:00Z', head: { sha: head, ref: 'gh-259-rebuild' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+  const brain = (comments, base = brainPr.base, basePrs = []) => ({
+    repo: BRAIN,
+    get: p => (p === 'pulls/5' ? { ...brainPr, base } : null),
+    list: p => (p.startsWith('pulls/5/files') ? [{ filename: 'src/core/rebuild.mjs' }] : p.startsWith('issues/5/comments') ? comments : p.startsWith('commits/') ? [] : p.startsWith('pulls?state=all&head=') ? basePrs : p.startsWith('pulls?') ? [brainPr] : []),
+    write: args => { writes.push(args); return ''; },
+  });
+  const pass = say(`Cross-family check (Carbon, at \`${head.slice(0, 8)}\`): **PASS**\nRan: npm test, 115/115 pass`, 'carbon-wa[bot]');
+  console.log = m => logs.push(String(m));
+  try {
+    assert.equal(main(['merge', 'brain#5'], staple, () => brain([pass], { ref: 'gh-258-canonicaliser', repo: { default_branch: 'main' } }, [{ number: 3, state: 'open' }])), 1);
+    assert.match(logs.at(-1), /stacked on PR 3/);
+    assert.equal(main(['merge', 'brain#5'], staple, () => brain([say(pass.body.replace(/\nRan:.*/, ''), 'carbon-wa[bot]')])), 1);
+    assert.match(logs.at(-1), /Ran:/);
+    assert.equal(writes.length, 0, 'nothing merged while refused');
+    assert.equal(main(['merge', 'brain#5'], staple, () => brain([pass])), 0);
+    assert.deepEqual(writes, [['pr', 'merge', '5', '-R', BRAIN, '--merge', '--match-head-commit', head]]);
+    assert.match(logs.at(-1), /^FusionOSv2\/brain PR 5 merged\./);
+  } finally { console.log = real; }
 });

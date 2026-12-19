@@ -8,6 +8,7 @@
 //   node scripts/programme.mjs pr <n>               may this PR be built and merged under the rules? (the gate runs this)
 //   node scripts/programme.mjs brief <n>            the checker's brief for this PR, or the re-check brief after a FAIL
 //   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge
+//   node scripts/programme.mjs pr|brief|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
 //   node scripts/programme.mjs release <n> <sha>    is it ready, and what is in it? Prints the go-live request
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
 //
@@ -47,6 +48,35 @@ export const BLOCKERS = ['done-when', 'lost data', 'leak', 'now broken', 'no way
 // Changing these can lose data, open access or stop us going back, so the change is always high risk (STA-111).
 const NEVER_LOW = [/^\.github\/workflows\//, /^app\/packages\/db\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i,
   /^scripts\/(staple-|programme)(?!.*\.test\.)/, /^scripts\/ci-gate\.mjs$/];
+// GH-262: the repos these rules govern. A plain PR number means this repo. Every repo's issues live here, in
+// warwickallan/staple. The other repos aren't released through milestones (their app ships on its own), so every
+// change there is the product: risk starts at normal. `ci`: 'gate' needs the gate job, 'all' needs every check
+// green, null means the repo has no CI, so the checker's PASS must state its own test run on a "Ran:" line.
+export const REPOS = Object.freeze({
+  [REPO]: Object.freeze({ ci: 'gate', released: true, base: 'low', high: NEVER_LOW }),
+  'FusionOSv2/staple-app': Object.freeze({ ci: 'all', released: false, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(auth|permissions?|secrets?|signing|keystore)[^/]*/i] }),
+  'FusionOSv2/brain': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+});
+const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
+// "<n>", "<owner/name>#<n>" or "<name>#<n>"; null if it isn't a PR in a governed repo.
+export function parseTarget(arg) {
+  const s = String(arg ?? '').trim();
+  if (/^\d+$/.test(s)) return { repo: REPO, number: Number(s) };
+  const m = /^(?:([\w.-]+)\/)?([\w.-]+)#(\d+)$/.exec(s);
+  if (!m) return null;
+  const repo = m[1] ? Object.keys(REPOS).find(r => r.toLowerCase() === `${m[1]}/${m[2]}`.toLowerCase()) : SHORT[m[2].toLowerCase()];
+  return repo ? { repo, number: Number(m[3]) } : null;
+}
+const rulesFor = repo => REPOS[repo] ?? (() => { throw new Error(`${repo} is not a repo these rules govern`); })();
+// Which issue a PR answers. In another repo, a bare "#n" would mean that repo's own issue, so only "GH-<n>:" in the
+// title, a gh-<n>- branch, or an explicit warwickallan/staple reference count.
+const STAPLE_REF = /warwickallan\/staple(?:#|\/issues\/)(\d+)(?!\d)/i;
+export function issueOf(pr, repo = REPO) {
+  if (repo === REPO) return issueOfPr(pr);
+  const t = /^\s*GH-(\d+):/i.exec(pr.title ?? '') ?? /^gh-(\d+)-/i.exec(pr.head?.ref ?? '') ?? STAPLE_REF.exec(pr.body ?? '');
+  return t ? Number(t[1]) : null;
+}
+
 const TRUSTED = new Set(['warwickallan', ...['marley-wa', 'mack-wa', 'keel-wa', 'carbon-wa', 'gravity-wa', 'veritas-wa', 'pax-wa', 'gpt-staple'].map(a => `${a}[bot]`)]);
 // Provider is the company that made the model (STA-111). A verdict must name the checker's model, matched here.
 const MODELS = [['claude', /claude|opus|sonnet|haiku|fable/i], ['gemini', /gemini/i], ['gpt', /\bgpt|codex/i], ['grok', /grok/i], ['meta', /\bmuse|llama/i], ['kimi', /\bkimi/i]];
@@ -71,12 +101,14 @@ export function modelFamily(text) {
 }
 // Risk is set by the script (STA-111): high for the never-low files, hot fixes and upgrades; normal when the app
 // changes; otherwise low. A risk label may raise it. Only a comment from Warwick ("Risk: low") may lower it.
-export function riskOf({ files, issue, comments = [] }) {
+export function riskOf({ files, issue, comments = [], repo = REPO }) {
   const said = comments.filter(c => c.user?.login === 'warwickallan')
     .map(c => /^[\s*]*Risk:\s*(low|normal|high)\b/im.exec(c.body ?? '')?.[1].toLowerCase()).filter(Boolean).at(-1);
   if (said) return said;
   const type = issue ? typed(issue, TYPES) : [];
-  const set = files.some(f => NEVER_LOW.some(re => re.test(f))) || type.some(t => t === 'type:hotfix' || t === 'type:upgrade') ? 2 : files.some(inApp) ? 1 : 0;
+  const R = rulesFor(repo);
+  const set = files.some(f => R.high.some(re => re.test(f))) || type.some(t => t === 'type:hotfix' || t === 'type:upgrade') ? 2
+    : Math.max(LEVELS.indexOf(R.base), R.released && files.some(inApp) ? 1 : 0);
   const label = Math.max(-1, ...(issue ? typed(issue, RISKS) : []).map(r => LEVELS.indexOf(r.slice(5))));
   return LEVELS[Math.max(set, label)];
 }
@@ -152,12 +184,12 @@ export function releaseProblems(milestone, issues) {
 export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f));
 export const inApp = f => f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f);
 
-export function prProblems({ pr, files, issue, issuePrs, siblings, comments = [] }) {
+export function prProblems({ pr, files, issue, issuePrs, siblings, comments = [], repo = REPO }) {
   if (wordsOnly(files)) return [];
   if (!issue) return ['the PR names no issue: start the title "GH-<n>:" or write "Part of #<n>"'];
   const out = issueProblems(issue);
   if (issue.state !== 'open') out.push(`#${issue.number} is closed`);
-  if (files.some(inApp) && !releaseOf(issue.milestone)?.open) out.push(`this changes the app, so #${issue.number} must be feature, upgrade or hotfix work in an open release`);
+  if (rulesFor(repo).released && files.some(inApp) && !releaseOf(issue.milestone)?.open) out.push(`this changes the app, so #${issue.number} must be feature, upgrade or hotfix work in an open release`);
   if (issue.milestone && issue.milestone.state !== 'open') out.push(`"${issue.milestone.title}" is closed`);
   if (!names(issue).includes('ready-to-build')) out.push(`#${issue.number} is not marked ready-to-build`);
   const points = doneWhen(issue.body);
@@ -166,14 +198,18 @@ export function prProblems({ pr, files, issue, issuePrs, siblings, comments = []
   if (issuePrs > RULES.maxPrs) out.push(`#${issue.number} would have ${issuePrs} PRs; the most is ${RULES.maxPrs}. Put fixes in the open PR`);
   if (issue.milestone && siblings) out.push(...releaseProblems(issue.milestone, siblings).filter(p => !out.includes(p) && !/^#/.test(p)));
   if (/MISSING|:\s*$/.test(traceLine(pr.body, 'Built by'))) out.push('the PR has no "Built by:" line');
-  if (riskOf({ files, issue, comments }) === 'high' && /MISSING|:\s*$/.test(traceLine(pr.body, 'Way back'))) out.push('high risk: the PR needs a "Way back:" line');
+  if (riskOf({ files, issue, comments, repo }) === 'high' && /MISSING|:\s*$/.test(traceLine(pr.body, 'Way back'))) out.push('high risk: the PR needs a "Way back:" line');
   return out;
 }
 
 // Comments oldest first. Only known authors count: the repo is public, so anyone can type "PASS".
 // compare(sha) gives the change from that commit to the PR's head, as GitHub's [{filename, patch}].
-export function checkProblems({ pr, files, issue, comments, compare }) {
-  const risk = riskOf({ files, issue, comments });
+// The agents a verdict's "(...)" names. A relayed verdict names the checker only: naming two agents ("Marley for
+// Gravity") leaves it unclear whose check it is, so it doesn't count (GH-262).
+export const agentsNamed = who => [...new Set((String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? []).filter(w => Object.hasOwn(NAMES, w)))];
+
+export function checkProblems({ pr, files, issue, comments, compare, repo = REPO }) {
+  const risk = riskOf({ files, issue, comments, repo });
   if (wordsOnly(files) || risk === 'low') return [];
   const head = pr.head.sha, verdicts = [];
   for (const c of comments.filter(c => TRUSTED.has(c.user?.login))) {
@@ -186,6 +222,7 @@ export function checkProblems({ pr, files, issue, comments, compare }) {
   if (!last) return ['no checker\'s verdict yet'];
   const built = traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim(), builder = family(built), checker = family(last.who);
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
+  if (agentsNamed(last.who).length > 1) return [`the verdict names ${agentsNamed(last.who).join(' and ')}: a verdict, relayed or not, names only the checking agent, e.g. "(Gravity, at \`<sha>\`)"`];
   if (!checker) return ['can\'t tell the checker\'s provider; the verdict must name the agent, e.g. "(Gravity, at `<sha>`)"'];
   // A re-check answers a FAIL. A new check after a PASS, on changed code, is a first check again.
   const fresh = /\bfresh\b/i.test(last.who), recheck = verdicts.at(-2)?.verdict === 'FAIL', fails = verdicts.filter(v => v.verdict === 'FAIL').length;
@@ -202,7 +239,10 @@ export function checkProblems({ pr, files, issue, comments, compare }) {
     if (patch && compare && sameChanges(patch, compare(last.sha))) return [];
     return ['the last verdict is for an older version; ask for a re-check of the changes only ("programme.mjs brief")'];
   }
-  if (last.verdict === 'PASS') return [];
+  if (last.verdict === 'PASS') {
+    if (!rulesFor(repo).ci && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return [`${repo} has no CI, so the PASS must state the checker's own test run on a "Ran:" line`];
+    return [];
+  }
   if (!BLOCKERS.some(b => last.blocks?.toLowerCase().includes(b))) return [`the FAIL names none of the allowed reasons on a "Blocks:" line (${BLOCKERS.join('; ')}); ask the checker to restate it`];
   return [fails < RULES.checksBeforeRuling ? `checker failed it: ${last.blocks}` : `failed twice: ${last.blocks}. Marley fixes it, drops it from the release, or rules`];
 }
@@ -245,6 +285,16 @@ export function yesProblems(release, sha) {
   return yes[2] === sha ? [] : ['the yes was for a different commit'];
 }
 
+// GH-262: a stacked PR (based on another PR's branch) merges only after that PR has, and then only once retargeted.
+// basePrs: the PRs whose head is this PR's base branch.
+export function stackProblems({ pr, basePrs = [], defaultBranch = 'main' }) {
+  if (pr.base?.ref === defaultBranch) return [];
+  const open = basePrs.find(p => p.state === 'open'), merged = basePrs.find(p => p.merged_at);
+  if (open) return [`stacked on PR ${open.number} (${pr.base.ref}), which hasn't merged: merge that one first`];
+  if (merged) return [`its base, PR ${merged.number}, has merged: retarget this PR to ${defaultBranch}, merge ${defaultBranch} in, and ask again`];
+  return [`not a PR to ${defaultBranch}, and no PR has ${pr.base?.ref} as its branch`];
+}
+
 // The last trusted FAIL, when the PR has moved on from it: then the brief is for the re-check.
 export function failToRecheck({ pr, comments = [] }) {
   const v = comments.filter(c => TRUSTED.has(c.user?.login)).map(c => ({ c, v: parseVerdict(c, pr.head.sha) })).filter(x => x.v).at(-1);
@@ -258,28 +308,30 @@ const section = (body, name) => {
 };
 
 // The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
-export function briefText({ pr, files, issue, comments = [], fix, ci }) {
-  const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments });
+export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REPO }) {
+  const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments, repo });
+  const where = repo === REPO ? '' : `${repo} `;
+  const noCi = rulesFor(repo).ci ? [] : ['', `${repo} has no CI: run its tests yourself and put what ran, with the counts, on a "Ran:" line. A PASS without one doesn't count.`];
   const verdict = re => `Your verdict's first line: Cross-family check (<your name>${re}, at \`${at}\`): **PASS** or **FAIL**`;
   if (fail) return [
-    `RE-CHECK of PR ${pr.number} (${pr.html_url ?? ''}): the fixes since \`${fail.sha}\`, now at \`${at}\`.`,
+    `RE-CHECK of ${where}PR ${pr.number} (${pr.html_url ?? ''}): the fixes since \`${fail.sha}\`, now at \`${at}\`.`,
     '', 'The FAIL being answered:', fail.body.trim(),
     '', 'The fix:', ...(fix ?? []).map(f => `--- ${f.filename}\n${f.patch ?? '(no text diff)'}`),
     '', 'Tests on this commit:', ...(ci ?? []).map(r => `  ${r.status}  ${r.name}`),
-    '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.',
+    '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.', ...noCi,
     `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), 'Then @mention Marley in Buzz #staple with the verdict.',
   ].join('\n');
   const intro = String(issue?.body ?? '').replace(/\r/g, '').split(/\n\s*\n|\n#/)[0].trim();
   const done = section(issue?.body, '(done when|acceptance)'), risks = section(issue?.body, 'risks?');
   return [
-    `CHECK of PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
+    `CHECK of ${where}PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
     issue ? `Issue #${issue.number}: ${issue.title}` : 'No issue.', intro,
     '', `Risk: ${risk}, set by the script. ${risk === 'high' ? 'Only a checker from a provider other than the builder\'s counts.' : 'Another provider, or a fresh chat of the builder\'s provider, not started by the builder.'}`,
     '', `Model: use the one your own instructions name for ${risk} risk.`,
     '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
     ...(risks.length ? ['', 'Look hardest at:', ...risks] : []),
     '', `Files changed (${files.length}):`, ...files.slice(0, 40).map(f => `  ${f}`), ...(files.length > 40 ? ['  ...'] : []),
-    '', 'Run the tests that prove each point and the suites for these files. List what ran, and what you couldn\'t run, on a "Ran:" line.',
+    '', 'Run the tests that prove each point and the suites for these files. List what ran, and what you couldn\'t run, on a "Ran:" line.', ...noCi,
     `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
     'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check.',
     'At most 5 findings, ranked; each note one line. Out of scope: style, naming, refactors, anything outside the diff.',
@@ -313,6 +365,9 @@ export function rulesText() {
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
+   The same rules govern ${Object.keys(REPOS).filter(r => r !== REPO).join(' and ')}: "brief|pr|merge <owner/name>#<PR>".
+   Their issues live here; every change there starts at normal risk; a repo with no CI needs the checker's own
+   test run on the PASS's "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
 7. RELEASE the app when its work is ready. Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
@@ -324,13 +379,22 @@ The live installer refuses any commit that breaks these.`;
 // ---- GitHub ---------------------------------------------------------------------------------------
 
 const exec = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-export function github(env = process.env, run = exec) {
-  const own = (env.STAPLE_GH ?? '').split(' ').filter(Boolean);
-  // GH-249: STAPLE_GH_READ is a read-only stand-in for `gh` (scripts/gh-read.mjs on live). It is never used to write.
-  const readOnly = (env.STAPLE_GH_READ ?? '').split(' ').filter(Boolean);
+// GH-262: for another repo, a gh-as identity is told which repo its token is for ("<Agent> --repo <owner/name>").
+function forRepo(cmd, repo) {
+  if (repo === REPO) return cmd;
+  const at = cmd.findIndex(w => /gh-as\.mjs$/i.test(w));
+  return at < 0 || at + 1 >= cmd.length ? cmd : [...cmd.slice(0, at + 2), '--repo', repo, ...cmd.slice(at + 2)];
+}
+export function github(env = process.env, run = exec, repo = REPO) {
+  rulesFor(repo);
+  const own = forRepo((env.STAPLE_GH ?? '').split(' ').filter(Boolean), repo);
+  // GH-249: STAPLE_GH_READ is a read-only stand-in for `gh` (scripts/gh-read.mjs on live). It is never used to write,
+  // and it serves this repo only.
+  const readOnly = repo === REPO ? (env.STAPLE_GH_READ ?? '').split(' ').filter(Boolean) : [];
   const read = readOnly.length ? readOnly : own.length ? own : ['gh'];
   return {
-    get: path => JSON.parse(run(read[0], [...read.slice(1), 'api', `repos/${REPO}/${path}`])),
+    repo,
+    get: path => JSON.parse(run(read[0], [...read.slice(1), 'api', `repos/${repo}/${path}`])),
     list(path) {
       const out = [];
       for (let page = 1; ; page++) {
@@ -357,24 +421,33 @@ function filesOf(gh, pr) {
   return files;
 }
 
-function loadPr(gh, n) {
-  const pr = gh.get(`pulls/${n}`), files = filesOf(gh, pr), number = issueOfPr(pr);
-  let issue = number ? gh.get(`issues/${number}`) : null;
+// gh reads the PR's own repo; staple reads this repo, where every issue lives.
+function loadPr(gh, n, staple = gh) {
+  const repo = gh.repo ?? REPO, pr = gh.get(`pulls/${n}`), files = filesOf(gh, pr), number = issueOf(pr, repo);
+  let issue = number ? staple.get(`issues/${number}`) : null;
   if (issue?.pull_request) issue = null;
-  return { pr, files, issue, comments: gh.list(`issues/${n}/comments`) };
+  return { pr, files, issue, comments: gh.list(`issues/${n}/comments`), repo };
 }
 const compareTo = (gh, pr) => sha => gh.get(`compare/${sha}...${pr.head.sha}`).files ?? [];
 
 const recentPrs = gh => gh.list('pulls?state=all&sort=created&direction=desc').filter(p => p.created_at >= RULES.start && (p.state === 'open' || p.merged_at));
 
-function judgePr(gh, n) {
-  const x = loadPr(gh, n);
-  const siblings = x.issue?.milestone ? issuesIn(gh, x.issue.milestone) : null;
-  const issuePrs = x.issue ? recentPrs(gh).filter(p => issueOfPr(p) === x.issue.number).length : 0;
+function judgePr(gh, n, staple = gh) {
+  const x = loadPr(gh, n, staple);
+  const siblings = x.issue?.milestone ? issuesIn(staple, x.issue.milestone) : null;
+  const issuePrs = x.issue ? recentPrs(gh).filter(p => issueOf(p, x.repo) === x.issue.number).length : 0;
   return { ...x, problems: prProblems({ ...x, issuePrs, siblings }) };
 }
 
 const checked = (gh, x) => checkProblems({ ...x, compare: compareTo(gh, x.pr) });
+
+// Is the repo's CI green for this commit? A repo with no CI relies on the checker's "Ran:" line instead (checkProblems).
+export function ciProblems(repo, ci) {
+  const mode = rulesFor(repo).ci;
+  if (mode === 'gate') return ci.status === 'PASS' && /gate$/.test(ci.name ?? '') ? [] : [`the gate is ${ci.status}`];
+  if (mode === 'all') return ci.status === 'PASS' && ci.runs.length ? [] : [`CI is ${ci.status}`];
+  return [];
+}
 
 // Who built the release: only PRs that change the app count, since a release holds only app changes (Warwick, 18 Dec 2026).
 export const releaseBuilders = merged => [...new Set(merged.filter(m => (m.full?.files ?? m.files ?? []).some(f => inApp(f.filename ?? f)))
@@ -402,7 +475,7 @@ function judgeRelease(gh, milestone, sha, run = exec) {
   return { r, base, issues, merged, problems };
 }
 
-function main([command, a, b], gh = github()) {
+export function main([command, a, b], gh = github(), ghFor = repo => github(process.env, exec, repo)) {
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
   if (command === 'setup') {
@@ -432,22 +505,28 @@ function main([command, a, b], gh = github()) {
     if (new Date().toISOString() >= RULES.sameProviderReview) problems.push(`due since ${RULES.sameProviderReview}: compare same-provider and other-provider checks (STA-111), then change or keep the rule by PR`);
     return say(problems, 'Everything is in place.');
   }
-  if (command === 'brief' && /^\d+$/.test(a ?? '')) {
-    const x = loadPr(gh, a), fail = failToRecheck(x);
-    const extra = fail ? { fix: compareTo(gh, x.pr)(fail.sha), ci: summariseCi(gh.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
+  const target = ['brief', 'pr', 'merge'].includes(command) ? parseTarget(a) : null;
+  if (['brief', 'pr', 'merge'].includes(command) && a && !target) return say([`"${a}" is not a PR here or in ${Object.keys(REPOS).filter(r => r !== REPO).join(' or ')} ("<n>" or "<owner/name>#<n>")`]);
+  const g = target && target.repo !== REPO ? ghFor(target.repo) : gh, n = target ? String(target.number) : null;
+  const name = target && target.repo !== REPO ? `${target.repo} PR ${n}` : `PR ${n}`;
+  if (command === 'brief' && target) {
+    const x = loadPr(g, n, gh), fail = failToRecheck(x);
+    const extra = fail ? { fix: compareTo(g, x.pr)(fail.sha), ci: summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
     console.log(briefText({ ...x, ...extra }));
     return 0;
   }
-  if ((command === 'pr' || command === 'merge') && /^\d+$/.test(a ?? '')) {
-    const x = judgePr(gh, a);
-    if (command === 'pr') return say(x.problems, `PR ${a} follows the programme.`);
-    const ci = summariseCi(gh.list(`commits/${x.pr.head.sha}/check-runs`));
-    const problems = [...x.problems, ...checked(gh, x)];
-    if (ci.status !== 'PASS' || !/gate$/.test(ci.name ?? '')) problems.push(`the gate is ${ci.status}`);
-    if (x.pr.state !== 'open' || x.pr.draft || x.pr.base.ref !== 'main') problems.push('not an open, finished PR to main');
+  if ((command === 'pr' || command === 'merge') && target) {
+    const x = judgePr(g, n, gh);
+    if (command === 'pr') return say(x.problems, `${name} follows the programme.`);
+    const ci = summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`));
+    const problems = [...x.problems, ...checked(g, x), ...ciProblems(x.repo, ci)];
+    if (x.pr.state !== 'open' || x.pr.draft) problems.push('not an open, finished PR');
+    const defaultBranch = x.pr.base?.repo?.default_branch ?? 'main';
+    const basePrs = x.pr.base?.ref && x.pr.base.ref !== defaultBranch ? g.list(`pulls?state=all&head=${x.repo.split('/')[0]}:${x.pr.base.ref}`) : [];
+    problems.push(...stackProblems({ pr: x.pr, basePrs, defaultBranch }));
     if (problems.length) return say(problems);
-    gh.write(['pr', 'merge', a, '-R', REPO, '--merge', '--match-head-commit', x.pr.head.sha]);
-    console.log(`PR ${a} merged. The app on live is unchanged${x.files.some(inApp) ? ' until this is released' : ''}.`);
+    g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha]);
+    console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? ' until this is released' : ''}.`);
     return 0;
   }
   if ((command === 'release' && a && b) || (command === 'may-release' && a)) {
