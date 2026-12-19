@@ -2,7 +2,7 @@
 // Run: node --test scripts/programme.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 
@@ -252,4 +252,15 @@ test('programme reads through STAPLE_GH_READ, and that never lets it write (GH-2
   const g2 = github({ STAPLE_GH_READ: 'node r.mjs', STAPLE_GH: 'node gh-as.mjs Marley gh' }, (cmd, args) => { both.push([cmd, ...args]); return '{}'; });
   g2.get('issues/1'); g2.write(['pr', 'comment', '1']);
   assert.deepEqual(both.map(c => c.slice(0, 2)), [['node', 'r.mjs'], ['node', 'gh-as.mjs']], 'reads via the reader, writes via the agent identity');
+});
+
+test('one release a day: a second release the same UTC day is refused, the next day is not', () => {
+  const today = '2026-12-19T16:30:00Z';
+  const same = ready({ today, earlier: [{ number: 5, hotfix: false, live: 'Mack, 2026-12-19 15:00Z, for abc' }] });
+  assert.ok(same.some(p => p.startsWith('one release a day: Release 5')));
+  const next = ready({ today: '2026-12-20T09:00:00Z', earlier: [{ number: 5, hotfix: false, live: '2026-12-19 15:00Z' }] });
+  assert.ok(!next.some(p => p.startsWith('one release a day')));
+  const hotfixToday = ready({ today, earlier: [{ number: 1, hotfix: true, live: '2026-12-19 10:00Z' }] });
+  assert.ok(!hotfixToday.some(p => p.startsWith('one release a day')));
+  assert.equal(liveAt('Mack, 2026-12-19 15:00Z, for abc'), '2026-12-19T15:00Z');
 });
