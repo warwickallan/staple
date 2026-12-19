@@ -221,6 +221,12 @@ test('gh-read only ever GETs, refuses redirects, and sends the token only as a h
   assert.equal(f.calls[0].init.redirect, 'error');
   assert.equal(f.calls[0].init.headers.Authorization, `Bearer ${TOKEN}`);
   assert.equal(f.calls[0].init.body, undefined);
+  // GitHub App tokens can be long and dotted (390 characters seen on 19 Dec): sent exactly as given.
+  const LONG = 'ghs_' + 'a'.repeat(200) + '.' + 'b'.repeat(100) + '-' + 'c'.repeat(40) + '.' + 'd'.repeat(43);
+  assert.equal(LONG.length, 390);
+  const long = fakeFetch(200, '{}');
+  await ghGet('repos/warwickallan/staple/pulls/1', { token: LONG, fetchImpl: long.impl });
+  assert.equal(long.calls[0].init.headers.Authorization, `Bearer ${LONG}`);
   const anon = fakeFetch(200, '[]');
   await ghGet('repos/warwickallan/staple/issues', { fetchImpl: anon.impl });
   assert.equal(anon.calls[0].init.headers.Authorization, undefined, 'no token, no header');
