@@ -209,7 +209,7 @@ test('gh-read allows only "api <path>" under this repo, and no flags (GH-249)', 
     assert.equal(readPath(['api', ok]), ok);
   for (const bad of [['pr', 'merge', '1'], ['api', '-X', 'POST', 'repos/warwickallan/staple/labels'], ['api', '--method', 'PATCH'], ['api', 'repos/warwickallan/staple/labels', '-f', 'name=x'],
     ['api', 'repos/other/repo/issues'], ['api', 'user'], ['api', 'https://evil.example/repos/warwickallan/staple/x'], ['api', 'repos/warwickallan/staple/../../other/repo'],
-    ['api', 'repos/warwickallan/staple/x y'], ['api'], []])
+    ['api', 'repos/warwickallan/staple/%2e%2e/%2e%2e/other/repo'], ['api', 'repos/warwickallan/staple/x y'], ['api'], []])
     assert.throws(() => readPath(bad), Error, JSON.stringify(bad));
 });
 

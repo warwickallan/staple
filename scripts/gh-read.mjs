@@ -17,6 +17,8 @@ export function readPath(args) {
   const path = args[1];
   if (!path.startsWith(`repos/${REPO}/`)) throw new Error(`only paths under repos/${REPO}/ are allowed`);
   if (!/^[A-Za-z0-9._~\/?&=,:+%-]+$/.test(path) || /(^|\/)\.\.?(\/|$|\?)/.test(path)) throw new Error('that path has characters or segments this refuses');
+  const resolved = new URL(path, API);
+  if (resolved.origin !== new URL(API).origin || !resolved.pathname.startsWith(`/repos/${REPO}/`)) throw new Error(`only paths under repos/${REPO}/ are allowed`);
   return path;
 }
 
