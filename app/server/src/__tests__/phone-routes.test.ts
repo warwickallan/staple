@@ -22,6 +22,8 @@ import { errorHandler } from "../middleware/index.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { phoneBoardRoutes, phoneBodyParser, phoneClientRoutes } from "../routes/phone.js";
 import { approvalService } from "../services/approvals.js";
+import { createPluginEventBus } from "../services/plugin-event-bus.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -507,6 +509,49 @@ describeEmbeddedPostgres("GH-241 phone pairing, feed, signed decide, and revocat
       timeSeconds: nowSec + 1,
     });
     expect((await request(phoneApp).get("/api/phone/feed").set(activeFeed.headers)).status).toBe(200);
+  });
+
+  it("refuses phone pairing approval made through plugin host services", async () => {
+    const nowMs = 1_797_685_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const companyId = await seedCompany("PLG");
+    const ownerUserId = await seedUser(companyId);
+
+    const { deviceId, approvalId, feedKey } = await seedPairedDevice({
+      companyId,
+      ownerUserId,
+      deviceName: "Plugin Blocked Pixel",
+      nowMs,
+      approve: false,
+    });
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createPluginEventBus());
+    await expect(
+      services.approvals.decide({
+        approvalId,
+        companyId,
+        action: "approve",
+        actorUserId: ownerUserId,
+        decisionNote: "Attempt via plugin",
+      }),
+    ).rejects.toThrow("Phone pairing approvals must be approved from a signed-in board session");
+
+    const [stillPending] = await db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, approvalId));
+    expect(stillPending?.status).toBe("pending");
+    expect(stillPending?.decidedByUserId).toBeNull();
+
+    const phoneApp = buildTestApp(db, { companyId, now: () => nowMs });
+    const pendingFeed = signRequest({
+      privateKey: feedKey.privateKey,
+      deviceId,
+      method: "GET",
+      pathWithQuery: "/api/phone/feed",
+      timeSeconds: nowSec,
+    });
+    expect((await request(phoneApp).get("/api/phone/feed").set(pendingFeed.headers)).status).toBe(403);
   });
 
   it("rejects missing, invalid, duplicate, or non-P-256 keys during pairing and rejects rejected pairing approvals", async () => {
