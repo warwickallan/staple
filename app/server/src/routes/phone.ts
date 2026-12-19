@@ -1,0 +1,436 @@
+import express, { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
+import type { Db } from "@paperclipai/db";
+import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
+import { z } from "zod";
+import { badRequest, forbidden, payloadTooLarge, unsupportedMediaType } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import { resolvePrivateHostnameAllowSet } from "../middleware/private-hostname-guard.js";
+import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
+import {
+  heartbeatService,
+  issueApprovalService,
+  logActivity,
+  phoneService,
+} from "../services/index.js";
+import {
+  PHONE_MAX_BODY_BYTES,
+  isPrivateNetworkPhoneRequest,
+  sanitizeHttpUrl,
+} from "../services/phone-crypto.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { approvalReviewPathWakes } from "./approvals.js";
+import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+
+const pairPhoneBodySchema = z
+  .object({
+    deviceName: z.string(),
+    publicKey: z.string(),
+    decideKey: z.string(),
+  })
+  .strict();
+
+const decidePhoneBodySchema = z
+  .object({
+    id: z.string(),
+    decision: z.enum(["approve", "reject"]),
+    note: z.string().optional().nullable(),
+  })
+  .strict();
+
+const rawPhoneBody = express.raw({
+  inflate: false,
+  limit: PHONE_MAX_BODY_BYTES,
+  type: "*/*",
+});
+
+type RawBodyRequest = Request & { rawBody?: Buffer };
+type BodyParserError = Error & { status?: number; type?: string };
+
+/**
+ * Capture the exact bytes received on /api/phone/* before any JSON parsing so
+ * SHA-256 verification matches the wire payload regardless of key ordering or
+ * whitespace. Safe to mount both at app level (before global express.json) and
+ * as a fallback on standalone routers in tests.
+ */
+export const phoneBodyParser: RequestHandler = (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) => {
+  const rawReq = req as RawBodyRequest;
+  if (Buffer.isBuffer(rawReq.rawBody)) {
+    next();
+    return;
+  }
+
+  const contentLengthHeader = req.headers["content-length"];
+  if (contentLengthHeader !== undefined) {
+    if (Array.isArray(contentLengthHeader) || !/^\d+$/.test(contentLengthHeader)) {
+      req.resume();
+      next(badRequest("Invalid Content-Length header"));
+      return;
+    }
+    if (BigInt(contentLengthHeader) > BigInt(PHONE_MAX_BODY_BYTES)) {
+      req.resume();
+      next(payloadTooLarge("Phone API request body is too large"));
+      return;
+    }
+  }
+
+  rawPhoneBody(req, res, (error?: unknown) => {
+    if (error) {
+      const parserError = error as BodyParserError;
+      if (parserError.status === 413 || parserError.type === "entity.too.large") {
+        next(payloadTooLarge("Phone API request body is too large"));
+        return;
+      }
+      if (parserError.type === "encoding.unsupported") {
+        next(unsupportedMediaType("Encoded phone API request bodies are not supported"));
+        return;
+      }
+      next(error);
+      return;
+    }
+    rawReq.rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    next();
+  });
+};
+
+function requireRawBody(req: Request): Buffer {
+  const rawBody = (req as RawBodyRequest).rawBody;
+  return Buffer.isBuffer(rawBody) ? rawBody : Buffer.alloc(0);
+}
+
+function parseJsonBody(req: Request, rawBody: Buffer): unknown {
+  const contentType = req.header("content-type")?.trim().toLowerCase() ?? "";
+  if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+    throw unsupportedMediaType("Content-Type must be application/json");
+  }
+  if (rawBody.length === 0) {
+    throw badRequest("JSON request body is required");
+  }
+  try {
+    return JSON.parse(rawBody.toString("utf8")) as unknown;
+  } catch {
+    throw badRequest("Request body must be valid UTF-8 JSON");
+  }
+}
+
+function requireSingleHeader(req: Request, name: string): string | undefined {
+  const value = req.headers[name.toLowerCase()];
+  if (typeof value === "string") return value;
+  return undefined;
+}
+
+function createPrivateNetworkGuard(deploymentExposure: DeploymentExposure): RequestHandler {
+  return (req, _res, next) => {
+    const allowed = isPrivateNetworkPhoneRequest({
+      deploymentExposure,
+      remoteAddress: req.socket?.remoteAddress,
+      headers: req.headers,
+    });
+    if (!allowed) {
+      next(forbidden("Phone API is reachable on private networks only"));
+      return;
+    }
+    next();
+  };
+}
+
+function resolveFeedBaseUrl(
+  req: Request,
+  opts: { publicBaseUrl?: string; allowedHostnames?: string[]; bindHost?: string },
+): string | null {
+  const configured = sanitizeHttpUrl(opts.publicBaseUrl);
+  if (configured) {
+    return new URL(configured).origin;
+  }
+  const hostHeader = req.header("host")?.trim();
+  if (!hostHeader) return null;
+  const allowSet = resolvePrivateHostnameAllowSet({
+    allowedHostnames: opts.allowedHostnames ?? [],
+    bindHost: opts.bindHost ?? "127.0.0.1",
+  });
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    const hostname = parsed.hostname.toLowerCase();
+    if (!allowSet.has(hostname)) return null;
+    const protocol = req.protocol === "https" ? "https" : "http";
+    return `${protocol}://${parsed.host}`;
+  } catch {
+    return null;
+  }
+}
+
+export type PhoneRoutesOptions = {
+  deploymentMode?: DeploymentMode;
+  deploymentExposure?: DeploymentExposure;
+  allowedHostnames?: string[];
+  bindHost?: string;
+  publicBaseUrl?: string;
+  companyId?: string | null;
+  pluginWorkerManager?: PluginWorkerManager;
+  now?: () => number;
+};
+
+/**
+ * Phone-authenticated routes (pair, feed, decide). Mount before
+ * boardMutationGuard() so paired-device signatures are evaluated directly and
+ * never depend on ambient browser sessions or CSRF origin headers.
+ */
+export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
+  const router = Router();
+  const svc = phoneService(db, {
+    companyId: options.companyId,
+    deploymentMode: options.deploymentMode,
+    now: options.now,
+  });
+  const heartbeat = heartbeatService(db, {
+    pluginWorkerManager: options.pluginWorkerManager,
+  });
+  const issueApprovalsSvc = issueApprovalService(db);
+  const { approvalReviewPathContext, lostReviewPathIssueIds, queueAdditionalApprovalReviewPathWakes } =
+    approvalReviewPathWakes(db, heartbeat);
+  const privateOnly = createPrivateNetworkGuard(options.deploymentExposure ?? "private");
+
+  router.post("/phone/pair", privateOnly, phoneBodyParser, async (req, res) => {
+    const rawBody = requireRawBody(req);
+    const parsedBody = parseJsonBody(req, rawBody);
+    const parsed = pairPhoneBodySchema.safeParse(parsedBody);
+    if (!parsed.success) {
+      throw badRequest("Invalid pairing request", parsed.error.flatten());
+    }
+    const result = await svc.pair(parsed.data);
+    await logActivity(db, {
+      companyId: result.companyId,
+      actorType: "system",
+      actorId: "phone-pair",
+      action: "phone.pair_requested",
+      entityType: "phone_device",
+      entityId: result.deviceId,
+      details: {
+        deviceName: result.deviceName,
+        approvalId: result.approvalId,
+        publicKeyFingerprint: result.publicKeyFingerprint,
+        decideKeyFingerprint: result.decideKeyFingerprint,
+      },
+    });
+    res.status(201).json({ deviceId: result.deviceId, status: result.status });
+  });
+
+  router.get("/phone/feed", privateOnly, phoneBodyParser, async (req, res) => {
+    const rawBody = requireRawBody(req);
+    const { device } = await svc.authenticateRequest({
+      deviceId: requireSingleHeader(req, "x-staple-device"),
+      timeHeader: requireSingleHeader(req, "x-staple-time"),
+      signatureHeader: requireSingleHeader(req, "x-staple-signature"),
+      method: req.method,
+      pathWithQuery: req.originalUrl,
+      rawBody,
+      keyKind: "feed",
+    });
+    const baseUrl = resolveFeedBaseUrl(req, options);
+    const feed = await svc.getFeed(device, { baseUrl });
+    res.json(feed);
+  });
+
+  router.post("/phone/decide", privateOnly, phoneBodyParser, async (req, res) => {
+    const rawBody = requireRawBody(req);
+    // Authenticate with decideKey BEFORE parsing JSON so unauthenticated callers
+    // cannot probe body parsing or malformed payload errors.
+    const { device, ownerUserId } = await svc.authenticateRequest({
+      deviceId: requireSingleHeader(req, "x-staple-device"),
+      timeHeader: requireSingleHeader(req, "x-staple-time"),
+      signatureHeader: requireSingleHeader(req, "x-staple-signature"),
+      method: req.method,
+      pathWithQuery: req.originalUrl,
+      rawBody,
+      keyKind: "decide",
+    });
+    const parsedBody = parseJsonBody(req, rawBody);
+    const parsed = decidePhoneBodySchema.safeParse(parsedBody);
+    if (!parsed.success) {
+      throw badRequest("Invalid decision request", parsed.error.flatten());
+    }
+
+    let handledFor: Awaited<ReturnType<typeof attentionHandledFor>> = null;
+    const { approval, applied, recordedNote } = await svc.decide({
+      device,
+      ownerUserId,
+      id: parsed.data.id,
+      decision: parsed.data.decision,
+      note: parsed.data.note,
+      beforeApply: async (existing) => {
+        handledFor = await attentionHandledFor(
+          db,
+          existing.companyId,
+          { sourceKind: "approval", sourceId: existing.id },
+          ownerUserId,
+        );
+      },
+    });
+
+    if (applied) {
+      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
+      const linkedIssueIds = linkedIssues.map((issue) => issue.id);
+      const primaryIssueId = linkedIssueIds[0] ?? null;
+      const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
+      const primaryReviewPathContext = primaryIssueId && lostReviewIssueIds.has(primaryIssueId)
+        ? approvalReviewPathContext(approval.id)
+        : null;
+      const action = parsed.data.decision === "approve" ? "approval.approved" : "approval.rejected";
+      const handledVerb = parsed.data.decision === "approve" ? "approved" : "rejected";
+
+      await logActivity(db, {
+        companyId: approval.companyId,
+        actorType: "user",
+        actorId: ownerUserId,
+        action,
+        entityType: "approval",
+        entityId: approval.id,
+        details: {
+          type: approval.type,
+          requestedByAgentId: approval.requestedByAgentId,
+          linkedIssueIds,
+          via: "phone",
+          phoneDeviceId: device.id,
+          phoneDeviceName: device.deviceName,
+          decideKeyFingerprint: device.decideKeyFingerprint,
+          ...attentionHandledDetails(
+            handledFor,
+            handledVerb,
+            parsed.data.decision === "reject" ? { reason: recordedNote } : undefined,
+          ),
+        },
+      });
+
+      let primaryReviewPathWakeCovered = false;
+      if (parsed.data.decision === "approve" && approval.requestedByAgentId) {
+        try {
+          const wakeRun = await heartbeat.wakeup(approval.requestedByAgentId, {
+            source: "automation",
+            triggerDetail: "system",
+            reason: "approval_approved",
+            payload: {
+              approvalId: approval.id,
+              approvalStatus: approval.status,
+              issueId: primaryIssueId,
+              issueIds: linkedIssueIds,
+              ...(primaryReviewPathContext ?? {}),
+            },
+            requestedByActorType: "user",
+            requestedByActorId: ownerUserId,
+            contextSnapshot: {
+              source: "approval.approved",
+              approvalId: approval.id,
+              approvalStatus: approval.status,
+              issueId: primaryIssueId,
+              issueIds: linkedIssueIds,
+              taskId: primaryIssueId,
+              wakeReason: "approval_approved",
+              ...(primaryReviewPathContext ?? {}),
+            },
+          });
+          primaryReviewPathWakeCovered = Boolean(wakeRun && primaryReviewPathContext);
+          await logActivity(db, {
+            companyId: approval.companyId,
+            actorType: "user",
+            actorId: ownerUserId,
+            action: "approval.requester_wakeup_queued",
+            entityType: "approval",
+            entityId: approval.id,
+            details: {
+              requesterAgentId: approval.requestedByAgentId,
+              wakeRunId: wakeRun?.id ?? null,
+              linkedIssueIds,
+            },
+          });
+        } catch (err) {
+          logger.warn(
+            { err, approvalId: approval.id, requestedByAgentId: approval.requestedByAgentId },
+            "failed to queue requester wakeup after phone approval",
+          );
+          await logActivity(db, {
+            companyId: approval.companyId,
+            actorType: "user",
+            actorId: ownerUserId,
+            action: "approval.requester_wakeup_failed",
+            entityType: "approval",
+            entityId: approval.id,
+            details: {
+              requesterAgentId: approval.requestedByAgentId,
+              linkedIssueIds,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
+      }
+
+      await queueAdditionalApprovalReviewPathWakes({
+        approvalId: approval.id,
+        approvalStatus: approval.status,
+        companyId: approval.companyId,
+        linkedIssues,
+        lostIssueIds: lostReviewIssueIds,
+        alreadyWoken:
+          primaryReviewPathWakeCovered && approval.requestedByAgentId && primaryIssueId
+            ? { agentId: approval.requestedByAgentId, issueId: primaryIssueId }
+            : null,
+        requestedByUserId: ownerUserId,
+      });
+    }
+
+    res.json({ ok: true });
+  });
+
+  return router;
+}
+
+/**
+ * Board-only phone device management routes. Mount after boardMutationGuard()
+ * so browser-session revocations retain standard CSRF protection.
+ */
+export function phoneBoardRoutes(db: Db, options: PhoneRoutesOptions = {}) {
+  const router = Router();
+  const svc = phoneService(db, {
+    companyId: options.companyId,
+    deploymentMode: options.deploymentMode,
+    now: options.now,
+  });
+  const privateOnly = createPrivateNetworkGuard(options.deploymentExposure ?? "private");
+
+  router.delete("/phone/device/:deviceId", privateOnly, async (req, res) => {
+    assertBoard(req);
+    const deviceId = req.params.deviceId as string;
+    const device = await svc.getDeviceById(deviceId);
+    if (!device || !hasCompanyAccess(req, device.companyId)) {
+      res.status(404).json({ error: "Device not found" });
+      return;
+    }
+    assertCompanyAccess(req, device.companyId);
+
+    const revokedByUserId = req.actor.userId ?? "board";
+    const wasRevoked = device.revokedAt !== null;
+    await svc.revokeDevice({ device, revokedByUserId });
+
+    if (!wasRevoked) {
+      await logActivity(db, {
+        companyId: device.companyId,
+        actorType: "user",
+        actorId: revokedByUserId,
+        action: "phone.device_revoked",
+        entityType: "phone_device",
+        entityId: device.id,
+        details: {
+          deviceName: device.deviceName,
+          publicKeyFingerprint: device.publicKeyFingerprint,
+          decideKeyFingerprint: device.decideKeyFingerprint,
+        },
+      });
+    }
+
+    res.json({ ok: true, deviceId: device.id, status: "revoked" });
+  });
+
+  return router;
+}

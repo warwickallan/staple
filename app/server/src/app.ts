@@ -170,6 +170,7 @@ import { onboardingSeedRoutes } from "./routes/onboarding-seed.js";
 import { onboardingChatRoutes } from "./routes/onboarding-chat.js";
 import { boardChatRoutes } from "./routes/board-chat.js";
 import { approvalRoutes } from "./routes/approvals.js";
+import { phoneBoardRoutes, phoneBodyParser, phoneClientRoutes } from "./routes/phone.js";
 import { secretRoutes } from "./routes/secrets.js";
 import { toolAccessRoutes } from "./routes/tool-access.js";
 import {
@@ -586,12 +587,15 @@ export async function createApp(
     createChatWebhookDiagnostics(),
     chatWebhookBodyParser,
   );
+  // Paired phones sign exact raw request bytes. Capture /api/phone before the
+  // global JSON parser so signatures verify against the original payload bytes.
+  app.use("/api/phone", phoneBodyParser);
   let dotPrincipalOAuth: ReturnType<typeof createPublicMcpOAuth> | null = null;
   const dotPrincipalHttp = createDotPrincipalHttp(() => dotPrincipalOAuth);
   app.use(dotPrincipalHttp.bodyParser);
   const jsonBodyParser = express.json({ limit: DEFAULT_JSON_BODY_LIMIT, verify: captureRawBody });
   // File tickets authenticate before parsing bytes; JSON attachments must remain bytes too.
-  app.use((req, res, next) => (dotPrincipalHttp.matchesPost(req) || ["/mcp/files/upload", "/mcp/runner/files/upload"].includes(req.path)) ? next() : jsonBodyParser(req, res, next));
+  app.use((req, res, next) => (dotPrincipalHttp.matchesPost(req) || req.path === "/api/phone" || req.path.startsWith("/api/phone/") || ["/mcp/files/upload", "/mcp/runner/files/upload"].includes(req.path)) ? next() : jsonBodyParser(req, res, next));
   app.use("/api", apiCompression());
   app.use(httpLogger);
   // Paperclip Cloud only: link server analytics events to the browser session
@@ -782,6 +786,14 @@ export async function createApp(
   const api = Router();
   const agentAvatars = agentAvatarRoutes();
   api.use(agentAvatars.router);
+  api.use(phoneClientRoutes(db, {
+    deploymentMode: opts.deploymentMode,
+    deploymentExposure: opts.deploymentExposure,
+    allowedHostnames: opts.allowedHostnames,
+    bindHost: opts.bindHost,
+    publicBaseUrl: opts.authPublicBaseUrl,
+    pluginWorkerManager: workerManager,
+  }));
   api.use(boardMutationGuard());
   api.use("/health", health);
   api.use(openApiRoutes());
@@ -945,6 +957,10 @@ export async function createApp(
   api.use(boardChatRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(voiceSessionRoutes(db, chatChannels.voice));
   api.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));
+  api.use(phoneBoardRoutes(db, {
+    deploymentMode: opts.deploymentMode,
+    deploymentExposure: opts.deploymentExposure,
+  }));
   api.use(secretRoutes(db));
   api.use(managedAgentProfileRoutes(db));
   api.use(remoteAgentProfileRoutes(db));

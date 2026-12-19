@@ -223,3 +223,4 @@ export {
 } from "./remote-agent-profiles.js";
 
 export { decisionModelService, defineDecisionFeature } from "./decision-models.js";
+export { phoneService } from "./phone.js";
