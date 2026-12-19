@@ -12,7 +12,7 @@
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
 //
 // GitHub is the only record: a milestone is a release, its issues are the list. Nothing is kept in a file or a memory.
-// Reads use `gh`. Writes need STAPLE_GH, an agent's own identity, e.g. STAPLE_GH="node <path>/gh-as.mjs Marley gh",
+// Reads use `gh`, or STAPLE_GH_READ (scripts/gh-read.mjs: read-only, for live, which has no gh). Writes need STAPLE_GH, an agent's own identity, e.g. STAPLE_GH="node <path>/gh-as.mjs Marley gh",
 // so this never acts as Warwick. Exit 0 ok, 1 refused by a rule, 2 could not tell (also a refusal).
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -320,7 +320,9 @@ The live installer refuses any commit that breaks these.`;
 const exec = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 export function github(env = process.env, run = exec) {
   const own = (env.STAPLE_GH ?? '').split(' ').filter(Boolean);
-  const read = own.length ? own : ['gh'];
+  // GH-249: STAPLE_GH_READ is a read-only stand-in for `gh` (scripts/gh-read.mjs on live). It is never used to write.
+  const readOnly = (env.STAPLE_GH_READ ?? '').split(' ').filter(Boolean);
+  const read = readOnly.length ? readOnly : own.length ? own : ['gh'];
   return {
     get: path => JSON.parse(run(read[0], [...read.slice(1), 'api', `repos/${REPO}/${path}`])),
     list(path) {
