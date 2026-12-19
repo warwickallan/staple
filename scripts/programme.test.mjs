@@ -164,6 +164,26 @@ test('a patch from the checker, applied unchanged, needs no re-check; anything e
   assert.deepEqual(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro, fresh re-check')]), []);
 });
 
+test('the checker who wrote the patch may confirm it, unchanged, without a fresh session (staple-app PR 4, 19 Dec)', () => {
+  const patch = '```diff\n--- a/scripts/x.mjs\n+++ b/scripts/x.mjs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n```';
+  const failed = verdict('FAIL', `Blocks: now broken: x\n${patch}`, 'Carbon, Gemini 3 Pro', OLD.slice(0, 8));
+  const applied = [{ filename: 'scripts/x.mjs', patch: '@@ -1,2 +1,2 @@\n keep\n-old\n+new' }];
+  const c = (comments, files = applied) => checkProblems({ ...job(), comments, compare: () => files });
+  assert.deepEqual(c([failed, verdict('PASS', '', 'Carbon')]), [], 'same checker, only its patch since the FAIL');
+  has(c([failed, verdict('PASS', '', 'Carbon')], [{ ...applied[0], patch: applied[0].patch + '\n+more' }]), /fresh session/);
+  has(c([failed, verdict('PASS', '', 'Gravity')]), /fresh session/, 'another checker is not the patch\'s author');
+  has(c([failed, { ...verdict('PASS', '', 'Carbon'), user: { login: 'gravity-wa[bot]' } }]), /fresh session/, 'posted by someone else');
+  has(c([verdict('FAIL', 'Blocks: now broken: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS', '', 'Carbon')]), /fresh session/, 'no patch, no shortcut');
+  has(checkProblems({ ...job(), comments: [failed, verdict('PASS', '', 'Carbon')] }), /fresh session/, 'no compare, no shortcut');
+  has(c([failed, verdict('PASS', '', 'Carbon', OLD.slice(0, 8))]), /older version/, 'the confirming PASS must be at the head');
+  has(c([failed, verdict('FAIL', 'Blocks: now broken: y', 'Carbon')]), /failed twice|checker failed it/, 'a confirming FAIL still fails');
+  // A same-provider checker keeps its FAIL's standing: a fresh one may confirm; one that never was fresh may not.
+  const vet = (who, rest = '') => say(`Cross-family check (${who}, at \`${OLD.slice(0, 8)}\`): **FAIL**\nBlocks: now broken: x\nRan: unit\n${patch}${rest}`, 'veritas-wa[bot]');
+  const vetPass = say(`Cross-family check (Veritas, at \`${SHA.slice(0, 8)}\`): **PASS**`, 'veritas-wa[bot]');
+  assert.deepEqual(c([vet('Veritas, fresh'), vetPass]), [], 'Veritas (claude) on Keel (claude): fresh FAIL, confirmed');
+  has(c([vet('Veritas'), vetPass]), /fresh checker whose verdict says "fresh"/);
+});
+
 test('a feature release needs a whole-release review by a provider that built none of it', () => {
   has(ready({ milestone: ms({ description: `Purpose: p\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}` }) }), /no whole-release review/);
   has(ready({ builders: ['gemini'] }), /built none of it, not gemini/);

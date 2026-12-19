@@ -225,8 +225,14 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   if (agentsNamed(last.who).length > 1) return [`the verdict names ${agentsNamed(last.who).join(' and ')}: a verdict, relayed or not, names only the checking agent, e.g. "(Gravity, at \`<sha>\`)"`];
   if (!checker) return ['can\'t tell the checker\'s provider; the verdict must name the agent, e.g. "(Gravity, at `<sha>`)"'];
   // A re-check answers a FAIL. A new check after a PASS, on changed code, is a first check again.
-  const fresh = /\bfresh\b/i.test(last.who), recheck = verdicts.at(-2)?.verdict === 'FAIL', fails = verdicts.filter(v => v.verdict === 'FAIL').length;
-  if (recheck && !fresh) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
+  const recheck = verdicts.at(-2)?.verdict === 'FAIL', fails = verdicts.filter(v => v.verdict === 'FAIL').length;
+  // The checker's own patch, applied unchanged (rule 5): that checker may confirm it at the new head without a fresh
+  // session, because nothing changed since its FAIL but its patch. It keeps the FAIL's own standing (fresh or not).
+  const prev = recheck ? verdicts.at(-2) : null, prevPatch = prev ? patchOf(prev.body) : null, agent = w => agentsNamed(w)[0];
+  const patchOnly = Boolean(prevPatch && compare && prev.sha && agent(prev.who) && agent(prev.who) === agent(last.who)
+    && prev.poster === last.poster && sameChanges(prevPatch, compare(prev.sha) ?? []));
+  const fresh = /\bfresh\b/i.test(last.who) || (patchOnly && /\bfresh\b/i.test(prev.who));
+  if (recheck && !fresh && !patchOnly) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
   if (builder === checker) {
     if (risk === 'high') return [`high risk needs a checker from another provider; builder and checker are both ${builder}`];
     if (!fresh) return [`builder and checker are both ${builder}: use another provider, or a fresh checker whose verdict says "fresh"`];
@@ -361,7 +367,8 @@ export function rulesText() {
    one-off run. The checker @mentions Marley in Buzz #staple with the verdict.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
-   diff block; if the builder applies it unchanged, no re-check. Otherwise one re-check by a fresh session given
+   diff block; if the builder applies it unchanged, no re-check, and the same checker may confirm it at the new
+   commit without a fresh session (only while the change since its FAIL is exactly that patch). Otherwise one re-check by a fresh session given
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
