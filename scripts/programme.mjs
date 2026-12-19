@@ -19,6 +19,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { issueOfPr, parseVerdict, summariseCi, traceLine } from './trace.mjs';
+import { DISK, diskCheck } from './disk-room.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -372,6 +373,8 @@ export function rulesText() {
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
    prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
+   Both it and the live installer refuse while the drive holding the WSL disk has under ${DISK.floorGb} GB free (a release
+   needs about ${DISK.releaseGb} GB), listing what Mack's keep-list would remove. They only read: deleting is Warwick's yes.
 8. HOT FIX only when live is broken, losing data or leaking: "Hot fix N: name", one issue, from live's commit. Same yes, no waiting.
 The live installer refuses any commit that breaks these.`;
 }
@@ -475,7 +478,7 @@ function judgeRelease(gh, milestone, sha, run = exec) {
   return { r, base, issues, merged, problems };
 }
 
-export function main([command, a, b], gh = github(), ghFor = repo => github(process.env, exec, repo)) {
+export function main([command, a, b], gh = github(), ghFor = repo => github(process.env, exec, repo), disk = () => diskCheck()) {
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
   if (command === 'setup') {
@@ -533,7 +536,8 @@ export function main([command, a, b], gh = github(), ghFor = repo => github(proc
     const sha = command === 'release' ? b : a, open = gh.list('milestones?state=open');
     const milestone = open.find(m => { const r = releaseOf(m); return r && (command === 'release' ? m.title.startsWith(/^\d+$/.test(a) ? `Release ${a}:` : `${a}:`) : r.commit === sha); });
     if (!milestone) return say([`no open release ${command === 'release' ? `"${a}"` : `names commit ${sha}`}`]);
-    const x = judgeRelease(gh, milestone, sha), problems = x.problems;
+    // GH-278: a release never starts when the HP is too short of disk to survive it. Reads only; deletes nothing.
+    const x = judgeRelease(gh, milestone, sha), problems = [...x.problems, ...disk()];
     if (command === 'may-release') return say([...problems, ...yesProblems(x.r, sha)], `${x.r.title}: ready, with a yes from ${x.r.yes}`);
     console.log(`${x.r.title}\n${x.r.purpose}\nCommit ${sha}, replacing ${x.base.title}\n\nIn it:`);
     for (const i of x.issues) console.log(`  - ${i.title} (#${i.number})`);

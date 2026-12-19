@@ -2,6 +2,11 @@
 // Run: node --test scripts/programme.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DISK, diskCheck, diskProblems, readFree, removableItems, sizeInWsl, sizeOfPath } from './disk-room.mjs';
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
@@ -378,4 +383,75 @@ test('GH-262: merge of a brain PR goes through every rule and merges with the ag
     assert.deepEqual(writes, [['pr', 'merge', '5', '-R', BRAIN, '--merge', '--match-head-commit', head]]);
     assert.match(logs.at(-1), /^FusionOSv2\/brain PR 5 merged\./);
   } finally { console.log = real; }
+});
+
+// ---- GH-278: the HP's disk ------------------------------------------------------------------------------------------
+const GB = 1e9;
+const fakeStatfs = free => () => ({ bavail: free / 4096, bsize: 4096 });
+const diskFiles = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'disk-room-'));
+  const put = (rel, bytes) => { const p = join(dir, rel); mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, Buffer.alloc(bytes)); };
+  put('backups/r4.tar', 3000); put('backups/r5/data.bin', 2000); put('installs/old/app.bin', 1000); put('kept/live.bin', 9000);
+  return { dir, done: () => rmSync(dir, { recursive: true, force: true }) };
+};
+const tree = dir => readdirSync(dir, { recursive: true }).sort().map(f => `${f}:${statSync(join(dir, f)).size}`);
+
+test('GH-278 1: below the floor the release is refused with free and needed space; at or above it passes', () => {
+  assert.equal(DISK.floorGb, 10, 'the floor is set in one place');
+  const config = { wslDisk: 'C:\\wsl\\ext4.vhdx', removable: [] };
+  const low = diskCheck({}, { load: () => ({ config }), statfs: fakeStatfs(4.75 * GB) });
+  has(low, /only 4\.8 GB free on C:\\: a release needs about 7 GB and the floor is 10 GB/);
+  assert.deepEqual(diskCheck({}, { load: () => ({ config }), statfs: fakeStatfs(10 * GB) }), [], 'exactly the floor is enough');
+  assert.deepEqual(diskCheck({}, { load: () => ({ config }), statfs: fakeStatfs(42 * GB) }), []);
+  assert.equal(readFree(config, fakeStatfs(5 * GB)).drive, 'C:\\', 'the drive that holds the WSL disk is measured');
+});
+
+test('GH-278 2: the refusal lists the keep-list items biggest first, and removes nothing', () => {
+  const f = diskFiles();
+  try {
+    const before = tree(f.dir);
+    const config = { wslDisk: join(f.dir, 'ext4.vhdx'), removable: [
+      { label: 'old installs', path: join(f.dir, 'installs') }, { label: 'old backups', path: join(f.dir, 'backups') },
+      { label: 'gone', path: join(f.dir, 'nothing-here') }, { label: 'test leftovers in WSL', wsl: '/tmp/leftovers' }] };
+    const wslSize = p => (p === '/tmp/leftovers' ? 500 : null);
+    const [msg] = diskCheck({}, { load: () => ({ config }), statfs: fakeStatfs(3 * GB), wslSize });
+    const order = ['old backups', 'old installs', 'test leftovers in WSL'].map(l => msg.indexOf(l));
+    assert.ok(order.every((i, k) => i > 0 && (k === 0 || i > order[k - 1])), msg);
+    assert.match(msg, /Nothing was deleted/);
+    assert.doesNotMatch(msg, /gone|kept/, 'missing paths and paths not on the keep-list are left out');
+    assert.deepEqual(removableItems(config, { wslSize }).map(i => i.bytes), [5000, 1000, 500]);
+    assert.deepEqual(tree(f.dir), before, 'no file was removed or changed');
+    assert.equal(sizeOfPath(join(f.dir, 'nothing-here')), null);
+    // WSL is asked with du, which only reads, and a failure counts as no figure.
+    const calls = [];
+    assert.equal(sizeInWsl('/x', (cmd, args) => { calls.push([cmd, ...args]); return '1234\t/x\n'; }), 1234);
+    assert.deepEqual(calls, [['wsl.exe', '-e', 'du', '-sb', '--', '/x']]);
+    assert.equal(sizeInWsl('/x', () => { throw new Error('no wsl'); }), null);
+    has(diskProblems({ reading: { drive: 'C:\\', free: GB }, items: [] }), /none of the keep-list paths were found; ask Mack/);
+  } finally { f.done(); }
+});
+
+test('GH-278 3: without a reading it refuses and asks Mack, never a silent pass', () => {
+  has(diskCheck({ STAPLE_DISK_LOCAL: join(tmpdir(), 'no-such-disk-local.json') }), /no disk settings at .*Ask Mack before releasing/);
+  has(diskCheck({}, { load: () => ({ config: {} }) }), /no "wslDisk" path.*Ask Mack/);
+  has(diskCheck({}, { load: () => ({ config: { wslDisk: 'Q:\\ext4.vhdx' } }), statfs: () => { throw Object.assign(new Error('x'), { code: 'ENOENT' }); } }), /ENOENT.*Ask Mack/);
+  has(diskCheck({}, { load: () => ({ config: { wslDisk: 'C:\\ext4.vhdx' } }), statfs: () => ({ bavail: undefined, bsize: 4096 }) }), /no free-space figure.*Ask Mack/);
+  has(diskProblems({ reading: null }), /Ask Mack/);
+});
+
+test('GH-278: release and may-release both carry the disk refusal (real git, this repo\'s own HEAD)', () => {
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const rel = ms({ number: 2, title: 'Release 6: Next', description: `Purpose: p\nCommit: ${head}\nTested: Mack, 2026-12-30 10:00Z, for ${head}\nReviewed: Gravity, 2026-12-30 11:00Z, for ${head}\nYes: Warwick, chat, 2026-12-30 12:00Z, for ${head}` });
+  const old = ms({ number: 1, state: 'closed', title: 'Release 5: Old', description: `Purpose: p\nCommit: ${head}\nLive: 2026-12-18 10:00Z` });
+  const gh = { repo: REPO, get: () => null, write: () => { throw new Error('no writes'); },
+    list: p => (p.startsWith('milestones?state=open') ? [rel] : p.startsWith('milestones') ? [old, rel] : p.startsWith('commits/') ? [{ name: 'package', conclusion: 'success' }] : []) };
+  const short = () => diskProblems({ reading: { drive: 'C:\\', free: 4 * GB }, items: [] });
+  const run = (args, disk) => { const logs = [], real = console.log; console.log = m => logs.push(String(m)); try { return { code: main(args, gh, undefined, disk), text: logs.join('\n') }; } finally { console.log = real; } };
+  for (const args of [['may-release', head], ['release', '6', head]]) {
+    const refused = run(args, short);
+    assert.equal(refused.code, 1, refused.text);
+    assert.match(refused.text, /only 4\.0 GB free on C:/);
+    assert.doesNotMatch(run(args, () => []).text, /GB free/, 'enough room: no disk line');
+  }
+  assert.match(rulesText(), /under 10 GB free/);
 });
