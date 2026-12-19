@@ -46,6 +46,11 @@ function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
     context.resumeRequiresNormalModel === true;
 }
 
+function isSignedInBoardSession(actor: Request["actor"]): boolean {
+  if (actor.type !== "board" || actor.keyId) return false;
+  return actor.source === "session" || actor.source === "cloud_tenant" || actor.source === "local_implicit";
+}
+
 /**
  * Review-path wakes after an approval leaves `pending`: a linked task in review
  * may have no other waiting path left, so its assignee is woken to choose one.
@@ -461,8 +466,15 @@ export function approvalRoutes(
   router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    if (!(await requireApprovalAccess(req, id))) {
+    const existing = await requireApprovalAccess(req, id);
+    if (!existing) {
       res.status(404).json({ error: "Approval not found" });
+      return;
+    }
+    if (existing.payload?.kind === "phone_pair" && !isSignedInBoardSession(req.actor)) {
+      res.status(403).json({
+        error: "Phone pairing approvals must be approved from a signed-in board session",
+      });
       return;
     }
     const decidedByUserId = req.actor.userId ?? "board";
