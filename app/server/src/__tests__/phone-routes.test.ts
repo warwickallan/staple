@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
+import { approvalRoutes } from "../routes/approvals.js";
 import { phoneBoardRoutes, phoneBodyParser, phoneClientRoutes } from "../routes/phone.js";
 import { approvalService } from "../services/approvals.js";
 import {
@@ -121,10 +122,14 @@ function buildTestApp(
 ) {
   const app = express();
   app.use("/api/phone", phoneBodyParser);
+  app.use((req, res, next) =>
+    req.path === "/api/phone" || req.path.startsWith("/api/phone/") ? next() : express.json()(req, res, next),
+  );
   app.use((req, _res, next) => {
     req.actor = options.actor ?? { type: "none", source: "none" };
     next();
   });
+  app.use("/api", approvalRoutes(db));
   app.use(
     "/api",
     phoneClientRoutes(db, {
@@ -400,6 +405,108 @@ describeEmbeddedPostgres("GH-241 phone pairing, feed, signed decide, and revocat
       .from(activityLog)
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "phone.device_revoked")));
     expect(revokeLogs).toHaveLength(1);
+  });
+
+  it("refuses phone pairing approval made with a board API key and allows a signed-in board session", async () => {
+    const nowMs = 1_797_685_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const companyId = await seedCompany("SES");
+    const ownerUserId = await seedUser(companyId);
+
+    const { deviceId, approvalId, feedKey } = await seedPairedDevice({
+      companyId,
+      ownerUserId,
+      deviceName: "Session Only Pixel",
+      nowMs,
+      approve: false,
+    });
+
+    const [ordinaryApproval] = await db
+      .insert(approvals)
+      .values({
+        companyId,
+        type: "request_board_approval",
+        status: "pending",
+        payload: { title: "Ordinary approval" },
+      })
+      .returning();
+
+    const boardKeyApp = buildTestApp(db, {
+      companyId,
+      actor: {
+        type: "board",
+        userId: ownerUserId,
+        source: "board_key",
+        keyId: "key-1",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      },
+      now: () => nowMs,
+    });
+
+    // Board API key cannot approve a phone_pair approval.
+    const keyPairApproveRes = await request(boardKeyApp)
+      .post(`/api/approvals/${approvalId}/approve`)
+      .send({ decisionNote: "Attempt with board key" });
+    expect(keyPairApproveRes.status).toBe(403);
+
+    // Approval stays pending and the phone remains unapproved.
+    const [stillPending] = await db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, approvalId));
+    expect(stillPending?.status).toBe("pending");
+    expect(stillPending?.decidedByUserId).toBeNull();
+
+    const phoneApp = buildTestApp(db, { companyId, now: () => nowMs });
+    const pendingFeed = signRequest({
+      privateKey: feedKey.privateKey,
+      deviceId,
+      method: "GET",
+      pathWithQuery: "/api/phone/feed",
+      timeSeconds: nowSec,
+    });
+    expect((await request(phoneApp).get("/api/phone/feed").set(pendingFeed.headers)).status).toBe(403);
+
+    // Ordinary non-pairing approvals still work with a board API key.
+    const ordinaryApproveRes = await request(boardKeyApp)
+      .post(`/api/approvals/${ordinaryApproval!.id}/approve`)
+      .send({ decisionNote: "Approved with board key" });
+    expect(ordinaryApproveRes.status).toBe(200);
+
+    // Signed-in board session succeeds and activates the phone.
+    const sessionApp = buildTestApp(db, {
+      companyId,
+      actor: {
+        type: "board",
+        userId: ownerUserId,
+        sessionId: "session-1",
+        source: "session",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      },
+      now: () => nowMs,
+    });
+    const sessionApproveRes = await request(sessionApp)
+      .post(`/api/approvals/${approvalId}/approve`)
+      .send({ decisionNote: "Matched fingerprints in session" });
+    expect(sessionApproveRes.status).toBe(200);
+
+    const [approvedPair] = await db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, approvalId));
+    expect(approvedPair?.status).toBe("approved");
+    expect(approvedPair?.decidedByUserId).toBe(ownerUserId);
+
+    const activeFeed = signRequest({
+      privateKey: feedKey.privateKey,
+      deviceId,
+      method: "GET",
+      pathWithQuery: "/api/phone/feed",
+      timeSeconds: nowSec + 1,
+    });
+    expect((await request(phoneApp).get("/api/phone/feed").set(activeFeed.headers)).status).toBe(200);
   });
 
   it("rejects missing, invalid, duplicate, or non-P-256 keys during pairing and rejects rejected pairing approvals", async () => {
