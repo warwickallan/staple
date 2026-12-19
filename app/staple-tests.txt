@@ -117,3 +117,6 @@ server/src/services/heartbeat/workspace-preparation.test.ts
 server/src/services/native-runtime/runner-api.integration.test.ts
 tests/runner-e2e/chat-catalog-domains/identity-new-company-native.test.ts
 ui/src/lib/inbox.test.ts
+# Staple App server side: phone pairing, feed, signed decide, and revocation (GH-241).
+server/src/__tests__/phone-crypto.test.ts
+server/src/__tests__/phone-routes.test.ts

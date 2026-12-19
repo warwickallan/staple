@@ -51,7 +51,7 @@ function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
  * may have no other waiting path left, so its assignee is woken to choose one.
  * Approve, reject and cancel share these.
  */
-function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatService>) {
+export function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatService>) {
   const issueApprovalsSvc = issueApprovalService(db);
   const issuesSvc = issueService(db);
 

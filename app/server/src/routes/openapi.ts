@@ -1461,6 +1461,10 @@ const PUBLIC_OPERATIONS = new Set([
   "GET /api/invites/{token}/test-resolution",
   "POST /api/invites/{token}/accept",
   "POST /api/join-requests/{requestId}/claim-api-key",
+  // Paired-phone API (private network only; feed/decide require ECDSA P-256 device signatures).
+  "POST /api/phone/pair",
+  "GET /api/phone/feed",
+  "POST /api/phone/decide",
   "GET /mcp/gateways/{gatewayPublicId}",
   "POST /mcp/gateways/{gatewayPublicId}",
   "GET /api/tool-gateway/gateways/{gatewayId}/mcp",
@@ -1545,6 +1549,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
   "POST /api/approvals/{id}/cancel",
+  "DELETE /api/phone/device/{deviceId}",
   "POST /api/issues/{id}/interactions/{interactionId}/dismiss",
   // Cancelling a question is board-only (routes/issues.ts rejects agent actors). Withdraw is not listed here: its
   // route admits the card's creator agent and the task's assignee, so agents withdraw their own pending card there.
@@ -1760,6 +1765,10 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/skills",
   "POST /api/companies/{companyId}/skills/import",
   "POST /api/join-requests/{requestId}/claim-api-key",
+  // Paired-phone API (private network only; feed/decide require ECDSA P-256 device signatures).
+  "POST /api/phone/pair",
+  "GET /api/phone/feed",
+  "POST /api/phone/decide",
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/plugins/install",
   "POST /api/instance/database-backups",
@@ -6576,6 +6585,141 @@ registry.registerPath({
     body: jsonBody(addApprovalCommentSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+// ─── Paired phone API (private network only) ─────────────────────────────────
+
+const phonePairBodySchema = z
+  .object({
+    deviceName: z.string().min(1).max(100),
+    publicKey: z.string().min(1),
+    decideKey: z.string().min(1),
+  })
+  .strict();
+
+const phoneDecideBodySchema = z
+  .object({
+    id: z.string().min(1),
+    decision: z.enum(["approve", "reject"]),
+    note: z.string().max(4000).optional().nullable(),
+  })
+  .strict();
+
+const phoneSignatureHeadersSchema = z.object({
+  "X-Staple-Device": z.string(),
+  "X-Staple-Time": z.string(),
+  "X-Staple-Signature": z.string(),
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/phone/pair",
+  tags: ["approvals"],
+  summary: "Request phone pairing approval",
+  description:
+    "Private network only. Registers a phone's EC P-256 feed key (publicKey) and strong-biometric decision key (decideKey) as base64 SPKI DER, and creates a pending board approval showing both grouped SHA-256 fingerprints.",
+  request: {
+    body: jsonBody(phonePairBodySchema),
+  },
+  responses: {
+    201: r.ok(
+      z.object({
+        deviceId: z.string(),
+        status: z.literal("pending"),
+      }),
+    ),
+    400: r.badRequest,
+    403: r.forbidden,
+    413: r.payloadTooLarge,
+    415: r.unsupportedMediaType,
+    429: r.tooManyRequests,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/phone/feed",
+  tags: ["approvals"],
+  summary: "Fetch needs-you items and build/check/release info for a paired phone",
+  description:
+    "Private network only. Requires X-Staple-Device, X-Staple-Time (±60 s), and X-Staple-Signature signed with the device's publicKey (SHA256withECDSA DER over METHOD\\nPATH\\nTIME\\nsha256(body)).",
+  request: {
+    headers: phoneSignatureHeadersSchema,
+  },
+  responses: {
+    200: r.ok(
+      z.object({
+        needsYou: z.array(
+          z.object({
+            id: z.string(),
+            kind: z.enum(["approval", "release"]),
+            title: z.string(),
+            detail: z.string(),
+            createdAt: z.string(),
+            url: z.string(),
+          }),
+        ),
+        info: z.array(
+          z.object({
+            id: z.string(),
+            kind: z.enum(["build", "release", "check"]),
+            title: z.string(),
+            status: z.string(),
+            at: z.string(),
+            url: z.string(),
+          }),
+        ),
+      }),
+    ),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/phone/decide",
+  tags: ["approvals"],
+  summary: "Approve or reject a pending Paperclip approval from a paired phone",
+  description:
+    "Private network only. Requires X-Staple-Device, X-Staple-Time (±60 s), and X-Staple-Signature signed strictly with the device's decideKey (not publicKey). Release go-live and phone pairing approvals must be decided on the board.",
+  request: {
+    headers: phoneSignatureHeadersSchema,
+    body: jsonBody(phoneDecideBodySchema),
+  },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    413: r.payloadTooLarge,
+    415: r.unsupportedMediaType,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/phone/device/{deviceId}",
+  tags: ["approvals"],
+  summary: "Revoke a paired phone device",
+  description: "Board-only and private network only. Immediately prevents the device from calling /api/phone/feed or /api/phone/decide.",
+  request: {
+    params: z.object({ deviceId: z.string() }),
+  },
+  responses: {
+    200: r.ok(
+      z.object({
+        ok: z.literal(true),
+        deviceId: z.string(),
+        status: z.literal("revoked"),
+      }),
+    ),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
 });
 
 // ─── Agent feedback ──────────────────────────────────────────────────────────
