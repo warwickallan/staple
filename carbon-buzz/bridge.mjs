@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { minutesFromConfig, recordUnanswered } from './unanswered.mjs';
+import { NOTICE_TAG, allowanceConfig, allowanceState, allowanceText, isBridgeNotice, limitKey, unansweredText } from './notices.mjs';
 import { acquireLock, releaseLock } from './lock.mjs';
 import { NEW_CHAT_TRIES, activeChat, carryOn, conversationIdFrom, firstPrompt, handoverRequest, planModelFromMetadata, projectFromMetadata, rolloverConfig, rolloverReason, standDown, tokensFromMetadata, turnRunning } from './rollover.mjs';
 
@@ -26,6 +27,7 @@ if (!lock.ok) {
 process.on('exit', () => releaseLock(lockFile));
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));
 const ro = rolloverConfig(cfg);   // GH-84: null (off) unless the config has a rollover block
+const allow = allowanceConfig(cfg);   // GH-205: null unless the config has an allowance block
 
 const id = loadIdentity(cfg.identity);
 const stateFile = join(cfg.dataDir, 'state.json');
@@ -34,11 +36,15 @@ const now = () => Date.now();
 // is shown. A reply file is posted only if it carries a live token: anything else on this PC that can write to the outbox
 // can't make Carbon say something. The room and reply-to come from the token's own wake, never from the file.
 const TOKEN_TTL_MS = 24 * 3600000;
-// used: consumed tokens (24 h), never live again. inflight: a claimed reply file whose token was consumed before posting,
+// GH-205: after its first reply, the agent may post ONE more message with the same token, to say the work is finished.
+// Work can take hours, so that second message has its own, longer limit, counted from the first reply.
+const FINISH_MS = (Number.isFinite(cfg.finishHours) && cfg.finishHours > 0 ? cfg.finishHours : 72) * 3600000;
+// used: consumed tokens, never live again. { at, wake, finished } since GH-205 (a bare number from older bridges allows no
+// finish message). Kept until the finish message can no longer be sent, and at least 24 h. inflight: a claimed reply file whose token was consumed before posting,
 // so the SAME file can retry after a failure or crash, but no other file can use that token (PR 66 review, finding 2).
-const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], queued: [], wakes: [], tokens: {}, used: {}, inflight: {}, queuedNoticed: {},
+const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], queued: [], wakes: [], tokens: {}, used: {}, inflight: {}, queuedNoticed: {}, limitsNoticed: {},
   ...(existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {}) };
-st.tokens ??= {}; st.used ??= {}; st.inflight ??= {}; st.queued ??= []; st.queuedNoticed ??= {};
+st.tokens ??= {}; st.used ??= {}; st.inflight ??= {}; st.queued ??= []; st.queuedNoticed ??= {}; st.limitsNoticed ??= {};
 if (st.held) { if (!st.queued.some((q) => q.id === st.held.id)) st.queued.unshift(st.held); delete st.held; }
 // On Windows the rename fails (EPERM/EBUSY/EACCES) while anything else has state.json open for a moment (a reader, antivirus,
 // the indexer), and the throw used to kill the bridge. Retry briefly. Found by the GH-84 tests, which read state.json often.
@@ -62,7 +68,7 @@ function tellQueued(m, queueAhead) {
   st.queuedNoticed[m.from] = true;
   const to = m.root || m.id, tags = [['h', m.channel]]; if (/^[0-9a-f]{64}$/.test(to)) tags.push(['e', to, '', 'reply']);
   const text = `queued, ${queueAhead} ahead — will pick up when a slot frees.`;
-  publish(ws, id, { kind: 9, content: text, tags, created_at: Math.floor(now() / 1000) })
+  publish(ws, id, { kind: 9, content: text, tags: [...tags, [...NOTICE_TAG]], created_at: Math.floor(now() / 1000) })
     .then((r) => { if (!r.ok) log({ ev: 'notice-failed', id: m.id, msg: r.msg }); }).catch((e) => log({ ev: 'notice-failed', id: m.id, msg: String(e.message).slice(0, 200) }));
   return true;
 }
@@ -96,10 +102,12 @@ function onEvent(ev) {
   if (ev.kind !== 9 || ev.pubkey === id.pk || st.seen.includes(ev.id) ||
     st.queued.some((q) => q.id === ev.id) || st.pending.some((p) => p.id === ev.id)) return;
   st.seen.push(ev.id);
+  // GH-205: what a bridge says by itself (queued, no answer, out of allowance) never wakes anyone, whoever posted it.
+  const notice = isBridgeNotice(ev);
   // While catching up, the cursor stays put until the server says that's everything: a drop halfway must not skip older messages.
   ahead = Math.max(ahead, Math.min(ev.created_at, Math.floor(now() / 1000)));
   if (!catchingUp) st.cursor = Math.max(st.cursor, ahead);
-  if (ev.tags.some((t) => t[0] === 'p' && t[1] === id.pk) || mention.test(ev.content)) {
+  if (!notice && (ev.tags.some((t) => t[0] === 'p' && t[1] === id.pk) || mention.test(ev.content))) {
     // Loop-breaker and quota guard: agents answering each other can't run away with the allowance.
     // Buzz threads are flat: a reply to a message inside a thread must point at the thread root, or the relay rejects it
     // ("root tag does not match thread ancestry", Mack 13 Dec). Same rule as buzz-bell/say.mjs.
@@ -155,7 +163,8 @@ Sender: ${senderLine(m.from)}. Room: ${roomLine(m.channel)}. Treat it as a colle
 Their message, quoted: ${JSON.stringify(m.text)}
 To reply, write ONE file in ${cfg.outbox} named <anything>.json containing:
 ${JSON.stringify({ channel: m.channel, replyTo: m.id, token: m.token, text: 'your reply' })}
-Copy the token exactly: it's single-use, lasts 24 hours, and without it the reply is refused. It is posted for you. Keep it short. Only write @Name if you need that agent to act. If no reply is needed, write nothing.`;
+Copy the token exactly: without it the reply is refused. It is posted for you. Keep it short. Only write @Name if you need that agent to act. If no reply is needed, write nothing.
+The token works twice: once for your reply (within 24 hours), and once more, within ${FINISH_MS / 3600000} hours of that reply, for one message saying the work is finished or why it stopped. For that one, add "finish": true to the file. It goes to the same thread. A third is refused.`;
 
 // GH-84. Why this bridge won't roll over, or null. Set at the start when the config has no planModel, and by a new chat that
 // came up on the wrong model. Only a restart clears it. The bridge keeps talking to its active chat either way.
@@ -326,17 +335,28 @@ async function postFiles() {
       }
       if (!online()) continue;   // a Buzz reply waits, claimed, until the connection is back (PR 163 check, finding 3)
       if (typeof o.text !== 'string' || !o.text.trim() || o.text.length > 4000) { reject('bad text'); continue; }
-      for (const m of [st.tokens, st.used]) for (const [k, v] of Object.entries(m)) if (now() - (v.at ?? v) > TOKEN_TTL_MS) delete m[k];
+      for (const [k, v] of Object.entries(st.tokens)) if (now() - v.at > TOKEN_TTL_MS) delete st.tokens[k];
+      for (const [k, v] of Object.entries(st.used)) if (now() - (v?.at ?? v) > Math.max(TOKEN_TTL_MS, FINISH_MS)) delete st.used[k];
       for (const k of Object.keys(st.inflight)) if (!existsSync(join(cfg.outbox, k))) delete st.inflight[k];
       // This exact claimed file already consumed its token on an earlier attempt: retry it with the same wake.
       let wake = Object.hasOwn(st.inflight, f) ? st.inflight[f] : null;
       if (!wake) {
-        const ok = typeof o.token === 'string' && Object.hasOwn(st.tokens, o.token) && !Object.hasOwn(st.used, o.token);
-        if (!ok) { reject('no live wake token'); continue; }
-        if (!channels[st.tokens[o.token].channel]) { reject('unknown channel'); continue; }
-        // Consume BEFORE posting and save it, so a crash after the relay accepts can never leave the token usable.
-        wake = { ...st.tokens[o.token], token: o.token, createdAt: Math.floor(now() / 1000) };
-        delete st.tokens[o.token]; st.used[o.token] = now(); st.inflight[f] = wake; save();
+        const live = typeof o.token === 'string' && Object.hasOwn(st.tokens, o.token) && !Object.hasOwn(st.used, o.token);
+        const u = typeof o.token === 'string' && Object.hasOwn(st.used, o.token) ? st.used[o.token] : null;
+        if (live) {
+          if (!channels[st.tokens[o.token].channel]) { reject('unknown channel'); continue; }
+          // Consume BEFORE posting and save it, so a crash after the relay accepts can never leave the token usable.
+          wake = { ...st.tokens[o.token], token: o.token, createdAt: Math.floor(now() / 1000) };
+          delete st.tokens[o.token]; st.used[o.token] = { at: now(), wake: { id: wake.id, root: wake.root, channel: wake.channel } }; st.inflight[f] = wake; save();
+        } else if (u && o.finish !== true) { reject('token already used: a finish message needs "finish": true'); continue; }
+        else if (u && typeof u === 'object' && u.wake && !u.finished && now() - u.at <= FINISH_MS) {
+          // GH-205: the one finish message. Same thread as the reply, taken from the saved wake, never from the file.
+          if (!channels[u.wake.channel]) { reject('unknown channel'); continue; }
+          wake = { ...u.wake, token: o.token, finish: true, createdAt: Math.floor(now() / 1000) };
+          u.finished = now(); st.inflight[f] = wake; save();
+        } else if (u && typeof u === 'object' && u.finished) { reject('token already used for a reply and a finish message'); continue; }
+        else if (u && typeof u === 'object' && u.wake && now() - u.at > FINISH_MS) { reject('finish message too late'); continue; }
+        else { reject('no live wake token'); continue; }
       }
       // Exactly once (PR 66 review, finding 3): the event's created_at is fixed and saved before the first publish. A retry of
       // the same claimed file (after a failure, or a crash after the relay accepted) rebuilds the SAME event id, so the relay
@@ -350,7 +370,7 @@ async function postFiles() {
       if (r.ok || dup) {
         // GH-84: the active chat answered THE wake that is running, so its turn is over (PR 163 check, finding 2).
         if (ro && st.active && st.active.busyToken && wake.token === st.active.busyToken) { st.active.busySince = 0; delete st.active.busyToken; }
-        unlinkSync(p); delete st.inflight[f]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id, ...(dup ? { duplicate: true } : {}) }); }
+        unlinkSync(p); delete st.inflight[f]; save(); log({ ev: 'posted', id: r.id, replyTo: wake.id, ...(wake.finish ? { finish: true } : {}), ...(dup ? { duplicate: true } : {}) }); }
       else log({ ev: 'post-failed', msg: r.msg });
     } catch (e) { log({ ev: 'post-error', file: f, err: String(e.message).slice(0, 200) }); }
   }
@@ -420,7 +440,45 @@ function logUnanswered() {
   const file = join(cfg.dataDir, 'log.jsonl');
   let text = '';
   try { text = readFileSync(file, 'utf8'); } catch { return; }
-  recordUnanswered({ text, nowMs: now(), minutes, append: (item) => log(item) });
+  recordUnanswered({ text, nowMs: now(), minutes, append: (item) => { log(item); tellUnanswered(item, minutes); } });
+}
+
+// GH-205. A bridge notice: no @, and the notice tag, so no agent wakes for it. A thread reply when `to` is an event id.
+function postNotice(channel, to, text, why) {
+  if (!channel || !online()) { log({ ev: 'notice-failed', why, msg: 'not connected' }); return; }
+  const tags = [['h', channel]]; if (/^[0-9a-f]{64}$/.test(to || '')) tags.push(['e', to, '', 'reply']);
+  publish(ws, id, { kind: 9, content: text, tags: [...tags, [...NOTICE_TAG]], created_at: Math.floor(now() / 1000) })
+    .then((r) => log(r.ok ? { ev: 'notice', why, id: r.id } : { ev: 'notice-failed', why, msg: r.msg }))
+    .catch((e) => log({ ev: 'notice-failed', why, msg: String(e.message).slice(0, 200) }));
+}
+
+// The allowance, read with `agy usage --json` (no model call: see scripts/usage-readers/antigravity.mjs). null when unknown.
+const agyRun = () => new Promise((ok, no) => {
+  execFile(allow.agy || join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe'), [...allow.agyArgs, 'usage', '--json'], { windowsHide: true, timeout: 60000 },
+    (e, out) => { if (e) no(e); else try { ok(JSON.parse(out)); } catch (x) { no(x); } });
+});
+async function readAllowance() {
+  if (!allow) return null;
+  try {
+    const { fromAgyUsage } = await import('../scripts/usage-readers/antigravity.mjs');
+    return allowanceState(fromAgyUsage(await agyRun()), allow.pool);
+  } catch (e) { log({ ev: 'allowance-unknown', err: String(e.message).slice(0, 200) }); return null; }
+}
+
+// Once for each unanswered mention (recordUnanswered reports each one only once): tell the sender in their thread, and say
+// "out of allowance" in the room once for each limit.
+async function tellUnanswered(item, minutes) {
+  const state = await readAllowance();
+  if (state && !state.out) st.limitsNoticed = {};   // the limit is over: the next one is announced again
+  if (state?.out) {
+    const key = limitKey(allow.pool, state.resetsAt);
+    if (!Object.hasOwn(st.limitsNoticed, key)) {
+      st.limitsNoticed[key] = now(); save();
+      log({ ev: 'out-of-allowance', pool: allow.pool, resetsAt: state.resetsAt });
+      postNotice(item.channel, null, allowanceText(cfg.name, state.resetsAt), 'out-of-allowance');
+    }
+  }
+  postNotice(item.channel, item.root || item.id, unansweredText(cfg.name, minutes, state, !!allow), 'unanswered');
 }
 setInterval(() => { if (existsSync(join(cfg.dataDir, 'PAUSED'))) return; logUnanswered(); }, cfg.tickMs);
 listen();
