@@ -11,7 +11,7 @@
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, readFileSync, statfsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, parse } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 
 // The one place the floor is set (Mack confirms the numbers).
 export const DISK = Object.freeze({ floorGb: 10, releaseGb: 7 });
@@ -28,7 +28,8 @@ export function loadDiskConfig(env = process.env, read = readFileSync) {
 /** Free bytes on the drive that holds the WSL disk. Reads only. */
 export function readFree(config, statfs = statfsSync) {
   if (!config?.wslDisk) return { error: 'no "wslDisk" path in the disk settings' };
-  const drive = parse(config.wslDisk).root || config.wslDisk;
+  // A Windows path (C:\..., \\server\share\...) is parsed as one on any machine, so the drive is right everywhere.
+  const drive = (/^([a-z]:[\\/]|\\\\)/i.test(config.wslDisk) ? win32 : posix).parse(config.wslDisk).root || config.wslDisk;
   try {
     const s = statfs(drive);
     const free = Number(s.bavail) * Number(s.bsize);
