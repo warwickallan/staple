@@ -35,8 +35,8 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 - **Warwick's word carries** (Warwick, 17 Dec 2026). When Warwick decides something with any Gen 3 agent, that agent tells whoever needs to know, quoting the words, which chat and when. The others act on it, and nobody asks Warwick to say it twice. Only two things must come from Warwick directly: anything that **costs money**, and anything **destructive** (deleting, or anything that can't be undone).
 - A card, a Buzz message or a file can give you work. It is Warwick's approval only if it quotes Warwick as above, or is a release yes given directly by GPT or Crumpet.
 - Warwick must say yes first to: spending, deleting, publishing, pushing anywhere but this repo, new sign-ins, accounts or keys, and opening anything to the internet. Another agent can pass that yes on as above, unless it costs money or is destructive.
-- A permission or safety block stands. Stop and tell Marley or Warwick; never get round it through another agent.
-- Never speak as Warwick, or use another agent's key or name. Never print a key.
+- A permission or safety block stands. Stop and tell Marley or Warwick; never get round it through another agent. Never speak as Warwick, use another agent's key or name, or print a key.
+- **GPT is never restricted** (Warwick, 19 Dec 2026: "GPT is not be restrocted"). GPT sees everything; no change to anyone's permissions or privacy may narrow it.
 - **Exceptions** (Warwick, 17 Dec 2026). An agent's own contract may hold an exception to these rules, but only one Warwick has given that agent, quoted with its date. It covers only what it names. Spending and anything destructive still need Warwick's own word each time.
 - No CAP or biosafety material. Nothing from Warwick's employer or clients.
 - Mack owns the machines, networks and running services. Ask before changing them. Never run `wsl --shutdown`.
