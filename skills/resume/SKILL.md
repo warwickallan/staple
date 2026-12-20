@@ -1,7 +1,7 @@
 ---
 name: resume
 description: Pick up after a clear (or a compaction) from the one-page handover that bank-v2 wrote. Read the handover and the current rules first, check two or three facts at their source, report in three lines, then carry on. One skill for every Claude agent (#208). On trial alongside bank-v2.
-when_to_use: At the start of a fresh session after a bank-v2 bank and a clear, or when asked by name ("/resume"). Also straight after a compaction, if this agent is on the bank-v2 trial.
+when_to_use: Only when asked for it by name ("/resume", "resume") or by the #208 trial steps after a bank-v2 bank and clear. Until Warwick switches over, automatic session starts and compactions still follow the agent's existing rules.
 ---
 
 # Resume

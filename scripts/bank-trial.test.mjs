@@ -248,11 +248,12 @@ test('the skills: bank-v2 has #208\'s six bank steps and resume its three, both 
   const skills = join(dirname(script), '..', 'skills');
   const bank = readFileSync(join(skills, 'bank-v2', 'SKILL.md'), 'utf8');
   const resume = readFileSync(join(skills, 'resume', 'SKILL.md'), 'utf8');
-  assert.match(bank, /^---\nname: bank-v2\n/);
-  assert.match(resume, /^---\nname: resume\n/);
+  assert.match(bank, /^---\r?\nname: bank-v2\r?\n/);
+  assert.match(resume, /^---\r?\nname: resume\r?\n/);
   for (const step of ['## 1. Reconcile', '## 2. Handover', '## 3. Lessons', '## 4. Rules', '## 5. Archive', '## 6. Read back']) assert.ok(bank.includes(step), step);
   for (const step of ['## 1. Read before any other work', '## 2. Check what may have moved', '## 3. Report, then carry on']) assert.ok(resume.includes(step), step);
   assert.match(bank, /when_to_use: Only when asked for it by name/);
+  assert.match(resume, /when_to_use: Only when asked for it by name/);
   assert.match(bank, /bank-trial\.mjs archive/);
   assert.match(bank, /bank-trial\.mjs page/);
   assert.match(bank, /one page at most \(about 6,000 characters\)/);
