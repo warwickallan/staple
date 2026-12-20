@@ -314,6 +314,9 @@ export function documentService(db: Db) {
             .from(issueDocuments)
             .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
             .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key)))
+            // GH-31: lock the document row so two writers on the same base revision queue here; the second then
+            // sees the new latest revision and gets the 409 below instead of a 500 on the revision number.
+            .for("update", { of: documents })
             .then((rows) => rows[0] ?? null);
 
           await assertAgentInteraction(tx, {
@@ -604,6 +607,9 @@ export function documentService(db: Db) {
             }
             throw conflict("Document key already exists on this issue", { key });
           }
+          if (isUniqueViolation(error, "document_revisions_document_revision_uq")) {
+            throw conflict("Document was updated by someone else", { key });
+          }
           throw error;
         }
       }
@@ -699,6 +705,7 @@ export function documentService(db: Db) {
             .from(issueDocuments)
             .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
             .where(and(eq(issueDocuments.issueId, input.issueId), eq(issueDocuments.key, key)))
+            .for("update", { of: documents }) // GH-31: restores queue behind other writes to this document
             .then((rows) => rows[0] ?? null),
           tx
             .select({
