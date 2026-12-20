@@ -18,10 +18,13 @@
 // Reads use `gh`, or STAPLE_GH_READ (scripts/gh-read.mjs: read-only, for live, which has no gh). Writes need STAPLE_GH, an agent's own identity, e.g. STAPLE_GH="node <path>/gh-as.mjs Marley gh",
 // so this never acts as Warwick. Exit 0 ok, 1 refused by a rule, 2 could not tell (also a refusal).
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { issueOfPr, parseVerdict, summariseCi, traceLine } from './trace.mjs';
 import { DISK, diskCheck } from './disk-room.mjs';
+import { EXIT_FINDINGS, REPORT_DIR } from './memory-routine.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -195,7 +198,27 @@ export function parseSchtasksCsv(csv, opts = {}) {
   return byName;
 }
 
-export function evaluateOvernightTasks(rowsByName, { tasks = OVERNIGHT_TASKS, maxAgeHours = OVERNIGHT_MAX_AGE_HOURS, now = new Date() } = {}) {
+// Count agents with FAIL findings in the latest dated batch of memory-routine reports (returns null if none/unreadable).
+export function latestMemoryFindingsCount(reportDir) {
+  if (!reportDir) return null;
+  let files;
+  try { files = readdirSync(reportDir); } catch { return null; }
+  const dated = files
+    .map(f => ({ f, date: /-(\d{4}-\d{2}-\d{2})\.txt$/.exec(f)?.[1] ?? null }))
+    .filter(x => x.date);
+  if (!dated.length) return null;
+  const latest = dated.map(x => x.date).sort().at(-1);
+  let count = 0;
+  for (const { f } of dated.filter(x => x.date === latest)) {
+    try {
+      const head = readFileSync(join(reportDir, f), 'utf8').split(/\r?\n/, 1)[0] ?? '';
+      if (/^memory-check(?:\s*\(bank only\))?:\s*FAIL\b/.test(head)) count++;
+    } catch { /* ignore unreadable individual report */ }
+  }
+  return count > 0 ? count : null;
+}
+
+export function evaluateOvernightTasks(rowsByName, { tasks = OVERNIGHT_TASKS, maxAgeHours = OVERNIGHT_MAX_AGE_HOURS, now = new Date(), findingsCount = null } = {}) {
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
   return tasks.map(name => {
     const row = rowsByName.get(normTaskName(name));
@@ -205,6 +228,13 @@ export function evaluateOvernightTasks(rowsByName, { tasks = OVERNIGHT_TASKS, ma
     if (neverRun) return { name, state: 'MISSED', status: row.status, lastRunText, lastRun: null, lastResult: row.lastResult, ageHours: null, detail: 'never run' };
     const ageHours = Math.round(((nowMs - row.lastRun.getTime()) / 3600000) * 10) / 10;
     const isRunning = row.lastResult === SCHTASKS_RUNNING && /^running$/i.test(row.status ?? '');
+    if (row.lastResult === EXIT_FINDINGS) {
+      if (ageHours > maxAgeHours) {
+        return { name, state: 'MISSED', status: row.status, lastRunText, lastRun: row.lastRun, lastResult: row.lastResult, ageHours, detail: `last run ${ageHours}h ago (>${maxAgeHours}h), had findings` };
+      }
+      const n = typeof findingsCount === 'number' && findingsCount > 0 ? findingsCount : null;
+      return { name, state: 'FINDINGS', status: row.status, lastRunText, lastRun: row.lastRun, lastResult: row.lastResult, ageHours, detail: n ? `${n} ${n === 1 ? 'agent' : 'agents'}` : '' };
+    }
     if (row.lastResult !== null && row.lastResult !== 0 && !isRunning) {
       const stale = ageHours > maxAgeHours ? `, ${ageHours}h ago` : '';
       return { name, state: 'FAILED', status: row.status, lastRunText, lastRun: row.lastRun, lastResult: row.lastResult, ageHours, detail: `last result ${row.lastResult}${stale}` };
@@ -216,23 +246,28 @@ export function evaluateOvernightTasks(rowsByName, { tasks = OVERNIGHT_TASKS, ma
   });
 }
 
-export function checkOvernight({ tasks = OVERNIGHT_TASKS, maxAgeHours = OVERNIGHT_MAX_AGE_HOURS, now = new Date(), platform = process.platform, run = exec, dateOrder = 'DMY' } = {}) {
+export function checkOvernight({ tasks = OVERNIGHT_TASKS, maxAgeHours = OVERNIGHT_MAX_AGE_HOURS, now = new Date(), platform = process.platform, run = exec, dateOrder = 'DMY', env = process.env, reportDir, findingsCount } = {}) {
   if (platform !== 'win32') {
-    return { available: false, reason: 'Windows Task Scheduler (schtasks) is only available on Windows', checks: [], problems: [] };
+    return { available: false, reason: 'Windows Task Scheduler (schtasks) is only available on Windows', checks: [], problems: [], findings: [] };
   }
   let csv;
   try {
     csv = run('schtasks', ['/query', '/v', '/fo', 'csv']);
   } catch (e) {
     const msg = String(e.stderr || e.message || e).trim().slice(0, 200);
-    return { available: false, error: msg, checks: [], problems: [`overnight: could not query schtasks (${msg})`] };
+    return { available: false, error: msg, checks: [], problems: [`overnight: could not query schtasks (${msg})`], findings: [] };
   }
   const rows = parseSchtasksCsv(csv, { dateOrder });
-  const checks = evaluateOvernightTasks(rows, { tasks, maxAgeHours, now });
+  const defaultReportDir = join(env.STAPLE_AGENTS_LOCAL ? dirname(env.STAPLE_AGENTS_LOCAL) : join(homedir(), '.staple'), REPORT_DIR);
+  const count = findingsCount !== undefined ? findingsCount : latestMemoryFindingsCount(reportDir ?? defaultReportDir);
+  const checks = evaluateOvernightTasks(rows, { tasks, maxAgeHours, now, findingsCount: count });
   const problems = checks
-    .filter(c => c.state !== 'OK')
+    .filter(c => c.state !== 'OK' && c.state !== 'FINDINGS')
     .map(c => `overnight ${c.state}: ${c.name} (${c.detail}; last run: ${c.lastRunText}, result: ${c.lastResult ?? 'n/a'})`);
-  return { available: true, checks, problems };
+  const findings = checks
+    .filter(c => c.state === 'FINDINGS')
+    .map(c => `overnight FINDINGS: ${c.name}${c.detail ? ` (${c.detail})` : ''} (last run: ${c.lastRunText}, result: ${c.lastResult})`);
+  return { available: true, checks, problems, findings };
 }
 
 export function formatOvernight(report) {
@@ -240,7 +275,7 @@ export function formatOvernight(report) {
   const padName = Math.max(12, ...report.checks.map(c => c.name.length));
   const lines = ['Overnight checks:'];
   for (const c of report.checks) {
-    const base = `  ${c.state.padEnd(7)} ${c.name.padEnd(padName)}`;
+    const base = `  ${c.state.padEnd(8)} ${c.name.padEnd(padName)}`;
     if (c.state === 'MISSING') lines.push(`${base}  not scheduled`);
     else lines.push(`${base}  last run ${c.lastRunText}  result ${c.lastResult ?? 'n/a'}${c.detail ? `  (${c.detail})` : ''}`);
   }
@@ -248,14 +283,30 @@ export function formatOvernight(report) {
 }
 
 export function formatOvernightAlerts(report) {
-  if (!report || !report.problems?.length) return '';
-  if (!report.available) return `OVERNIGHT ALERT: could not query scheduled tasks (${report.error ?? report.reason})`;
-  const flagged = report.checks.filter(c => c.state !== 'OK');
-  const lines = ['OVERNIGHT ALERTS:'];
-  for (const c of flagged) {
-    lines.push(`  ${c.state.padEnd(7)} ${c.name}: ${c.detail} (last run: ${c.lastRunText}, result: ${c.lastResult ?? 'n/a'})`);
+  if (!report) return '';
+  const blocks = [];
+  if (report.problems?.length) {
+    if (!report.available) {
+      blocks.push(`OVERNIGHT ALERT: could not query scheduled tasks (${report.error ?? report.reason})`);
+    } else {
+      const flagged = report.checks.filter(c => c.state !== 'OK' && c.state !== 'FINDINGS');
+      const lines = ['OVERNIGHT ALERTS:'];
+      for (const c of flagged) {
+        lines.push(`  ${c.state.padEnd(8)} ${c.name}: ${c.detail} (last run: ${c.lastRunText}, result: ${c.lastResult ?? 'n/a'})`);
+      }
+      blocks.push(lines.join('\n'));
+    }
   }
-  return lines.join('\n');
+  if (report.available && report.findings?.length) {
+    const found = report.checks.filter(c => c.state === 'FINDINGS');
+    const lines = ['OVERNIGHT FINDINGS:'];
+    for (const c of found) {
+      const note = c.detail ? ` (${c.detail})` : '';
+      lines.push(`  FINDINGS ${c.name}${note}: last run ${c.lastRunText}`);
+    }
+    blocks.push(lines.join('\n'));
+  }
+  return blocks.join('\n\n');
 }
 
 // ---- rules: plain data in, list of problems out ---------------------------------------------------
@@ -738,7 +789,7 @@ export function main(argv = [], gh = github(), ghFor = repo => github(process.en
     const report = overnight();
     console.log(formatOvernight(report));
     if (!report.available) return 2;
-    return say(report.problems, 'All overnight checks ran and passed.');
+    return say(report.problems, report.findings?.length ? 'All overnight checks ran (findings to review).' : 'All overnight checks ran and passed.');
   }
   if (command === 'dispatch') {
     const { target: rawTarget, gap } = parseDispatchArgs(argv.slice(1));

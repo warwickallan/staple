@@ -11,7 +11,7 @@ import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, in
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 import { REPOS, agentsNamed, ciProblems, dispatchProblems, dispatchText, issueOf, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems } from './programme.mjs';
-import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
+import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
@@ -832,4 +832,87 @@ test('GH-222: `overnight` command and `status` surfacing MISSED/FAILED/MISSING a
   assert.match(sBad.text, /FAILED\s+HP-Staple-Continuity/);
   assert.match(sBad.text, /MISSING\s+HP-Staple-Memory-Routine/);
   assert.match(sBad.text, /REFUSED/);
+});
+
+test('GH-222: exit code 3 is FINDINGS (with agent count from latest reports when available), separate from FAILED and MISSED', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'overnight-findings-'));
+  try {
+    // Older date has 1 FAIL; latest date (2026-12-20) has 2 FAILs (including a bank-only FAIL) and 1 PASS/WARN.
+    writeFileSync(join(dir, 'Old-2026-12-19.txt'), 'memory-check: FAIL  1 files, 1 errors, 0 warnings\n');
+    writeFileSync(join(dir, 'Keel-2026-12-20.txt'), 'memory-check: FAIL  5 files, 4 errors, 2 warnings\n');
+    writeFileSync(join(dir, 'Silas-2026-12-20.txt'), 'memory-check (bank only): FAIL  1 files, 1 errors, 0 warnings\n');
+    writeFileSync(join(dir, 'Marley-2026-12-20.txt'), 'memory-check: WARN  3 files, 0 errors, 5 warnings\n');
+    writeFileSync(join(dir, 'Carbon-2026-12-20.txt'), 'memory-check (bank only): PASS  1 files, 0 errors, 0 warnings\n');
+    assert.equal(latestMemoryFindingsCount(dir), 2);
+    assert.equal(latestMemoryFindingsCount(join(dir, 'missing')), null);
+
+    const now = new Date(2026, 11, 20, 9, 0, 0);
+    const findingsOnlyCsv = [
+      SCH_HEADER,
+      schRow('HP-Staple-Stall-Watch', { lastRun: '20/12/2026 08:55:00', lastResult: '0' }),
+      schRow('HP-Staple-Continuity', { lastRun: '20/12/2026 03:10:01', lastResult: '0' }),
+      schRow('HP-Staple-Memory-Routine', { lastRun: '20/12/2026 03:20:01', lastResult: '3' }),
+    ].join('\r\n');
+
+    const withCount = checkOvernight({ now, platform: 'win32', run: () => findingsOnlyCsv, reportDir: dir });
+    assert.deepEqual(withCount.checks.map(c => c.state), ['OK', 'OK', 'FINDINGS']);
+    assert.equal(withCount.checks[2].detail, '2 agents');
+    assert.deepEqual(withCount.problems, [], 'FINDINGS is not a task failure');
+    assert.equal(withCount.findings.length, 1);
+    assert.match(formatOvernight(withCount), /FINDINGS\s+HP-Staple-Memory-Routine\s+last run 20\/12\/2026 03:20:01\s+result 3\s+\(2 agents\)/);
+    assert.match(formatOvernightAlerts(withCount), /^OVERNIGHT FINDINGS:\n  FINDINGS HP-Staple-Memory-Routine \(2 agents\): last run 20\/12\/2026 03:20:01$/);
+
+    // Without report dir, falls back cleanly to plain FINDINGS
+    const noDir = checkOvernight({ now, platform: 'win32', run: () => findingsOnlyCsv, reportDir: join(dir, 'nope') });
+    assert.equal(noDir.checks[2].state, 'FINDINGS');
+    assert.equal(noDir.checks[2].detail, '');
+    assert.match(formatOvernightAlerts(noDir), /^OVERNIGHT FINDINGS:\n  FINDINGS HP-Staple-Memory-Routine: last run 20\/12\/2026 03:20:01$/);
+
+    // Stale (>26h) with result 3 is MISSED, not FINDINGS
+    const staleFindingsCsv = [SCH_HEADER, schRow('HP-Staple-Memory-Routine', { lastRun: '18/12/2026 03:20:01', lastResult: '3' })].join('\r\n');
+    const stale = checkOvernight({ tasks: ['HP-Staple-Memory-Routine'], now, platform: 'win32', run: () => staleFindingsCsv, findingsCount: 2 });
+    assert.equal(stale.checks[0].state, 'MISSED');
+    assert.equal(stale.problems.length, 1);
+
+    // CLI: `overnight` and `status` keep FINDINGS clearly apart from FAILED/MISSED
+    const gh = {
+      repo: REPO,
+      get: () => null,
+      list: p => (p.startsWith('milestones?state=open') ? [ms({ title: 'Release 6: Next', description: 'Purpose: ship it' })] : []),
+      write: () => { throw new Error('no writes'); },
+    };
+    const runCli = (args, fn) => {
+      const logs = [], real = console.log;
+      console.log = m => logs.push(String(m));
+      try { return { code: main(args, gh, undefined, undefined, fn), text: logs.join('\n') }; }
+      finally { console.log = real; }
+    };
+
+    const oFind = runCli(['overnight'], () => withCount);
+    assert.equal(oFind.code, 0, oFind.text);
+    assert.match(oFind.text, /All overnight checks ran \(findings to review\)\./);
+
+    const sFind = runCli(['status'], () => withCount);
+    assert.equal(sFind.code, 0, sFind.text);
+    assert.match(sFind.text, /^OVERNIGHT FINDINGS:/);
+    assert.doesNotMatch(sFind.text, /OVERNIGHT ALERTS:/);
+    assert.ok(sFind.text.indexOf('OVERNIGHT FINDINGS:') < sFind.text.indexOf('Release 6: Next'));
+    assert.match(sFind.text, /Everything is in place\./);
+
+    // Mixed FAILED + MISSED + FINDINGS: OVERNIGHT ALERTS and OVERNIGHT FINDINGS both shown at top, clearly separated, exit 1
+    const mixedCsv = [
+      SCH_HEADER,
+      schRow('HP-Staple-Stall-Watch', { lastRun: '18/12/2026 01:00:00', lastResult: '0' }),
+      schRow('HP-Staple-Continuity', { lastRun: '20/12/2026 03:10:01', lastResult: '1' }),
+      schRow('HP-Staple-Memory-Routine', { lastRun: '20/12/2026 03:20:01', lastResult: '3' }),
+    ].join('\r\n');
+    const mixed = checkOvernight({ now, platform: 'win32', run: () => mixedCsv, reportDir: dir });
+    const sMixed = runCli(['status'], () => mixed);
+    assert.equal(sMixed.code, 1, sMixed.text);
+    assert.match(sMixed.text, /^OVERNIGHT ALERTS:/);
+    assert.match(sMixed.text, /OVERNIGHT FINDINGS:/);
+    assert.ok(sMixed.text.indexOf('OVERNIGHT ALERTS:') < sMixed.text.indexOf('OVERNIGHT FINDINGS:'));
+    assert.ok(sMixed.text.indexOf('OVERNIGHT FINDINGS:') < sMixed.text.indexOf('Release 6: Next'));
+    assert.match(sMixed.text, /REFUSED/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

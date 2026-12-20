@@ -12,7 +12,7 @@
 //
 // Board routes (app/server/src/routes/issues.ts): GET /api/issues/:id (line 10160) resolves STA-n to the card's id and
 // status; POST /api/issues/:id/comments (line 20245) with {body} adds the comment.
-// Exit 0: every checked agent is PASS or WARN. 1: any FAIL. 2: config or auth error (no key with --live, bad agents file, board refused).
+// Exit 0: every checked agent is PASS or WARN. 3: one or more agents had FAIL findings (EXIT_FINDINGS). 2: config or auth error (no key with --live, bad agents file, board refused).
 // The card line carries per-rule COUNTS only: no file names, paths, values, link targets or matched words.
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -24,6 +24,7 @@ import { createClient, loadEnv } from './release-evidence/lib.mjs';
 
 export const STATE_FILE = 'memory-routine-state.json';
 export const REPORT_DIR = 'memory-reports';
+export const EXIT_FINDINGS = 3;
 const CARD = /^STA-\d+$/;
 const CLOSED = ['done', 'cancelled'];   // a comment on a closed card reopens it, so we never post there
 const AGENT_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,40}$/;
@@ -184,7 +185,7 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, now
       try { writeAtomic(stateFile, JSON.stringify(state, null, 2), 0o600); } catch { err.push('state file not written'); configError = true; }
     }
   }
-  return done(configError ? 2 : anyFail ? 1 : 0);
+  return done(configError ? 2 : anyFail ? EXIT_FINDINGS : 0);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
