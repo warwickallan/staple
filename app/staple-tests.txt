@@ -127,3 +127,4 @@ server/src/__tests__/documents-service.test.ts
 server/src/__tests__/issue-document-restore-routes.test.ts
 # GH-31: project documents (nested pages, links, export).
 server/src/__tests__/project-documents-routes.test.ts
+ui/src/components/ProjectDocuments.test.tsx
