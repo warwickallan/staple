@@ -20,6 +20,7 @@ Durable Markdown lives here in git; live status and coordination stay in records
 - [`staple-restore-drill.md`](staple-restore-drill.md): scripted restore drill into scratch (touches nothing live); live rollback stays manual.
 - [`staple-rollback-runbook.md`](staple-rollback-runbook.md): hand-run checklist for the test copy: prove the archive, roll back, roll forward (#23 steps 7-8, needs Warwick's yes).
 - [`paperclip-upgrade.md`](paperclip-upgrade.md): how to bring an upstream Paperclip release into `app/` (#32).
+- [`docs-wiki-qualification.md`](docs-wiki-qualification.md): what core documents and the LLM Wiki plugin already do against #31, the smallest extension, and how docs relate to the vault and the Brain.
 - `../work/` (git-ignored): local working notes and staged drafts, never committed.
 
 ## Dated background (9–10 Dec 2026 — historical, not live plan)
