@@ -3,7 +3,7 @@
 // Zero LLM calls, zero file writes, zero mutating HTTP requests.
 //
 //   node scripts/benchmark.mjs [--days 28] [--json] [--repo owner/name]
-//                              [--usage-history <path>] [--fixture <path>]
+//                              [--usage-history <path>] [--fixture <path>] [--token-stdin]
 //
 // GitHub: GITHUB_TOKEN or GH_TOKEN if set (never printed), else unauthenticated.
 // Board diagnostics (optional): queried only when STAPLE_BOARD_KEY is set.
@@ -32,7 +32,7 @@ const Z_95 = 1.959963984540054;
 const WEEKLY_KINDS = new Set(['seven_day', 'weekly', 'week']);
 const BUCKET_ORDER = Object.freeze(['S', 'M', 'L', 'unknown']);
 
-const USAGE = 'usage: node scripts/benchmark.mjs [--days 28] [--json] [--repo owner/name] [--usage-history <path>] [--fixture <path>]';
+const USAGE = 'usage: node scripts/benchmark.mjs [--days 28] [--json] [--repo owner/name] [--usage-history <path>] [--fixture <path>] [--token-stdin]';
 
 class Fail extends Error {
   constructor(message, code = 1) {
@@ -205,6 +205,138 @@ export function computeRework(comments, commits, headSha) {
     failVerdicts,
     firstVerdictAt: firstVerdictMs !== null ? new Date(firstVerdictMs).toISOString() : null,
     postReviewCommits,
+  };
+}
+
+const MATERIAL_LABEL_RE = /^(?:blocks|material(?:\s+findings?)?|must[- ]fix|blockers?)$/i;
+const NICE_TO_HAVE_LABEL_RE = /^(?:nice[- ]to[- ]haves?|non[- ]blocking(?:\s*\(.*\))?|minor(?:\s+findings?)?|nits?|notes?)$/i;
+const SECTION_END_LABEL_RE = /^(?:checked\b.*|ran|couldn'?t\s+run|not\s+run|verdict|summary|marley|notes?|nice[- ]to[- ]haves?|non[- ]blocking\b.*|minor\b.*|nits?|suggestion\b.*|ci\b.*|acceptance\b.*|re-?check\b.*)$/i;
+const EMPTY_FINDING_RE = /^(?:none|n\/a|0)\b\.?$/i;
+
+// Parse labeled material ("Blocks:", "MATERIAL:", "Must fix:") vs nice-to-have findings in one comment body.
+// Ignores fenced code blocks and nested sub-bullets so inline Blocks: details are never double-counted.
+export function parseCommentFindings(body) {
+  const lines = String(body ?? '').replace(/\r/g, '').split('\n');
+  let material = 0;
+  let niceToHave = 0;
+  let inFence = false;
+  let section = null;
+  let sawBlank = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+
+    if (!trimmed) {
+      sawBlank = true;
+      continue;
+    }
+
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      section = null;
+      sawBlank = false;
+      continue;
+    }
+
+    const heading = /^#{1,6}\s+(.+?)\s*$/.exec(trimmed);
+    if (heading) {
+      const label = heading[1]
+        .replace(/^\*\*|\*\*$|^__|__$/g, '')
+        .replace(/\s*\([^)]*\)\s*$/, '')
+        .replace(/:\s*$/, '')
+        .trim();
+      if (MATERIAL_LABEL_RE.test(label)) section = 'material';
+      else if (NICE_TO_HAVE_LABEL_RE.test(label)) section = 'niceToHave';
+      else section = null;
+      sawBlank = false;
+      continue;
+    }
+
+    const indented = /^[ \t]{2,}/.test(line);
+    const labeled = /^(?:(?:[-*+]|\d+[.)])\s+)?(?:\*\*|__)?([A-Za-z][A-Za-z0-9 -]{1,30})(?:\*\*|__)?\s*:\s*(?:\*\*|__)?(.*)$/.exec(trimmed);
+    if (labeled && !indented) {
+      const label = labeled[1].trim();
+      const rest = labeled[2].replace(/^\*\*|\*\*$/g, '').trim();
+      if (MATERIAL_LABEL_RE.test(label)) {
+        if (rest && !EMPTY_FINDING_RE.test(rest)) {
+          material++;
+          section = null;
+        } else {
+          section = 'material';
+        }
+        sawBlank = false;
+        continue;
+      }
+      if (NICE_TO_HAVE_LABEL_RE.test(label)) {
+        if (rest && !EMPTY_FINDING_RE.test(rest)) {
+          niceToHave++;
+          section = null;
+        } else {
+          section = 'niceToHave';
+        }
+        sawBlank = false;
+        continue;
+      }
+      if (section !== null && SECTION_END_LABEL_RE.test(label)) {
+        section = null;
+        sawBlank = false;
+        continue;
+      }
+    }
+
+    const boldHeader = /^(?:\*\*|__)([A-Za-z][A-Za-z0-9 -]{1,30})(?:\*\*|__)$/.exec(trimmed);
+    if (boldHeader && !indented) {
+      const label = boldHeader[1].trim();
+      if (MATERIAL_LABEL_RE.test(label)) section = 'material';
+      else if (NICE_TO_HAVE_LABEL_RE.test(label)) section = 'niceToHave';
+      else if (section !== null) section = null;
+      sawBlank = false;
+      continue;
+    }
+
+    if (section !== null) {
+      const topItem = /^ ?(?:[-*+]|\d+[.)])\s+(\S.*)$/.exec(line);
+      if (topItem) {
+        const text = topItem[1].trim();
+        if (!EMPTY_FINDING_RE.test(text)) {
+          if (section === 'material') material++;
+          else if (section === 'niceToHave') niceToHave++;
+        }
+        sawBlank = false;
+        continue;
+      }
+      if (sawBlank && !indented && !trimmed.startsWith('>')) {
+        section = null;
+      }
+    }
+    sawBlank = false;
+  }
+
+  return { material, niceToHave };
+}
+
+// Measure 3b: Material findings counted from checker verdict comments only (non-verdict comments ignored).
+export function countMaterialFindings(comments, headSha = '') {
+  let material = 0;
+  let niceToHave = 0;
+  let verdictComments = 0;
+  for (const cm of comments ?? []) {
+    const v = parseVerdict(cm, headSha);
+    if (!v) continue;
+    verdictComments++;
+    const f = parseCommentFindings(cm.body);
+    material += f.material;
+    niceToHave += f.niceToHave;
+  }
+  return {
+    material,
+    niceToHave,
+    verdictComments,
+    checked: verdictComments > 0,
   };
 }
 
@@ -538,6 +670,7 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
     const merged = Boolean(pr.merged_at);
     const firstPassCi = classifyFirstPassCi(pr.firstCommitCheckRuns ?? pr.check_runs ?? []);
     const rework = computeRework(pr.comments ?? [], pr.commits ?? [], pr.head?.sha ?? '');
+    const findings = countMaterialFindings(pr.comments ?? [], pr.head?.sha ?? '');
     return {
       number: pr.number,
       title: pr.title ?? '',
@@ -555,6 +688,9 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
       failVerdicts: rework.failVerdicts,
       postReviewCommits: rework.postReviewCommits,
       verdictCount: rework.verdicts.length,
+      materialFindings: findings.material,
+      niceToHaveFindings: findings.niceToHave,
+      checked: findings.checked,
     };
   });
 
@@ -576,6 +712,10 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
         failVerdicts: 0,
         postReviewCommits: 0,
         reworkPrs: 0,
+        materialFindings: 0,
+        niceToHaveFindings: 0,
+        prsWithMaterialFindings: 0,
+        checkedPrs: 0,
       };
       cellMap.set(key, cell);
     }
@@ -588,6 +728,12 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
     cell.failVerdicts += r.failVerdicts;
     cell.postReviewCommits += r.postReviewCommits;
     if (r.failVerdicts > 0 || r.postReviewCommits > 0) cell.reworkPrs++;
+    if (r.checked) {
+      cell.checkedPrs++;
+      cell.materialFindings += r.materialFindings;
+      cell.niceToHaveFindings += r.niceToHaveFindings;
+      if (r.materialFindings > 0) cell.prsWithMaterialFindings++;
+    }
   }
 
   const usageAvailable = Boolean(usage?.available && usage?.data);
@@ -637,6 +783,13 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
         failVerdicts: c.failVerdicts,
         postReviewCommits: c.postReviewCommits,
         reworkPrs: c.reworkPrs,
+      },
+      materialFindings: {
+        total: c.materialFindings,
+        niceToHave: c.niceToHaveFindings,
+        prsWithFindings: c.prsWithMaterialFindings,
+        checkedPrs: c.checkedPrs,
+        rate: wilson95(c.prsWithMaterialFindings, c.checkedPrs),
       },
       allowance: cellAllowance,
     };
@@ -732,8 +885,8 @@ export function renderMarkdown(report) {
   if (!report.cells.length) {
     out.push('_No closed or merged PRs in this window._');
   } else {
-    out.push('| Model | Size | n | Merged (Wilson 95%) | First-pass CI (`app/**`) | Rework (FAIL / post-rev commits) | Allowance / merged PR |');
-    out.push('| --- | --- | --- | --- | --- | --- | --- |');
+    out.push('| Model | Size | n | Merged (Wilson 95%) | First-pass CI (`app/**`) | Rework (FAIL / post-rev commits) | Material findings | Allowance / merged PR |');
+    out.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const c of report.cells) {
       const nLabel = c.tooFew ? `${c.n} (too few)` : `${c.n}`;
       const mergedStr = formatWilson(c.mergeRate);
@@ -741,8 +894,12 @@ export function renderMarkdown(report) {
         ? `n/a (${c.firstPassCi.na} skipped/no-tests)`
         : `${formatWilson(c.firstPassCi.rate)}${c.firstPassCi.na ? `; ${c.firstPassCi.na} n/a` : ''}`;
       const reworkStr = `${c.rework.failVerdicts} FAIL / ${c.rework.postReviewCommits} commits`;
+      const mf = c.materialFindings;
+      const mfStr = !mf || mf.checkedPrs === 0
+        ? 'n/a (0 checked)'
+        : `${mf.total} (${formatWilson(mf.rate)} PRs)`;
       const allowStr = fmtAllowanceCell(c.allowance, report.usage.status);
-      out.push(`| ${c.model} | ${c.sizeBucket} | ${nLabel} | ${mergedStr} | ${ciStr} | ${reworkStr} | ${allowStr} |`);
+      out.push(`| ${c.model} | ${c.sizeBucket} | ${nLabel} | ${mergedStr} | ${ciStr} | ${reworkStr} | ${mfStr} | ${allowStr} |`);
     }
   }
 
@@ -870,8 +1027,9 @@ export async function benchmark(opts, { fetch: fetchFn = fetch, env = process.en
   });
 }
 
-export async function run(argv, { fetch: fetchFn = fetch, env = process.env, now = new Date() } = {}) {
+export async function run(argv, { fetch: fetchFn = fetch, env = process.env, now = new Date(), readStdin = () => readFileSync(0, 'utf8') } = {}) {
   const res = { code: 0, stdout: '', stderr: '' };
+  let effectiveEnv = env;
   try {
     let parsed;
     try {
@@ -884,6 +1042,7 @@ export async function run(argv, { fetch: fetchFn = fetch, env = process.env, now
           repo: { type: 'string' },
           'usage-history': { type: 'string' },
           fixture: { type: 'string' },
+          'token-stdin': { type: 'boolean' },
         },
       });
     } catch (err) {
@@ -892,6 +1051,12 @@ export async function run(argv, { fetch: fetchFn = fetch, env = process.env, now
 
     if (parsed.positionals.length > 0) {
       throw new Fail(`unexpected positional argument: ${parsed.positionals[0]}\n${USAGE}`, 2);
+    }
+
+    if (parsed.values['token-stdin']) {
+      const stdinToken = String(readStdin() ?? '').trim();
+      if (!stdinToken) throw new Fail(`--token-stdin requested, but stdin was empty\n${USAGE}`, 2);
+      effectiveEnv = { ...env, GITHUB_TOKEN: stdinToken };
     }
 
     let days = DEFAULT_DAYS;
@@ -914,15 +1079,15 @@ export async function run(argv, { fetch: fetchFn = fetch, env = process.env, now
         usageHistory: parsed.values['usage-history'],
         fixture: parsed.values.fixture,
       },
-      { fetch: fetchFn, env, now },
+      { fetch: fetchFn, env: effectiveEnv, now },
     );
 
     const output = parsed.values.json ? JSON.stringify(report, null, 2) : renderMarkdown(report);
-    res.stdout = redactSecrets(output, env);
+    res.stdout = redactSecrets(output, effectiveEnv);
   } catch (err) {
     res.code = err instanceof Fail ? err.code : 1;
     const rawMsg = err instanceof Fail ? err.message : `benchmark failed: ${err.message}`;
-    res.stderr = redactSecrets(rawMsg, env);
+    res.stderr = redactSecrets(rawMsg, effectiveEnv);
   }
   return res;
 }
