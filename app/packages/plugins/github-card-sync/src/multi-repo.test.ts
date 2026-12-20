@@ -52,6 +52,7 @@ describe("card sync across two repositories (GH-296)", () => {
       [STAPLE]: () => Response.json([gh(7), gh(8, { labels: [] })]),
       [MABEL]: () => Response.json([gh(7), gh(9, { labels: [{ name: "other" }] })]),
     });
+    const resolve = vi.spyOn(h.ctx.secrets, "resolve");
     await sync(h.ctx, parseConfig(config), deps());
 
     const all = await cards();
@@ -64,6 +65,7 @@ describe("card sync across two repositories (GH-296)", () => {
     const auth = (repo: string) => (fetcher.mock.calls.find(([url]) => url.includes(`/repos/${repo}/`))![1]?.headers as Record<string, string>).Authorization;
     expect(auth(MABEL)).toMatch(/^Bearer resolved:/);
     expect(auth(STAPLE)).toBeUndefined();
+    expect(resolve).toHaveBeenCalledWith(token, { companyId, configPath: "repos.0.githubTokenRef" });
   });
 
   it("closing a MABEL issue closes its card, and leaves this repo's card with the same number open", async () => {

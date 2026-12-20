@@ -184,7 +184,7 @@ async function fetchIssues(ctx: PluginContext, config: Config, source: Source, w
   }
   const headers: Record<string, string> = { "User-Agent": "staple-github-card-sync", Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
   if (source.githubTokenRef) {
-    const configPath = source === config.sources[0] ? "githubTokenRef" : `repos[${config.sources.indexOf(source) - 1}].githubTokenRef`;
+    const configPath = source === config.sources[0] ? "githubTokenRef" : `repos.${config.sources.indexOf(source) - 1}.githubTokenRef`;
     headers.Authorization = `Bearer ${await ctx.secrets.resolve(source.githubTokenRef, { companyId: config.company, configPath })}`;
   }
   const issuesByNumber = new Map<number, GitHubIssue>();
