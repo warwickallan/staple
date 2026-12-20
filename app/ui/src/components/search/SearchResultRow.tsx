@@ -89,6 +89,30 @@ function SearchResultRowImpl({
     );
   }
 
+  // GH-293: a project page; the source label is its project's name.
+  if (result.type === "page") {
+    return (
+      <Link
+        to={result.href}
+        className={cn(ROW_BASE, "py-3", isActive && "bg-muted/40", className)}
+        data-result-type="page"
+      >
+        <FileText className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+        <div className="min-w-0 flex-1">
+          <span className="truncate text-sm font-medium">{result.title}</span>
+          {result.snippet ? (
+            <SnippetLine
+              text={result.snippets[0]?.text ?? result.snippet}
+              highlights={result.snippets[0]?.highlights}
+              field="document"
+              fallbackLabel={result.sourceLabel ?? "Project page"}
+            />
+          ) : null}
+        </div>
+      </Link>
+    );
+  }
+
   if (result.type === "project") {
     return (
       <Link

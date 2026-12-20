@@ -12,6 +12,7 @@ import {
   issueDocuments,
   issueWorkProducts,
   issues,
+  projectDocuments,
   projects,
 } from "@paperclipai/db";
 import {
@@ -408,6 +409,11 @@ function scopeIncludesArtifacts(scope: CompanySearchScope) {
 
 function scopeIncludesProjects(scope: CompanySearchScope) {
   return scope === "all" || scope === "projects";
+}
+
+// GH-293: a project's own pages show in "all" and "documents".
+function scopeIncludesProjectPages(scope: CompanySearchScope) {
+  return scope === "all" || scope === "documents";
 }
 
 function selectPrimarySnippets(row: IssueSearchRow, normalizedQuery: string, tokens: string[]) {
@@ -910,6 +916,56 @@ export function companySearchService(db: Db) {
         sql`${projects.description}`,
       ], containsPattern, tokenPatternArray);
       const projectReadCondition = options?.projectReadCondition ?? sql<boolean>`true`;
+      const projectPageCondition = simpleTextCondition([
+        sql`${documents.title}`,
+        sql`${documents.latestBody}`,
+      ], containsPattern, tokenPatternArray);
+
+      // GH-293: project pages are found only through a project the caller may read (projectReadCondition), in this
+      // company, and never from an archived project.
+      async function fetchProjectPageRows() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesProjectPages(scope) || hasIssueOnlyFilters) return [];
+        return db
+          .select({
+            id: documents.id,
+            key: projectDocuments.key,
+            projectId: projects.id,
+            projectName: projects.name,
+            title: documents.title,
+            body: documents.latestBody,
+            createdAt: documents.createdAt,
+            updatedAt: documents.updatedAt,
+          })
+          .from(projectDocuments)
+          .innerJoin(documents, eq(projectDocuments.documentId, documents.id))
+          .innerJoin(projects, eq(projectDocuments.projectId, projects.id))
+          .where(and(
+            eq(projects.companyId, companyId),
+            eq(documents.companyId, companyId),
+            isNull(projects.archivedAt),
+            projectPageCondition,
+            projectReadCondition,
+          ))
+          .orderBy(desc(documents.updatedAt), desc(documents.id))
+          .limit(fetchLimit);
+      }
+
+      async function countProjectPages(filters: CompanySearchQuery = query) {
+        if (options?.issueResultsOnly || !hasSearchText || issueOnlyFiltersActive(filters)) return 0;
+        const rows = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(projectDocuments)
+          .innerJoin(documents, eq(projectDocuments.documentId, documents.id))
+          .innerJoin(projects, eq(projectDocuments.projectId, projects.id))
+          .where(and(
+            eq(projects.companyId, companyId),
+            eq(documents.companyId, companyId),
+            isNull(projects.archivedAt),
+            projectPageCondition,
+            projectReadCondition,
+          ));
+        return Number(rows[0]?.count ?? 0);
+      }
 
       async function fetchAgentRows() {
         if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesAgents(scope) || hasIssueOnlyFilters) return [];
@@ -1040,7 +1096,7 @@ export function companySearchService(db: Db) {
         return result.artifacts;
       }
 
-      const [company, issueSearchData, artifactRows, agentRows, projectRows, artifactCount, agentCount, projectCount] = await Promise.all([
+      const [company, issueSearchData, artifactRows, agentRows, projectRows, artifactCount, agentCount, projectCount, pageRows, pageCount] = await Promise.all([
         db
           .select({ issuePrefix: companies.issuePrefix })
           .from(companies)
@@ -1053,6 +1109,8 @@ export function companySearchService(db: Db) {
         scopeIncludesArtifacts(scope) ? countArtifacts(query) : Promise.resolve(0),
         scopeIncludesAgents(scope) ? countAgents(query) : Promise.resolve(0),
         scopeIncludesProjects(scope) ? countProjects(query) : Promise.resolve(0),
+        fetchProjectPageRows(),
+        scopeIncludesProjectPages(scope) ? countProjectPages(query) : Promise.resolve(0),
       ]);
       const prefix = routePrefix(company?.issuePrefix);
       const { rows: issueRows, aggregates } = issueSearchData;
@@ -1060,7 +1118,7 @@ export function companySearchService(db: Db) {
       const countsByType = emptySearchCounts();
       countsByType.issue = aggregates.typeCounts.issue;
       countsByType.comment = aggregates.typeCounts.comment;
-      countsByType.document = aggregates.typeCounts.document;
+      countsByType.document = aggregates.typeCounts.document + pageCount;
       countsByType.artifact = artifactCount;
       countsByType.agent = agentCount;
       countsByType.project = projectCount;
@@ -1068,7 +1126,8 @@ export function companySearchService(db: Db) {
       const currentTotalCount = (scopeIncludesIssues(scope) ? aggregates.totals.current : 0)
         + artifactCount
         + agentCount
-        + projectCount;
+        + projectCount
+        + pageCount;
 
       const results: SearchResultWithSort[] = [
         ...issueRows.map((row) => {
@@ -1122,15 +1181,36 @@ export function companySearchService(db: Db) {
             sortPriorityRank: ISSUE_PRIORITIES.length,
           };
         }),
+        ...pageRows.map((row) => {
+          const terms = matchTerms(normalizedQuery, tokens);
+          const title = row.title ?? row.key;
+          const snippet = createSnippet("document", row.projectName, row.body, terms);
+          return {
+            id: row.id,
+            type: "page" as const,
+            score: scoreSimpleRow({ id: row.id, title, description: row.body, createdAt: row.createdAt, updatedAt: row.updatedAt }, normalizedQuery, tokens),
+            title,
+            href: `/${prefix}/projects/${encodeURIComponent(row.projectId)}/docs?page=${encodeURIComponent(row.key)}`,
+            matchedFields: ["document"],
+            sourceLabel: row.projectName,
+            snippet: snippet?.text ?? null,
+            snippets: snippet ? [snippet] : [],
+            updatedAt: iso(row.updatedAt),
+            previewImageUrl: null,
+            sortCreatedAt: iso(row.createdAt),
+            sortPriorityRank: ISSUE_PRIORITIES.length,
+          };
+        }),
       ].sort(compareSearchResults(sort));
 
       async function countTotalNonIssue(filters: CompanySearchQuery) {
-        const [artifactTotal, agentTotal, projectTotal] = await Promise.all([
+        const [artifactTotal, agentTotal, projectTotal, pageTotal] = await Promise.all([
           scopeIncludesArtifacts(scope) ? countArtifacts(filters) : Promise.resolve(0),
           scopeIncludesAgents(scope) ? countAgents(filters) : Promise.resolve(0),
           scopeIncludesProjects(scope) ? countProjects(filters) : Promise.resolve(0),
+          scopeIncludesProjectPages(scope) ? countProjectPages(filters) : Promise.resolve(0),
         ]);
-        return artifactTotal + agentTotal + projectTotal;
+        return artifactTotal + agentTotal + projectTotal + pageTotal;
       }
 
       const filtersActive = activeIssueFilters(query);

@@ -10,8 +10,9 @@ export type CompanySearchSort = (typeof COMPANY_SEARCH_SORTS)[number];
 export const COMPANY_SEARCH_UPDATED_WITHIN_OPTIONS = ["24h", "7d", "30d", "90d"] as const;
 export type CompanySearchUpdatedWithinOption = (typeof COMPANY_SEARCH_UPDATED_WITHIN_OPTIONS)[number];
 
-export type CompanySearchResultType = "issue" | "artifact" | "agent" | "project";
-export type CompanySearchCountType = CompanySearchResultType | "comment" | "document";
+// GH-293: "page" is a project page (a project's own document); pages are counted under "document".
+export type CompanySearchResultType = "issue" | "artifact" | "agent" | "project" | "page";
+export type CompanySearchCountType = "issue" | "artifact" | "agent" | "project" | "comment" | "document";
 export type CompanySearchIssueFilterKey =
   | "status"
   | "assigneeAgentId"
