@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { run } from './memory-routine.mjs';
+import { EXIT_FINDINGS, run } from './memory-routine.mjs';
 import { checkMemory } from './memory-check.mjs';
 
 // Made-up memory folders written at runtime, temp dirs only, a mocked fetch. No real memory, no board.
@@ -18,7 +18,9 @@ function rig(agents) {
     const dir = join(root, 'mem-' + name);
     mkdirSync(dir, { recursive: true });
     for (const [f, t] of Object.entries(spec.files ?? {})) writeFileSync(join(dir, f), t);
-    cfg[name] = { bank: join(root, 'bank.md'), ...(spec.noMemory ? {} : { memory: spec.asFile ? join(dir, 'MEMORY.md') : dir }), ...(spec.card ? { card: spec.card } : {}) };
+    const bankPath = join(root, `bank-${name}.md`);
+    if (spec.bankContent !== undefined) writeFileSync(bankPath, spec.bankContent);
+    cfg[name] = { ...(spec.noBank ? {} : { bank: bankPath }), ...(spec.noMemory ? {} : { memory: spec.asFile ? join(dir, 'MEMORY.md') : dir }), ...(spec.card ? { card: spec.card } : {}) };
   }
   const local = join(root, 'agents-local.json');
   writeFileSync(local, JSON.stringify(cfg));
@@ -45,7 +47,7 @@ function board(statuses = {}) {
 const go = (r, argv, b, extra = {}) => run(argv, { env: r.env, fetch: b.fetch, now: NOW, ...extra });
 const cleanup = (r) => rmSync(r.root, { recursive: true, force: true });
 
-test('M1: a clean and a faulty agent give PASS and FAIL lines with per-rule counts, exit 1', async () => {
+test('M1: a clean and a faulty agent give PASS and FAIL lines with per-rule counts, exit 3 (EXIT_FINDINGS)', async () => {
   const r = rig({ Ann: { files: CLEAN, card: 'STA-1' }, Bob: { files: FAULTY, card: 'STA-2' } });
   try {
     const b = board({ 'STA-1': 'in_progress', 'STA-2': 'in_progress' });
@@ -58,7 +60,8 @@ test('M1: a clean and a faulty agent give PASS and FAIL lines with per-rule coun
     assert.match(faulty, /live-state 1/); assert.match(faulty, /link 1/); assert.match(faulty, /type 1/);
     assert.match(faulty, / — 2026-12-14$/);
     assert.equal(real.errors, 1);
-    assert.equal(out.code, 1);
+    assert.equal(out.code, EXIT_FINDINGS);
+    assert.equal(EXIT_FINDINGS, 3);
     const ok = rig({ Ann: { files: CLEAN, card: 'STA-1' } });
     try { assert.equal((await go(ok, [], board({ 'STA-1': 'todo' }))).code, 0); } finally { cleanup(ok); }
   } finally { cleanup(r); }
@@ -166,19 +169,50 @@ test('M5: dry-run is the default and posts nothing; --live posts once per change
   } finally { cleanup(r); }
 });
 
-test('M6: no memory path or no card is skipped with a reason; others carry on; unreadable folder is FAIL for that agent only', async () => {
-  const r = rig({ NoMem: { noMemory: true, card: 'STA-1' }, NoCard: { files: CLEAN }, Gone: { files: CLEAN, card: 'STA-3' }, Fine: { files: CLEAN, card: 'STA-4' } });
+test('M6: no card still checks and reports counts (only posting needs card + --live); no memory checks bank only; missing both skips', async () => {
+  const r = rig({
+    NoMem: { noMemory: true, bankContent: '# Bank\nCurrent status.\n', card: 'STA-1' },
+    NoCard: { files: CLEAN },
+    NoPaths: { noMemory: true, noBank: true, card: 'STA-2' },
+    Gone: { files: CLEAN, card: 'STA-3' },
+    Fine: { files: CLEAN, card: 'STA-4' },
+  });
   try {
     rmSync(r.dir('Gone'), { recursive: true, force: true });
-    const b = board({ 'STA-1': 'todo', 'STA-3': 'todo', 'STA-4': 'todo' });
+    const b = board({ 'STA-1': 'todo', 'STA-2': 'todo', 'STA-3': 'todo', 'STA-4': 'todo' });
     const out = await go(r, ['--live'], b);
-    assert.match(out.stdout, /NoMem: skipped: no memory path/);
-    assert.match(out.stdout, /NoCard: skipped: no card/);
+    assert.match(out.stdout, /NoMem: memory-check PASS: 0 errors, 0 warnings — 2026-12-14 \(bank only\) \| posted to STA-1/);
+    assert.match(out.stdout, /NoCard: memory-check PASS: 0 errors, 0 warnings — 2026-12-14 \| no post: no card/);
+    assert.match(out.stdout, /NoPaths: skipped: no memory or bank path/);
     assert.match(out.stdout, /Gone: memory-check FAIL/);
-    assert.equal(out.code, 1);
+    assert.equal(out.code, EXIT_FINDINGS);
     const targets = b.posts().map((p) => p.path).sort();
-    assert.deepEqual(targets, ['/api/issues/id-STA-3/comments', '/api/issues/id-STA-4/comments']);
+    assert.deepEqual(targets, ['/api/issues/id-STA-1/comments', '/api/issues/id-STA-3/comments', '/api/issues/id-STA-4/comments']);
+    assert.match(b.posts().find((p) => p.path.includes('STA-1')).body.body, /PASS.*\(bank only\)/);
     assert.match(b.posts().find((p) => p.path.includes('STA-4')).body.body, /PASS/);
+    assert.ok(existsSync(join(r.root, 'memory-reports', 'NoCard-2026-12-14.txt')), 'local report still written without a card');
+  } finally { cleanup(r); }
+});
+
+test('M6c: dry-run without card still checks faulty memory and exits 3 (EXIT_FINDINGS); bank-only detects empty, unreadable, and broken links', async () => {
+  const r = rig({
+    FaultyNoCard: { files: FAULTY },
+    CleanBank: { noMemory: true, bankContent: '# Bank\nWorking on next step: fine in a bank.\n' },
+    EmptyBank: { noMemory: true, bankContent: '   \n' },
+    BrokenBank: { noMemory: true, bankContent: '# Bank\nSee [missing](missing-doc.md).\n' },
+    MissingBank: { noMemory: true },
+  });
+  try {
+    const b = board({});
+    const dry = await go(r, [], b);
+    assert.equal(b.calls.length, 0, 'dry-run never touches the board');
+    assert.equal(dry.code, EXIT_FINDINGS);
+    assert.match(dry.stdout, /FaultyNoCard: memory-check FAIL: 1 errors, 3 warnings.*\| no post: no card/);
+    assert.match(dry.stdout, /CleanBank: memory-check PASS: 0 errors, 0 warnings — 2026-12-14 \(bank only\) \| no post: no card/);
+    assert.match(dry.stdout, /EmptyBank: memory-check FAIL: 1 errors, 0 warnings \(empty 1\) — 2026-12-14 \(bank only\) \| no post: no card/);
+    assert.match(dry.stdout, /BrokenBank: memory-check FAIL: 1 errors, 0 warnings \(link 1\) — 2026-12-14 \(bank only\) \| no post: no card/);
+    assert.match(dry.stdout, /MissingBank: memory-check FAIL: 1 errors, 0 warnings \(unreadable 1\) — 2026-12-14 \(bank only\) \| no post: no card/);
+    assert.ok(!dry.stdout.includes('missing-doc.md'), 'privacy: bank link target stays out of stdout');
   } finally { cleanup(r); }
 });
 

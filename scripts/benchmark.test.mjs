@@ -9,6 +9,8 @@ import {
   parseBuiltBy,
   classifyFirstPassCi,
   computeRework,
+  parseCommentFindings,
+  countMaterialFindings,
   findEscapes,
   parseUsageHistory,
   redactSecrets,
@@ -519,4 +521,214 @@ test('T12: end-to-end usage-snapshot history feeds benchmark Measure 5 across ru
     assert.match(mdRes.stdout, /Allowance source: ok/);
     assert.match(mdRes.stdout, /## Allowance Share & Amortised Cost \(by model\)/);
   });
+});
+
+test('T13: parseCommentFindings counts Blocks:, MATERIAL:, Must fix: and section lists without double-counting sub-bullets, fences, or nice-to-haves', () => {
+  // Current programme.mjs inline Blocks: with detail sub-bullets (PR #238 style) -> 1 material finding
+  const pr238 = [
+    'Cross-family check (Veritas, at `c8e5a57e`): **FAIL**',
+    '',
+    'Blocks: done-when 3, "writes nothing".',
+    '- **How it happens:** rewrites .git/index.',
+    '- **How likely:** every run.',
+    '- **What it costs:** lock contention.',
+    '',
+    '```diff',
+    '+Blocks: fake inside code fence',
+    '+MATERIAL: also inside code fence',
+    '```',
+  ].join('\n');
+  assert.deepEqual(parseCommentFindings(pr238), { material: 1, niceToHave: 0 });
+
+  // Multiple inline Blocks: + Notes:
+  const multiBlocks = [
+    'Cross-family check (Gravity, at `1111aaaa`): **FAIL**',
+    'Blocks: leak: token sent outside repo.',
+    'Blocks: done-when: missing regression test.',
+    'Notes:',
+    '- Consider renaming helper.',
+    '- Add a comment.',
+  ].join('\n');
+  assert.deepEqual(parseCommentFindings(multiBlocks), { material: 2, niceToHave: 2 });
+
+  // Inline MATERIAL: vs NICE-TO-HAVE: (PR #171 style)
+  const pr171 = [
+    'Cross-family check (Kimbal, at `31f3e74a`): **FAIL**',
+    '',
+    'MATERIAL: app/server/src/routes/org-teams.ts:129 leaks private task titles.',
+    '',
+    'NICE-TO-HAVE: app/server/src/services/org-teams.ts:385 in-memory helper ignores readCondition.',
+  ].join('\n');
+  assert.deepEqual(parseCommentFindings(pr171), { material: 1, niceToHave: 1 });
+
+  // Section header MATERIAL: with numbered items + nested sub-bullet (PR #168 style)
+  const pr168 = [
+    'Cross-family check (Gravity, at `871bf3a6`): **FAIL**',
+    '',
+    'MATERIAL:',
+    '1. Empty lock file race in lock.mjs.',
+    '  - Sub-detail explaining EEXIST.',
+    '2. Stale-lock takeover TOCTOU.',
+    '',
+    '### NICE-TO-HAVE (non-blocking)',
+    '1. Minor wording tweak.',
+  ].join('\n');
+  assert.deepEqual(parseCommentFindings(pr168), { material: 2, niceToHave: 1 });
+
+  // Standalone bold **Material** header terminated by **Checked and sound:** (PR #185 style)
+  const pr185 = [
+    'Cross-family check (Gravity, at `d5831420`): **FAIL**',
+    '',
+    '**Material**',
+    '- backup-lib.ts:644: skip extension-owned views.',
+    '',
+    '**Checked and sound:** schema fidelity.',
+    '',
+    '**Nice to have:** quote column names.',
+  ].join('\n');
+  assert.deepEqual(parseCommentFindings(pr185), { material: 1, niceToHave: 1 });
+
+  // Pax spec Must fix / Must-fix heading & inline, plus empty/None & PASS "No blockers"
+  const mustFix = [
+    'Cross-family check (Carbon, at `aaaa1111`): **FAIL**',
+    '### Must fix',
+    '- Handle null input.',
+    '- Reject negative timeout.',
+    '### Nice to have',
+    '- None.',
+  ].join('\n');
+  assert.deepEqual(parseCommentFindings(mustFix), { material: 2, niceToHave: 0 });
+
+  const passNoBlockers = [
+    'Cross-family check (Gravity, at `34737d7f`): **PASS**',
+    '',
+    'No blockers (`done-when`, `lost data`, `leak`, `now broken`, `no way back`).',
+    'Must-fix: none',
+  ].join('\n');
+  assert.deepEqual(parseCommentFindings(passNoBlockers), { material: 0, niceToHave: 0 });
+});
+
+test('T14: countMaterialFindings ignores non-verdict comments and sums across verdict comments on a PR', () => {
+  const head = 'bbbb222200000000000000000000000000000000';
+  const comments = [
+    { id: 1, created_at: '2026-12-10T10:00:00Z', body: 'Builder note: Blocks: this is not a checker verdict.\nMust fix: ignored.' },
+    { id: 2, created_at: '2026-12-10T11:00:00Z', body: 'Cross-family check (Veritas, at `aaaa1111`): **FAIL**\n\nBlocks: done-when: missing test.\nBlocks: leak: unredacted token.' },
+    { id: 3, created_at: '2026-12-10T13:00:00Z', body: 'Cross-family check (Veritas, re-check at `bbbb2222`): **PASS**\n\nNo blockers.\nNote: clean fix.' },
+  ];
+  const res = countMaterialFindings(comments, head);
+  assert.equal(res.checked, true);
+  assert.equal(res.verdictComments, 2);
+  assert.equal(res.material, 2);
+  assert.equal(res.niceToHave, 1);
+
+  // Unchecked PR (no Cross-family check comment) -> checked: false
+  const unchecked = countMaterialFindings([{ id: 9, body: 'Blocks: discussion only' }], head);
+  assert.equal(unchecked.checked, false);
+  assert.equal(unchecked.material, 0);
+});
+
+test('T15: materialFindings aggregates per cell with Wilson 95% intervals and renders in Markdown and JSON', async () => {
+  await withTempDir(async (dir) => {
+    const fixturePath = join(dir, 'mf-fixture.json');
+    const prs = [];
+
+    // 10 checked PRs for claude-opus-5-5 (size S): 2 PRs have material findings (3 total), 8 have 0 (some with nice-to-haves)
+    for (let i = 1; i <= 10; i++) {
+      const comments = i === 1
+        ? [{ id: i, created_at: '2026-12-10T10:00:00Z', body: 'Cross-family check (Carbon, at `a1`): **FAIL**\nBlocks: done-when: bug 1\nBlocks: leak: bug 2' }]
+        : i === 2
+          ? [{ id: i, created_at: '2026-12-10T10:00:00Z', body: 'Cross-family check (Carbon, at `a2`): **FAIL**\nMust-fix: edge case' }]
+          : [{ id: i, created_at: '2026-12-10T10:00:00Z', body: 'Cross-family check (Carbon, at `a3`): **PASS**\nNice-to-have: nit' }];
+      prs.push({
+        number: 500 + i,
+        title: `PR ${500 + i}`,
+        state: 'closed',
+        merged_at: '2026-12-12T10:00:00Z',
+        closed_at: '2026-12-12T10:00:00Z',
+        additions: 10,
+        deletions: 5,
+        body: 'Built by: Keel / Claude Code / claude-opus-5-5',
+        head: { sha: `sha${i}` },
+        commits: [],
+        firstCommitCheckRuns: [],
+        comments,
+      });
+    }
+
+    // 1 unchecked PR for gemini-4-neon (size S) -> materialFindings should render n/a (0 checked)
+    prs.push({
+      number: 520,
+      title: 'PR 520 unchecked',
+      state: 'closed',
+      merged_at: '2026-12-12T10:00:00Z',
+      closed_at: '2026-12-12T10:00:00Z',
+      additions: 10,
+      deletions: 5,
+      body: 'Built by: Carbon / Antigravity / gemini-4-neon',
+      head: { sha: 'gem520' },
+      commits: [],
+      firstCommitCheckRuns: [],
+      comments: [],
+    });
+
+    writeFileSync(fixturePath, JSON.stringify({ now: '2026-12-14T00:00:00Z', repo: REPO, prs }));
+
+    const jsonRes = await run(['--fixture', fixturePath, '--json'], { env: {} });
+    assert.equal(jsonRes.code, 0, jsonRes.stderr);
+    const out = JSON.parse(jsonRes.stdout);
+
+    const opus = out.cells.find(c => c.model === 'claude-opus-5-5');
+    assert.equal(opus.materialFindings.total, 3);
+    assert.equal(opus.materialFindings.niceToHave, 8);
+    assert.equal(opus.materialFindings.prsWithFindings, 2);
+    assert.equal(opus.materialFindings.checkedPrs, 10);
+    assert.equal(opus.materialFindings.rate.k, 2);
+    assert.equal(opus.materialFindings.rate.n, 10);
+    assert.equal(opus.materialFindings.rate.tooFew, false);
+
+    const gem = out.cells.find(c => c.model === 'gemini-4-neon');
+    assert.equal(gem.materialFindings.checkedPrs, 0);
+    assert.equal(gem.materialFindings.total, 0);
+
+    const mdRes = await run(['--fixture', fixturePath], { env: {} });
+    assert.equal(mdRes.code, 0, mdRes.stderr);
+    assert.match(mdRes.stdout, /\| Material findings \|/);
+    assert.match(mdRes.stdout, /\| 3 \(2\/10 20\.0% \([^)]+\) PRs\) \|/);
+    assert.match(mdRes.stdout, /\| n\/a \(0 checked\) \|/);
+  });
+});
+
+test('T16: --token-stdin reads GitHub token from stdin, sends Bearer auth, redacts it, and rejects empty stdin', async () => {
+  const secret = 'ghs_STDIN_SECRET_42';
+  let seenAuth = null;
+  const mockFetch = async (url, init = {}) => {
+    seenAuth = init.headers?.Authorization ?? null;
+    return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const ok = await run(['--days', '7', '--token-stdin', '--usage-history', 'C:\\nonexistent\\usage-history.jsonl'], {
+    fetch: mockFetch,
+    env: {},
+    readStdin: () => `${secret}\n`,
+  });
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(seenAuth, `Bearer ${secret}`);
+  assert.doesNotMatch(ok.stdout + ok.stderr, /STDIN_SECRET_42/);
+
+  const leaked = await run(['--days', '7', '--token-stdin'], {
+    fetch: async () => { throw new Error(`boom ${secret}`); },
+    env: {},
+    readStdin: () => secret,
+  });
+  assert.equal(leaked.code, 1);
+  assert.doesNotMatch(leaked.stderr, /STDIN_SECRET_42/);
+  assert.match(leaked.stderr, /\[REDACTED\]/);
+
+  const empty = await run(['--days', '7', '--token-stdin'], {
+    fetch: mockFetch,
+    env: {},
+    readStdin: () => '   \n',
+  });
+  assert.equal(empty.code, 2);
+  assert.match(empty.stderr, /stdin was empty/i);
 });
