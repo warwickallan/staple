@@ -52,7 +52,12 @@ function errorText(error: unknown) {
 export function ProjectDocuments({ projectId }: { projectId: string }) {
   const queryClient = useQueryClient();
   const [query, setQuery] = useState("");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  // GH-293: a search result links to /projects/:id/docs?page=<key>, which opens that page.
+  const [selectedKey, setSelectedKey] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const page = new URLSearchParams(window.location.search).get("page");
+    return page && KEY_PATTERN.test(page) ? page : null;
+  });
   const [newKey, setNewKey] = useState("");
   const [newTitle, setNewTitle] = useState("");
   const [newParent, setNewParent] = useState("");
