@@ -125,3 +125,5 @@ server/src/__tests__/documents-concurrent-write.test.ts
 server/src/__tests__/documents-service.test.ts
 # Status-only recovery runs must not restore issue documents (GH-290).
 server/src/__tests__/issue-document-restore-routes.test.ts
+# GH-31: project documents (nested pages, links, export).
+server/src/__tests__/project-documents-routes.test.ts
