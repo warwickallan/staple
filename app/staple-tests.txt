@@ -120,3 +120,7 @@ ui/src/lib/inbox.test.ts
 # Staple App server side: phone pairing, feed, signed decide, and revocation (GH-241).
 server/src/__tests__/phone-crypto.test.ts
 server/src/__tests__/phone-routes.test.ts
+# GH-31: document writes (row lock on update and restore).
+server/src/__tests__/documents-concurrent-write.test.ts
+server/src/__tests__/documents-service.test.ts
+server/src/__tests__/issue-document-restore-routes.test.ts
