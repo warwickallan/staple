@@ -124,6 +124,13 @@ describe("ProjectDocuments (GH-31)", () => {
     expect(api.upsert).toHaveBeenCalledWith("p1", "runbook", expect.objectContaining({ body: "# my edit\n", baseRevisionId: "rev-runbook-1" }));
     expect(container!.querySelector('[role="alert"]')?.textContent).toContain("Someone else saved this page");
     expect(byLabel<HTMLTextAreaElement>("Page text").value).toBe("# my edit\n");
+
+    api.get.mockResolvedValue({ ...page("runbook", null, "Runbook", 2), body: "# their edit\n", links: [] });
+    await click(button("Keep my text and save over theirs next"));
+    expect(byLabel<HTMLTextAreaElement>("Page text").value).toBe("# my edit\n");
+    api.upsert.mockResolvedValue({ ...page("runbook", null, "Runbook", 3), body: "# my edit\n" });
+    await click(button("Save"));
+    expect(api.upsert).toHaveBeenLastCalledWith("p1", "runbook", expect.objectContaining({ body: "# my edit\n", baseRevisionId: "rev-runbook-2" }));
   });
 
   it("restores an earlier version", async () => {

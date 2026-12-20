@@ -176,12 +176,12 @@ function ProjectDocumentPage({ projectId, docKey, pages, onDeleted, onChanged }:
   const [linkId, setLinkId] = useState("");
 
   useEffect(() => {
-    if (!doc.data) return;
+    if (!doc.data || baseRevisionId !== null) return;
     setTitle(doc.data.title ?? "");
     setBody(doc.data.body);
     setBaseRevisionId(doc.data.latestRevisionId);
     setConflict(false);
-  }, [doc.data?.latestRevisionId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [doc.data?.latestRevisionId, baseRevisionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: projectDocumentKeys.one(projectId, docKey) });
@@ -202,7 +202,13 @@ function ProjectDocumentPage({ projectId, docKey, pages, onDeleted, onChanged }:
   });
   const restore = useMutation({
     mutationFn: (revisionId: string) => projectDocumentsApi.restore(projectId, docKey, revisionId),
-    onSuccess: refresh,
+    onSuccess: (restored) => {
+      setTitle(restored.title ?? "");
+      setBody(restored.body);
+      setBaseRevisionId(restored.latestRevisionId);
+      setConflict(false);
+      refresh();
+    },
   });
   const remove = useMutation({ mutationFn: () => projectDocumentsApi.remove(projectId, docKey), onSuccess: onDeleted });
   const addLink = useMutation({
