@@ -6,6 +6,7 @@
 //   node scripts/programme.mjs status               every open release, its items, and anything out of place
 //   node scripts/programme.mjs setup                create or repair the labels
 //   node scripts/programme.mjs pr <n>               may this PR be built and merged under the rules? (the gate runs this)
+//   node scripts/programme.mjs dispatch <n|repo#n> [--gap "..."]  show merged PRs and Done-when before handing out work
 //   node scripts/programme.mjs brief <n>            the checker's brief for this PR, or the re-check brief after a FAIL
 //   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge
 //   node scripts/programme.mjs pr|brief|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
@@ -314,6 +315,63 @@ const section = (body, name) => {
   return lines.slice(at + 1, end < 0 ? undefined : at + 1 + end).filter(l => l.trim());
 };
 
+// GH-282: does a PR's title or body name (issueRepo, issueNumber)?
+// Same repo: bare #N, GH-N, or explicit repo#N / repo/issues/N.
+// Another repo: explicit repo#N / repo/issues/N; when the issue lives in staple, GH-N also counts.
+export function prNamesIssue(pr, prRepo, issueRepo, issueNumber) {
+  const text = `${pr?.title ?? ''}\n${pr?.body ?? ''}`, n = Number(issueNumber);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  const esc = issueRepo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`${esc}(?:#|/issues/)${n}(?!\\d)`, 'i').test(text)) return true;
+  if (issueRepo === REPO && new RegExp(`\\bGH-${n}(?!\\d)`, 'i').test(text)) return true;
+  if (prRepo === issueRepo) return new RegExp(`(?<![\\w/-])#${n}(?!\\d)|\\bGH-${n}(?!\\d)`, 'i').test(text);
+  return false;
+}
+
+export function mergedForIssue({ repo = REPO, number, prsByRepo = [] }) {
+  const out = [];
+  for (const { repo: prRepo, prs } of prsByRepo) {
+    for (const p of prs ?? []) {
+      if (!p?.merged_at) continue;
+      if (prNamesIssue(p, prRepo, repo, number)) {
+        out.push({ repo: prRepo, number: p.number, title: p.title ?? '', mergedAt: p.merged_at });
+      }
+    }
+  }
+  return out.sort((a, b) => Date.parse(a.mergedAt) - Date.parse(b.mergedAt));
+}
+
+export function dispatchProblems({ issue, merged = [], gap = null }) {
+  if (!issue || issue.pull_request) return ['not an issue'];
+  const out = [];
+  if (issue.state !== 'open') out.push(`#${issue.number} is closed`);
+  if (names(issue).includes('parked')) out.push(`#${issue.number} is parked`);
+  if (merged.length && !String(gap ?? '').trim()) {
+    out.push(`#${issue.number} already has ${merged.length} merged PR${merged.length === 1 ? '' : 's'}: pass --gap "<the unmet Done-when items>" to dispatch remaining work`);
+  }
+  return out;
+}
+
+export function dispatchText({ repo = REPO, issue, merged = [], gap = null }) {
+  const where = repo === REPO ? '' : `${repo} `;
+  const done = section(issue?.body, '(done when|acceptance)');
+  const lines = [`DISPATCH ${where}#${issue.number}: ${issue.title}`];
+  if (merged.length) {
+    lines.push('', 'Merged PRs:');
+    for (const m of merged) {
+      const mWhere = m.repo === REPO ? '' : `${m.repo} `;
+      const date = String(m.mergedAt ?? '').slice(0, 10) || 'unknown date';
+      lines.push(`  - ${mWhere}PR #${m.number} (merged ${date}): ${m.title}`);
+    }
+  } else {
+    lines.push('', 'Merged PRs: none.');
+  }
+  lines.push('', 'Done when:', ...(done.length ? done.map(l => `  ${l}`) : ['  (none)']));
+  const cleanGap = String(gap ?? '').trim();
+  if (cleanGap) lines.push('', `Gap: ${cleanGap}`);
+  return lines.join('\n');
+}
+
 // The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
 export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REPO }) {
   const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments, repo });
@@ -356,7 +414,9 @@ export function rulesText() {
    parked, or a decision.
 2. RELEASES hold only app changes. A release is a GitHub milestone named "Release N: name" with a "Purpose:" line,
    agreed with Warwick. It has no item limit. At most one release goes live a day (hot fixes aside): ready work waits for the next one.
-3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
+3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. Dispatch work only through
+   "programme.mjs dispatch <issue>" (with --gap "<unmet items>" if PRs have already merged); the builder's brief carries the gap line.
+   At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
 4. CHECK by risk, which the script sets from the files and the type. A label may raise it; only Warwick may lower it.
    Low (nothing in the app changes): automatic tests.
    Normal (the app changes): a checker from another provider, or a fresh chat of the builder's provider
@@ -487,9 +547,35 @@ function judgeRelease(gh, milestone, sha, run = exec) {
   return { r, base, issues, merged, problems };
 }
 
-export function main([command, a, b], gh = github(), ghFor = repo => github(process.env, exec, repo), disk = () => diskCheck()) {
+function parseDispatchArgs(args) {
+  let target = null, gap = null;
+  for (let i = 0; i < args.length; i++) {
+    const x = args[i];
+    if (x === '--gap') gap = args[++i] ?? '';
+    else if (x.startsWith('--gap=')) gap = x.slice(6);
+    else if (!target) target = x;
+  }
+  return { target, gap };
+}
+
+export function main(argv = [], gh = github(), ghFor = repo => github(process.env, exec, repo), disk = () => diskCheck()) {
+  const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
+  if (command === 'dispatch') {
+    const { target: rawTarget, gap } = parseDispatchArgs(argv.slice(1));
+    const target = rawTarget ? parseTarget(rawTarget) : null;
+    if (!target) return say([rawTarget ? `"${rawTarget}" is not an issue here or in ${Object.keys(REPOS).filter(r => r !== REPO).join(' or ')} ("<n>" or "<owner/name>#<n>")` : 'usage: dispatch <n|brain#n|staple-app#n> [--gap "<unmet Done-when items>"]']);
+    const clients = {};
+    const client = r => (r === REPO ? gh : (clients[r] ??= ghFor(r)));
+    const issue = client(target.repo).get(`issues/${target.number}`);
+    if (!issue || issue.pull_request) return say([`${target.repo === REPO ? '' : `${target.repo} `}#${target.number} is not an issue`]);
+    const repos = [target.repo, ...Object.keys(REPOS).filter(r => r !== target.repo)];
+    const prsByRepo = repos.map(r => ({ repo: r, prs: client(r).list('pulls?state=closed&sort=updated&direction=desc') }));
+    const merged = mergedForIssue({ repo: target.repo, number: target.number, prsByRepo });
+    console.log(dispatchText({ repo: target.repo, issue, merged, gap }));
+    return say(dispatchProblems({ issue, merged, gap }), 'READY to dispatch.');
+  }
   if (command === 'setup') {
     const have = new Map(gh.list('labels').map(l => [l.name, l]));
     for (const [name, [color, description]] of Object.entries(LABELS)) {
