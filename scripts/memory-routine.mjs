@@ -17,9 +17,9 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { checkMemory, formatReport } from './memory-check.mjs';
+import { checkMemory, formatReport, linksIn, proseLines } from './memory-check.mjs';
 import { createClient, loadEnv } from './release-evidence/lib.mjs';
 
 export const STATE_FILE = 'memory-routine-state.json';
@@ -66,6 +66,36 @@ function memoryFolder(path) {
   try { return statSync(path).isFile() ? dirname(path) : path; } catch { return path; }
 }
 
+function fileHash(file) {
+  const s = statSync(file);
+  if (!s.isFile()) throw new Error('not a file');
+  return createHash('sha256').update(`${s.size}\0${Math.floor(s.mtimeMs)}`).digest('hex');
+}
+
+export function checkBank(file) {
+  const text = readFileSync(file, 'utf8');
+  const findings = [];
+  const name = basename(file);
+  if (!text.trim()) findings.push({ level: 'error', file: name, line: 0, rule: 'empty', message: 'bank file is empty' });
+  proseLines(text).forEach((line, i) => {
+    for (const link of linksIn(line)) {
+      if (link.kind !== 'file') continue;
+      let p = link.target.split('#')[0];
+      try { p = decodeURIComponent(p); } catch { /* keep as written */ }
+      if (!statExists(resolve(dirname(file), p))) {
+        findings.push({ level: 'error', file: name, line: i + 1, rule: 'link', message: `broken link ${link.target}` });
+      }
+    }
+  });
+  const errors = findings.filter((f) => f.level === 'error').length;
+  const warnings = findings.length - errors;
+  return { folder: dirname(file), files: 1, errors, warnings, result: errors ? 'FAIL' : warnings ? 'WARN' : 'PASS', findings };
+}
+
+function statExists(p) {
+  try { statSync(p); return true; } catch { return false; }
+}
+
 export async function run(argv, { env = process.env, fetch: fetcher = fetch, now = Date.now() } = {}) {
   const out = []; const err = [];
   const done = (code) => ({ code, stdout: out.join('\n'), stderr: err.join('\n') });
@@ -99,28 +129,31 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, now
     const entry = isObj(local[name]) ? local[name] : {};
     const say = (s) => out.push(`${name}: ${s}`);
     const memory = typeof entry.memory === 'string' && entry.memory.trim() ? entry.memory : null;
-    if (!memory) { say('skipped: no memory path'); continue; }
-    if (typeof entry.card !== 'string' || !CARD.test(entry.card)) { say('skipped: no card'); continue; }
-    const dir = memoryFolder(memory);
+    const bank = typeof entry.bank === 'string' && entry.bank.trim() ? entry.bank : null;
+    const hasCard = typeof entry.card === 'string' && CARD.test(entry.card);
+    if (!memory && !bank) { say('skipped: no memory or bank path'); continue; }
+    const bankOnly = !memory;
+    const target = bankOnly ? bank : memoryFolder(memory);
     const prev = isObj(state.agents[name]) ? state.agents[name] : {};
 
     let hash = null, result;
-    try { hash = folderHash(dir); } catch { hash = null; }
-    if (hash && !opts.force && prev.hash === hash) { say('unchanged'); continue; }
+    try { hash = bankOnly ? fileHash(target) : folderHash(target); } catch { hash = null; }
+    if (hash && !opts.force && prev.hash === hash) { say(bankOnly ? 'unchanged (bank only)' : 'unchanged'); continue; }
     let report;
     try {
-      const r = checkMemory(dir, { today: date });
+      const r = bankOnly ? checkBank(target) : checkMemory(target, { today: date });
       if (hash === null) throw new Error('unreadable');
       const rules = {};
       for (const f of r.findings) rules[f.rule] = (rules[f.rule] ?? 0) + 1;
       result = { result: r.result, errors: r.errors, warnings: r.warnings, rules };
-      report = formatReport(r);
+      report = bankOnly ? formatReport(r).replace(/^memory-check:/, 'memory-check (bank only):') : formatReport(r);
     } catch {
       result = { result: 'FAIL', errors: 1, warnings: 0, rules: { unreadable: 1 } };
-      report = 'memory-check: FAIL  the memory folder could not be read';
+      report = bankOnly ? 'memory-check (bank only): FAIL  the bank file could not be read' : 'memory-check: FAIL  the memory folder could not be read';
     }
     if (result.result === 'FAIL') anyFail = true;
     const line = cardLine(result, date);
+    const label = bankOnly ? `${line} (bank only)` : line;
 
     try {
       const rd = join(home, REPORT_DIR);
@@ -131,18 +164,19 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, now
 
     const unchangedLine = prev.lastPosted?.sig === signature(line);
     let recordHash = true, posted = null;
-    if (unchangedLine) say(`${line} | no post: same as the last posted line`);
-    else if (!opts.live) say(`${line} | would post to ${entry.card}`);
+    if (!hasCard) say(`${label} | no post: no card`);
+    else if (unchangedLine) say(`${label} | no post: same as the last posted line`);
+    else if (!opts.live) say(`${label} | would post to ${entry.card}`);
     else {
       const got = await client.get(`/api/issues/${encodeURIComponent(entry.card)}`);
-      if (got.status === 404) { say(`${line} | skipped: card ${entry.card} not found`); recordHash = false; }
-      else if (got.status === 401 || got.status === 403) { say(`${line} | skipped: board refused the key (HTTP ${got.status})`); configError = true; recordHash = false; }
-      else if (got.status !== 200 || !got.body?.id) { say(`${line} | skipped: board answered HTTP ${got.status}`); configError = true; recordHash = false; }
-      else if (CLOSED.includes(got.body.status)) say(`${line} | skipped: home card ${got.body.status}`);
+      if (got.status === 404) { say(`${label} | skipped: card ${entry.card} not found`); recordHash = false; }
+      else if (got.status === 401 || got.status === 403) { say(`${label} | skipped: board refused the key (HTTP ${got.status})`); configError = true; recordHash = false; }
+      else if (got.status !== 200 || !got.body?.id) { say(`${label} | skipped: board answered HTTP ${got.status}`); configError = true; recordHash = false; }
+      else if (CLOSED.includes(got.body.status)) say(`${label} | skipped: home card ${got.body.status}`);
       else {
-        const p = await client.post(`/api/issues/${encodeURIComponent(got.body.id)}/comments`, { body: line });
-        if (p.status >= 200 && p.status < 300) { posted = { sig: signature(line), at: date }; say(`${line} | posted to ${entry.card}`); }
-        else { say(`${line} | post failed (HTTP ${p.status || 'no answer'})`); configError = true; recordHash = false; }
+        const p = await client.post(`/api/issues/${encodeURIComponent(got.body.id)}/comments`, { body: bankOnly ? `${line} (bank only)` : line });
+        if (p.status >= 200 && p.status < 300) { posted = { sig: signature(line), at: date }; say(`${label} | posted to ${entry.card}`); }
+        else { say(`${label} | post failed (HTTP ${p.status || 'no answer'})`); configError = true; recordHash = false; }
       }
     }
     if (opts.live) {

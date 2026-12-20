@@ -11,6 +11,7 @@ import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, in
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 import { REPOS, agentsNamed, ciProblems, dispatchProblems, dispatchText, issueOf, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems } from './programme.mjs';
+import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
@@ -653,4 +654,182 @@ test('GH-282: dispatch allows fresh issues, refuses closed/parked/already-merged
   assert.equal(prNamesIssue({ title: 'Cross ref', body: 'Part of warwickallan/staple#5' }, BRAIN, BRAIN, 5), false);
   assert.deepEqual(dispatchProblems({ issue: issue({ number: 1 }), merged: [], gap: null }), []);
   assert.match(dispatchText({ issue: issue({ number: 1 }), merged: mergedForIssue({ repo: REPO, number: 1, prsByRepo: [] }), gap: 'x' }), /Gap: x/);
+});
+
+// ---- GH-222: overnight scheduled tasks on the HP ------------------------------------------------------------
+const SCH_HEADER = '"HostName","TaskName","Next Run Time","Status","Logon Mode","Last Run Time","Last Result","Author","Task To Run","Start In","Comment","Scheduled Task State"';
+const schRow = (name, { next = '21/12/2026 03:10:00', status = 'Ready', lastRun = '20/12/2026 03:10:01', lastResult = '0', cmd = 'wscript.exe //B //Nologo "C:\\tools\\run.vbs" "C:\\Program Files\\nodejs\\node.exe" script.mjs', comment = 'Note with "unescaped, quotes" inside' } = {}) =>
+  `"HOST","\\${name}","${next}","${status}","Interactive only","${lastRun}","${lastResult}","N/A","${cmd}","C:\\repo","${comment}","Enabled"`;
+
+test('GH-222: CSV quoting (including Windows unescaped internal quotes and repeated headers) and locale date parsing', () => {
+  assert.deepEqual(parseCsvLine('"a","b,c","d ""e"" f","g"'), ['a', 'b,c', 'd "e" f', 'g']);
+  const tricky = schRow('HP-Staple-Continuity', { lastRun: '20/12/2026 08:36:42', lastResult: '0' });
+  const parsed = parseCsvLine(tricky);
+  assert.equal(parsed[1], '\\HP-Staple-Continuity');
+  assert.equal(parsed[5], '20/12/2026 08:36:42');
+  assert.equal(parsed[6], '0');
+
+  // Locale date formats + sentinels
+  const dmy = parseSchtasksDate('20/12/2026 08:32:58');
+  assert.equal(dmy.getFullYear(), 2026);
+  assert.equal(dmy.getMonth(), 11);
+  assert.equal(dmy.getDate(), 20);
+  assert.equal(dmy.getHours(), 8);
+
+  const mdy = parseSchtasksDate('12/20/2026 8:32:58 PM');
+  assert.equal(mdy.getFullYear(), 2026);
+  assert.equal(mdy.getMonth(), 11);
+  assert.equal(mdy.getDate(), 20);
+  assert.equal(mdy.getHours(), 20);
+
+  const iso = parseSchtasksDate('2026-12-20 03:10:01');
+  assert.equal(iso.getFullYear(), 2026);
+  assert.equal(iso.getMonth(), 11);
+  assert.equal(iso.getDate(), 20);
+
+  const ambigDmy = parseSchtasksDate('05/06/2026 03:00:00');
+  assert.equal(ambigDmy.getMonth(), 5, 'defaults to DMY (5 June)');
+  assert.equal(ambigDmy.getDate(), 5);
+  const ambigMdy = parseSchtasksDate('05/06/2026 03:00:00', { dateOrder: 'MDY' });
+  assert.equal(ambigMdy.getMonth(), 4, 'MDY option parses 6 May');
+  assert.equal(ambigMdy.getDate(), 6);
+
+  for (const never of ['N/A', 'Never', '', '30/11/1999 00:00:00', '11/30/1999 12:00:00 AM', '1900-01-01 00:00:00']) {
+    assert.equal(parseSchtasksDate(never), null, `sentinel ${never} -> null`);
+  }
+
+  // Repeated header rows and multi-trigger duplicate tasks keep the newest run
+  const csv = [
+    SCH_HEADER,
+    schRow('HP-Staple-Stall-Watch', { lastRun: '19/12/2026 08:00:00', lastResult: '0' }),
+    SCH_HEADER,
+    schRow('HP-Staple-Stall-Watch', { lastRun: '20/12/2026 08:32:58', lastResult: '0' }),
+  ].join('\r\n');
+  const rows = parseSchtasksCsv(csv);
+  assert.equal(rows.get('hp-staple-stall-watch').lastRunText, '20/12/2026 08:32:58');
+});
+
+test('GH-222: overnight check classifies OK, MISSED (>26h and never-run), FAILED, MISSING, and running tasks', () => {
+  assert.deepEqual(OVERNIGHT_TASKS, ['HP-Staple-Stall-Watch', 'HP-Staple-Continuity', 'HP-Staple-Memory-Routine']);
+  assert.equal(OVERNIGHT_MAX_AGE_HOURS, 26);
+
+  const now = new Date(2026, 11, 20, 9, 0, 0);
+  const allOkCsv = [
+    SCH_HEADER,
+    schRow('HP-Staple-Stall-Watch', { lastRun: '20/12/2026 08:55:00', lastResult: '0' }),
+    schRow('HP-Staple-Continuity', { lastRun: '20/12/2026 03:10:01', lastResult: '0' }),
+    schRow('HP-Staple-Memory-Routine', { lastRun: '20/12/2026 03:20:01', lastResult: '0' }),
+  ].join('\r\n');
+  const ok = checkOvernight({ now, platform: 'win32', run: () => allOkCsv });
+  assert.equal(ok.available, true);
+  assert.deepEqual(ok.problems, []);
+  assert.deepEqual(ok.checks.map(c => c.state), ['OK', 'OK', 'OK']);
+  assert.equal(formatOvernightAlerts(ok), '');
+  assert.match(formatOvernight(ok), /OK\s+HP-Staple-Stall-Watch\s+last run 20\/12\/2026 08:55:00\s+result 0/);
+
+  // Mixed: OK (currently running with 267009), MISSED (>26h), FAILED (exit 1), MISSED (never run 1999 + 267011), MISSING
+  const mixedCsv = [
+    SCH_HEADER,
+    schRow('Task-Running', { status: 'Running', lastRun: '20/12/2026 08:59:00', lastResult: '267009' }),
+    schRow('Task-Stale', { lastRun: '19/12/2026 06:00:00', lastResult: '0' }),
+    schRow('Task-Failed', { lastRun: '20/12/2026 03:10:00', lastResult: '1' }),
+    schRow('Task-Never', { lastRun: '30/11/1999 00:00:00', lastResult: '267011' }),
+  ].join('\r\n');
+  const tasks = ['Task-Running', 'Task-Stale', 'Task-Failed', 'Task-Never', 'Task-Missing'];
+  const mixed = checkOvernight({ tasks, now, platform: 'win32', run: () => mixedCsv });
+  assert.deepEqual(mixed.checks.map(c => [c.name, c.state]), [
+    ['Task-Running', 'OK'],
+    ['Task-Stale', 'MISSED'],
+    ['Task-Failed', 'FAILED'],
+    ['Task-Never', 'MISSED'],
+    ['Task-Missing', 'MISSING'],
+  ]);
+  assert.equal(mixed.problems.length, 4);
+  assert.match(mixed.checks[1].detail, /27h ago \(>26h\)/);
+  assert.match(mixed.checks[2].detail, /last result 1/);
+  assert.match(mixed.checks[3].detail, /never run/);
+  assert.match(mixed.checks[4].detail, /not scheduled/);
+
+  // Non-Windows and schtasks failure handled cleanly
+  const linux = checkOvernight({ platform: 'linux', run: () => { throw new Error('should not run'); } });
+  assert.equal(linux.available, false);
+  assert.deepEqual(linux.problems, []);
+  assert.equal(formatOvernightAlerts(linux), '');
+
+  const broken = checkOvernight({ platform: 'win32', run: () => { throw new Error('access denied'); } });
+  assert.equal(broken.available, false);
+  assert.equal(broken.problems.length, 1);
+  assert.match(formatOvernightAlerts(broken), /OVERNIGHT ALERT.*access denied/);
+  assert.equal(evaluateOvernightTasks(new Map(), { tasks: ['Only-One'], now })[0].state, 'MISSING');
+});
+
+test('GH-222: `overnight` command and `status` surfacing MISSED/FAILED/MISSING at the top (quiet when all OK)', () => {
+  const gh = {
+    repo: REPO,
+    get: () => null,
+    list: p => (p.startsWith('milestones?state=open') ? [ms({ title: 'Release 6: Next', description: 'Purpose: ship it' })] : []),
+    write: () => { throw new Error('status/overnight must never write'); },
+  };
+  const runCli = (args, overnightFn) => {
+    const logs = [], real = console.log;
+    console.log = m => logs.push(String(m));
+    try { return { code: main(args, gh, undefined, undefined, overnightFn), text: logs.join('\n') }; }
+    finally { console.log = real; }
+  };
+
+  const now = new Date(2026, 11, 20, 9, 0, 0);
+  const okReport = () => checkOvernight({
+    now,
+    platform: 'win32',
+    run: () => [
+      SCH_HEADER,
+      schRow('HP-Staple-Stall-Watch', { lastRun: '20/12/2026 08:55:00', lastResult: '0' }),
+      schRow('HP-Staple-Continuity', { lastRun: '20/12/2026 03:10:01', lastResult: '0' }),
+      schRow('HP-Staple-Memory-Routine', { lastRun: '20/12/2026 03:20:01', lastResult: '0' }),
+    ].join('\r\n'),
+  });
+  const badReport = () => checkOvernight({
+    now,
+    platform: 'win32',
+    run: () => [
+      SCH_HEADER,
+      schRow('HP-Staple-Stall-Watch', { lastRun: '18/12/2026 01:00:00', lastResult: '0' }),
+      schRow('HP-Staple-Continuity', { lastRun: '20/12/2026 03:10:01', lastResult: '2' }),
+    ].join('\r\n'),
+  });
+
+  // `overnight` when all OK -> exit 0
+  const oOk = runCli(['overnight'], okReport);
+  assert.equal(oOk.code, 0, oOk.text);
+  assert.match(oOk.text, /All overnight checks ran and passed\./);
+
+  // `overnight` when MISSED/FAILED/MISSING -> exit 1
+  const oBad = runCli(['overnight'], badReport);
+  assert.equal(oBad.code, 1, oBad.text);
+  assert.match(oBad.text, /MISSED\s+HP-Staple-Stall-Watch/);
+  assert.match(oBad.text, /FAILED\s+HP-Staple-Continuity/);
+  assert.match(oBad.text, /MISSING\s+HP-Staple-Memory-Routine/);
+  assert.match(oBad.text, /REFUSED/);
+
+  // `overnight` on non-Windows -> exit 2
+  const oLinux = runCli(['overnight'], () => checkOvernight({ platform: 'linux' }));
+  assert.equal(oLinux.code, 2, oLinux.text);
+  assert.match(oLinux.text, /unavailable/);
+
+  // `status` when all OK -> quiet/clean (no OVERNIGHT ALERTS, exit 0)
+  const sOk = runCli(['status'], okReport);
+  assert.equal(sOk.code, 0, sOk.text);
+  assert.doesNotMatch(sOk.text, /OVERNIGHT ALERTS/);
+  assert.match(sOk.text, /^Release 6: Next/);
+  assert.match(sOk.text, /Everything is in place\./);
+
+  // `status` when MISSED/FAILED/MISSING -> OVERNIGHT ALERTS at the very TOP (before milestones) and exit 1
+  const sBad = runCli(['status'], badReport);
+  assert.equal(sBad.code, 1, sBad.text);
+  assert.match(sBad.text, /^OVERNIGHT ALERTS:/);
+  assert.ok(sBad.text.indexOf('OVERNIGHT ALERTS:') < sBad.text.indexOf('Release 6: Next'), 'alerts appear before milestones');
+  assert.match(sBad.text, /MISSED\s+HP-Staple-Stall-Watch/);
+  assert.match(sBad.text, /FAILED\s+HP-Staple-Continuity/);
+  assert.match(sBad.text, /MISSING\s+HP-Staple-Memory-Routine/);
+  assert.match(sBad.text, /REFUSED/);
 });
