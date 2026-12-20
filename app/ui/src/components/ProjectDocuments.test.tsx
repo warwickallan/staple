@@ -46,25 +46,25 @@ function page(key: string, parentKey: string | null, title: string, revision = 1
   };
 }
 
-let container: HTMLDivElement;
-let root: Root;
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
 
 async function render() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
-  await act(() => root.render(<QueryClientProvider client={queryClient}><ProjectDocuments projectId="p1" /></QueryClientProvider>));
+  await act(() => root!.render(<QueryClientProvider client={queryClient}><ProjectDocuments projectId="p1" /></QueryClientProvider>));
   await act(() => undefined);
 }
 
 function byLabel<T extends Element>(label: string) {
-  const el = container.querySelector<T>(`[aria-label="${label}"]`);
+  const el = container!.querySelector<T>(`[aria-label="${label}"]`);
   if (!el) throw new Error(`No element labelled "${label}"`);
   return el;
 }
 function button(text: string) {
-  const el = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
+  const el = [...container!.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
   if (!el) throw new Error(`No button "${text}"`);
   return el;
 }
@@ -90,8 +90,11 @@ describe("ProjectDocuments (GH-31)", () => {
     api.revisions.mockResolvedValue([]);
   });
   afterEach(() => {
-    reactAct(() => root.unmount());
-    container.remove();
+    // The tree-order test renders nothing, so there may be no root to unmount.
+    if (root) reactAct(() => root!.unmount());
+    container?.remove();
+    root = null;
+    container = null;
   });
 
   it("orders pages as a tree with each subpage under its parent", () => {
@@ -119,7 +122,7 @@ describe("ProjectDocuments (GH-31)", () => {
     api.upsert.mockRejectedValue(new ApiError("Document was updated by someone else", 409, { error: "Document was updated by someone else" }));
     await click(button("Save"));
     expect(api.upsert).toHaveBeenCalledWith("p1", "runbook", expect.objectContaining({ body: "# my edit\n", baseRevisionId: "rev-runbook-1" }));
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Someone else saved this page");
+    expect(container!.querySelector('[role="alert"]')?.textContent).toContain("Someone else saved this page");
     expect(byLabel<HTMLTextAreaElement>("Page text").value).toBe("# my edit\n");
   });
 
@@ -132,7 +135,7 @@ describe("ProjectDocuments (GH-31)", () => {
     api.restore.mockResolvedValue({ ...page("runbook", null, "Runbook", 3), body: "# v1\n" });
     await render();
     await click(button("Runbook"));
-    expect(container.textContent).toContain("by an agent");
+    expect(container!.textContent).toContain("by an agent");
     await click(button("Restore version 1"));
     expect(api.restore).toHaveBeenCalledWith("p1", "runbook", "rev-runbook-1");
   });
