@@ -131,3 +131,4 @@ ui/src/components/ProjectDocuments.test.tsx
 # GH-293: company search finds project pages the caller may read.
 server/src/__tests__/company-search-project-pages.test.ts
 ui/src/components/search/SearchResultRow.page.test.tsx
+ui/src/lib/project-docs-link.test.tsx

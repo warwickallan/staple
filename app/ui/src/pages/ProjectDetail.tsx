@@ -7,6 +7,7 @@ import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummar
 import { accessApi } from "../api/access";
 import { budgetsApi } from "../api/budgets";
 import { ProjectDocuments } from "../components/ProjectDocuments";
+import { projectDocsRedirectPath } from "../lib/project-docs-link";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
@@ -589,7 +590,7 @@ export function ProjectDetail() {
       return;
     }
     if (activeTab === "docs") {
-      navigate(`/projects/${canonicalProjectRef}/docs`, { replace: true });
+      navigate(projectDocsRedirectPath(canonicalProjectRef, location.search), { replace: true });
       return;
     }
     if (activeTab === "plugin-operations") {
@@ -609,7 +610,7 @@ export function ProjectDetail() {
       return;
     }
     navigate(`/projects/${canonicalProjectRef}`, { replace: true });
-  }, [project, routeProjectRef, canonicalProjectRef, activeTab, filter, navigate, location.pathname]);
+  }, [project, routeProjectRef, canonicalProjectRef, activeTab, filter, navigate, location.pathname, location.search]);
 
   useEffect(() => {
     closePanel();
