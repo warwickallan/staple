@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, agentsNamed, ciProblems, issueOf, main, parseTarget, stackProblems } from './programme.mjs';
+import { REPOS, agentsNamed, ciProblems, dispatchProblems, dispatchText, issueOf, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
@@ -559,4 +559,98 @@ test('GH-278: release and may-release both carry the disk refusal (real git, thi
     assert.doesNotMatch(run(args, () => []).text, /GB free on/, 'enough room: no disk line');
   }
   assert.match(rulesText(), /real free space[\s\S]*plus a 3 GB margin[\s\S]*never counted/);
+});
+
+// ---- GH-282: dispatch shows merged PRs and Done-when before handing out work ---------------------------------
+test('GH-282: dispatch allows fresh issues, refuses closed/parked/already-merged without --gap, allows with --gap, and handles brain#N', () => {
+  const mkClient = (repo, issues, prs) => ({
+    repo,
+    get: p => { const m = /^issues\/(\d+)$/.exec(p); return m ? issues[Number(m[1])] ?? null : null; },
+    list: p => (p.startsWith('pulls?') ? prs : []),
+    write: () => { throw new Error('dispatch must never write'); },
+  });
+  const run = (args, staple, others = {}) => {
+    const logs = [], real = console.log;
+    console.log = m => logs.push(String(m));
+    try { return { code: main(args, staple, r => others[r] ?? mkClient(r, {}, [])), text: logs.join('\n') }; }
+    finally { console.log = real; }
+  };
+
+  const stapleIssues = {
+    205: issue({ number: 205, title: 'Buzz bridge allowance', body: 'Intro\n\n## Done when\n1. finish msg\n2. out of allowance\n5. live proof' }),
+    282: issue({ number: 282, title: 'Fresh issue', body: '## Done when\n1. build dispatch\n2. add tests' }),
+    290: issue({ number: 290, state: 'closed', title: 'Already closed' }),
+    291: issue({ number: 291, title: 'On ice', labels: ['type:tool', 'risk:normal', 'parked'] }),
+  };
+  const staplePrs = [
+    { number: 224, title: 'GH-205: finish and allowance', body: 'Part of #205', merged_at: '2026-12-19T06:00:00Z' },
+    { number: 225, title: 'GH-282: abandoned attempt', body: 'Part of #282', merged_at: null },
+    { number: 10, title: 'Fix #5 in staple', body: 'Closes #5', merged_at: '2026-12-18T10:00:00Z' },
+  ];
+  const brainIssues = {
+    5: issue({ number: 5, title: 'Brain lock fix', body: '## Done when\n1. atomic lock\n2. interleaving test' }),
+  };
+  const brainPrs = [
+    { number: 24, title: 'Fix #5 lock race', body: 'Part of #5', merged_at: '2026-12-19T18:00:00Z' },
+    { number: 25, title: 'GH-205: bridge helper in brain', body: '', merged_at: '2026-12-19T20:00:00Z' },
+  ];
+  const appPrs = [
+    { number: 4, title: 'App note', body: 'See warwickallan/staple#205', merged_at: '2026-12-20T01:00:00Z' },
+  ];
+  const staple = mkClient(REPO, stapleIssues, staplePrs);
+  const others = { [BRAIN]: mkClient(BRAIN, brainIssues, brainPrs), [APP]: mkClient(APP, {}, appPrs) };
+
+  // 1. No merged PRs (unmerged closed PR 225 is ignored): allowed.
+  const fresh = run(['dispatch', '282'], staple, others);
+  assert.equal(fresh.code, 0, fresh.text);
+  assert.match(fresh.text, /Merged PRs: none\./);
+  assert.match(fresh.text, /1\. build dispatch/);
+  assert.match(fresh.text, /READY to dispatch\./);
+
+  // 2. Merged PRs across staple, brain, and staple-app, with no --gap: refused, listing all three with dates and Done-when.
+  const noGap = run(['dispatch', '205'], staple, others);
+  assert.equal(noGap.code, 1, noGap.text);
+  assert.match(noGap.text, /PR #224 \(merged 2026-12-19\): GH-205: finish and allowance/);
+  assert.match(noGap.text, /FusionOSv2\/brain PR #25 \(merged 2026-12-19\): GH-205: bridge helper in brain/);
+  assert.match(noGap.text, /FusionOSv2\/staple-app PR #4 \(merged 2026-12-20\): App note/);
+  assert.match(noGap.text, /5\. live proof/);
+  assert.match(noGap.text, /REFUSED[\s\S]*3 merged PRs[\s\S]*--gap/);
+
+  // 3. Merged PRs with --gap: allowed, gap printed back (both "--gap ..." and "--gap=...").
+  const withGap = run(['dispatch', '205', '--gap', 'Done-when 5: live proof on Carbon'], staple, others);
+  assert.equal(withGap.code, 0, withGap.text);
+  assert.match(withGap.text, /Gap: Done-when 5: live proof on Carbon/);
+  assert.match(withGap.text, /READY to dispatch\./);
+  const withEqGap = run(['dispatch', '205', '--gap=item 5 only'], staple, others);
+  assert.equal(withEqGap.code, 0, withEqGap.text);
+  assert.match(withEqGap.text, /Gap: item 5 only/);
+
+  // 4. Closed issue: refused (even with --gap).
+  const closed = run(['dispatch', '290', '--gap', 'still closed'], staple, others);
+  assert.equal(closed.code, 1, closed.text);
+  assert.match(closed.text, /#290 is closed/);
+
+  // 5. Parked issue: refused (even with --gap).
+  const parked = run(['dispatch', '291', '--gap', 'still parked'], staple, others);
+  assert.equal(parked.code, 1, parked.text);
+  assert.match(parked.text, /#291 is parked/);
+
+  // 6. A brain#N issue: fetches from FusionOSv2/brain, matches brain PR #24, does NOT falsely match staple PR #10 ("Fix #5").
+  const brainNoGap = run(['dispatch', 'brain#5'], staple, others);
+  assert.equal(brainNoGap.code, 1, brainNoGap.text);
+  assert.match(brainNoGap.text, /DISPATCH FusionOSv2\/brain #5: Brain lock fix/);
+  assert.match(brainNoGap.text, /FusionOSv2\/brain PR #24 \(merged 2026-12-19\): Fix #5 lock race/);
+  assert.doesNotMatch(brainNoGap.text, /PR #10/);
+  assert.match(brainNoGap.text, /2\. interleaving test/);
+  const brainWithGap = run(['dispatch', 'brain#5', '--gap', 'Done-when 2: interleaving test'], staple, others);
+  assert.equal(brainWithGap.code, 0, brainWithGap.text);
+  assert.match(brainWithGap.text, /Gap: Done-when 2: interleaving test/);
+
+  // 7. Rules mention dispatch and the gap line in the builder's brief; helper sanity checks.
+  assert.match(rulesText(), /Dispatch work only through[\s\S]*programme\.mjs dispatch[\s\S]*builder's brief carries the gap line/);
+  assert.equal(prNamesIssue({ title: 'GH-2050', body: '' }, REPO, REPO, 205), false);
+  assert.equal(prNamesIssue({ title: 'Fix #5', body: 'Part of warwickallan/staple#5' }, BRAIN, BRAIN, 5), true);
+  assert.equal(prNamesIssue({ title: 'Cross ref', body: 'Part of warwickallan/staple#5' }, BRAIN, BRAIN, 5), false);
+  assert.deepEqual(dispatchProblems({ issue: issue({ number: 1 }), merged: [], gap: null }), []);
+  assert.match(dispatchText({ issue: issue({ number: 1 }), merged: mergedForIssue({ repo: REPO, number: 1, prsByRepo: [] }), gap: 'x' }), /Gap: x/);
 });
