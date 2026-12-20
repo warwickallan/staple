@@ -5724,6 +5724,92 @@ registry.registerPath({
   },
 });
 
+// GH-31: a project's own documents.
+const projectDocumentParams = z.object({ id: z.string(), key: z.string() });
+const projectDocumentBody = z.object({
+  title: z.string().max(200).nullable().optional(),
+  format: z.literal("markdown"),
+  body: z.string(),
+  changeSummary: z.string().max(500).nullable().optional(),
+  baseRevisionId: z.string().uuid().nullable().optional().describe("Required to update: the latestRevisionId you read. A stale one gets 409."),
+  parentKey: z.string().nullable().optional().describe("Key of the parent page in this project; null moves the page to the top level; omit to keep it."),
+});
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/documents",
+  tags: ["projects"],
+  summary: "List a project's pages (with parentKey for the tree); q searches titles and text",
+  request: { params: z.object({ id: z.string() }), query: z.object({ q: z.string().optional() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/documents/{key}",
+  tags: ["projects"],
+  summary: "Read a project page with its body and links",
+  request: { params: projectDocumentParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+registry.registerPath({
+  method: "put",
+  path: "/api/projects/{id}/documents/{key}",
+  tags: ["projects"],
+  summary: "Create (201) or update (200) a project page",
+  request: { params: projectDocumentParams, body: jsonBody(projectDocumentBody) },
+  responses: { 200: r.ok(), 201: r.ok(), 401: r.unauthorized, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+registry.registerPath({
+  method: "delete",
+  path: "/api/projects/{id}/documents/{key}",
+  tags: ["projects"],
+  summary: "Delete a project page; its subpages move to the top level",
+  request: { params: projectDocumentParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/documents/{key}/revisions",
+  tags: ["projects"],
+  summary: "List a project page's versions, newest first, with who made each",
+  request: { params: projectDocumentParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/documents/{key}/revisions/{revisionId}/restore",
+  tags: ["projects"],
+  summary: "Restore an earlier version of a project page as a new version",
+  request: { params: projectDocumentParams.extend({ revisionId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound, 409: r.conflict },
+});
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/documents/{key}/links",
+  tags: ["projects"],
+  summary: "Link a project page to a task or decision of the same company",
+  request: {
+    params: projectDocumentParams,
+    body: jsonBody(z.object({ targetType: z.enum(["issue", "decision"]), targetId: z.string().uuid() })),
+  },
+  responses: { 200: r.ok(), 201: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+registry.registerPath({
+  method: "delete",
+  path: "/api/projects/{id}/documents/{key}/links/{linkId}",
+  tags: ["projects"],
+  summary: "Remove a link from a project page",
+  request: { params: projectDocumentParams.extend({ linkId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/documents/{key}/export.md",
+  tags: ["projects"],
+  summary: "Export a project page as Markdown with its id, revision and links in front matter",
+  request: { params: projectDocumentParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
 registry.registerPath({
   method: "get",
   path: "/api/projects/{id}/workspaces",
