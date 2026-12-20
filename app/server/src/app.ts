@@ -131,7 +131,6 @@ import {
 import { environmentService } from "./services/environments.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { projectRoutes } from "./routes/projects.js";
-import { projectDocumentRoutes } from "./routes/project-documents.js";
 import { issueRoutes } from "./routes/issues.js";
 import { headlessIdentityRoutes } from "./routes/headless-identity.js";
 import { headlessChannelsSchemasRoutes } from "./routes/headless-channels-schemas.js";
@@ -914,7 +913,6 @@ export async function createApp(
   api.use(projectToolRoutes(db));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
-  api.use(projectDocumentRoutes(db));
   api.use(caseRoutes(db, opts.storageService));
   api.use(caseHandoffRoutes(db));
   api.use(workflowRoutes(db));

@@ -26,7 +26,7 @@ const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
 
 type Db = ReturnType<typeof createDb>;
-let projectDocumentRoutes: typeof import("../routes/project-documents.js").projectDocumentRoutes;
+let projectRoutes: typeof import("../routes/projects.js").projectRoutes;
 
 function createApp(db: Db, actor: Express.Request["actor"]) {
   const app = express();
@@ -35,7 +35,7 @@ function createApp(db: Db, actor: Express.Request["actor"]) {
     req.actor = actor;
     next();
   });
-  app.use("/api", projectDocumentRoutes(db));
+  app.use("/api", projectRoutes(db));
   app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(error.status ?? 500).json({ error: error.message ?? "Internal server error", details: error.details });
   });
@@ -47,7 +47,7 @@ describePostgres("project documents (GH-31)", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    ({ projectDocumentRoutes } = await import("../routes/project-documents.js"));
+    ({ projectRoutes } = await import("../routes/projects.js"));
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-project-documents-");
     db = createDb(tempDb.connectionString);
   }, 20_000);
@@ -210,14 +210,18 @@ describePostgres("project documents (GH-31)", () => {
     const base = `/api/projects/${own.project.id}/documents`;
     const page = await request(own.board).put(`${base}/secret-plan`).send({ format: "markdown", body: "own only" }).expect(201);
 
-    for (const app of [other.agentApp, other.board]) {
-      expect((await request(app).get(base)).status).toBe(404);
-      expect((await request(app).get(`${base}/secret-plan`)).status).toBe(404);
-      expect((await request(app).get(`${base}/secret-plan/revisions`)).status).toBe(404);
-      expect((await request(app).get(`${base}/secret-plan/export.md`)).status).toBe(404);
+    // A signed-in board user of the other company only (local_implicit would see every company by design).
+    const outsider = createApp(db, {
+      type: "board", userId: "outsider", companyIds: [other.company.id], source: "session", isInstanceAdmin: false,
+    } as Express.Request["actor"]);
+    for (const [who, app] of [["other company's agent", other.agentApp], ["other company's board user", outsider]] as const) {
+      expect((await request(app).get(base)).status, who).toBe(404);
+      expect((await request(app).get(`${base}/secret-plan`)).status, who).toBe(404);
+      expect((await request(app).get(`${base}/secret-plan/revisions`)).status, who).toBe(404);
+      expect((await request(app).get(`${base}/secret-plan/export.md`)).status, who).toBe(404);
       expect((await request(app).put(`${base}/secret-plan`).send({
         format: "markdown", body: "taken", baseRevisionId: page.body.latestRevisionId,
-      })).status).toBe(404);
+      })).status, who).toBe(404);
     }
     // Own company cannot link its page to another company's task.
     expect((await request(own.board).post(`${base}/secret-plan/links`).send({ targetType: "issue", targetId: other.issue.id })).status).toBe(404);
