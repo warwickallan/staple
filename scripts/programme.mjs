@@ -62,6 +62,8 @@ export const REPOS = Object.freeze({
   [REPO]: Object.freeze({ ci: 'gate', released: true, base: 'low', high: NEVER_LOW }),
   'FusionOSv2/staple-app': Object.freeze({ ci: 'all', released: false, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(auth|permissions?|secrets?|signing|keystore)[^/]*/i] }),
   'FusionOSv2/brain': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  // GH-296: MABEL, a second build project run on this process (Warwick, 20 Dec 2026). Private repo, no CI yet.
+  'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // "<n>", "<owner/name>#<n>" or "<name>#<n>"; null if it isn't a PR in a governed repo.
@@ -640,6 +642,7 @@ export function rulesText() {
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. Dispatch work only through
    "programme.mjs dispatch <issue>" (with --gap "<unmet items>" if PRs have already merged); the builder's brief carries the gap line.
    At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
+   Builders: Keel builds Staple (this repo, staple-app and brain); Percy builds MABEL (FusionOSv2/mabel).
 4. CHECK by risk, which the script sets from the files and the type. A label may raise it; only Warwick may lower it.
    Low (nothing in the app changes): automatic tests.
    Normal (the app changes): a checker from another provider, or a fresh chat of the builder's provider
@@ -794,7 +797,7 @@ export function main(argv = [], gh = github(), ghFor = repo => github(process.en
   if (command === 'dispatch') {
     const { target: rawTarget, gap } = parseDispatchArgs(argv.slice(1));
     const target = rawTarget ? parseTarget(rawTarget) : null;
-    if (!target) return say([rawTarget ? `"${rawTarget}" is not an issue here or in ${Object.keys(REPOS).filter(r => r !== REPO).join(' or ')} ("<n>" or "<owner/name>#<n>")` : 'usage: dispatch <n|brain#n|staple-app#n> [--gap "<unmet Done-when items>"]']);
+    if (!target) return say([rawTarget ? `"${rawTarget}" is not an issue here or in ${Object.keys(REPOS).filter(r => r !== REPO).join(' or ')} ("<n>" or "<owner/name>#<n>")` : 'usage: dispatch <n|brain#n|staple-app#n|mabel#n> [--gap "<unmet Done-when items>"]']);
     const clients = {};
     const client = r => (r === REPO ? gh : (clients[r] ??= ghFor(r)));
     const issue = client(target.repo).get(`issues/${target.number}`);

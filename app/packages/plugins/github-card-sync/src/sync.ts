@@ -9,13 +9,19 @@ type GitHubIssue = {
   labels?: Array<string | { name: string }>;
   pull_request?: unknown;
 };
+type SecretRef = Parameters<PluginContext["secrets"]["resolve"]>[0];
+// GH-296: one repository whose labelled issues become cards. `project` puts its new cards in that board project.
+export type Source = { repo: string; label: string; project?: string; githubTokenRef?: SecretRef };
 type Config = {
   repo: string;
   label: string;
   company: string;
   interval: number;
   dryRun: boolean;
-  githubTokenRef?: Parameters<PluginContext["secrets"]["resolve"]>[0];
+  project?: string;
+  githubTokenRef?: SecretRef;
+  // The first source is always repo/label/project/githubTokenRef above, so a one-repo config syncs as it always has.
+  sources: Source[];
 };
 export type Action =
   | { type: "duplicate"; number: number; cards: string[] }
@@ -24,24 +30,61 @@ export type Action =
   | { type: "create"; number: number; title: string; description: string; status: "backlog" | "done" | "cancelled" }
   | { type: "update"; number: number; card: string; status: "done" | "cancelled" };
 
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function parseTokenRef(value: unknown, path: string): SecretRef | undefined {
+  const ref = typeof value === "string" && !value.trim() ? undefined : value;
+  if (ref != null && (typeof ref !== "object" || (ref as { type?: unknown }).type !== "secret_ref")) {
+    throw new Error(`${path} must be a secret reference`);
+  }
+  return ref ? ref as SecretRef : undefined;
+}
+
+function parseProject(value: unknown, path: string): string | undefined {
+  if (value == null || value === "") return undefined;
+  if (typeof value !== "string" || !UUID_PATTERN.test(value)) throw new Error(`${path} must be a project ID`);
+  return value;
+}
+
 export function parseConfig(raw: Record<string, unknown>): Config {
   const repo = raw.repo;
   const label = raw.label;
   const company = raw.company;
   const interval = raw.interval ?? 15;
   const dryRun = raw.dryRun ?? true;
-  if (typeof repo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error("repo must be owner/name");
+  if (typeof repo !== "string" || !REPO_PATTERN.test(repo)) throw new Error("repo must be owner/name");
   if (typeof label !== "string" || !label.trim()) throw new Error("label is required");
   if (typeof company !== "string" || !company.trim()) throw new Error("company is required");
   if (typeof interval !== "number" || !Number.isInteger(interval) || interval < 1 || interval > 1440) throw new Error("interval must be 1–1440 minutes");
   if (typeof dryRun !== "boolean") throw new Error("dryRun must be boolean");
-  const githubTokenRef = typeof raw.githubTokenRef === "string" && !raw.githubTokenRef.trim()
-    ? undefined
-    : raw.githubTokenRef;
-  if (githubTokenRef != null && (typeof githubTokenRef !== "object" || (githubTokenRef as { type?: unknown }).type !== "secret_ref")) {
-    throw new Error("githubTokenRef must be a secret reference");
+  const githubTokenRef = parseTokenRef(raw.githubTokenRef, "githubTokenRef");
+  const project = parseProject(raw.project, "project");
+  const first: Source = { repo, label, ...(project ? { project } : {}), ...(githubTokenRef ? { githubTokenRef } : {}) };
+  const extra = raw.repos ?? [];
+  if (!Array.isArray(extra)) throw new Error("repos must be a list");
+  const sources = [first, ...extra.map((item: unknown, index: number): Source => {
+    const path = `repos[${index}]`;
+    if (!item || typeof item !== "object") throw new Error(`${path} must be an object`);
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.repo !== "string" || !REPO_PATTERN.test(entry.repo)) throw new Error(`${path}.repo must be owner/name`);
+    if (typeof entry.label !== "string" || !entry.label.trim()) throw new Error(`${path}.label is required`);
+    const tokenRef = parseTokenRef(entry.githubTokenRef, `${path}.githubTokenRef`);
+    const entryProject = parseProject(entry.project, `${path}.project`);
+    return { repo: entry.repo, label: entry.label, ...(entryProject ? { project: entryProject } : {}), ...(tokenRef ? { githubTokenRef: tokenRef } : {}) };
+  })];
+  const seen = new Set<string>();
+  for (const source of sources) {
+    const key = source.repo.toLowerCase();
+    if (seen.has(key)) throw new Error(`${source.repo} is configured twice`);
+    seen.add(key);
   }
-  return { repo, label, company, interval, dryRun, ...(githubTokenRef ? { githubTokenRef: githubTokenRef as Config["githubTokenRef"] } : {}) };
+  return {
+    repo, label, company, interval, dryRun,
+    ...(project ? { project } : {}),
+    ...(githubTokenRef ? { githubTokenRef } : {}),
+    sources,
+  };
 }
 
 function firstIssueNumber(description: string | null, repo: string): number | null {
@@ -50,7 +93,7 @@ function firstIssueNumber(description: string | null, repo: string): number | nu
   return match ? Number(match[1]) : null;
 }
 
-export function plan(issues: GitHubIssue[], cards: Card[], config: Config): Action[] {
+export function plan(issues: GitHubIssue[], cards: Card[], config: Pick<Config, "repo" | "label">): Action[] {
   const byNumber = new Map<number, Card[]>();
   const cancelled = new Set<number>();
   for (const card of cards) {
@@ -108,32 +151,59 @@ export type SyncDeps = { now: () => number; sleep: (ms: number) => Promise<void>
 const defaultDeps: SyncDeps = { now: () => Date.now(), sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), waits: new Map() };
 
 export async function sync(ctx: PluginContext, config: Config, deps: SyncDeps = defaultDeps): Promise<Action[]> {
+  // GH-296: each configured repository is reconciled on its own; a limit on one doesn't stop the others. The first
+  // repository keeps the company as its wait key, as before.
+  const cards: Card[] = [];
+  let cardsLoaded = false;
+  const all: Action[] = [];
+  for (const [index, source] of config.sources.entries()) {
+    const issues = await fetchIssues(ctx, config, source, index === 0 ? config.company : `${config.company}|${source.repo}`, deps);
+    if (!issues) continue;
+    if (!cardsLoaded) {
+      for (let offset = 0; ; offset += 100) {
+        const page = await ctx.issues.list({ companyId: config.company, limit: 100, offset });
+        cards.push(...page);
+        if (page.length < 100) break;
+      }
+      cardsLoaded = true;
+    }
+    all.push(...await reconcile(ctx, config, source, issues, cards));
+  }
+  return all;
+}
+
+async function fetchIssues(ctx: PluginContext, config: Config, source: Source, waitKey: string, deps: SyncDeps): Promise<GitHubIssue[] | null> {
   const { now, sleep, waits } = deps;
+  // Extra repositories name themselves in the log; the first logs exactly as it always has.
+  const which = waitKey === config.company ? {} : { repo: source.repo };
   // A limit seen on an earlier pass: no GitHub call until it resets.
-  const waitUntil = waits.get(config.company);
+  const waitUntil = waits.get(waitKey);
   if (waitUntil !== undefined && now() < waitUntil) {
-    ctx.logger.info("github-card-sync", { action: { type: "rate-limit-wait", until: new Date(waitUntil).toISOString() } });
-    return [];
+    ctx.logger.info("github-card-sync", { action: { type: "rate-limit-wait", ...which, until: new Date(waitUntil).toISOString() } });
+    return null;
   }
   const headers: Record<string, string> = { "User-Agent": "staple-github-card-sync", Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
-  if (config.githubTokenRef) headers.Authorization = `Bearer ${await ctx.secrets.resolve(config.githubTokenRef, { companyId: config.company, configPath: "githubTokenRef" })}`;
+  if (source.githubTokenRef) {
+    const configPath = source === config.sources[0] ? "githubTokenRef" : `repos[${config.sources.indexOf(source) - 1}].githubTokenRef`;
+    headers.Authorization = `Bearer ${await ctx.secrets.resolve(source.githubTokenRef, { companyId: config.company, configPath })}`;
+  }
   const issuesByNumber = new Map<number, GitHubIssue>();
   for (let page = 1; ; page++) {
-    const url = `https://api.github.com/repos/${config.repo}/issues?state=all&per_page=100&page=${page}`;
+    const url = `https://api.github.com/repos/${source.repo}/issues?state=all&per_page=100&page=${page}`;
     let response = await ctx.http.fetch(url, { headers });
     let retryAt = rateLimitRetryAt(response, now());
     if (retryAt !== null && retryAt - now() <= MAX_INLINE_WAIT_MS) {
       const ms = Math.max(0, retryAt - now()) + RESET_MARGIN_MS;
-      ctx.logger.warn("github-card-sync", { action: { type: "rate-limited", status: response.status, waitMs: ms, retry: "now" } });
+      ctx.logger.warn("github-card-sync", { action: { type: "rate-limited", ...which, status: response.status, waitMs: ms, retry: "now" } });
       await sleep(ms);
       response = await ctx.http.fetch(url, { headers });
       retryAt = rateLimitRetryAt(response, now());
     }
     if (retryAt !== null) {
-      // Not a failure: nothing is changed on this pass, and the first pass after the reset tries again.
-      waits.set(config.company, retryAt + RESET_MARGIN_MS);
-      ctx.logger.warn("github-card-sync", { action: { type: "rate-limited", status: response.status, retry: new Date(retryAt + RESET_MARGIN_MS).toISOString() } });
-      return [];
+      // Not a failure: nothing is changed for this repository on this pass, and the first pass after the reset tries again.
+      waits.set(waitKey, retryAt + RESET_MARGIN_MS);
+      ctx.logger.warn("github-card-sync", { action: { type: "rate-limited", ...which, status: response.status, retry: new Date(retryAt + RESET_MARGIN_MS).toISOString() } });
+      return null;
     }
     if (!response.ok) throw new Error(`GitHub issues request failed: HTTP ${response.status}`);
     const body: unknown = await response.json();
@@ -143,19 +213,17 @@ export async function sync(ctx: PluginContext, config: Config, deps: SyncDeps = 
     }
     if (body.length < 100) break;
   }
-  waits.delete(config.company);
-  const cards: Card[] = [];
-  for (let offset = 0; ; offset += 100) {
-    const page = await ctx.issues.list({ companyId: config.company, limit: 100, offset });
-    cards.push(...page);
-    if (page.length < 100) break;
-  }
-  const actions = plan([...issuesByNumber.values()], cards, config);
+  waits.delete(waitKey);
+  return [...issuesByNumber.values()];
+}
+
+async function reconcile(ctx: PluginContext, config: Config, source: Source, issues: GitHubIssue[], cards: Card[]): Promise<Action[]> {
+  const actions = plan(issues, cards, source);
   for (const action of actions) ctx.logger.info("github-card-sync", { action });
   if (config.dryRun) return actions;
   for (const action of actions) {
     if (action.type === "create") {
-      await ctx.issues.create({ companyId: config.company, title: action.title, description: action.description, status: action.status, assigneeUserId: null });
+      await ctx.issues.create({ companyId: config.company, title: action.title, description: action.description, status: action.status, assigneeUserId: null, ...(source.project ? { projectId: source.project } : {}) });
     } else if (action.type === "update") {
       // A cheap first look, so a busy card costs no refused update; never change a person's card or a terminal card.
       const card = await ctx.issues.get(action.card, config.company);
