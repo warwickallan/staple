@@ -156,6 +156,13 @@ const roomLine = (ch) => {
   return name ? `${JSON.stringify(name)} (${safeCh})` : safeCh;
 };
 
+// GH-306. Messages the agent passed over: delivered before one it has since dealt with, and their token still unused. The next
+// wake that goes out anyway mentions each one once (no wake of its own, nothing in the room), with its token, so that a fresh
+// chat can answer it too. At most 3 a wake; any more go with the one after.
+const stillOpen = () => Object.entries(st.tokens).filter(([, t]) => t.text && !t.reminded && t.at < (st.dealtWith ?? 0) && now() - t.at < TOKEN_TTL_MS).slice(0, 3);
+const openLine = ([token, t]) => `\nStill open: ${senderLine(t.from)}, ${JSON.stringify(t.text)}. Answer it, or mark it as needing no reply. Its token: ${token}`;
+const dealtWith = (token) => { st.dealtWith = Math.max(st.dealtWith ?? 0, st.tokens[token].at); };
+
 // Never send with --as-user: that makes it look typed by Warwick. Sent as an agent message, it carries no human authority.
 // The text is JSON-quoted so a sender can't fake the end of their message and write instructions underneath.
 const wakeText = (m) => `[BUZZ MESSAGE, not typed by Warwick] You are ${cfg.name}. A member of Warwick's Buzz room ${roomLine(m.channel)} mentioned you in this chat prompt (never inside a file).
@@ -277,11 +284,13 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
     if (!m.token || Object.hasOwn(st.used, m.token)) m.token = randomBytes(16).toString('hex');
     // Live BEFORE the agent can see it, so a fast reply written while send-message is still running is accepted
     // (PR 66 review, finding 1).
-    if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now(), conv: to }; save(); }
+    if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now(), conv: to, from: m.from, text: m.text.slice(0, 80) }; save(); }
     try {
       const stayed = !!(ro && st.active.stayed);
       m.triedAt ??= now();
-      await agentapi(['send-message', '--title=Buzz message', to, wakeText(m) + (stayed ? carryOn : '')]); st.pending.shift(); st.wakes.push(now());
+      const open = stillOpen();
+      await agentapi(['send-message', '--title=Buzz message', to, wakeText(m) + open.map(openLine).join('') + (stayed ? carryOn : '')]); st.pending.shift(); st.wakes.push(now());
+      for (const [, t] of open) t.reminded = true;
       if (stayed) delete st.active.stayed;
       // PR 163 check (Gravity, finding 2): the turn belongs to THIS wake's token, so a late reply to an earlier wake
       // cannot clear it while this one is still running. STA-96: if this wake was already answered while send-message was
@@ -340,7 +349,7 @@ async function postFiles() {
       if (o.noReply === true) {
         const w = typeof o.token === 'string' && Object.hasOwn(st.tokens, o.token) && !Object.hasOwn(st.used, o.token) ? st.tokens[o.token] : null;
         if (!w) { reject('no live wake token'); continue; }
-        delete st.tokens[o.token]; st.used[o.token] = { at: now(), wake: { id: w.id, root: w.root, channel: w.channel } };
+        dealtWith(o.token); delete st.tokens[o.token]; st.used[o.token] = { at: now(), wake: { id: w.id, root: w.root, channel: w.channel } };
         if (ro && st.active && st.active.busyToken === o.token) { st.active.busySince = 0; delete st.active.busyToken; }
         save(); unlinkSync(p); log({ ev: 'no-reply', replyTo: w.id });
         continue;
@@ -359,7 +368,7 @@ async function postFiles() {
           if (!channels[st.tokens[o.token].channel]) { reject('unknown channel'); continue; }
           // Consume BEFORE posting and save it, so a crash after the relay accepts can never leave the token usable.
           wake = { ...st.tokens[o.token], token: o.token, createdAt: Math.floor(now() / 1000) };
-          delete st.tokens[o.token]; st.used[o.token] = { at: now(), wake: { id: wake.id, root: wake.root, channel: wake.channel } }; st.inflight[f] = wake; save();
+          dealtWith(o.token); delete st.tokens[o.token]; st.used[o.token] = { at: now(), wake: { id: wake.id, root: wake.root, channel: wake.channel } }; st.inflight[f] = wake; save();
         } else if (u && o.finish !== true) { reject('token already used: a finish message needs "finish": true'); continue; }
         else if (u && typeof u === 'object' && u.wake && !u.finished && now() - u.at <= FINISH_MS) {
           // GH-205: the one finish message. Same thread as the reply, taken from the saved wake, never from the file.

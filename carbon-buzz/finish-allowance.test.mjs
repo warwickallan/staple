@@ -267,7 +267,7 @@ test('no answer but allowance left: the sender is told once in their thread, and
     await pause(800);
     assert.equal(b.posts().length, 1, 'told once');
     assert.equal(threadOf(b.posts()[0]), ROOT);
-    assert.equal(b.posts()[0].content, 'No answer from Carbon after 0.005 minutes. Carbon still has allowance, so the reason isn\'t known. Mention Carbon again if you need an answer here.');
+    assert.equal(b.posts()[0].content, 'No answer from Carbon to this message yet. Carbon has it, and has been quiet for 0.005 minutes. That doesn\'t mean Carbon is down. Ask again only if you still need an answer.');
   }, { agy: agyUsage(0.4, '2026-12-20T09:30:00Z') }));
 
 test('no allowance block: the sender is still told once, and agy is never run', () => withBridge({ unansweredMinutes: 0.005 }, async (b) => {
@@ -275,7 +275,7 @@ test('no allowance block: the sender is still told once, and agy is never run', 
   await waitFor(() => b.posts().length === 1);
   await pause(800);
   assert.equal(b.posts().length, 1);
-  assert.equal(b.posts()[0].content, 'No answer from Carbon after 0.005 minutes. Mention Carbon again if you need an answer here.');
+  assert.equal(b.posts()[0].content, 'No answer from Carbon to this message yet. Carbon has it, and has been quiet for 0.005 minutes. That doesn\'t mean Carbon is down. Ask again only if you still need an answer.');
   assert.equal(b.agyRuns(), 0);
 }));
 
