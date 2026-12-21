@@ -1,5 +1,5 @@
 // GH-306. "No answer" only when it's true, and a word to the sender when the agent's app is stuck.
-// fixtures/no-answer-2026-12-21.jsonl is a real bridge's log from that night, with ids, rooms and senders replaced. Its
+// fixtures/no-answer-2026-12-21.log.txt is a real bridge's log from that night, with ids, rooms and senders replaced. Its
 // UNANSWERED lines are what the bridge said then: six, all while the agent was answering other messages.
 // The bridge tests run the real process with temp dirs, a pretend Buzz library and a pretend agent. Nothing real is contacted.
 // Run: node --test carbon-buzz/no-answer.test.mjs
@@ -21,7 +21,7 @@ const flagged = (events, min, extra = {}) => recordUnanswered({ text: events.map
 
 // ---- the real log -------------------------------------------------------------------------------------------------------
 test('replaying the real log second by second gives none of the six false notices', () => {
-  const all = readFileSync(new URL('./fixtures/no-answer-2026-12-21.jsonl', import.meta.url), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const all = readFileSync(new URL('./fixtures/no-answer-2026-12-21.log.txt', import.meta.url), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(all.filter((e) => e.ev === 'UNANSWERED').length, 6, 'what the old bridge said');
   const real = all.filter((e) => e.ev !== 'UNANSWERED').map((e) => ({ ms: Date.parse(e.at), line: JSON.stringify(e) }));
   const said = new Set();
