@@ -9,7 +9,7 @@
 //   node scripts/programme.mjs pr <n>               may this PR be built and merged under the rules? (the gate runs this)
 //   node scripts/programme.mjs dispatch <n|repo#n> [--gap "..."]  show merged PRs and Done-when before handing out work
 //   node scripts/programme.mjs brief <n>            the checker's brief for this PR, or the re-check brief after a FAIL
-//   node scripts/programme.mjs ready <n> [--to <checker>] [--dry]   ask a checker whose verdict will count, in Buzz, once a commit
+//   node scripts/programme.mjs ready <n> --as <you> [--to <checker>] [--dry]   ask a checker whose verdict will count, in Buzz, once a commit
 //   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge
 //   node scripts/programme.mjs pr|brief|ready|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
 //   node scripts/programme.mjs release <n> <sha>    is it ready, and what is in it? Prints the go-live request
@@ -17,10 +17,11 @@
 //
 // GitHub is the only record: a milestone is a release, its issues are the list. Nothing is kept in a file or a memory.
 // Reads use `gh`, or STAPLE_GH_READ (scripts/gh-read.mjs: read-only, for live, which has no gh). Writes need STAPLE_GH, an agent's own identity, e.g. STAPLE_GH="node <path>/gh-as.mjs Marley gh",
-// so this never acts as Warwick. `ready` also needs the caller's own Buzz identity: STAPLE_BUZZ_IDENTITY (its file, in the
-// caller's own folder) and STAPLE_BUZZ_DIR (the buzz-bell folder). Exit 0 ok, 1 refused by a rule, 2 could not tell (also a refusal).
+// so this never acts as Warwick. `ready` needs only the caller's name: `--as <you>`, or the one
+// STAPLE_GH already holds. From it come the GitHub identity and the Buzz identity file in the caller's own folder. For a
+// machine laid out differently: STAPLE_GH, STAPLE_AGENT_ROOT, STAPLE_BUZZ_IDENTITY and STAPLE_BUZZ_DIR. Exit 0 ok, 1 refused by a rule, 2 could not tell (also a refusal).
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -713,7 +714,7 @@ export function rulesText() {
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
    own instructions, not here. A fresh one says "fresh": Marley asks the usual checker to start a new chat, never a
-   one-off run. The builder asks with "programme.mjs ready <PR>": it picks a checker whose verdict will count and
+   one-off run. The builder asks with "programme.mjs ready <PR> --as <you>": it picks a checker whose verdict will count and
    mentions them in Buzz (#mabel for MABEL, else #staple), once for each commit. The checker @mentions Marley in Buzz #staple with the verdict.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
@@ -773,13 +774,28 @@ export function github(env = process.env, run = exec, repo = REPO) {
   };
 }
 
+// GH-24: who is running `ready`, and from the name alone, their settings. Whatever the environment sets wins; it can't
+// contradict the name. The folders are where the HP keeps them, as in carbon-buzz/config.json and gh-as.mjs.
+const GH_AS = 'C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs', BUZZ_DIR = 'C:/ClaudeStuff/ClaudeHP/buzz-bell', AGENT_ROOT = 'C:/Paperclip/Agents';
+const ghAgent = gh => { const w = String(gh ?? '').split(' ').filter(Boolean), at = w.findIndex(x => /gh-as\.mjs$/i.test(x)); return at < 0 ? null : w[at + 1] ?? null; };
+export function callerEnv(argv, env = process.env, exists = existsSync) {
+  if (argv[0] !== 'ready') return env;
+  const at = argv.indexOf('--as'), as = at < 0 ? null : argv[at + 1] ?? '', known = ghAgent(env.STAPLE_GH), me = as ?? known;
+  if (as !== null && !/^[A-Za-z][A-Za-z0-9-]*$/.test(as)) throw new Error('--as needs your own agent name, e.g. --as Keel');
+  if (as && known && as.toLowerCase() !== known.toLowerCase()) throw new Error(`STAPLE_GH is ${known}'s, so this can't run as ${as}; use your own name`);
+  if (!me) return env;
+  const out = { ...env, STAPLE_GH: env.STAPLE_GH || `node ${GH_AS} ${me} gh`, STAPLE_BUZZ_DIR: env.STAPLE_BUZZ_DIR || BUZZ_DIR,
+    STAPLE_BUZZ_IDENTITY: env.STAPLE_BUZZ_IDENTITY || `${env.STAPLE_AGENT_ROOT || AGENT_ROOT}/${me}/buzz-identity.txt` };
+  if (!argv.includes('--dry') && !exists(out.STAPLE_BUZZ_IDENTITY)) throw new Error(`no Buzz identity for ${me} at ${out.STAPLE_BUZZ_IDENTITY}`);
+  return out;
+}
+
 // GH-24: Buzz, as the caller and nobody else. The identity file must sit in the folder of the agent STAPLE_GH names, so one
 // agent can't post as another by mistake. buzz-bell's say.mjs does the posting; no key passes through here.
 export function buzz(env = process.env, run = exec) {
-  const file = env.STAPLE_BUZZ_IDENTITY, dir = env.STAPLE_BUZZ_DIR, gh = (env.STAPLE_GH ?? '').split(' ').filter(Boolean);
-  const me = gh[gh.findIndex(w => /gh-as\.mjs$/i.test(w)) + 1];
+  const file = env.STAPLE_BUZZ_IDENTITY, dir = env.STAPLE_BUZZ_DIR, me = ghAgent(env.STAPLE_GH);
   if (!file || !dir) throw new Error('set STAPLE_BUZZ_IDENTITY to your own Buzz identity file, and STAPLE_BUZZ_DIR to the buzz-bell folder');
-  if (!gh.some(w => /gh-as\.mjs$/i.test(w)) || !me) throw new Error('set STAPLE_GH to your own GitHub identity first, so it is clear who is asking');
+  if (!me) throw new Error('set STAPLE_GH to your own GitHub identity, or say --as <you>, so it is clear who is asking');
   if (file.split(/[\\/]/).at(-2)?.toLowerCase() !== me.toLowerCase()) throw new Error(`that Buzz identity is not in ${me}'s own folder; use your own, never another agent's`);
   const node = args => { try { return JSON.parse(run(process.execPath, args)); } catch (e) { throw new Error(`Buzz: ${String(e.stderr || e.message).replace(/nsec1\w+/g, '[key]').trim().slice(0, 200)}`); } };
   return {
@@ -864,7 +880,19 @@ function parseDispatchArgs(args) {
   return { target, gap };
 }
 
-export function main(argv = [], gh = github(), ghFor = repo => github(process.env, exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz()) {
+// `--as` is read by callerEnv, before GitHub is asked anything; here it only has to be well formed.
+function readyArgs(rest) {
+  const out = {};
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i], name = rest[i + 1];
+    if (w === '--dry') out.dry = true;
+    else if ((w === '--to' || w === '--as') && !out[w.slice(2)] && /^[a-z][a-z0-9-]*$/i.test(name ?? '')) { out[w.slice(2)] = name; i++; }
+    else return { bad: true };
+  }
+  return out;
+}
+
+export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv))) {
   const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
@@ -930,8 +958,8 @@ export function main(argv = [], gh = github(), ghFor = repo => github(process.en
     return 0;
   }
   if (command === 'ready' && target) {
-    const rest = argv.slice(2), at = rest.indexOf('--to'), to = at < 0 ? null : rest[at + 1], dry = rest.includes('--dry');
-    if ((at >= 0 && !/^[a-z]+$/i.test(to ?? '')) || rest.some((w, i) => w !== '--dry' && (at < 0 || (i !== at && i !== at + 1)))) return say(['usage: ready <PR> [--to <checker>] [--dry]']);
+    const { to = null, dry = false, bad } = readyArgs(argv.slice(2));
+    if (bad) return say(['usage: ready <PR> --as <you> [--to <checker>] [--dry]']);
     const x = judgePr(g, n, gh), ci = summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`));
     const p = readyPlan({ ...x, ci, to, compare: compareTo(g, x.pr) });
     if (p.refuse) return say(p.refuse);
