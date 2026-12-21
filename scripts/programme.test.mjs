@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, agentsNamed, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems } from './programme.mjs';
+import { REPOS, agentsNamed, buzz, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
@@ -1068,4 +1068,129 @@ test('GH-301: a MABEL PR titled "GH-1:" is not a merged PR of staple\'s #1; a br
   assert.deepEqual([count(REPO, MABEL), count(MABEL, MABEL), count(REPO, BRAIN), count(REPO, REPO)], [0, 1, 1, 1]);
   assert.equal(prNamesIssue({ title: 'x', body: 'Part of warwickallan/staple#1' }, MABEL, REPO, 1), true, 'an explicit reference still counts');
   assert.match(rulesText(), /in a MABEL PR, "#n" is MABEL's own issue/);
+});
+
+// ---- GH-24: `ready` asks the right checker -------------------------------------------------------------------------
+const PR_URL = (repo, n) => `https://github.com/${repo}/pull/${n}`;
+// One PR in one repo, with everything `ready` reads. Buzz is a list of messages; `say` adds to it.
+function readyCase({ repo = REPO, built = 'Keel (Opus)', risk = 'normal', comments = [], sha = SHA, state = 'open', gate = 'success', compare = [], files = [repo === REPO ? 'carbon-buzz/x.mjs' : 'src/x.js'], body = '', room = [], sayOk = true, issueOver = {} } = {}) {
+  const n = 7, asks = [], full = { number: n, html_url: PR_URL(repo, n), title: 'GH-9: a change', body: `Built by: ${built}\nWay back: revert\n${body}`, state, draft: false, changed_files: files.length, created_at: '2026-12-21T00:00:00Z', head: { sha, ref: 'gh-9-x' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+  const client = r => ({ repo: r,
+    get: p => (p === 'pulls/7' ? full : p === 'issues/9' ? issue({ labels: ['type:tool', `risk:${risk}`, 'ready-to-build'], ...issueOver }) : p.startsWith('compare/') ? { files: compare } : null),
+    list: p => (p.startsWith('pulls/7/files') ? files.map(filename => ({ filename })) : p.startsWith('issues/7/comments') ? comments : p.startsWith('commits/') ? (repo === REPO ? [{ name: 'gate', status: 'completed', conclusion: gate }] : []) : p.startsWith('pulls?') ? [full] : []),
+    write: () => { throw new Error('ready never writes to GitHub'); } });
+  const chat = () => ({ find: (name, since, text) => { asks.push(name); return { channel: `id-of-${name}`, messages: room.filter(m => m.includes(text)) }; },
+    say: (channel, text) => { asks.push(channel); room.push(text); return { ok: sayOk, msg: sayOk ? '' : 'timeout' }; } });
+  const go = (...more) => { const r = quietly(() => main(['ready', repo === REPO ? '7' : `${repo}#7`, ...more], client(REPO), client, () => [], () => ({ checks: [], problems: [] }), chat)); return { ...r, text: r.logs.join('\n') }; };
+  return { go, room, asks };
+}
+const who = c => { const r = c.go(); assert.equal(r.code, 0, r.text); assert.equal(c.room.length, 1, r.text); return /^@(\w+) ready to check/.exec(c.room[0])[1]; };
+
+test('GH-24: ready asks a checker from another provider, at normal and high risk, for Claude and Gemini builds', () => {
+  for (const risk of ['normal', 'high']) {
+    assert.equal(who(readyCase({ risk })), 'Gravity', `Claude built, ${risk}`);
+    assert.equal(who(readyCase({ risk, built: 'Carbon (Gemini)' })), 'Veritas', `Gemini built, ${risk}`);
+    assert.equal(who(readyCase({ risk, built: 'Gravity (Gemini 3 Pro)' })), 'Veritas', 'never the builder');
+  }
+  const c = readyCase({ risk: 'high' }); c.go();
+  assert.deepEqual(c.asks, ['staple', 'id-of-staple']);
+  assert.ok(c.room[0].startsWith(`@Gravity ready to check: ${PR_URL(REPO, 7)} at \`${SHA}\`. Risk HIGH.`), c.room[0]);
+  assert.match(c.room[0], /GH-9: a change \(built by Keel \(Opus\)\)\nBrief: node scripts\/programme\.mjs brief 7$/);
+  assert.equal((c.room[0].match(/@/g) ?? []).length, 1, 'only the checker is mentioned');
+  assert.doesNotMatch(readyCase({ built: 'Keel (Opus) @Rook' }).go('--dry').text, /@Rook/);
+});
+
+test('GH-24: --to picks another checker, but never one whose verdict would not count', () => {
+  const c = readyCase(); assert.equal(c.go('--to', 'carbon').code, 0); assert.match(c.room[0], /^@Carbon ready/);
+  for (const name of ['Veritas', 'Marley', 'Rook', 'Keel']) {
+    const x = readyCase(), r = x.go('--to', name);
+    assert.equal(r.code, 1, name); assert.match(r.text, new RegExp(`${name}'s verdict wouldn't count here .*ask Gravity or Carbon`)); assert.deepEqual(x.asks, []);
+  }
+  for (const bad of [['--to'], ['--too', 'Carbon'], ['x']]) assert.match(readyCase().go(...bad).text, /usage: ready/);
+});
+
+test('GH-24: whoever ready asks could give a PASS that merge accepts', () => {
+  for (const built of ['Keel (Opus)', 'Carbon (Gemini)', 'Rook (GPT-5)']) for (const files of [['carbon-buzz/x.mjs'], ['scripts/programme.mjs']]) for (const repo of [REPO, MABEL, BRAIN]) {
+    const x = { pr: pr({ body: `Built by: ${built}` }), files, issue: issue(), comments: [], repo }, can = whoMayCheck(x);
+    assert.ok(can.length, built);
+    for (const n of can) assert.deepEqual(checkProblems({ ...x, comments: [say(`Cross-family check (${n}, at \`${SHA}\`): **PASS**\nRan: x`, `${n.toLowerCase()}-wa[bot]`)] }), [], `${n} on ${built}`);
+  }
+});
+
+test('GH-24: asking again at the same commit posts nothing; a new commit is asked for again', () => {
+  const room = [], a = readyCase({ room });
+  a.go(); const again = a.go();
+  assert.equal(again.code, 0); assert.match(again.text, /Gravity was already asked at this commit, in #staple\. Nothing posted/); assert.equal(room.length, 1);
+  const next = readyCase({ room, sha: OLD }).go();
+  assert.equal(next.code, 0, next.text); assert.equal(room.length, 2); assert.ok(room[1].includes(OLD));
+  // Talk about the PR isn't an ask, and an ask to somebody whose verdict doesn't count isn't one either.
+  const talk = [`I looked at ${PR_URL(REPO, 7)} at \`${SHA}\``, `@Veritas ready to check: ${PR_URL(REPO, 7)} at \`${SHA}\`. Risk NORMAL.`];
+  assert.equal(readyCase({ room: talk }).go().code, 0); assert.match(talk[2], /^@Gravity/);
+  // Sending somebody else after the first ask is a choice, so it posts.
+  a.go('--to', 'Carbon'); assert.match(room.at(-1), /^@Carbon/);
+});
+
+test('GH-24: ready refuses a PR that is not ready, says why, and posts nothing', () => {
+  const pass = at => say(`Cross-family check (Gravity, at \`${at}\`): **PASS**\nRan: x`, 'gravity-wa[bot]'), fail = at => say(`Cross-family check (Gravity, at \`${at}\`): **FAIL**\nBlocks: done-when, point 2`, 'gravity-wa[bot]');
+  for (const [over, re] of [
+    [{ gate: 'failure' }, /the gate is FAIL/], [{ gate: null }, /the gate is/], [{ state: 'closed' }, /not an open, finished PR/],
+    [{ issueOver: { labels: ['type:tool', 'risk:normal'] } }, /not marked ready-to-build/], [{ built: 'someone' }, /can't tell the builder's provider/],
+    [{ comments: [fail(SHA)] }, /checker failed it: done-when, point 2/],
+    [{ comments: [fail(OLD), fail(OLD)] }, /failed 2 times: Marley/],
+  ]) { const c = readyCase(over), r = c.go(); assert.equal(r.code, 1, r.text); assert.match(r.text, re); assert.deepEqual(c.asks, [], String(re)); }
+  for (const [over, re] of [[{ comments: [pass(SHA)] }, /already checked at this commit/], [{ risk: 'low', files: ['scripts/lessons-gap.mjs'] }, /no checker needed: low risk/], [{ files: ['docs/x.md'] }, /only words change/]]) {
+    const c = readyCase(over), r = c.go(); assert.equal(r.code, 0, r.text); assert.match(r.text, re); assert.deepEqual(c.asks, []);
+  }
+  const dry = readyCase(), r = dry.go('--dry'); assert.match(r.text, /Would post in #staple:\n@Gravity/); assert.deepEqual(dry.asks, []);
+  assert.throws(() => readyCase({ sayOk: false }).go(), /did not confirm the message/);
+});
+
+test('GH-24: after a FAIL and a new commit, ready asks for a fresh re-check, first from whoever failed it', () => {
+  const fail = say(`Cross-family check (Carbon, at \`${OLD}\`): **FAIL**\nBlocks: done-when`, 'carbon-wa[bot]');
+  const c = readyCase({ comments: [fail] }); assert.equal(who(c), 'Carbon'); assert.match(c.room[0], /RE-CHECK of a FAIL: use a new chat and say "fresh"/);
+  // Saying "fresh" would let the builder's own provider pass at normal risk, but a mention can't open a fresh chat.
+  const own = readyCase({ comments: [fail] }); assert.match(own.go('--to', 'Veritas').text, /Veritas's verdict wouldn't count here/); assert.deepEqual(own.asks, []);
+  // The checker's own patch, applied unchanged, needs no re-check (rule 5).
+  const patch = '--- a/carbon-buzz/x.mjs\n+++ b/carbon-buzz/x.mjs\n@@ -1 +1 @@\n-a\n+b';
+  const same = readyCase({ comments: [say(`${fail.body}\n\`\`\`diff\n${patch}\n\`\`\``)], compare: [{ filename: 'carbon-buzz/x.mjs', patch: '@@ -1 +1 @@\n-a\n+b' }] });
+  assert.match(same.go().text, /already checked at this commit/); assert.deepEqual(same.asks, []);
+});
+
+test('GH-24: a MABEL PR is asked for in #mabel, and told it has no CI; brain is asked for in #staple', () => {
+  const m = readyCase({ repo: MABEL, built: 'Percy (Claude)' }); assert.equal(who(m), 'Gravity');
+  assert.deepEqual(m.asks, ['mabel', 'id-of-mabel']);
+  assert.match(m.room[0], /https:\/\/github\.com\/FusionOSv2\/mabel\/pull\/7/); assert.match(m.room[0], /no CI: put your own test run on a "Ran:" line/); assert.match(m.room[0], /brief FusionOSv2\/mabel#7$/);
+  const b = readyCase({ repo: BRAIN }); b.go(); assert.equal(b.asks[0], 'staple');
+});
+
+test('GH-24: Buzz is used as the caller only, through say.mjs, and no key is shown', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ready-24-')), bell = join(root, 'bell'), id = a => join(root, a, 'buzz-identity.txt');
+  try {
+    for (const d of ['bell', 'Keel', 'Percy']) mkdirSync(join(root, d));
+    for (const a of ['Keel', 'Percy']) writeFileSync(id(a), `nsec: nsec1${a.toLowerCase()}secret`);
+    // A pretend relay: 700 messages, so the ask is on the second page. MODE makes it refuse or go quiet.
+    writeFileSync(join(bell, 'lib.mjs'), `
+      const all = Array.from({ length: 700 }, (_, i) => ({ id: 'm' + i, created_at: 1000 + i, tags: [], content: i === 3 ? 'the old ask FIND-ME' : 'talk' }));
+      export const loadIdentity = f => { if (process.env.MODE === 'leak') throw new Error('bad key nsec1keelsecret'); return { f }; };
+      export async function connect() { const on = [];
+        return { on: (_, h) => on.push(h), off: (_, h) => on.splice(on.indexOf(h), 1), send(raw) { const [t, sub, f] = JSON.parse(raw); if (t !== 'REQ') return;
+          const tell = m => [...on].forEach(h => h(JSON.stringify(m)));
+          if (f.kinds[0] === 39000) { for (const n of ['staple', 'mabel']) tell(['EVENT', sub, { id: n, tags: [['d', 'id-' + n], ['name', n]] }]); return tell(['EOSE', sub]); }
+          if (process.env.MODE === 'refuse') return tell(['CLOSED', sub, 'rate-limited']);
+          for (const e of all.filter(e => e.created_at <= (f.until ?? 1e12)).reverse().slice(0, f.limit)) tell(['EVENT', sub, e]);
+          if (process.env.MODE !== 'quiet') tell(['EOSE', sub]); } }; }`);
+    writeFileSync(join(bell, 'say.mjs'), `console.log(JSON.stringify({ ok: true, args: process.argv.slice(2) }));`);
+    const env = { STAPLE_GH: 'node C:/x/85-gh-as.mjs Keel gh', STAPLE_BUZZ_IDENTITY: id('Keel'), STAPLE_BUZZ_DIR: bell };
+    const run = extra => (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, BUZZ_FIND_WAIT_MS: '300', ...extra } });
+    const b = buzz(env, run({}));
+    assert.deepEqual(b.find('staple', 1, 'FIND-ME'), { channel: 'id-staple', messages: ['the old ask FIND-ME'] });
+    assert.deepEqual(b.say('id-staple', 'hello "there"\nline 2').args, [id('Keel'), '--channel', 'id-staple', '--text', 'hello "there"\nline 2']);
+    assert.throws(() => b.find('nowhere', 1, 'x'), /0 Buzz rooms are called "nowhere"/);
+    // Not being able to look is an error, never "nobody has asked".
+    assert.throws(() => buzz(env, run({ MODE: 'refuse' })).find('staple', 1, 'x'), /refused the lookup/);
+    assert.throws(() => buzz(env, run({ MODE: 'quiet' })).find('staple', 1, 'x'), /did not finish answering/);
+    assert.throws(() => buzz(env, run({ MODE: 'leak' })).find('staple', 1, 'x'), e => /\[key\]/.test(e.message) && !/nsec1/.test(e.message));
+    assert.throws(() => buzz({ ...env, STAPLE_BUZZ_IDENTITY: id('Percy') }), /not in Keel's own folder/);
+    for (const k of Object.keys(env)) assert.throws(() => buzz({ ...env, [k]: '' }), /^Error: set STAPLE_/, k);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -9,19 +9,21 @@
 //   node scripts/programme.mjs pr <n>               may this PR be built and merged under the rules? (the gate runs this)
 //   node scripts/programme.mjs dispatch <n|repo#n> [--gap "..."]  show merged PRs and Done-when before handing out work
 //   node scripts/programme.mjs brief <n>            the checker's brief for this PR, or the re-check brief after a FAIL
+//   node scripts/programme.mjs ready <n> [--to <checker>] [--dry]   ask a checker whose verdict will count, in Buzz, once a commit
 //   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge
-//   node scripts/programme.mjs pr|brief|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
+//   node scripts/programme.mjs pr|brief|ready|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
 //   node scripts/programme.mjs release <n> <sha>    is it ready, and what is in it? Prints the go-live request
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
 //
 // GitHub is the only record: a milestone is a release, its issues are the list. Nothing is kept in a file or a memory.
 // Reads use `gh`, or STAPLE_GH_READ (scripts/gh-read.mjs: read-only, for live, which has no gh). Writes need STAPLE_GH, an agent's own identity, e.g. STAPLE_GH="node <path>/gh-as.mjs Marley gh",
-// so this never acts as Warwick. Exit 0 ok, 1 refused by a rule, 2 could not tell (also a refusal).
+// so this never acts as Warwick. `ready` also needs the caller's own Buzz identity: STAPLE_BUZZ_IDENTITY (its file, in the
+// caller's own folder) and STAPLE_BUZZ_DIR (the buzz-bell folder). Exit 0 ok, 1 refused by a rule, 2 could not tell (also a refusal).
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { issueOfPr, parseVerdict, summariseCi, traceLine } from './trace.mjs';
 import { DISK, diskCheck } from './disk-room.mjs';
 import { EXIT_FINDINGS, REPORT_DIR } from './memory-routine.mjs';
@@ -64,7 +66,7 @@ export const REPOS = Object.freeze({
   'FusionOSv2/brain': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
   // GH-296: MABEL, a second build project run on this process (Warwick, 20 Dec 2026). Private repo, no CI yet.
   // GH-301: its issues live in its own repo, so a bare "#n" in one of its PRs is its own issue, never one of ours.
-  'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'mabel', base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // "<n>", "<owner/name>#<n>" or "<name>#<n>"; null if it isn't a PR in a governed repo.
@@ -610,6 +612,53 @@ export function dispatchText({ repo = REPO, issue, merged = [], gap = null }) {
   return lines.join('\n');
 }
 
+// ---- GH-24: asking for the check --------------------------------------------------------------------------------
+// The agents who check, in the order they're asked (AGENTS.md names Gravity and Veritas; Carbon is the spare).
+export const CHECKERS = Object.freeze(['Gravity', 'Veritas', 'Carbon']);
+export const roomFor = repo => rulesFor(repo).room ?? 'staple';
+const verdictsOn = ({ pr, comments = [] }) => comments.filter(c => TRUSTED.has(c.user?.login)).map(c => ({ v: parseVerdict(c, pr.head.sha), body: c.body })).filter(x => x.v)
+  .map(x => ({ ...x.v, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(x.body)?.[1] ?? '' }));
+const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
+
+// Who could give a PASS that counts? Each checker's PASS is tried against checkProblems itself, so the asking and the
+// merging can't disagree. A checker of the builder's own provider is never asked, even at normal risk: that verdict needs
+// a fresh chat somebody else starts, and a mention in Buzz only reaches the chat that is already open.
+export function whoMayCheck(x) {
+  const builder = family(builtBy(x.pr)), last = verdictsOn(x).at(-1), recheck = last?.verdict === 'FAIL';
+  const pass = name => ({ user: { login: `${name.toLowerCase()}-wa[bot]` }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
+  const can = CHECKERS.filter(n => builder && family(n) !== builder && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
+  const before = recheck ? agentsNamed(last.who)[0] : null;   // whoever failed it knows the blocker: ask them first
+  return can.sort((a, b) => (b.toLowerCase() === before) - (a.toLowerCase() === before));
+}
+
+// What to do about a PR its builder calls ready: { refuse: [why] }, { done: why nobody need be asked }, or { ask: [names], ... }.
+export function readyPlan({ problems = [], ci, to = null, ...x }) {
+  const { pr, files, issue, comments, repo = REPO } = x, risk = riskOf({ files, issue, comments, repo });
+  const refuse = [...problems, ...ciProblems(repo, ci)];
+  if (pr.state !== 'open' || pr.draft) refuse.push('not an open, finished PR');
+  if (refuse.length) return { refuse };
+  if (wordsOnly(files) || risk === 'low') return { done: `no checker needed: ${wordsOnly(files) ? 'only words change' : 'low risk, so automatic tests are enough'}. Marley can merge it.` };
+  const open = checkProblems(x), last = verdictsOn(x).at(-1), fails = verdictsOn(x).filter(v => v.verdict === 'FAIL').length;
+  if (!open.length) return { done: 'already checked at this commit. Marley can merge it.' };
+  if (last?.verdict === 'FAIL' && !last.stale) return { refuse: open };
+  if (last?.verdict === 'FAIL' && fails >= RULES.checksBeforeRuling) return { refuse: [`failed ${fails} times: Marley fixes it, drops it from the release, or rules`] };
+  if (!family(builtBy(pr))) return { refuse: ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'] };
+  const can = whoMayCheck(x);
+  if (!can.length) return { refuse: ['no checker\'s verdict would count here: ask Marley'] };
+  if (to && !can.some(n => n.toLowerCase() === to.toLowerCase())) return { refuse: [`${to}'s verdict wouldn't count here (${risk} risk, built by ${builtBy(pr).replace(/@/g, '')}); ask ${can.join(' or ')}`] };
+  return { ask: to ? can.filter(n => n.toLowerCase() === to.toLowerCase()) : can, risk, room: roomFor(repo), recheck: last?.verdict === 'FAIL', needs: open };
+}
+
+// The start of every ask. Finding it in the room is how a repeat is recognised, so it holds the PR and the whole commit.
+export const askStart = (name, pr) => `@${name} ready to check: ${pr.html_url} at \`${pr.head.sha}\``;
+export function askText({ name, pr, repo = REPO, risk, recheck }) {
+  const plain = (s, n) => String(s ?? '').replace(/@/g, '').replace(/\s+/g, ' ').trim().slice(0, n);   // only the checker is mentioned
+  return [`${askStart(name, pr)}. Risk ${risk.toUpperCase()}.`, `${plain(pr.title, 160)} (built by ${plain(builtBy(pr), 80)})`,
+    ...(recheck ? ['This is a RE-CHECK of a FAIL: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
+    ...(rulesFor(repo).ci ? [] : ['This repo has no CI: put your own test run on a "Ran:" line.']),
+    `Brief: node scripts/programme.mjs brief ${repo === REPO ? '' : `${repo}#`}${pr.number}`].join('\n');
+}
+
 // The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
 export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REPO, issueRepo = REPO }) {
   const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments, repo });
@@ -664,7 +713,8 @@ export function rulesText() {
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
    own instructions, not here. A fresh one says "fresh": Marley asks the usual checker to start a new chat, never a
-   one-off run. The checker @mentions Marley in Buzz #staple with the verdict.
+   one-off run. The builder asks with "programme.mjs ready <PR>": it picks a checker whose verdict will count and
+   mentions them in Buzz (#mabel for MABEL, else #staple), once for each commit. The checker @mentions Marley in Buzz #staple with the verdict.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
    diff block; if the builder applies it unchanged, no re-check, and the same checker may confirm it at the new
@@ -672,7 +722,7 @@ export function rulesText() {
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
-   The same rules govern ${Object.keys(REPOS).filter(r => r !== REPO).join(' and ')}: "brief|pr|merge <owner/name>#<PR>".
+   The same rules govern ${Object.keys(REPOS).filter(r => r !== REPO).join(' and ')}: "brief|pr|ready|merge <owner/name>#<PR>".
    Issues live here, except MABEL's: in a MABEL PR, "#n" is MABEL's own issue and "${REPO}#n" is one here.
    Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
    "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
@@ -720,6 +770,21 @@ export function github(env = process.env, run = exec, repo = REPO) {
       if (!own.length) throw new Error('set STAPLE_GH to your own GitHub identity first; this never acts as Warwick');
       return run(own[0], [...own.slice(1), ...args]);
     },
+  };
+}
+
+// GH-24: Buzz, as the caller and nobody else. The identity file must sit in the folder of the agent STAPLE_GH names, so one
+// agent can't post as another by mistake. buzz-bell's say.mjs does the posting; no key passes through here.
+export function buzz(env = process.env, run = exec) {
+  const file = env.STAPLE_BUZZ_IDENTITY, dir = env.STAPLE_BUZZ_DIR, gh = (env.STAPLE_GH ?? '').split(' ').filter(Boolean);
+  const me = gh[gh.findIndex(w => /gh-as\.mjs$/i.test(w)) + 1];
+  if (!file || !dir) throw new Error('set STAPLE_BUZZ_IDENTITY to your own Buzz identity file, and STAPLE_BUZZ_DIR to the buzz-bell folder');
+  if (!gh.some(w => /gh-as\.mjs$/i.test(w)) || !me) throw new Error('set STAPLE_GH to your own GitHub identity first, so it is clear who is asking');
+  if (file.split(/[\\/]/).at(-2)?.toLowerCase() !== me.toLowerCase()) throw new Error(`that Buzz identity is not in ${me}'s own folder; use your own, never another agent's`);
+  const node = args => { try { return JSON.parse(run(process.execPath, args)); } catch (e) { throw new Error(`Buzz: ${String(e.stderr || e.message).replace(/nsec1\w+/g, '[key]').trim().slice(0, 200)}`); } };
+  return {
+    find: (room, since, text) => node([join(dirname(fileURLToPath(import.meta.url)), 'buzz-find.mjs'), file, dir, room, String(since), text]),
+    say: (channel, text) => node([join(dir, 'say.mjs'), file, '--channel', channel, '--text', text]),
   };
 }
 
@@ -799,7 +864,7 @@ function parseDispatchArgs(args) {
   return { target, gap };
 }
 
-export function main(argv = [], gh = github(), ghFor = repo => github(process.env, exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight()) {
+export function main(argv = [], gh = github(), ghFor = repo => github(process.env, exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz()) {
   const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
@@ -854,14 +919,31 @@ export function main(argv = [], gh = github(), ghFor = repo => github(process.en
     if (new Date().toISOString() >= RULES.sameProviderReview) problems.push(`due since ${RULES.sameProviderReview}: compare same-provider and other-provider checks (STA-111), then change or keep the rule by PR`);
     return say(problems, 'Everything is in place.');
   }
-  const target = ['brief', 'pr', 'merge'].includes(command) ? parseTarget(a) : null;
-  if (['brief', 'pr', 'merge'].includes(command) && a && !target) return say([`"${a}" is not a PR here or in ${Object.keys(REPOS).filter(r => r !== REPO).join(' or ')} ("<n>" or "<owner/name>#<n>")`]);
+  const onPr = ['brief', 'pr', 'ready', 'merge'].includes(command), target = onPr ? parseTarget(a) : null;
+  if (onPr && a && !target) return say([`"${a}" is not a PR here or in ${Object.keys(REPOS).filter(r => r !== REPO).join(' or ')} ("<n>" or "<owner/name>#<n>")`]);
   const g = target && target.repo !== REPO ? ghFor(target.repo) : gh, n = target ? String(target.number) : null;
   const name = target && target.repo !== REPO ? `${target.repo} PR ${n}` : `PR ${n}`;
   if (command === 'brief' && target) {
     const x = loadPr(g, n, gh), fail = failToRecheck(x);
     const extra = fail ? { fix: compareTo(g, x.pr)(fail.sha), ci: summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
     console.log(briefText({ ...x, ...extra }));
+    return 0;
+  }
+  if (command === 'ready' && target) {
+    const rest = argv.slice(2), at = rest.indexOf('--to'), to = at < 0 ? null : rest[at + 1], dry = rest.includes('--dry');
+    if ((at >= 0 && !/^[a-z]+$/i.test(to ?? '')) || rest.some((w, i) => w !== '--dry' && (at < 0 || (i !== at && i !== at + 1)))) return say(['usage: ready <PR> [--to <checker>] [--dry]']);
+    const x = judgePr(g, n, gh), ci = summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`));
+    const p = readyPlan({ ...x, ci, to, compare: compareTo(g, x.pr) });
+    if (p.refuse) return say(p.refuse);
+    if (p.done) { console.log(`${name}: ${p.done}`); return 0; }
+    const text = askText({ name: p.ask[0], ...x, ...p });
+    if (dry) { console.log(`Would post in #${p.room}:\n${text}`); return 0; }
+    const b = chat(), { channel, messages } = b.find(p.room, Math.floor(Date.parse(x.pr.created_at) / 1000), x.pr.head.sha);
+    const asked = p.ask.find(who => messages.some(m => m.startsWith(askStart(who, x.pr))));
+    if (asked) { console.log(`${name}: ${asked} was already asked at this commit, in #${p.room}. Nothing posted. Still waiting for: ${p.needs.join('; ')}`); return 0; }
+    const sent = b.say(channel, text);
+    if (!sent.ok) throw new Error(`Buzz did not confirm the message (${String(sent.msg).slice(0, 120)}). Run it again: it posts only if that one didn't arrive`);
+    console.log(`Asked ${p.ask[0]} in #${p.room}:\n${text}`);
     return 0;
   }
   if ((command === 'pr' || command === 'merge') && target) {
