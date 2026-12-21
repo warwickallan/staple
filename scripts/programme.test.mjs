@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, agentsNamed, buzz, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
+import { REPOS, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
@@ -1193,4 +1193,30 @@ test('GH-24: Buzz is used as the caller only, through say.mjs, and no key is sho
     assert.throws(() => buzz({ ...env, STAPLE_BUZZ_IDENTITY: id('Percy') }), /not in Keel's own folder/);
     for (const k of Object.keys(env)) assert.throws(() => buzz({ ...env, [k]: '' }), /^Error: set STAPLE_/, k);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('GH-24: ready works out its settings from the caller\'s name, and never lets it be somebody else\'s', () => {
+  const env = (argv, e = {}, exists = () => true) => callerEnv(['ready', '7', ...argv], e, exists);
+  const keel = env(['--as', 'Keel']);
+  assert.match(keel.STAPLE_GH, /^node \S+gh-as\.mjs Keel gh$/); assert.match(keel.STAPLE_BUZZ_IDENTITY, /\/Keel\/buzz-identity\.txt$/); assert.match(keel.STAPLE_BUZZ_DIR, /buzz-bell$/);
+  assert.doesNotThrow(() => buzz(keel), 'the name alone is enough for Buzz');
+  // The name STAPLE_GH already holds is enough too.
+  const gh = 'node D:/tools/gh-as.mjs Marley gh', marley = env([], { STAPLE_GH: gh });
+  assert.equal(marley.STAPLE_GH, gh); assert.match(marley.STAPLE_BUZZ_IDENTITY, /\/Marley\/buzz-identity\.txt$/);
+  // What the environment sets wins.
+  const own = env(['--as', 'Gravity'], { STAPLE_AGENT_ROOT: '/srv/agents', STAPLE_BUZZ_DIR: '/srv/bell' });
+  assert.equal(own.STAPLE_BUZZ_IDENTITY, '/srv/agents/Gravity/buzz-identity.txt'); assert.equal(own.STAPLE_BUZZ_DIR, '/srv/bell');
+  assert.equal(env(['--as', 'Keel'], { STAPLE_BUZZ_IDENTITY: '/x/Keel/id.txt' }).STAPLE_BUZZ_IDENTITY, '/x/Keel/id.txt');
+  // Not somebody else.
+  assert.throws(() => env(['--as', 'Percy'], { STAPLE_GH: gh }), /STAPLE_GH is Marley's, so this can't run as Percy/);
+  assert.throws(() => buzz(env(['--as', 'Keel'], { STAPLE_BUZZ_IDENTITY: '/x/Percy/id.txt' })), /not in Keel's own folder/);
+  for (const name of [[], ['../Percy'], ['Keel gh'], ['--dry'], ['']]) assert.throws(() => env(['--as', ...name]), /--as needs your own agent name/, name.join());
+  assert.throws(() => env(['--as', 'Nobody'], {}, () => false), /no Buzz identity for Nobody at/);
+  assert.doesNotThrow(() => env(['--as', 'Nobody', '--dry'], {}, () => false), 'a dry run posts nothing, so needs none');
+  // No name, and every other command, get the environment as it was.
+  const bare = {}; assert.equal(env([], bare), bare); assert.equal(callerEnv(['merge', '7', '--as', 'Keel'], bare), bare);
+  assert.throws(() => buzz(env([], bare)), /set STAPLE_/);
+  // The command takes --as in any order, and once.
+  const c = readyCase(); assert.equal(c.go('--as', 'Keel', '--to', 'Carbon').code, 0); assert.match(c.room[0], /^@Carbon/);
+  assert.match(readyCase().go('--as', 'Keel', '--as', 'Percy').text, /usage: ready/);
 });
