@@ -26,8 +26,8 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: node scripts/ci-gate.mjs changes "$BASE_REF"
-      # GH-215: the programme's own tests, then its rules on this PR. A refusal fails this job, and so the gate.
-      - run: node --test scripts/programme.test.mjs
+      # Every test in scripts/ (Warwick, 21 Dec 2026), then GH-215: the programme's rules on this PR. A refusal fails this job, and so the gate.
+      - run: node --test "scripts/**/*.test.mjs"
       - env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
