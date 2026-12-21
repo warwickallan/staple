@@ -460,7 +460,7 @@ export function prProblems({ pr, files, issue, issuePrs, siblings, comments = []
 }
 
 // Comments oldest first. Only known authors count: the repo is public, so anyone can type "PASS".
-// compare(sha, to) gives the change from that commit to `to`, or to the PR's head, as GitHub's [{filename, patch}].
+// compare(sha, to) gives the builder's change from that commit to `to`, or to the PR's head, as GitHub's [{filename, patch}].
 // The agents a verdict's "(...)" names. A relayed verdict names the checker only: naming two agents ("Marley for
 // Gravity") leaves it unclear whose check it is, so it doesn't count (GH-262).
 export const agentsNamed = who => [...new Set((String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? []).filter(w => Object.hasOwn(NAMES, w)))];
@@ -490,6 +490,8 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
   if (agentsNamed(last.who).length > 1) return [`the verdict names ${agentsNamed(last.who).join(' and ')}: a verdict, relayed or not, names only the checking agent, e.g. "(Gravity, at \`<sha>\`)"`];
   if (!checker) return ['can\'t tell the checker\'s provider; the verdict must name the agent, e.g. "(Gravity, at `<sha>`)"'];
+  const older = 'the last verdict is for an older version; ask for a re-check of the changes only ("programme.mjs brief")';
+  if (last.stale && last.verdict === 'PASS') return [older];   // it says nothing about this commit, so nor do the rules on re-checks
   // A re-check answers a FAIL. A new check after a PASS, on changed code, is a first check again.
   const prev = standingFail({ pr, files, issue, comments: comments.slice(0, last.at), compare, repo }), recheck = Boolean(prev), fails = verdicts.filter(v => v.verdict === 'FAIL').length;
   // The checker's own patch, applied unchanged (rule 5): that checker may confirm it at the new head without a fresh
@@ -512,8 +514,8 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   if (!last.sha || last.sha.length < 7) return ['the last verdict names no commit; ask the checker to restate it'];
   if (last.stale) {
     const patch = last.verdict === 'FAIL' ? patchOf(last.body) : null;
-    if (patch && compare && sameChanges(patch, compare(last.sha))) return [];
-    return ['the last verdict is for an older version; ask for a re-check of the changes only ("programme.mjs brief")'];
+    if (patch && compare && sameChanges(patch, compare(last.sha, undefined, true))) return [];   // nobody has seen this commit, so nothing is left out
+    return [older];
   }
   if (last.verdict === 'PASS') {
     if (!rulesFor(repo).ci && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return [`${repo} has no CI, so the PASS must state the checker's own test run on a "Ran:" line`];
@@ -758,8 +760,9 @@ export function rulesText() {
    diff block; if the builder applies it unchanged, no re-check, and the same checker may confirm it at the new
    commit without a fresh session, while the change since its FAIL is exactly that patch, or that patch plus lines added
    to test files (*.test.js/ts and kin, tools/test-*.js, app/src/test*/...Test.kt). Then its verdict names those test files and
-   has a "Ran:" line. A test line removed or changed, or any other file, needs a fresh one. A FAIL stands until a PASS that
-   answers it: one that was refused changes nothing. Otherwise one re-check by a fresh session given
+   has a "Ran:" line. A test line removed or changed, or any other file, needs a fresh one. Merging the base branch in isn't
+   the builder's change; a conflict settled by hand is. A FAIL stands until a PASS that answers it: one that was refused
+   changes nothing. Otherwise one re-check by a fresh session given
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
@@ -861,7 +864,33 @@ function loadPr(gh, n, staple = gh) {
   if (issue?.pull_request) issue = null;
   return { pr, files, issue, issueRepo: ref?.repo ?? null, comments: gh.list(`issues/${n}/comments`), repo };
 }
-const compareTo = (gh, pr) => (sha, to = pr.head.sha) => gh.get(`compare/${sha}...${to}`).files ?? [];
+// What the builder changed from one commit of a PR to a later one (GH-310). Merging the base branch in isn't the builder's
+// change, so what the base brought is left out; a conflict settled by hand still counts. raw: everything, base included.
+// [] when it can't be told apart (the history was rewritten, a list is cut short, something the base brought was dropped):
+// an empty list never matches a checker's patch, so that needs a fresh re-check.
+export function compareTo(gh, pr) {
+  const cmp = (a, b) => gh.get(`compare/${a}...${b}`), start = c => c.merge_base_commit?.sha;
+  let tip;   // the base branch: as it is now or, for a merged PR, as it was just before the merge
+  const base = () => (tip ??= pr.merged_at ? gh.get(`commits/${pr.merge_commit_sha}`).parents[0].sha : pr.base?.ref);
+  return (sha, to = pr.head.sha, raw = false) => {
+    const all = cmp(sha, to), files = all.files ?? [];
+    if (raw || !files.length || !base()) return files;
+    if (['diverged', 'behind'].includes(all.status)) return [];
+    const before = cmp(base(), sha), from = start(before), upTo = start(cmp(base(), to));
+    return from === upTo ? files : withoutBase({ files, before: before.files ?? [], brought: cmp(from, upTo).files ?? [] });
+  };
+}
+// files: all that changed. before: the PR's own files at the start. brought: what the base branch changed in the meantime.
+// A file the PR hadn't touched is the base's if it now matches the base exactly; one it had, if the base's lines and no others changed.
+export function withoutBase({ files, before, brought }) {
+  if ([files, before, brought].some(l => l.length >= 300)) return [];
+  const by = l => new Map(l.map(f => [f.filename, f])), now = by(files), mine = by(before), kept = f => f.patch !== undefined && changesOf([f]).get(f.filename).length === f.additions + f.deletions;
+  const theirs = b => { const f = now.get(b.filename); return f?.status === b.status && (mine.has(b.filename) ? kept(f) && kept(b) && sameChanges([f], [b]) : Boolean(f.sha) && f.sha === b.sha); };
+  if (brought.some(b => !now.has(b.filename))) return [];
+  const drop = new Set(brought.filter(theirs).map(b => b.filename));
+  return files.filter(f => !drop.has(f.filename));
+}
+
 
 const recentPrs = gh => gh.list('pulls?state=all&sort=created&direction=desc').filter(p => p.created_at >= RULES.start && (p.state === 'open' || p.merged_at));
 
@@ -993,7 +1022,8 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   const name = target && target.repo !== REPO ? `${target.repo} PR ${n}` : `PR ${n}`;
   if (command === 'brief' && target) {
     const loaded = loadPr(g, n, gh), x = { ...loaded, compare: compareTo(g, loaded.pr) }, fail = failToRecheck(x);
-    const extra = fail ? { fix: x.compare(fail.sha), ci: summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
+    const own = fail ? x.compare(fail.sha) : [];
+    const extra = fail ? { fix: own.length ? own : x.compare(fail.sha, undefined, true), ci: summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
     console.log(briefText({ ...x, ...extra }));
     return 0;
   }
