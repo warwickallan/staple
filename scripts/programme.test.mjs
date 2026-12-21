@@ -1294,3 +1294,44 @@ test('GH-308: ready and brief tell the checker it can confirm in the same chat, 
   assert.match(b([fixed, added()]), /added tests \(tools\/test-loop\.js\) changed\. Whoever failed it can confirm in the same chat/);
   assert.ok(!/same chat/.test(b([fixed, added('tools/other.js')])));
 });
+
+// ---- GH-310: a FAIL stands until a PASS that answers it ----------------------------------------------------------------
+// The real order on a MABEL PR, 21 Dec: a FAIL, a PASS that didn't count (it removed test lines), then a PASS at a newer commit.
+const MID = 'c'.repeat(40);
+const midPass = (who = 'Carbon', rest = 'Ran: test-loop') => verdict('PASS', rest, who, MID.slice(0, 8));
+const removedLines = added(undefined, { deletions: 1, patch: '@@ -5,2 +5,3 @@\n a\n-b\n+one\n+two' });
+// What changed from the FAIL to the middle commit, and from the FAIL to the head.
+const steps = (toMid, toHead) => (_sha, to) => (to && MID.startsWith(to) ? toMid : toHead);
+const three = (last, { mid = midPass(), toMid = [fixed, removedLines], toHead = [fixed, added()], ...o } = {}) => checkProblems({ ...job(), comments: [failWith(), mid, ...(last ? [last] : [])], compare: steps(toMid, toHead), ...o });
+
+test('GH-310: a PASS that did not count leaves the FAIL standing, and the change is measured from that FAIL', () => {
+  assert.deepEqual(three(confirms()), [], 'the patch plus added tests, from the FAIL to the head');
+  has(three(confirms('Ran: everything')), /must name them/);
+  has(three(confirms(), { toHead: [fixed, added('tools/other.js')] }), /fresh session/, 'an unrelated file since the FAIL');
+  has(three(confirms(), { toHead: [fixed, removedLines] }), /fresh session/);
+  has(three(verdict('PASS', 'Ran: all', 'Gravity')), /fresh session/, 'another checker still has to be fresh');
+  assert.deepEqual(three(verdict('PASS', '', 'Gravity, fresh re-check')), []);
+  has(checkProblems({ ...job(), comments: [verdict('FAIL', 'Blocks: leak: x', 'Carbon', OLD.slice(0, 8)), verdict('PASS'), verdict('PASS')] }), /fresh session/, 'saying PASS twice is not an answer');
+  has(three(confirms(), { mid: say('Cross-family check (Carbon, fresh): **PASS**'), toHead: [fixed, added('tools/other.js')] }), /fresh session/, 'a PASS that names no commit answers nothing');
+});
+
+test('GH-310: a FAIL that was answered stays answered, and a later PASS is a first check', () => {
+  const newer = { toHead: [fixed, added('tools/other.js')] };
+  assert.deepEqual(three(verdict('PASS', '', 'Gravity'), { mid: midPass('Gravity, fresh re-check', ''), ...newer }), [], 'by a fresh re-check');
+  assert.deepEqual(three(verdict('PASS', '', 'Gravity'), { toMid: [fixed], ...newer }), [], 'by the checker confirming its patch');
+  assert.deepEqual(three(verdict('PASS', '', 'Gravity'), { toMid: [fixed, added()], ...newer }), [], 'by the checker confirming its patch and tests');
+  has(three(null, { mid: midPass('Gravity, fresh re-check', '') }), /older version/, 'the head still needs its own verdict');
+  const stray = verdict('PASS', '', 'Someone', 'd'.repeat(8));
+  assert.deepEqual(checkProblems({ ...job(), comments: [failWith(), midPass('Gravity, fresh re-check', ''), stray, verdict('PASS', '', 'Gravity')], compare: () => newer.toHead }), [], 'a stray PASS afterwards does not undo the answer');
+});
+
+test('GH-310: ready and brief treat it as a re-check, and ask for a verdict that will count', () => {
+  const comments = [failWith(), midPass('Carbon', 'Ran: everything')];   // names no added test, so it never counted
+  const same = readyCase({ comments, compare: [fixed, added()] });
+  assert.equal(who(same), 'Carbon'); assert.match(same.room[0], /you can confirm in the same chat/);
+  const other = readyCase({ comments, compare: [fixed, added('tools/other.js')] });
+  assert.equal(who(other), 'Carbon'); assert.match(other.room[0], /use a new chat and say "fresh"/);
+  const brief = (toMid, toHead) => briefText({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), comments, compare: steps(toMid, toHead), fix: toHead, ci: [] });
+  assert.match(brief([fixed, removedLines], [fixed, added()]), /^RE-CHECK[\s\S]*Blocks: now broken: x/);
+  assert.match(brief([fixed], [fixed, added('tools/other.js')]), /^CHECK/, 'answered: an ordinary brief');
+});
