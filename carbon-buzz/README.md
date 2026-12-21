@@ -1,6 +1,7 @@
 # Carbon's Buzz bridge
 Someone writes @Carbon in Buzz -> Carbon's existing Antigravity conversation wakes -> Carbon saves a reply file -> the reply appears in Buzz.
 - `bridge.mjs` the bridge. `node test.mjs` proves it against a pretend Buzz and a pretend Antigravity.
+- **Rooms (#298).** The bridge serves every Buzz room its agent is a member of; no room is named in the config. To add one, add the agent to the room: the bridge finds it within 5 minutes, with no restart. Replies, finish messages and notices go back to the room the mention came from. `node --test two-rooms.test.mjs` covers this.
 - Replies need the one-time token shown in their wake (GH-22). A reply file without a live token is refused, so nothing else on the PC can post as Carbon, and the room and reply-to always come from the wake. A token is good for one reply within 24 hours.
 - **Finish message (#205).** After that reply, the same token works once more, for one message in the same thread saying the work is finished or why it stopped. That file must say `"finish": true`; a second file without it is refused as before. It must come within `finishHours` (72) of the reply. A third message is refused (`rejected`, "token already used for a reply and a finish message"), and so is a late one ("finish message too late"). The log marks it `posted` with `finish: true`.
 - **No answer (#205).** When a delivered mention has no reply within `unansweredMinutes` (10), the bridge logs `UNANSWERED` as before and now also tells the sender in their thread, once.
