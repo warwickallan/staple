@@ -460,20 +460,29 @@ export function prProblems({ pr, files, issue, issuePrs, siblings, comments = []
 }
 
 // Comments oldest first. Only known authors count: the repo is public, so anyone can type "PASS".
-// compare(sha) gives the change from that commit to the PR's head, as GitHub's [{filename, patch}].
+// compare(sha, to) gives the builder's change from that commit to `to`, or to the PR's head, as GitHub's [{filename, patch}].
 // The agents a verdict's "(...)" names. A relayed verdict names the checker only: naming two agents ("Marley for
 // Gravity") leaves it unclear whose check it is, so it doesn't count (GH-262).
 export const agentsNamed = who => [...new Set((String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? []).filter(w => Object.hasOwn(NAMES, w)))];
+
+// GH-310: the last FAIL, unless a later PASS counted when it was given. A PASS that was refused, or would have been, changes
+// nothing: until GH-310 it wiped the FAIL out, and the next PASS went through as a first check.
+export function standingFail(x) {
+  const all = verdictsOn(x), at = all.findLastIndex(v => v.verdict === 'FAIL');
+  const counted = p => p.sha && !checkProblems({ ...x, pr: { ...x.pr, head: { ...x.pr.head, sha: p.sha } }, comments: x.comments.slice(0, p.at + 1), compare: x.compare && (sha => x.compare(sha, p.sha)) }).length;
+  return at < 0 || all.slice(at + 1).some(counted) ? null : all[at];
+}
 
 export function checkProblems({ pr, files, issue, comments, compare, repo = REPO }) {
   const risk = riskOf({ files, issue, comments, repo });
   if (wordsOnly(files) || risk === 'low') return [];
   const head = pr.head.sha, verdicts = [];
-  for (const c of comments.filter(c => TRUSTED.has(c.user?.login))) {
+  for (const [at, c] of comments.entries()) {
+    if (!TRUSTED.has(c.user?.login)) continue;
     const ruling = /^\s*Ruling at `([0-9a-f]{7,40})`: \*\*MERGE\*\* \S/i.exec(c.body ?? '');
     if (ruling && c.user.login === 'marley-wa[bot]' && verdicts.filter(v => v.verdict === 'FAIL').length >= RULES.checksBeforeRuling && head.startsWith(ruling[1].toLowerCase())) return [];
     const v = parseVerdict(c, head);
-    if (v) verdicts.push({ ...v, body: c.body, poster: agentOf(c.user.login), who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(c.body)?.[1] ?? '', blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
+    if (v) verdicts.push({ ...v, at, body: c.body, poster: agentOf(c.user.login), who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(c.body)?.[1] ?? '', blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
   }
   const last = verdicts.at(-1);
   if (!last) return ['no checker\'s verdict yet'];
@@ -481,12 +490,14 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
   if (agentsNamed(last.who).length > 1) return [`the verdict names ${agentsNamed(last.who).join(' and ')}: a verdict, relayed or not, names only the checking agent, e.g. "(Gravity, at \`<sha>\`)"`];
   if (!checker) return ['can\'t tell the checker\'s provider; the verdict must name the agent, e.g. "(Gravity, at `<sha>`)"'];
+  const older = 'the last verdict is for an older version; ask for a re-check of the changes only ("programme.mjs brief")';
+  if (last.stale && last.verdict === 'PASS') return [older];   // it says nothing about this commit, so nor do the rules on re-checks
   // A re-check answers a FAIL. A new check after a PASS, on changed code, is a first check again.
-  const recheck = verdicts.at(-2)?.verdict === 'FAIL', fails = verdicts.filter(v => v.verdict === 'FAIL').length;
+  const prev = standingFail({ pr, files, issue, comments: comments.slice(0, last.at), compare, repo }), recheck = Boolean(prev), fails = verdicts.filter(v => v.verdict === 'FAIL').length;
   // The checker's own patch, applied unchanged (rule 5): that checker may confirm it at the new head without a fresh
   // session, because nothing changed since its FAIL but its patch. It keeps the FAIL's own standing (fresh or not).
   // GH-308: the same when the builder also added tests, if the verdict names them and says what it ran.
-  const prev = recheck ? verdicts.at(-2) : null, prevPatch = prev ? patchOf(prev.body) : null, agent = w => agentsNamed(w)[0];
+  const prevPatch = prev ? patchOf(prev.body) : null, agent = w => agentsNamed(w)[0];
   const beside = prevPatch && compare && prev.sha && agent(prev.who) && agent(prev.who) === agent(last.who)
     && prev.poster === last.poster ? testsBeside(prevPatch, compare(prev.sha) ?? []) : null;
   const patchOnly = Boolean(beside), unnamed = (beside ?? []).filter(f => !namesFile(last.body, f));
@@ -503,8 +514,8 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   if (!last.sha || last.sha.length < 7) return ['the last verdict names no commit; ask the checker to restate it'];
   if (last.stale) {
     const patch = last.verdict === 'FAIL' ? patchOf(last.body) : null;
-    if (patch && compare && sameChanges(patch, compare(last.sha))) return [];
-    return ['the last verdict is for an older version; ask for a re-check of the changes only ("programme.mjs brief")'];
+    if (patch && compare && sameChanges(patch, compare(last.sha, undefined, true))) return [];   // nobody has seen this commit, so nothing is left out
+    return [older];
   }
   if (last.verdict === 'PASS') {
     if (!rulesFor(repo).ci && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return [`${repo} has no CI, so the PASS must state the checker's own test run on a "Ran:" line`];
@@ -562,10 +573,10 @@ export function stackProblems({ pr, basePrs = [], defaultBranch = 'main' }) {
   return [`not a PR to ${defaultBranch}, and no PR has ${pr.base?.ref} as its branch`];
 }
 
-// The last trusted FAIL, when the PR has moved on from it: then the brief is for the re-check.
-export function failToRecheck({ pr, comments = [] }) {
-  const v = comments.filter(c => TRUSTED.has(c.user?.login)).map(c => ({ c, v: parseVerdict(c, pr.head.sha) })).filter(x => x.v).at(-1);
-  return v && v.v.verdict === 'FAIL' && v.v.stale ? { sha: v.v.sha, body: v.c.body } : null;
+// The FAIL still standing, when the PR has moved on from it: then the brief is for the re-check.
+export function failToRecheck(x) {
+  const v = standingFail(x);
+  return v?.stale ? { sha: v.sha, body: v.body } : null;
 }
 const section = (body, name) => {
   const lines = String(body ?? '').replace(/\r/g, '').split('\n'), at = lines.findIndex(l => new RegExp(`^\\s*(#{1,6}\\s+|\\*\\*)\\s*${name}\\b`, 'i').test(l));
@@ -636,18 +647,18 @@ export function dispatchText({ repo = REPO, issue, merged = [], gap = null }) {
 // The agents who check, in the order they're asked (AGENTS.md names Gravity and Veritas; Carbon is the spare).
 export const CHECKERS = Object.freeze(['Gravity', 'Veritas', 'Carbon']);
 export const roomFor = repo => rulesFor(repo).room ?? 'staple';
-const verdictsOn = ({ pr, comments = [] }) => comments.filter(c => TRUSTED.has(c.user?.login)).map(c => ({ v: parseVerdict(c, pr.head.sha), body: c.body })).filter(x => x.v)
-  .map(x => ({ ...x.v, body: x.body, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(x.body)?.[1] ?? '' }));
+const verdictsOn = ({ pr, comments = [] }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login) })).filter(x => x.v)
+  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(x.body)?.[1] ?? '' }));
 const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
 
 // Who could give a PASS that counts? Each checker's PASS is tried against checkProblems itself, so the asking and the
 // merging can't disagree. A checker of the builder's own provider is never asked, even at normal risk: that verdict needs
 // a fresh chat somebody else starts, and a mention in Buzz only reaches the chat that is already open.
 export function whoMayCheck(x) {
-  const builder = family(builtBy(x.pr)), last = verdictsOn(x).at(-1), recheck = last?.verdict === 'FAIL';
+  const builder = family(builtBy(x.pr)), failed = standingFail(x), recheck = Boolean(failed);
   const pass = name => ({ user: { login: `${name.toLowerCase()}-wa[bot]` }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
   const can = CHECKERS.filter(n => builder && family(n) !== builder && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
-  const before = recheck ? agentsNamed(last.who)[0] : null;   // whoever failed it knows the blocker: ask them first
+  const before = recheck ? agentsNamed(failed.who)[0] : null;   // whoever failed it knows the blocker: ask them first
   return can.sort((a, b) => (b.toLowerCase() === before) - (a.toLowerCase() === before));
 }
 
@@ -658,15 +669,15 @@ export function readyPlan({ problems = [], ci, to = null, ...x }) {
   if (pr.state !== 'open' || pr.draft) refuse.push('not an open, finished PR');
   if (refuse.length) return { refuse };
   if (wordsOnly(files) || risk === 'low') return { done: `no checker needed: ${wordsOnly(files) ? 'only words change' : 'low risk, so automatic tests are enough'}. Marley can merge it.` };
-  const open = checkProblems(x), last = verdictsOn(x).at(-1), fails = verdictsOn(x).filter(v => v.verdict === 'FAIL').length;
+  const open = checkProblems(x), last = standingFail(x), fails = verdictsOn(x).filter(v => v.verdict === 'FAIL').length;
   if (!open.length) return { done: 'already checked at this commit. Marley can merge it.' };
-  if (last?.verdict === 'FAIL' && !last.stale) return { refuse: open };
-  if (last?.verdict === 'FAIL' && fails >= RULES.checksBeforeRuling) return { refuse: [`failed ${fails} times: Marley fixes it, drops it from the release, or rules`] };
+  if (last && !last.stale && verdictsOn(x).at(-1).verdict === 'FAIL') return { refuse: open };
+  if (last && fails >= RULES.checksBeforeRuling) return { refuse: [`failed ${fails} times: Marley fixes it, drops it from the release, or rules`] };
   if (!family(builtBy(pr))) return { refuse: ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'] };
   const can = whoMayCheck(x);
   if (!can.length) return { refuse: ['no checker\'s verdict would count here: ask Marley'] };
   if (to && !can.some(n => n.toLowerCase() === to.toLowerCase())) return { refuse: [`${to}'s verdict wouldn't count here (${risk} risk, built by ${builtBy(pr).replace(/@/g, '')}); ask ${can.join(' or ')}`] };
-  const ask = to ? can.filter(n => n.toLowerCase() === to.toLowerCase()) : can, recheck = last?.verdict === 'FAIL';
+  const ask = to ? can.filter(n => n.toLowerCase() === to.toLowerCase()) : can, recheck = Boolean(last);
   return { ask, risk, room: roomFor(repo), recheck, confirm: recheck && agentsNamed(last.who)[0] === ask[0].toLowerCase() ? testsToConfirm(last, x.compare?.(last.sha)) : null, needs: open };
 }
 // GH-308: the tests added beside the checker's own patch since its FAIL, or null when that isn't all that changed.
@@ -687,8 +698,8 @@ export function askText({ name, pr, repo = REPO, risk, recheck, confirm }) {
 }
 
 // The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
-export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REPO, issueRepo = REPO }) {
-  const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments, repo });
+export function briefText({ pr, files, issue, comments = [], fix, ci, compare, repo = REPO, issueRepo = REPO }) {
+  const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, files, issue, comments, compare, repo }), risk = riskOf({ files, issue, comments, repo });
   const where = repo === REPO ? '' : `${repo} `;
   const noCi = rulesFor(repo).ci ? [] : ['', `${repo} has no CI: run its tests yourself and put what ran, with the counts, on a "Ran:" line. A PASS without one doesn't count.`];
   const verdict = re => `Your verdict's first line: Cross-family check (<your name>${re}, at \`${at}\`): **PASS** or **FAIL**`;
@@ -749,7 +760,9 @@ export function rulesText() {
    diff block; if the builder applies it unchanged, no re-check, and the same checker may confirm it at the new
    commit without a fresh session, while the change since its FAIL is exactly that patch, or that patch plus lines added
    to test files (*.test.js/ts and kin, tools/test-*.js, app/src/test*/...Test.kt). Then its verdict names those test files and
-   has a "Ran:" line. A test line removed or changed, or any other file, needs a fresh one. Otherwise one re-check by a fresh session given
+   has a "Ran:" line. A test line removed or changed, or any other file, needs a fresh one. Merging the base branch in isn't
+   the builder's change; a conflict settled by hand is. A FAIL stands until a PASS that answers it: one that was refused
+   changes nothing. Otherwise one re-check by a fresh session given
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
@@ -851,7 +864,33 @@ function loadPr(gh, n, staple = gh) {
   if (issue?.pull_request) issue = null;
   return { pr, files, issue, issueRepo: ref?.repo ?? null, comments: gh.list(`issues/${n}/comments`), repo };
 }
-const compareTo = (gh, pr) => sha => gh.get(`compare/${sha}...${pr.head.sha}`).files ?? [];
+// What the builder changed from one commit of a PR to a later one (GH-310). Merging the base branch in isn't the builder's
+// change, so what the base brought is left out; a conflict settled by hand still counts. raw: everything, base included.
+// [] when it can't be told apart (the history was rewritten, a list is cut short, something the base brought was dropped):
+// an empty list never matches a checker's patch, so that needs a fresh re-check.
+export function compareTo(gh, pr) {
+  const cmp = (a, b) => gh.get(`compare/${a}...${b}`), start = c => c.merge_base_commit?.sha;
+  let tip;   // the base branch: as it is now or, for a merged PR, as it was just before the merge
+  const base = () => (tip ??= pr.merged_at ? gh.get(`commits/${pr.merge_commit_sha}`).parents[0].sha : pr.base?.ref);
+  return (sha, to = pr.head.sha, raw = false) => {
+    const all = cmp(sha, to), files = all.files ?? [];
+    if (raw || !files.length || !base()) return files;
+    if (['diverged', 'behind'].includes(all.status)) return [];
+    const before = cmp(base(), sha), from = start(before), upTo = start(cmp(base(), to));
+    return from === upTo ? files : withoutBase({ files, before: before.files ?? [], brought: cmp(from, upTo).files ?? [] });
+  };
+}
+// files: all that changed. before: the PR's own files at the start. brought: what the base branch changed in the meantime.
+// A file the PR hadn't touched is the base's if it now matches the base exactly; one it had, if the base's lines and no others changed.
+export function withoutBase({ files, before, brought }) {
+  if ([files, before, brought].some(l => l.length >= 300)) return [];
+  const by = l => new Map(l.map(f => [f.filename, f])), now = by(files), mine = by(before), kept = f => f.patch !== undefined && changesOf([f]).get(f.filename).length === f.additions + f.deletions;
+  const theirs = b => { const f = now.get(b.filename); return f?.status === b.status && (mine.has(b.filename) ? kept(f) && kept(b) && sameChanges([f], [b]) : Boolean(f.sha) && f.sha === b.sha); };
+  if (brought.some(b => !now.has(b.filename))) return [];
+  const drop = new Set(brought.filter(theirs).map(b => b.filename));
+  return files.filter(f => !drop.has(f.filename));
+}
+
 
 const recentPrs = gh => gh.list('pulls?state=all&sort=created&direction=desc').filter(p => p.created_at >= RULES.start && (p.state === 'open' || p.merged_at));
 
@@ -982,8 +1021,9 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   const g = target && target.repo !== REPO ? ghFor(target.repo) : gh, n = target ? String(target.number) : null;
   const name = target && target.repo !== REPO ? `${target.repo} PR ${n}` : `PR ${n}`;
   if (command === 'brief' && target) {
-    const x = loadPr(g, n, gh), fail = failToRecheck(x);
-    const extra = fail ? { fix: compareTo(g, x.pr)(fail.sha), ci: summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
+    const loaded = loadPr(g, n, gh), x = { ...loaded, compare: compareTo(g, loaded.pr) }, fail = failToRecheck(x);
+    const own = fail ? x.compare(fail.sha) : [];
+    const extra = fail ? { fix: own.length ? own : x.compare(fail.sha, undefined, true), ci: summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
     console.log(briefText({ ...x, ...extra }));
     return 0;
   }

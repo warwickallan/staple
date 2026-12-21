@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, isTestFile, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
+import { REPOS, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
@@ -1293,4 +1293,125 @@ test('GH-308: ready and brief tell the checker it can confirm in the same chat, 
   const b = fix => briefText({ pr: pr(), files: [], issue: issue(), comments: [fail], fix, ci: [] });
   assert.match(b([fixed, added()]), /added tests \(tools\/test-loop\.js\) changed\. Whoever failed it can confirm in the same chat/);
   assert.ok(!/same chat/.test(b([fixed, added('tools/other.js')])));
+});
+
+// ---- GH-310: a FAIL stands until a PASS that answers it ----------------------------------------------------------------
+// The real order on a MABEL PR, 21 Dec: a FAIL, a PASS that didn't count (it removed test lines), then a PASS at a newer commit.
+const MID = 'c'.repeat(40);
+const midPass = (who = 'Carbon', rest = 'Ran: test-loop') => verdict('PASS', rest, who, MID.slice(0, 8));
+const removedLines = added(undefined, { deletions: 1, patch: '@@ -5,2 +5,3 @@\n a\n-b\n+one\n+two' });
+// What changed from the FAIL to the middle commit, and from the FAIL to the head.
+const steps = (toMid, toHead) => (_sha, to) => (to && MID.startsWith(to) ? toMid : toHead);
+const three = (last, { mid = midPass(), toMid = [fixed, removedLines], toHead = [fixed, added()], ...o } = {}) => checkProblems({ ...job(), comments: [failWith(), mid, ...(last ? [last] : [])], compare: steps(toMid, toHead), ...o });
+
+test('GH-310: a PASS that did not count leaves the FAIL standing, and the change is measured from that FAIL', () => {
+  assert.deepEqual(three(confirms()), [], 'the patch plus added tests, from the FAIL to the head');
+  has(three(confirms('Ran: everything')), /must name them/);
+  has(three(confirms(), { toHead: [fixed, added('tools/other.js')] }), /fresh session/, 'an unrelated file since the FAIL');
+  has(three(confirms(), { toHead: [fixed, removedLines] }), /fresh session/);
+  has(three(verdict('PASS', 'Ran: all', 'Gravity')), /fresh session/, 'another checker still has to be fresh');
+  assert.deepEqual(three(verdict('PASS', '', 'Gravity, fresh re-check')), []);
+  has(checkProblems({ ...job(), comments: [verdict('FAIL', 'Blocks: leak: x', 'Carbon', OLD.slice(0, 8)), verdict('PASS'), verdict('PASS')] }), /fresh session/, 'saying PASS twice is not an answer');
+  has(three(confirms(), { mid: say('Cross-family check (Carbon, fresh): **PASS**'), toHead: [fixed, added('tools/other.js')] }), /fresh session/, 'a PASS that names no commit answers nothing');
+});
+
+test('GH-310: a FAIL that was answered stays answered, and a later PASS is a first check', () => {
+  const newer = { toHead: [fixed, added('tools/other.js')] };
+  assert.deepEqual(three(verdict('PASS', '', 'Gravity'), { mid: midPass('Gravity, fresh re-check', ''), ...newer }), [], 'by a fresh re-check');
+  assert.deepEqual(three(verdict('PASS', '', 'Gravity'), { toMid: [fixed], ...newer }), [], 'by the checker confirming its patch');
+  assert.deepEqual(three(verdict('PASS', '', 'Gravity'), { toMid: [fixed, added()], ...newer }), [], 'by the checker confirming its patch and tests');
+  has(three(null, { mid: midPass('Gravity, fresh re-check', '') }), /older version/, 'the head still needs its own verdict');
+  has(three(null, { ...newer }), /older version/, 'a PASS at an older commit is only old, never "not fresh"');
+  const stray = verdict('PASS', '', 'Someone', 'd'.repeat(8));
+  assert.deepEqual(checkProblems({ ...job(), comments: [failWith(), midPass('Gravity, fresh re-check', ''), stray, verdict('PASS', '', 'Gravity')], compare: () => newer.toHead }), [], 'a stray PASS afterwards does not undo the answer');
+});
+
+test('GH-310: ready and brief treat it as a re-check, and ask for a verdict that will count', () => {
+  const comments = [failWith(), midPass('Carbon', 'Ran: everything')];   // names no added test, so it never counted
+  const same = readyCase({ comments, compare: [fixed, added()] });
+  assert.equal(who(same), 'Carbon'); assert.match(same.room[0], /you can confirm in the same chat/);
+  const other = readyCase({ comments, compare: [fixed, added('tools/other.js')] });
+  assert.equal(who(other), 'Carbon'); assert.match(other.room[0], /use a new chat and say "fresh"/);
+  const brief = (toMid, toHead) => briefText({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), comments, compare: steps(toMid, toHead), fix: toHead, ci: [] });
+  assert.match(brief([fixed, removedLines], [fixed, added()]), /^RE-CHECK[\s\S]*Blocks: now broken: x/);
+  assert.match(brief([fixed], [fixed, added('tools/other.js')]), /^CHECK/, 'answered: an ordinary brief');
+});
+
+// Real git, with real merges, answering as GitHub's compare does: from the merge base, with each file's blob, counts and patch.
+function repoCase() {
+  const dir = mkdtempSync(join(tmpdir(), 'gh310-')), git = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const write = files => { for (const [f, text] of Object.entries(files)) { mkdirSync(join(dir, f, '..'), { recursive: true }); writeFileSync(join(dir, f), text); } git('add', '-A'); git('commit', '-qm', 'x'); return git('rev-parse', 'HEAD'); };
+  const compare = (a, b) => {
+    const mb = git('merge-base', a, b), A = git('rev-parse', a), B = git('rev-parse', b);
+    const files = git('diff', '--no-renames', '--raw', '--no-abbrev', mb, B).split('\n').filter(Boolean).map(l => {
+      const [, , , , sha, s, filename] = /^:(\d+) (\d+) (\w+) (\w+) (\w)\t(.+)$/.exec(l) ? [l, ...l.split(/[ \t]/)] : [];
+      const [additions, deletions] = git('diff', '--no-renames', '--numstat', mb, B, '--', filename).split('\t').map(Number);
+      return { filename, sha, status: { A: 'added', M: 'modified', D: 'removed' }[s], additions, deletions, patch: git('diff', '--no-renames', mb, B, '--', filename).split('\n').slice(1).join('\n').replace(/^[\s\S]*?(?=^@@)/m, '') };
+    });
+    return { status: A === B ? 'identical' : mb === A ? 'ahead' : mb === B ? 'behind' : 'diverged', merge_base_commit: { sha: mb }, files };
+  };
+  git('init', '-qb', 'master');
+  write({ 'tools/loop.js': 'keep\nold\nend\n', 'tools/test-loop.js': 'a\nb\n', 'tools/test-all.js': 'one\ntwo\nthree\nfour\nfive\nsix\n', 'other.js': '1\n' });
+  git('checkout', '-qb', 'pr'); const fail = write({ 'tools/loop.js': 'keep\nold\nend\nmine\n', 'tools/test-all.js': 'one\nmine\ntwo\nthree\nfour\nfive\nsix\n' });
+  const fix = '--- a/tools/loop.js\n+++ b/tools/loop.js\n@@ -1,4 +1,4 @@\n keep\n-old\n+new\n end\n mine';
+  const patched = { 'tools/loop.js': 'keep\nnew\nend\nmine\n', 'tools/test-loop.js': 'a\nb\nadded\n' };
+  const master = files => { git('checkout', '-q', 'master'); write(files); git('checkout', '-q', 'pr'); };
+  const merge = () => { try { git('merge', '-q', '--no-edit', 'master'); } catch { /* a conflict: the test settles it by writing the files */ } return git('rev-parse', 'HEAD'); };
+  const pr = (o = {}) => ({ base: { ref: 'master' }, head: { sha: git('rev-parse', 'pr') }, ...o });
+  const gh = { get: p => (p.startsWith('compare/') ? compare(...p.slice(8).split('...')) : { parents: git('log', '-1', '--format=%P', p.slice(8)).split(' ').map(sha => ({ sha })) }) };
+  return { git, write, master, merge, fail, fix, patched, pr, gh, own: (o, from = fail) => compareTo(gh, pr(o))(from), done: () => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) };
+}
+const inRepo = fn => { const r = repoCase(); try { fn(r); } finally { r.done(); } };
+const namesOf = files => files.map(f => f.filename);
+
+test('GH-310: merging master in is not the builder\'s change (real git)', () => inRepo(r => {
+  r.write(r.patched);
+  assert.deepEqual(testsBeside(r.fix, r.own()), ['tools/test-loop.js'], 'before any merge');
+  // master changes a file the PR never touched, adds one, and changes one the PR also changed, further down.
+  r.master({ 'other.js': '2\n', 'new.js': 'n\n', 'tools/test-all.js': 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n' }); r.merge();
+  assert.deepEqual(namesOf(compareTo(r.gh, r.pr())(r.fail, undefined, true)), ['new.js', 'other.js', 'tools/loop.js', 'tools/test-all.js', 'tools/test-loop.js'], 'raw still shows it all');
+  assert.deepEqual(namesOf(r.own()), ['tools/loop.js', 'tools/test-loop.js']);
+  const pr3 = { ...pr(), ...r.pr() }, who = (sha, v, rest) => say(`Cross-family check (Carbon, at \`${sha.slice(0, 8)}\`): **${v}**\n${rest}`);
+  const judge = comments => checkProblems({ ...job(), pr: pr3, comments, compare: compareTo(r.gh, pr3) }), failed = who(r.fail, 'FAIL', `Blocks: now broken: x\n\`\`\`diff\n${r.fix}\n\`\`\``);
+  assert.deepEqual(judge([failed, who(pr3.head.sha, 'PASS', 'Ran: test-loop')]), [], 'the same checker confirms after the merge');
+  has(judge([failed]), /older version/, 'and it still takes a verdict');
+}));
+
+test('GH-310: the FAIL\'s patch alone, with master merged in, still takes a verdict at the new commit (real git)', () => inRepo(r => {
+  r.write({ 'tools/loop.js': r.patched['tools/loop.js'] }); r.master({ 'other.js': '2\n' }); r.merge();
+  const pr3 = { ...pr(), ...r.pr() }, failed = say(`Cross-family check (Carbon, at \`${r.fail.slice(0, 8)}\`): **FAIL**\nBlocks: now broken: x\n\`\`\`diff\n${r.fix}\n\`\`\``);
+  has(checkProblems({ ...job(), pr: pr3, comments: [failed], compare: compareTo(r.gh, pr3) }), /older version/);
+}));
+
+test('GH-310: what the builder does during or after the merge still counts (real git)', () => {
+  const cases = {
+    'a conflict settled by hand': r => { r.master({ 'tools/test-all.js': 'one\ntheirs\ntwo\nthree\nfour\nfive\nsix\n' }); r.merge(); r.write({ 'tools/test-all.js': 'one\nmine and theirs\ntwo\nthree\nfour\nfive\nsix\n' }); },
+    'an edit to a file master brought': r => { r.master({ 'other.js': '2\n' }); r.merge(); r.write({ 'other.js': '2\nsneaked\n' }); },
+    'a new file': r => { r.master({ 'other.js': '2\n' }); r.merge(); r.write({ 'sneak.js': 'x\n' }); },
+    'master\'s change dropped': r => { r.master({ 'other.js': '2\n' }); r.merge(); r.write({ 'other.js': '1\n' }); },
+    'its own earlier change dropped for master\'s': r => { r.master({ 'tools/test-all.js': 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n' }); r.merge(); r.write({ 'tools/test-all.js': 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n' }); },
+    'history rewritten, so what the checker saw is gone though the patch is there': r => { r.git('checkout', '-qB', 'pr', 'master'); r.write({ 'tools/loop.js': 'keep\nnew\nend\n' }); },
+  };
+  for (const [why, change] of Object.entries(cases)) inRepo(r => { r.write(r.patched); change(r); assert.equal(testsBeside(r.fix, r.own()), null, why); });
+});
+
+test('GH-310: a merged PR is measured against its base as it was before the merge (real git)', () => inRepo(r => {
+  r.write(r.patched); r.master({ 'other.js': '2\n' }); r.merge(); const head = r.git('rev-parse', 'HEAD');
+  r.git('checkout', '-q', 'master'); r.git('merge', '-q', '--no-ff', '--no-edit', 'pr');
+  assert.deepEqual(namesOf(r.own({ head: { sha: head }, merged_at: 'x', merge_commit_sha: r.git('rev-parse', 'HEAD') })), ['tools/loop.js', 'tools/test-loop.js']);
+}));
+
+test('GH-310: a file is left out only when it is surely the base\'s', () => {
+  const f = (o = {}) => ({ filename: 'x.js', status: 'modified', sha: 'aa', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n a\n+b', ...o });
+  const left = (now, base, before = []) => withoutBase({ files: [now], before, brought: [base] }).length;
+  assert.equal(left(f(), f()), 0, 'the PR never touched it, and it matches the base');
+  assert.equal(left(f({ patch: undefined }), f({ patch: undefined })), 0, 'the same for a file with no text');
+  assert.equal(left(f({ sha: 'bb' }), f()), 1, 'the same line, put somewhere else');
+  assert.equal(left(f({ sha: undefined }), f({ sha: undefined })), 1, 'no blob to compare');
+  assert.equal(left(f(), f({ status: 'added' })), 1);
+  assert.equal(left(f({ sha: 'bb' }), f(), [f()]), 0, 'the PR touched it, and only the base\'s lines changed since');
+  assert.equal(left(f({ patch: undefined }), f({ patch: undefined }), [f()]), 1, 'the PR touched it, and GitHub shows no text');
+  assert.equal(left(f({ additions: 9 }), f({ additions: 9 }), [f()]), 1, 'the PR touched it, and the text is cut short');
+  const many = Array.from({ length: 300 }, (_, i) => f({ filename: `${i}.js` }));
+  assert.deepEqual(withoutBase({ files: [...many, f()], before: [], brought: many }), [], 'past GitHub\'s 300 files, nothing is sure');
 });
