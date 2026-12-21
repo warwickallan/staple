@@ -425,7 +425,7 @@ export function approvalRoutes(
       payload: normalizedPayload,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
       requestedByAgentId:
-        approvalInput.requestedByAgentId ?? (actor.actorType === "agent" ? actor.actorId : null),
+        actor.actorType === "agent" ? actor.actorId : (approvalInput.requestedByAgentId ?? null),
       status: "pending",
       decisionNote: null,
       decidedByUserId: null,
