@@ -44,10 +44,14 @@ export function allowanceText(name, resetsAt) {
 // The sender's own thread, once for each mention that went unanswered.
 //   state: what allowanceState said (null when unknown or not checked), checked: whether this bridge checks an allowance.
 export function unansweredText(name, minutes, state, checked) {
-  const head = `No answer from ${name} after ${minutes} minutes.`;
+  // GH-306: "no answer after 10 minutes, ask again" read as "down", so people woke a working agent again.
+  const head = `No answer from ${name} to this message yet. ${name} has it, and has been quiet for ${minutes} minutes.`;
+  const tail = ` That doesn't mean ${name} is down. Ask again only if you still need an answer.`;
   let why;
   if (state?.out) why = state.resetsAt ? ` ${name} is out of allowance until ${when(state.resetsAt)}.` : ` ${name} is out of allowance; the reset time isn't known.`;
-  else if (state && !state.out) why = ` ${name} still has allowance, so the reason isn't known. Mention ${name} again if you need an answer here.`;
-  else why = checked ? ` Its allowance couldn't be checked. Mention ${name} again if you need an answer here.` : ` Mention ${name} again if you need an answer here.`;
+  else why = (!state && checked ? ` Its allowance couldn't be checked.` : '') + tail;
   return noAt(head + why);
 }
+
+// GH-306. The agent's app isn't accepting messages, so this one is still with the bridge.
+export const heldText = (name) => noAt(`${name}'s app isn't taking messages right now, so this one hasn't reached ${name} yet. It's kept, and goes through when the app answers again. No need to send it again.`);
