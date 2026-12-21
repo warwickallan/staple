@@ -10,7 +10,8 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
+import { REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
+import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
@@ -1414,4 +1415,186 @@ test('GH-310: a file is left out only when it is surely the base\'s', () => {
   assert.equal(left(f({ additions: 9 }), f({ additions: 9 }), [f()]), 1, 'the PR touched it, and the text is cut short');
   const many = Array.from({ length: 300 }, (_, i) => f({ filename: `${i}.js` }));
   assert.deepEqual(withoutBase({ files: [...many, f()], before: [], brought: many }), [], 'past GitHub\'s 300 files, nothing is sure');
+});
+
+// ---- GH-314: board vs GitHub mismatches -----------------------------------------------------------
+
+test('GH-314: findMismatches catches all four disagreement types across governed repos', () => {
+  const MABEL = 'FusionOSv2/mabel';
+  const link = (repo, n) => `https://github.com/${repo}/issues/${n}\nDetails`;
+  const issuesByRepo = {
+    [REPO]: [
+      { number: 10, state: 'closed', state_reason: 'completed', title: 'Closed staple' },
+      { number: 11, state: 'closed', state_reason: 'not_planned', title: 'Cancelled staple' },
+      { number: 12, state: 'open', title: 'Reopened staple' },
+      { number: 13, state: 'open', title: 'Duplicated staple' },
+      { number: 14, state: 'open', title: 'Healthy open' },
+      { number: 15, state: 'closed', state_reason: 'completed', title: 'Healthy closed' },
+      { number: 16, state: 'open', title: 'PR not issue', pull_request: {} },
+    ],
+    [MABEL]: [
+      { number: 44, state: 'closed', state_reason: 'completed', title: 'Closed mabel' },
+      { number: 45, state: 'open', title: 'Healthy mabel' },
+    ],
+  };
+  const cards = [
+    { id: 'c10', identifier: 'STA-10', status: 'in_progress', title: 'Still open', description: link(REPO, 10) },
+    { id: 'c11', identifier: 'STA-11', status: 'todo', title: 'Person card', assigneeUserId: 'u1', description: link(REPO, 11) },
+    { id: 'c12', identifier: 'STA-12', status: 'done', title: 'Finished too early', description: link(REPO, 12) },
+    { id: 'c13a', identifier: 'STA-13A', status: 'backlog', title: 'Dup A', description: link(REPO, 13) },
+    { id: 'c13b', identifier: 'STA-13B', status: 'todo', title: 'Dup B', description: link(REPO, 13) },
+    { id: 'c14', identifier: 'STA-14', status: 'in_progress', title: 'OK open', description: link(REPO, 14) },
+    { id: 'c15', identifier: 'STA-15', status: 'done', title: 'OK closed', description: link(REPO, 15) },
+    { id: 'c44', identifier: 'STA-44', status: 'backlog', title: 'Mabel open', description: link(MABEL, 44) },
+    { id: 'c45', identifier: 'STA-45', status: 'todo', title: 'Mabel OK', description: link(MABEL, 45) },
+    { id: 'c-unlinked', identifier: 'STA-151', status: 'todo', title: 'MABEL early card', description: 'No link here' },
+    { id: 'c-sub', identifier: 'STA-152', status: 'todo', parentId: 'c14', title: 'Sub-card', description: '' },
+    { id: 'c-done-unlinked', identifier: 'STA-153', status: 'done', title: 'Old done card', description: '' },
+    { id: 'c-cancel-unlinked', identifier: 'STA-154', status: 'cancelled', title: 'Old cancelled', description: '' },
+  ];
+  const got = findMismatches({ repos: [REPO, MABEL], issuesByRepo, cards });
+  assert.deepEqual(got, [
+    { kind: 'closed-issue', repo: REPO, number: 10, desired: 'done', assigned: false, card: 'STA-10', status: 'in_progress', title: 'Still open' },
+    { kind: 'closed-issue', repo: REPO, number: 11, desired: 'cancelled', assigned: true, card: 'STA-11', status: 'todo', title: 'Person card' },
+    { kind: 'open-issue', repo: REPO, number: 12, card: 'STA-12', status: 'done', title: 'Finished too early' },
+    { kind: 'duplicate', repo: REPO, number: 13, cards: ['STA-13A', 'STA-13B'] },
+    { kind: 'closed-issue', repo: MABEL, number: 44, desired: 'done', assigned: false, card: 'STA-44', status: 'backlog', title: 'Mabel open' },
+    { kind: 'no-issue', card: 'STA-151', status: 'todo', title: 'MABEL early card' },
+  ]);
+});
+
+test('GH-314: operations and research cards marked no-issue are not reported', () => {
+  assert.equal(cardHasNoIssueMark({ description: 'No issue: operations\nWeekly checks' }), true);
+  assert.equal(cardHasNoIssueMark({ description: 'Intro\nno issue: research' }), true);
+  assert.equal(cardHasNoIssueMark({ description: 'No issue:   ' }), false, 'a blank reason does not exempt');
+  for (const label of NO_ISSUE_LABELS) {
+    assert.equal(cardHasNoIssueMark({ labels: [label] }), true, label);
+    assert.equal(cardHasNoIssueMark({ labels: [{ name: label.toUpperCase() }] }), true, label);
+  }
+  assert.equal(cardHasNoIssueMark({ labels: ['feature'], description: 'Build thing' }), false);
+
+  const cards = [
+    { id: '1', identifier: 'STA-200', status: 'todo', title: 'Ops task', description: 'No issue: operations' },
+    { id: '2', identifier: 'STA-201', status: 'in_progress', title: 'Research', labels: [{ name: 'research' }], description: '' },
+    { id: '3', identifier: 'STA-202', status: 'backlog', title: 'Tagged', labels: ['no-issue'], description: '' },
+    { id: '4', identifier: 'STA-203', status: 'todo', title: 'Build without link', description: 'No issue:   ' },
+  ];
+  const got = findMismatches({ repos: [REPO], issuesByRepo: { [REPO]: [] }, cards });
+  assert.deepEqual(got.map(m => m.card), ['STA-203']);
+});
+
+test('GH-314: mismatches command prints one line when clean, lists disagreements and exits 1 otherwise, and never writes', () => {
+  const MABEL = 'FusionOSv2/mabel';
+  assert.deepEqual([...ISSUE_REPOS], [REPO, MABEL]);
+  let writes = 0;
+  const ghFor = issuesByRepo => repo => ({
+    repo,
+    list: () => issuesByRepo[repo] ?? [],
+    write: () => { writes++; throw new Error('must never write'); },
+  });
+  const run = (argv, issuesByRepo, cards) => {
+    const logs = [], real = console.log;
+    console.log = m => logs.push(String(m));
+    try {
+      const code = main(argv, ghFor(issuesByRepo)(REPO), ghFor(issuesByRepo), undefined, undefined, undefined, () => cards);
+      return { code, text: logs.join('\n') };
+    } finally { console.log = real; }
+  };
+  const clean = run(
+    ['mismatches'],
+    { [REPO]: [{ number: 1, state: 'open' }], [MABEL]: [{ number: 2, state: 'closed', state_reason: 'completed' }] },
+    [
+      { id: 'a', identifier: 'STA-1', status: 'todo', description: `https://github.com/${REPO}/issues/1` },
+      { id: 'b', identifier: 'STA-2', status: 'done', description: `https://github.com/${MABEL}/issues/2` },
+      { id: 'c', identifier: 'STA-3', status: 'todo', description: 'No issue: operations' },
+    ],
+  );
+  assert.equal(clean.code, 0);
+  assert.equal(clean.text.split('\n').length, 1, 'clean output is one line');
+  assert.match(clean.text, /^No mismatches \(/);
+  assert.equal(writes, 0);
+
+  const dirty = run(
+    ['mismatches', '--repo', 'mabel'],
+    { [MABEL]: [{ number: 5, state: 'closed', state_reason: 'completed' }] },
+    [
+      { id: 'm5', identifier: 'STA-50', status: 'backlog', title: 'Old mabel', description: `https://github.com/${MABEL}/issues/5` },
+      { id: 'u1', identifier: 'STA-51', status: 'todo', title: 'Unlinked', description: '' },
+    ],
+  );
+  assert.equal(dirty.code, 1);
+  assert.match(dirty.text, /closed issue, open card: FusionOSv2\/mabel#5 is closed \(done\), but STA-50 is backlog/);
+  assert.match(dirty.text, /no issue link: STA-51 \[todo\] Unlinked/);
+  assert.match(dirty.text, /No issue: <reason>/);
+  assert.equal(writes, 0);
+
+  const bad = run(['mismatches', '--repo', 'stranger/repo'], {}, []);
+  assert.equal(bad.code, 1);
+  assert.match(bad.text, /not a governed repo/);
+});
+
+test('GH-314: board-read validates URLs/tokens, pages GET requests only, and never echoes tokens', async () => {
+  assert.equal(parseBoardUrl('http://127.0.0.1:3100/'), 'http://127.0.0.1:3100');
+  assert.throws(() => parseBoardUrl('ftp://127.0.0.1:3100'), /HTTP\(S\)/);
+  assert.throws(() => parseBoardUrl('http://u:p@127.0.0.1:3100'), /credentials/);
+  assert.throws(() => parseBoardUrl('http://127.0.0.1:3100?a=1'), /query/);
+
+  assert.equal(readToken({ env: { STAPLE_BOARD_KEY: 'tok-env' } }), 'tok-env');
+  assert.equal(readToken({ keyFile: 'f.json', readFile: () => '{"token":"tok-json"}\n' }), 'tok-json');
+  assert.equal(readToken({ keyFile: 'f.txt', readFile: () => 'tok-plain\n' }), 'tok-plain');
+  assert.throws(() => readToken({ env: {} }), /STAPLE_BOARD_KEY/);
+
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ method: init.method, url, auth: init.headers.Authorization });
+    if (url.endsWith('/api/agents/me')) return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ companyId: 'co-1' }) };
+    if (url.includes('offset=0')) return { ok: true, status: 200, headers: new Headers({ 'X-Paperclip-Has-More': 'true' }), text: async () => JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ id: `c${i}` }))) };
+    if (url.includes('offset=100')) return { ok: true, status: 200, headers: new Headers({ 'X-Paperclip-Has-More': 'false' }), text: async () => JSON.stringify([{ id: 'c100' }]) };
+    throw new Error(`unexpected ${url}`);
+  };
+  const cards = await listCards({ board: 'http://127.0.0.1:3100', env: { STAPLE_BOARD_KEY: 'secret-xyz' }, fetchImpl });
+  assert.equal(cards.length, 101);
+  assert.ok(calls.every(c => c.method === 'GET'));
+
+  await assert.rejects(
+    () => listCards({
+      board: 'http://127.0.0.1:3100',
+      company: 'co-1',
+      env: { STAPLE_BOARD_KEY: 'super-secret-token' },
+      fetchImpl: async () => ({ ok: false, status: 401, headers: new Headers(), text: async () => '{"error":"Unauthorized"}' }),
+    }),
+    err => /HTTP 401/.test(err.message) && !err.message.includes('super-secret-token'),
+  );
+
+  let seenArgs = null;
+  const fakeRun = (_cmd, args) => { seenArgs = args; return '[]'; };
+  assert.deepEqual(readBoard({}, { STAPLE_GH: 'node gh-as.mjs Gravity gh', STAPLE_AGENT_ROOT: '/agents' }, fakeRun, p => p === '/agents/Gravity/claim-response.json'), []);
+  assert.deepEqual(seenArgs.slice(-2), ['--key', '/agents/Gravity/claim-response.json']);
+});
+
+test('GH-314: --repo ignores cards linked to another governed repo, and a card belongs only to its first link across repos', () => {
+  const MABEL = 'FusionOSv2/mabel';
+  const stapleCard = { id: 's1', identifier: 'STA-10', status: 'todo', title: 'Staple work', description: `https://github.com/${REPO}/issues/10` };
+  const mabelCard = {
+    id: 'm1',
+    identifier: 'STA-20',
+    status: 'todo',
+    title: 'MABEL work mentioning Staple',
+    description: `https://github.com/${MABEL}/issues/44\nSee also https://github.com/${REPO}/issues/10`,
+  };
+  const unlinked = { id: 'u1', identifier: 'STA-30', status: 'todo', title: 'Truly unlinked', description: 'No link' };
+  const issuesByRepo = {
+    [REPO]: [{ number: 10, state: 'closed', state_reason: 'completed', title: 'Closed staple' }],
+    [MABEL]: [{ number: 44, state: 'open', title: 'Open mabel' }],
+  };
+  // (a) Filtering to --repo mabel must not flag a correctly linked Staple card as having no issue.
+  assert.deepEqual(
+    findMismatches({ repos: [MABEL], issuesByRepo, cards: [stapleCard, mabelCard, unlinked] }),
+    [{ kind: 'no-issue', card: 'STA-30', status: 'todo', title: 'Truly unlinked' }],
+  );
+  // (b) A MABEL card that mentions a Staple issue later is owned by MABEL only, not a duplicate or mismatch on Staple.
+  assert.deepEqual(
+    findMismatches({ repos: [REPO, MABEL], issuesByRepo, cards: [stapleCard, mabelCard] }),
+    [{ kind: 'closed-issue', repo: REPO, number: 10, desired: 'done', assigned: false, card: 'STA-10', status: 'todo', title: 'Staple work' }],
+  );
 });
