@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { chatActiveAt, heldItem, heldMessages, minutesFromConfig, recordUnanswered } from './unanswered.mjs';
-import { NOTICE_TAG, allowanceConfig, allowanceState, allowanceText, heldText, isBridgeNotice, limitKey, unansweredText } from './notices.mjs';
+import { NOTICE_TAG, allowanceConfig, allowanceState, allowanceText, dailyHeldText, dailyHolds, dueAt, heldText, isBridgeNotice, limitKey, limitWarningConfig, limitWarningDue, limitWarningText, unansweredText } from './notices.mjs';
 import { acquireLock, releaseLock } from './lock.mjs';
 import { NEW_CHAT_TRIES, activeChat, carryOn, conversationIdFrom, firstPrompt, handoverRequest, planModelFromMetadata, projectFromMetadata, rolloverConfig, rolloverReason, standDown, tokensFromMetadata, turnRunning } from './rollover.mjs';
 
@@ -28,6 +28,7 @@ process.on('exit', () => releaseLock(lockFile));
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));
 const ro = rolloverConfig(cfg);   // GH-84: null (off) unless the config has a rollover block
 const allow = allowanceConfig(cfg);   // GH-205: null unless the config has an allowance block
+const limitWarning = limitWarningConfig(cfg);   // GH-312: who hears about the daily limit, and where
 
 const id = loadIdentity(cfg.identity);
 const stateFile = join(cfg.dataDir, 'state.json');
@@ -45,6 +46,7 @@ const FINISH_MS = (Number.isFinite(cfg.finishHours) && cfg.finishHours > 0 ? cfg
 const st = { cursor: Math.floor(now() / 1000), seen: [], pending: [], queued: [], wakes: [], tokens: {}, used: {}, inflight: {}, queuedNoticed: {}, limitsNoticed: {},
   ...(existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {}) };
 st.tokens ??= {}; st.used ??= {}; st.inflight ??= {}; st.queued ??= []; st.queuedNoticed ??= {}; st.limitsNoticed ??= {};
+st.limitTold ??= {}; st.notes ??= [];   // GH-312: when each daily-limit warning was given, and notices still to post. Older bridges ignore both.
 if (st.held) { if (!st.queued.some((q) => q.id === st.held.id)) st.queued.unshift(st.held); delete st.held; }
 // On Windows the rename fails (EPERM/EBUSY/EACCES) while anything else has state.json open for a moment (a reader, antivirus,
 // the indexer), and the throw used to kill the bridge. Retry briefly. Found by the GH-84 tests, which read state.json often.
@@ -62,8 +64,14 @@ let ws = null, channels = {}, sending = false, nextTry = 0, posting = false, cat
 
 // GH-22: capped mentions are kept in a persisted, deduped, bounded FIFO queue instead of dropped.
 // Tell each sender once ('queued, N ahead') in their own thread while queued/capped, with no @mention so agents can't loop.
+// GH-312: when it's the daily limit, the wait can be hours, so every message gets its own answer, with the time.
 const maxQueue = Math.max(0, Number.isFinite(cfg.maxQueue) ? cfg.maxQueue : 50);
 function tellQueued(m, queueAhead) {
+  const q = limits(st.pending.length + queueAhead);
+  if (m.channel && dailyHolds(q, used())) {
+    owe({ why: 'daily-limit', id: m.id, channel: m.channel, to: m.root || m.id, text: dailyHeldText(cfg.name, { queueAhead, used: used(), maxPerDay: cfg.maxPerDay, due: dueAt(q) }) });
+    return true;
+  }
   if (!m.channel || Object.hasOwn(st.queuedNoticed, m.from) || !ws || ws.readyState !== 1) return false;
   st.queuedNoticed[m.from] = true;
   const to = m.root || m.id, tags = [['h', m.channel]]; if (/^[0-9a-f]{64}$/.test(to)) tags.push(['e', to, '', 'reply']);
@@ -80,6 +88,41 @@ function wakeRoom(forDelivery = false) {
   const inflight = forDelivery ? 0 : st.pending.length;
   return st.wakes.filter((t) => t > now() - cfg.wakeWindowMs).length + inflight < cfg.maxWakes &&
     st.wakes.length + inflight < cfg.maxPerDay;
+}
+
+// GH-312. The daily limit: wakes in the last 24 hours, counting the ones on their way.
+const used = () => st.wakes.filter((t) => t > now() - 86400000).length + st.pending.length;
+const limits = (ahead) => ({ wakes: st.wakes, now: now(), ahead, maxWakes: cfg.maxWakes, windowMs: cfg.wakeWindowMs, maxPerDay: cfg.maxPerDay });
+// Notices that must arrive are saved first and tried until the relay takes them. The time is fixed here, so a repeat is the
+// same event and is never posted twice. A held message's notice is dropped once the message has gone through.
+function owe(note) { st.notes.push({ ...note, at: Math.floor(now() / 1000), next: 0, tries: 0 }); save(); }
+let sendingNotes = false;
+async function sendNotes() {
+  if (sendingNotes) return;
+  sendingNotes = true;
+  try {
+    for (const n of [...st.notes]) {
+      if (n.next > now() || !online()) continue;
+      const done = () => { st.notes = st.notes.filter((x) => x !== n); save(); };
+      if (now() / 1000 - n.at > 86400 || (n.id && !st.queued.some((q) => q.id === n.id))) { log({ ev: 'notice-dropped', why: n.why, id: n.id }); done(); continue; }
+      const tags = [['h', n.channel]]; if (/^[0-9a-f]{64}$/.test(n.to || '')) tags.push(['e', n.to, '', 'reply']);
+      let r; try { r = await publish(ws, id, { kind: 9, content: n.text, tags: [...tags, [...NOTICE_TAG]], created_at: n.at }); } catch (e) { r = { ok: false, msg: String(e.message).slice(0, 200) }; }
+      if (r.ok || /^duplicate:/i.test(String(r.msg || ''))) { log({ ev: 'notice', why: n.why, id: r.id }); done(); continue; }
+      n.tries += 1; n.next = backoff(n.tries); save(); log({ ev: 'notice-failed', why: n.why, id: n.id, msg: r.msg, tries: n.tries });
+    }
+  } finally { sendingNotes = false; }
+}
+// Tells Mack and Marley, once each in 24 hours, that the agent is near or at its daily limit. It can't start a loop: the notice
+// tag keeps every bridge from waking for it, and nothing anyone answers can bring the next one sooner.
+function tellLimit() {
+  const kind = limitWarningDue({ used: used(), maxPerDay: cfg.maxPerDay, told: st.limitTold, now: now() });
+  if (!kind || !online()) return;
+  const room = Object.keys(channels).find((c) => String(channels[c]).toLowerCase() === limitWarning.room.toLowerCase());
+  const channel = room ?? st.lastRoom ?? Object.keys(channels)[0];
+  if (!channel) return;
+  st.limitTold[kind] = now();
+  log({ ev: 'daily-limit', kind, used: used(), maxPerDay: cfg.maxPerDay, waiting: st.queued.length, room: room ? limitWarning.room : 'fallback' });
+  owe({ why: 'daily-limit-' + kind, channel, text: limitWarningText(kind, limitWarning.names, cfg.name, { used: used(), maxPerDay: cfg.maxPerDay, waiting: st.queued.length, frees: dueAt(limits(st.pending.length)) }) });
 }
 
 // Promote oldest queued mentions into pending as cap slots free, preserving strict FIFO order.
@@ -113,6 +156,7 @@ function onEvent(ev) {
     // ("root tag does not match thread ancestry", Mack 13 Dec). Same rule as buzz-bell/say.mjs.
     const anc = ev.tags.find((t) => t[0] === 'e' && t[3] === 'root') || ev.tags.find((t) => t[0] === 'e' && t[3] === 'reply');
     const item = { id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, at: now(), token: randomBytes(16).toString('hex') };
+    if (item.channel) st.lastRoom = item.channel;   // GH-312: where a limit warning goes if its own room isn't there
     drainQueue();
     if (!wakeRoom() || st.queued.length > 0) {
       if (st.queued.length >= maxQueue) {
@@ -512,5 +556,5 @@ async function tellUnanswered(item, minutes) {
   }
   postNotice(item.channel, item.root || item.id, unansweredText(cfg.name, minutes, state, !!allow), 'unanswered');
 }
-setInterval(() => { if (existsSync(join(cfg.dataDir, 'PAUSED'))) return; logUnanswered(); tellHeld(); }, cfg.tickMs);
+setInterval(() => { if (existsSync(join(cfg.dataDir, 'PAUSED'))) return; logUnanswered(); tellHeld(); tellLimit(); sendNotes(); }, cfg.tickMs);
 listen();
