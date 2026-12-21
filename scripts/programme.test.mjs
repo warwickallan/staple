@@ -1571,3 +1571,30 @@ test('GH-314: board-read validates URLs/tokens, pages GET requests only, and nev
   assert.deepEqual(readBoard({}, { STAPLE_GH: 'node gh-as.mjs Gravity gh', STAPLE_AGENT_ROOT: '/agents' }, fakeRun, p => p === '/agents/Gravity/claim-response.json'), []);
   assert.deepEqual(seenArgs.slice(-2), ['--key', '/agents/Gravity/claim-response.json']);
 });
+
+test('GH-314: --repo ignores cards linked to another governed repo, and a card belongs only to its first link across repos', () => {
+  const MABEL = 'FusionOSv2/mabel';
+  const stapleCard = { id: 's1', identifier: 'STA-10', status: 'todo', title: 'Staple work', description: `https://github.com/${REPO}/issues/10` };
+  const mabelCard = {
+    id: 'm1',
+    identifier: 'STA-20',
+    status: 'todo',
+    title: 'MABEL work mentioning Staple',
+    description: `https://github.com/${MABEL}/issues/44\nSee also https://github.com/${REPO}/issues/10`,
+  };
+  const unlinked = { id: 'u1', identifier: 'STA-30', status: 'todo', title: 'Truly unlinked', description: 'No link' };
+  const issuesByRepo = {
+    [REPO]: [{ number: 10, state: 'closed', state_reason: 'completed', title: 'Closed staple' }],
+    [MABEL]: [{ number: 44, state: 'open', title: 'Open mabel' }],
+  };
+  // (a) Filtering to --repo mabel must not flag a correctly linked Staple card as having no issue.
+  assert.deepEqual(
+    findMismatches({ repos: [MABEL], issuesByRepo, cards: [stapleCard, mabelCard, unlinked] }),
+    [{ kind: 'no-issue', card: 'STA-30', status: 'todo', title: 'Truly unlinked' }],
+  );
+  // (b) A MABEL card that mentions a Staple issue later is owned by MABEL only, not a duplicate or mismatch on Staple.
+  assert.deepEqual(
+    findMismatches({ repos: [REPO, MABEL], issuesByRepo, cards: [stapleCard, mabelCard] }),
+    [{ kind: 'closed-issue', repo: REPO, number: 10, desired: 'done', assigned: false, card: 'STA-10', status: 'todo', title: 'Staple work' }],
+  );
+});

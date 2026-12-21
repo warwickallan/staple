@@ -661,11 +661,14 @@ export function cardHasNoIssueMark(card) {
 // Reuses github-card-sync's plan() for issue-linked disagreements, and flags open parent cards with no issue link
 // unless marked as properly having no issue.
 export function findMismatches({ repos = ISSUE_REPOS, issuesByRepo = {}, cards = [] }) {
+  // A card belongs to the first issue it links in any of our repos, whichever repo is being asked about; later links are only mentions.
+  const homeOf = card => ISSUE_REPOS.map(repo => ({ repo, n: firstIssueNumber(card.description, repo) })).filter(x => x.n !== null)
+    .map(x => ({ ...x, at: String(card.description).indexOf(`https://github.com/${x.repo}/issues/${x.n}`) })).sort((a, b) => a.at - b.at)[0]?.repo ?? null;
   const byId = new Map(cards.map(c => [c.id, c]));
   const cardLabel = id => byId.get(id)?.identifier || id;
   const out = [];
   for (const repo of repos) {
-    const actions = cardSyncPlan(issuesByRepo[repo] ?? [], cards, { repo });
+    const actions = cardSyncPlan(issuesByRepo[repo] ?? [], cards.filter(c => homeOf(c) === repo), { repo });
     for (const a of actions) {
       if (a.type === 'duplicate') {
         out.push({ kind: 'duplicate', repo, number: a.number, cards: a.cards.map(cardLabel) });
@@ -680,7 +683,7 @@ export function findMismatches({ repos = ISSUE_REPOS, issuesByRepo = {}, cards =
   }
   for (const card of cards) {
     if (card.parentId || card.status === 'done' || card.status === 'cancelled') continue;
-    if (repos.some(repo => firstIssueNumber(card.description, repo) !== null)) continue;
+    if (homeOf(card)) continue;
     if (cardHasNoIssueMark(card)) continue;
     out.push({ kind: 'no-issue', card: card.identifier || card.id, status: card.status, title: card.title ?? '' });
   }
