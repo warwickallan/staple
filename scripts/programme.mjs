@@ -54,8 +54,8 @@ export const BLOCKERS = ['done-when', 'lost data', 'leak', 'now broken', 'no way
 // Changing these can lose data, open access or stop us going back, so the change is always high risk (STA-111).
 const NEVER_LOW = [/^\.github\/workflows\//, /^app\/packages\/db\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i,
   /^scripts\/(staple-|programme)(?!.*\.test\.)/, /^scripts\/ci-gate\.mjs$/];
-// GH-262: the repos these rules govern. A plain PR number means this repo. Every repo's issues live here, in
-// warwickallan/staple. The other repos aren't released through milestones (their app ships on its own), so every
+// GH-262: the repos these rules govern. A plain PR number means this repo. A repo's issues live here, in
+// warwickallan/staple, unless it has `ownIssues` (GH-301). The other repos aren't released through milestones (their app ships on its own), so every
 // change there is the product: risk starts at normal. `ci`: 'gate' needs the gate job, 'all' needs every check
 // green, null means the repo has no CI, so the checker's PASS must state its own test run on a "Ran:" line.
 export const REPOS = Object.freeze({
@@ -63,7 +63,8 @@ export const REPOS = Object.freeze({
   'FusionOSv2/staple-app': Object.freeze({ ci: 'all', released: false, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(auth|permissions?|secrets?|signing|keystore)[^/]*/i] }),
   'FusionOSv2/brain': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
   // GH-296: MABEL, a second build project run on this process (Warwick, 20 Dec 2026). Private repo, no CI yet.
-  'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  // GH-301: its issues live in its own repo, so a bare "#n" in one of its PRs is its own issue, never one of ours.
+  'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // "<n>", "<owner/name>#<n>" or "<name>#<n>"; null if it isn't a PR in a governed repo.
@@ -76,14 +77,25 @@ export function parseTarget(arg) {
   return repo ? { repo, number: Number(m[3]) } : null;
 }
 const rulesFor = repo => REPOS[repo] ?? (() => { throw new Error(`${repo} is not a repo these rules govern`); })();
-// Which issue a PR answers. In another repo, a bare "#n" would mean that repo's own issue, so only "GH-<n>:" in the
-// title, a gh-<n>- branch, or an explicit warwickallan/staple reference count.
+// Which issue a PR answers, as { repo, number }. Where the issues live here but the PR doesn't (brain, staple-app), a
+// bare "#n" would mean that repo's own issue, so only "GH-<n>:" in the title, a gh-<n>- branch, or an explicit
+// warwickallan/staple reference count. A repo with its own issues (GH-301) reads the title, the branch and "Closes #n"
+// as its own; there, only an explicit warwickallan/staple reference means an issue here.
 const STAPLE_REF = /warwickallan\/staple(?:#|\/issues\/)(\d+)(?!\d)/i;
-export function issueOf(pr, repo = REPO) {
-  if (repo === REPO) return issueOfPr(pr);
-  const t = /^\s*GH-(\d+):/i.exec(pr.title ?? '') ?? /^gh-(\d+)-/i.exec(pr.head?.ref ?? '') ?? STAPLE_REF.exec(pr.body ?? '');
-  return t ? Number(t[1]) : null;
+export function issueRef(pr, repo = REPO) {
+  const at = (r, n) => (n ? { repo: r, number: Number(n) } : null);
+  if (repo === REPO) return at(REPO, issueOfPr(pr));
+  const named = /^\s*GH-(\d+):/i.exec(pr.title ?? '') ?? /^gh-(\d+)-/i.exec(pr.head?.ref ?? ''), body = pr.body ?? '';
+  if (!REPOS[repo]?.ownIssues) return at(REPO, (named ?? STAPLE_REF.exec(body))?.[1]);
+  if (named) return at(repo, named[1]);
+  // The first "Closes|Part of|Fixes" reference to an issue in either repo; else any explicit reference to one here.
+  for (const [, ref, n] of body.matchAll(/\b(?:part of|closes|fixes)\s+(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)?(?:#|\/issues\/)(\d+)(?!\d)/gi)) {
+    const r = !ref ? repo : [repo, REPO].find(x => x.toLowerCase() === ref.toLowerCase());
+    if (r) return at(r, n);
+  }
+  return at(REPO, STAPLE_REF.exec(body)?.[1]);
 }
+export const issueOf = (pr, repo = REPO) => issueRef(pr, repo)?.number ?? null;
 
 const TRUSTED = new Set(['warwickallan', ...['marley-wa', 'mack-wa', 'keel-wa', 'carbon-wa', 'gravity-wa', 'veritas-wa', 'pax-wa', 'gpt-staple'].map(a => `${a}[bot]`)]);
 // Provider is the company that made the model (STA-111). A verdict must name the checker's model, matched here.
@@ -542,13 +554,14 @@ const section = (body, name) => {
 
 // GH-282: does a PR's title or body name (issueRepo, issueNumber)?
 // Same repo: bare #N, GH-N, or explicit repo#N / repo/issues/N.
-// Another repo: explicit repo#N / repo/issues/N; when the issue lives in staple, GH-N also counts.
+// Another repo: explicit repo#N / repo/issues/N; when the issue lives in staple, GH-N also counts, unless the PR's
+// repo has its own issues (GH-301): there, GH-N is one of those.
 export function prNamesIssue(pr, prRepo, issueRepo, issueNumber) {
   const text = `${pr?.title ?? ''}\n${pr?.body ?? ''}`, n = Number(issueNumber);
   if (!Number.isInteger(n) || n <= 0) return false;
   const esc = issueRepo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (new RegExp(`${esc}(?:#|/issues/)${n}(?!\\d)`, 'i').test(text)) return true;
-  if (issueRepo === REPO && new RegExp(`\\bGH-${n}(?!\\d)`, 'i').test(text)) return true;
+  if (issueRepo === REPO && !REPOS[prRepo]?.ownIssues && new RegExp(`\\bGH-${n}(?!\\d)`, 'i').test(text)) return true;
   if (prRepo === issueRepo) return new RegExp(`(?<![\\w/-])#${n}(?!\\d)|\\bGH-${n}(?!\\d)`, 'i').test(text);
   return false;
 }
@@ -598,7 +611,7 @@ export function dispatchText({ repo = REPO, issue, merged = [], gap = null }) {
 }
 
 // The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
-export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REPO }) {
+export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REPO, issueRepo = REPO }) {
   const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, comments }), risk = riskOf({ files, issue, comments, repo });
   const where = repo === REPO ? '' : `${repo} `;
   const noCi = rulesFor(repo).ci ? [] : ['', `${repo} has no CI: run its tests yourself and put what ran, with the counts, on a "Ran:" line. A PASS without one doesn't count.`];
@@ -615,7 +628,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REP
   const done = section(issue?.body, '(done when|acceptance)'), risks = section(issue?.body, 'risks?');
   return [
     `CHECK of ${where}PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
-    issue ? `Issue #${issue.number}: ${issue.title}` : 'No issue.', intro,
+    issue ? `Issue ${!issueRepo || issueRepo === REPO ? '' : issueRepo}#${issue.number}: ${issue.title}` : 'No issue.', intro,
     '', `Risk: ${risk}, set by the script. ${risk === 'high' ? 'Only a checker from a provider other than the builder\'s counts.' : 'Another provider, or a fresh chat of the builder\'s provider, not started by the builder.'}`,
     '', `Model: use the one your own instructions name for ${risk} risk.`,
     '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
@@ -660,8 +673,9 @@ export function rulesText() {
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
    The same rules govern ${Object.keys(REPOS).filter(r => r !== REPO).join(' and ')}: "brief|pr|merge <owner/name>#<PR>".
-   Their issues live here; every change there starts at normal risk; a repo with no CI needs the checker's own
-   test run on the PASS's "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
+   Issues live here, except MABEL's: in a MABEL PR, "#n" is MABEL's own issue and "${REPO}#n" is one here.
+   Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
+   "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
 7. RELEASE the app when its work is ready. Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
@@ -719,12 +733,12 @@ function filesOf(gh, pr) {
   return files;
 }
 
-// gh reads the PR's own repo; staple reads this repo, where every issue lives.
+// gh reads the PR's own repo; staple reads this repo. The issue is read from the repo the PR's reference means.
 function loadPr(gh, n, staple = gh) {
-  const repo = gh.repo ?? REPO, pr = gh.get(`pulls/${n}`), files = filesOf(gh, pr), number = issueOf(pr, repo);
-  let issue = number ? staple.get(`issues/${number}`) : null;
+  const repo = gh.repo ?? REPO, pr = gh.get(`pulls/${n}`), files = filesOf(gh, pr), ref = issueRef(pr, repo);
+  let issue = ref ? (ref.repo === REPO ? staple : gh).get(`issues/${ref.number}`) : null;
   if (issue?.pull_request) issue = null;
-  return { pr, files, issue, comments: gh.list(`issues/${n}/comments`), repo };
+  return { pr, files, issue, issueRepo: ref?.repo ?? null, comments: gh.list(`issues/${n}/comments`), repo };
 }
 const compareTo = (gh, pr) => sha => gh.get(`compare/${sha}...${pr.head.sha}`).files ?? [];
 
@@ -732,8 +746,9 @@ const recentPrs = gh => gh.list('pulls?state=all&sort=created&direction=desc').f
 
 function judgePr(gh, n, staple = gh) {
   const x = loadPr(gh, n, staple);
-  const siblings = x.issue?.milestone ? issuesIn(staple, x.issue.milestone) : null;
-  const issuePrs = x.issue ? recentPrs(gh).filter(p => issueOf(p, x.repo) === x.issue.number).length : 0;
+  const siblings = x.issue?.milestone ? issuesIn(x.issueRepo === REPO ? staple : gh, x.issue.milestone) : null;
+  const same = p => { const r = issueRef(p, x.repo); return r?.repo === x.issueRepo && r.number === x.issue.number; };
+  const issuePrs = x.issue ? recentPrs(gh).filter(same).length : 0;
   return { ...x, problems: prProblems({ ...x, issuePrs, siblings }) };
 }
 
