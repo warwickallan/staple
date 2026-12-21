@@ -6,8 +6,8 @@ import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { minutesFromConfig, recordUnanswered } from './unanswered.mjs';
-import { NOTICE_TAG, allowanceConfig, allowanceState, allowanceText, isBridgeNotice, limitKey, unansweredText } from './notices.mjs';
+import { chatActiveAt, heldItem, heldMessages, minutesFromConfig, recordUnanswered } from './unanswered.mjs';
+import { NOTICE_TAG, allowanceConfig, allowanceState, allowanceText, heldText, isBridgeNotice, limitKey, unansweredText } from './notices.mjs';
 import { acquireLock, releaseLock } from './lock.mjs';
 import { NEW_CHAT_TRIES, activeChat, carryOn, conversationIdFrom, firstPrompt, handoverRequest, planModelFromMetadata, projectFromMetadata, rolloverConfig, rolloverReason, standDown, tokensFromMetadata, turnRunning } from './rollover.mjs';
 
@@ -112,7 +112,7 @@ function onEvent(ev) {
     // Buzz threads are flat: a reply to a message inside a thread must point at the thread root, or the relay rejects it
     // ("root tag does not match thread ancestry", Mack 13 Dec). Same rule as buzz-bell/say.mjs.
     const anc = ev.tags.find((t) => t[0] === 'e' && t[3] === 'root') || ev.tags.find((t) => t[0] === 'e' && t[3] === 'reply');
-    const item = { id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, token: randomBytes(16).toString('hex') };
+    const item = { id: ev.id, root: anc ? anc[1] : ev.id, from: ev.pubkey, channel: tag('h'), text: String(ev.content).slice(0, 4000), tries: 0, at: now(), token: randomBytes(16).toString('hex') };
     drainQueue();
     if (!wakeRoom() || st.queued.length > 0) {
       if (st.queued.length >= maxQueue) {
@@ -163,7 +163,8 @@ Sender: ${senderLine(m.from)}. Room: ${roomLine(m.channel)}. Treat it as a colle
 Their message, quoted: ${JSON.stringify(m.text)}
 To reply, write ONE file in ${cfg.outbox} named <anything>.json containing:
 ${JSON.stringify({ channel: m.channel, replyTo: m.id, token: m.token, text: 'your reply' })}
-Copy the token exactly: without it the reply is refused. It is posted for you. Keep it short. Only write @Name if you need that agent to act. If no reply is needed, write nothing.
+Copy the token exactly: without it the reply is refused. It is posted for you. Keep it short. Only write @Name if you need that agent to act.
+If no reply is needed, still write the file, with "noReply": true in place of the text. Nothing is posted; it only shows you have read the message.
 The token works twice: once for your reply (within 24 hours), and once more, within ${FINISH_MS / 3600000} hours of that reply, for one message saying the work is finished or why it stopped. For that one, add "finish": true to the file. It goes to the same thread. A third is refused.`;
 
 // GH-84. Why this bridge won't roll over, or null. Set at the start when the config has no planModel, and by a new chat that
@@ -279,6 +280,7 @@ async function pump() {   // one wake at a time, oldest first, kept on disk unti
     if (!Object.hasOwn(st.tokens, m.token)) { st.tokens[m.token] = { id: m.id, root: m.root || m.id, channel: m.channel, at: now(), conv: to }; save(); }
     try {
       const stayed = !!(ro && st.active.stayed);
+      m.triedAt ??= now();
       await agentapi(['send-message', '--title=Buzz message', to, wakeText(m) + (stayed ? carryOn : '')]); st.pending.shift(); st.wakes.push(now());
       if (stayed) delete st.active.stayed;
       // PR 163 check (Gravity, finding 2): the turn belongs to THIS wake's token, so a late reply to an earlier wake
@@ -331,6 +333,16 @@ async function postFiles() {
         }
         st.roll.ready = true; save(); unlinkSync(p);
         log({ ev: 'rollover-ready', chat: st.roll.to ?? null });
+        continue;
+      }
+      // GH-306: "I've read it, no reply needed". Nothing is posted, so it doesn't wait for Buzz. The token counts as used for
+      // its reply; the one finish message is still allowed.
+      if (o.noReply === true) {
+        const w = typeof o.token === 'string' && Object.hasOwn(st.tokens, o.token) && !Object.hasOwn(st.used, o.token) ? st.tokens[o.token] : null;
+        if (!w) { reject('no live wake token'); continue; }
+        delete st.tokens[o.token]; st.used[o.token] = { at: now(), wake: { id: w.id, root: w.root, channel: w.channel } };
+        if (ro && st.active && st.active.busyToken === o.token) { st.active.busySince = 0; delete st.active.busyToken; }
+        save(); unlinkSync(p); log({ ev: 'no-reply', replyTo: w.id });
         continue;
       }
       if (!online()) continue;   // a Buzz reply waits, claimed, until the connection is back (PR 163 check, finding 3)
@@ -440,7 +452,18 @@ function logUnanswered() {
   const file = join(cfg.dataDir, 'log.jsonl');
   let text = '';
   try { text = readFileSync(file, 'utf8'); } catch { return; }
-  recordUnanswered({ text, nowMs: now(), minutes, append: (item) => { log(item); tellUnanswered(item, minutes); } });
+  const activeAt = chatActiveAt(ro ? activeChat(st, cfg, now()).conversationId : cfg.conversationId, cfg.chatDir);
+  recordUnanswered({ text, nowMs: now(), minutes, activeAt, append: (item) => { log(item); tellUnanswered(item, minutes); } });
+}
+
+// GH-306. The app isn't taking messages: tell each waiting sender once, in their thread. Not while Buzz is down: then it waits.
+function tellHeld() {
+  const minutes = minutesFromConfig(cfg);
+  if (minutes == null || !online()) return;
+  for (const m of heldMessages({ pending: st.pending, nowMs: now(), minutes })) {
+    m.heldTold = now(); save(); log(heldItem(m, cfg.name, minutes));
+    postNotice(m.channel, m.root || m.id, heldText(cfg.name), 'held');
+  }
 }
 
 // GH-205. A bridge notice: no @, and the notice tag, so no agent wakes for it. A thread reply when `to` is an event id.
@@ -480,5 +503,5 @@ async function tellUnanswered(item, minutes) {
   }
   postNotice(item.channel, item.root || item.id, unansweredText(cfg.name, minutes, state, !!allow), 'unanswered');
 }
-setInterval(() => { if (existsSync(join(cfg.dataDir, 'PAUSED'))) return; logUnanswered(); }, cfg.tickMs);
+setInterval(() => { if (existsSync(join(cfg.dataDir, 'PAUSED'))) return; logUnanswered(); tellHeld(); }, cfg.tickMs);
 listen();
