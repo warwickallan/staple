@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, agentsNamed, ciProblems, dispatchProblems, dispatchText, issueOf, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems } from './programme.mjs';
+import { REPOS, agentsNamed, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems } from './programme.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
@@ -952,11 +952,11 @@ test('GH-296: writes to MABEL go through the caller\'s own identity, told the re
 
 test('GH-296: merge mabel#5 is refused without a "Ran:" line and merges at the head SHA with one', () => {
   const head = SHA, writes = [];
-  const staple = { repo: REPO, get: p => (p === 'issues/296' ? issue({ number: 296 }) : null), list: () => [], write: () => { throw new Error('staple write'); } };
+  const staple = { repo: REPO, get: p => { throw new Error(`staple asked for ${p}`); }, list: () => [], write: () => { throw new Error('staple write'); } };
   const mabelPr = { number: 5, title: 'GH-296: first MABEL change', body: 'Built by: Percy / Claude Code / claude-opus-5-5', state: 'open', draft: false, changed_files: 1, created_at: '2026-12-20T18:00:00Z', head: { sha: head, ref: 'gh-296-first' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
   const mabel = comments => ({
     repo: MABEL,
-    get: p => (p === 'pulls/5' ? mabelPr : null),
+    get: p => (p === 'pulls/5' ? mabelPr : p === 'issues/296' ? issue({ number: 296 }) : null),   // GH-301: "GH-296:" here is MABEL's own
     list: p => (p.startsWith('pulls/5/files') ? [{ filename: 'src/app.ts' }] : p.startsWith('issues/5/comments') ? comments : p.startsWith('commits/') ? [] : p.startsWith('pulls?state=all&head=') ? [] : p.startsWith('pulls?') ? [mabelPr] : []),
     write: args => { writes.push(args); return ''; },
   });
@@ -994,4 +994,78 @@ test('GH-296: the rules name both builders, Keel for Staple and Percy for MABEL,
   assert.match(r, /Keel builds Staple/);
   assert.match(r, /Percy builds MABEL \(FusionOSv2\/mabel\)/);
   assert.equal((r.match(/Percy/g) ?? []).length, 1);
+});
+
+// ---- GH-301: MABEL's issues live in its own repo -------------------------------------------------------------------
+test('GH-301: in a MABEL PR, the title, the branch and a bare "#n" mean MABEL\'s own issue; an explicit staple reference means one here', () => {
+  const ref = (o, repo = MABEL) => issueRef({ title: 'x', body: '', ...o }, repo), own = n => ({ repo: MABEL, number: n }), here = n => ({ repo: REPO, number: n });
+  assert.deepEqual(ref({ body: 'Closes #8\nPart of #1' }), own(8), 'the first reference, as in staple');
+  assert.deepEqual(ref({ body: 'Part of #1' }), own(1));
+  assert.deepEqual(ref({ body: 'Part of FusionOSv2/mabel#1. One commit.' }), own(1));
+  assert.deepEqual(ref({ body: 'Closes https://github.com/FusionOSv2/mabel/issues/8' }), own(8));
+  assert.deepEqual(ref({ title: 'GH-8: names' }), own(8));
+  assert.deepEqual(ref({ head: { ref: 'gh-8-names' } }), own(8));
+  assert.deepEqual(ref({ title: 'GH-8: names', body: 'Part of warwickallan/staple#301' }), own(8), 'the title wins, as it always has');
+  assert.deepEqual(ref({ body: 'Part of warwickallan/staple#301' }), here(301));
+  assert.deepEqual(ref({ body: 'Requirement: https://github.com/warwickallan/staple/issues/301' }), here(301));
+  assert.deepEqual(ref({ body: 'Unblocked by warwickallan/staple#301.\nCloses #8' }), own(8), 'a passing mention does not beat "Closes"');
+  for (const body of ['', 'Fixes four of them', 'See #8', 'Closes FusionOSv2/brain#8']) assert.equal(ref({ body }), null, body);
+  // brain and staple-app: exactly as before.
+  for (const repo of [BRAIN, APP]) {
+    assert.deepEqual(ref({ title: 'GH-259: x' }, repo), here(259));
+    assert.deepEqual(ref({ head: { ref: 'gh-261-x' } }, repo), here(261));
+    assert.deepEqual(ref({ body: 'Closes #5\nPart of warwickallan/staple#260' }, repo), here(260));
+    assert.equal(ref({ body: 'Closes #5' }, repo), null);
+  }
+});
+
+test('GH-301: merge, pr and brief read a MABEL PR\'s issue from the repo it means, and only there', () => {
+  const run = (command, body, { mabelIssues = {}, stapleIssues = {}, others = [] } = {}) => {
+    const reads = [], writes = [];
+    const mPr = { number: 9, title: 'Names', body: `${body}\n\nBuilt by: Percy (Claude)`, state: 'open', draft: false, changed_files: 1, created_at: '2026-12-21T01:00:00Z', head: { sha: SHA, ref: 'names' }, base: { ref: 'master', repo: { default_branch: 'master' } } };
+    const pass = say(`Cross-family check (Carbon, at \`${SHA.slice(0, 8)}\`): **PASS**\nRan: node tools/test-all.js, 272 pass`);
+    const client = (repo, issues, extra = {}) => ({ repo,
+      get: p => { if (p === 'pulls/9' && repo === MABEL) return mPr; const m = /^issues\/(\d+)$/.exec(p); if (!m) throw new Error(`unexpected ${repo} ${p}`); reads.push(`${repo}#${m[1]}`); return issues[m[1]] ?? null; },
+      list: () => [], write: () => { throw new Error(`${repo} write`); }, ...extra });
+    const mabel = client(MABEL, mabelIssues, {
+      list: p => (p.startsWith('pulls/9/files') ? [{ filename: 'tools/x.js' }] : p.startsWith('issues/9/comments') ? [pass] : p.startsWith('pulls?') ? [mPr, ...others] : []),
+      write: args => { writes.push(args); return ''; } });
+    const r = quietly(() => main([command, 'mabel#9'], client(REPO, stapleIssues), () => mabel));
+    return { ...r, text: r.logs.join('\n'), reads, writes };
+  };
+  const eight = issue({ number: 8, title: 'MABEL eight' }), trap = issue({ number: 8, title: 'Staple eight', state: 'closed' });
+
+  const own = run('merge', 'Closes #8\nPart of #1', { mabelIssues: { 8: eight }, stapleIssues: { 8: trap } });
+  assert.equal(own.code, 0, own.text);
+  assert.deepEqual(own.reads, [`${MABEL}#8`], 'staple is never asked for a MABEL number');
+  assert.deepEqual(own.writes, [['pr', 'merge', '9', '-R', MABEL, '--merge', '--match-head-commit', SHA]]);
+  assert.equal(run('pr', 'Closes #8', { mabelIssues: { 8: eight } }).code, 0);
+  assert.match(run('brief', 'Closes #8', { mabelIssues: { 8: eight }, stapleIssues: { 8: trap } }).text, /Issue FusionOSv2\/mabel#8: MABEL eight/);
+
+  // MABEL's issue is judged on its own state, and a number it doesn't have is not looked for here.
+  const closed = run('merge', 'Closes #8', { mabelIssues: { 8: { ...eight, state: 'closed' } }, stapleIssues: { 8: eight } });
+  assert.equal(closed.code, 1); assert.match(closed.text, /#8 is closed/);
+  const missing = run('merge', 'Closes #8', { stapleIssues: { 8: eight } });
+  assert.equal(missing.code, 1); assert.deepEqual(missing.reads, [`${MABEL}#8`]);
+
+  const cited = run('merge', 'Part of warwickallan/staple#301', { stapleIssues: { 301: issue({ number: 301, title: 'Ours' }) }, mabelIssues: { 301: trap } });
+  assert.equal(cited.code, 0, cited.text); assert.deepEqual(cited.reads, [`${REPO}#301`]);
+  assert.match(run('brief', 'Part of warwickallan/staple#301', { stapleIssues: { 301: issue({ number: 301, title: 'Ours' }) } }).text, /Issue #301: Ours/);
+
+  const none = run('merge', 'No reference at all');
+  assert.equal(none.code, 1); assert.match(none.text, /the PR names no issue/); assert.deepEqual(none.reads, []); assert.deepEqual(none.writes, []);
+
+  // The most-PRs rule counts PRs for this same issue: staple's #8 and MABEL's #8 are two issues.
+  const other = (n, body) => ({ number: n, title: 'o', body, state: 'closed', merged_at: '2026-12-21T00:00:00Z', created_at: '2026-12-20T20:00:00Z', head: { ref: 'o' } });
+  const three = b => [1, 2, 3].map(n => other(n, b));
+  assert.equal(run('pr', 'Closes #8', { mabelIssues: { 8: eight }, others: three('Part of warwickallan/staple#8') }).code, 0);
+  assert.match(run('pr', 'Closes #8', { mabelIssues: { 8: eight }, others: three('Part of #8') }).text, /#8 would have 4 PRs/);
+});
+
+test('GH-301: a MABEL PR titled "GH-1:" is not a merged PR of staple\'s #1; a brain one still is', () => {
+  const p = { number: 2, title: 'GH-1: first', body: '', merged_at: '2026-12-20T20:00:00Z' };
+  const count = (issueRepo, prRepo) => mergedForIssue({ repo: issueRepo, number: 1, prsByRepo: [{ repo: prRepo, prs: [p] }] }).length;
+  assert.deepEqual([count(REPO, MABEL), count(MABEL, MABEL), count(REPO, BRAIN), count(REPO, REPO)], [0, 1, 1, 1]);
+  assert.equal(prNamesIssue({ title: 'x', body: 'Part of warwickallan/staple#1' }, MABEL, REPO, 1), true, 'an explicit reference still counts');
+  assert.match(rulesText(), /in a MABEL PR, "#n" is MABEL's own issue/);
 });
