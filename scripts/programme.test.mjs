@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
+import { REPOS, isTestFile, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
@@ -1219,4 +1219,78 @@ test('GH-24: ready works out its settings from the caller\'s name, and never let
   // The command takes --as in any order, and once.
   const c = readyCase(); assert.equal(c.go('--as', 'Keel', '--to', 'Carbon').code, 0); assert.match(c.room[0], /^@Carbon/);
   assert.match(readyCase().go('--as', 'Keel', '--as', 'Percy').text, /usage: ready/);
+});
+
+// ---- GH-308: the checker's own patch, plus the test it asked for -------------------------------------------------------
+// The shapes are the three real cases of 21 Dec 2026, with made-up names: two only added lines to a test, one also removed some.
+const FIX = '--- a/tools/loop.js\n+++ b/tools/loop.js\n@@ -1,2 +1,2 @@\n keep\n-old\n+new';
+const fixed = { filename: 'tools/loop.js', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1,2 +1,2 @@\n keep\n-old\n+new' };
+const added = (filename = 'tools/test-loop.js', o = {}) => ({ filename, status: 'modified', additions: 2, deletions: 0, patch: '@@ -5,2 +5,4 @@\n a\n+one\n+two\n b', ...o });
+const failWith = (who = 'Carbon', login = 'carbon-wa[bot]') => say(`Cross-family check (${who}, at \`${OLD.slice(0, 8)}\`): **FAIL**\nBlocks: now broken: x\n\`\`\`diff\n${FIX}\n\`\`\``, login);
+const confirms = (rest = 'Ran: tools/test-loop.js, 5 passed', o = {}) => verdict('PASS', rest, 'Carbon', o.sha);
+const after = (files, comments = [failWith(), confirms()], o = {}) => checkProblems({ ...job(), comments, compare: () => files, ...o });
+
+test('GH-308: the same checker confirms its patch plus added test lines, with no fresh session', () => {
+  assert.deepEqual(after([fixed, added()]), []);
+  assert.deepEqual(after([fixed, added('tools/test-loop.js', { status: 'added' })]), [], 'a new test file only adds lines');
+  assert.deepEqual(after([fixed, added(), added('scripts/y.test.mjs')], [failWith(), confirms('Ran: test-loop and y.test.mjs')]), []);
+  assert.deepEqual(after([fixed, added()], undefined, { repo: MABEL }), []);
+});
+
+test('GH-308: anything more than added test lines still needs a fresh re-check', () => {
+  const refused = {
+    'a test line removed': [fixed, added(undefined, { additions: 1, deletions: 1, patch: '@@ -5,2 +5,2 @@\n a\n-b\n+c' })],
+    'only removals': [fixed, added(undefined, { additions: 0, deletions: 1, patch: '@@ -5,2 +5,1 @@\n a\n-b' })],
+    'another file': [fixed, added('tools/other.js')],
+    'a new file that is not a test': [fixed, added('tools/helper.js', { status: 'added' })],
+    'a deletion the text does not show': [fixed, added(undefined, { deletions: 1 })],
+    'a test whose mode changed, not its text': [fixed, added(undefined, { additions: 0, patch: undefined })],
+    'a renamed test': [fixed, added(undefined, { status: 'renamed' })],
+    'a test GitHub shows no text for': [fixed, added(undefined, { patch: undefined })],
+    'a test GitHub cut short': [fixed, added(undefined, { additions: 900 })],
+    'no counts from GitHub': [fixed, added(undefined, { additions: undefined, deletions: undefined })],
+    'the patch with a change': [{ ...fixed, patch: fixed.patch + '\n+more' }, added()],
+    'the patch left out': [added()],
+    'more files than GitHub lists': [fixed, ...Array.from({ length: 299 }, (_, i) => added(`tools/test-loop${i}.js`))],
+  };
+  for (const [why, files] of Object.entries(refused)) has(after(files), /fresh session/, why);
+  has(after([fixed, added()], [failWith(), verdict('PASS', 'Ran: test-loop', 'Gravity')]), /fresh session/, 'another checker');
+  has(after([fixed, added()], [failWith(), confirms(undefined, { sha: OLD.slice(0, 8) })]), /older version/);
+  has(after([fixed, added()], [failWith()]), /older version/, 'added tests are never waved through without a verdict');
+  assert.deepEqual(after(refused['a test line removed'], [failWith(), verdict('PASS', '', 'Carbon, fresh re-check')]), [], 'a fresh re-check still settles it');
+});
+
+test('GH-308: the confirming verdict names every added test and has a "Ran:" line', () => {
+  const c = rest => after([fixed, added()], [failWith(), confirms(rest)]);
+  for (const rest of ['', 'The test-loop test is good.', 'Ran: everything', 'Ran: test-loop-extra', 'Ran: my-test-loop']) has(c(rest), /must name them \(tools\/test-loop\.js\) and say what it ran on a "Ran:" line/, rest);
+  has(after([fixed, added(), added('tools/test-b.js')]), /must name them \(tools\/test-loop\.js, tools\/test-b\.js\)/);
+  assert.deepEqual(after([fixed], [failWith(), confirms('')]), [], 'the patch alone needs neither, as before');
+});
+
+test('GH-308: a checker from the builder\'s own provider keeps its FAIL\'s standing', () => {
+  const pass = say(`Cross-family check (Veritas, at \`${SHA.slice(0, 8)}\`): **PASS**\nRan: test-loop`, 'veritas-wa[bot]');
+  assert.deepEqual(after([fixed, added()], [failWith('Veritas, fresh', 'veritas-wa[bot]'), pass]), []);
+  has(after([fixed, added()], [failWith('Veritas', 'veritas-wa[bot]'), pass]), /fresh checker whose verdict says "fresh"/);
+});
+
+test('GH-308: one narrow rule says what a test file is, and `rules` prints it', () => {
+  for (const f of ['scripts/programme.test.mjs', 'app/server/src/x.test.ts', 'app/ui/src/X.test.tsx', 'src/core/llm.test.mjs', 'tools/test-loop.js', 'app/src/test/java/a/FeedTest.kt', 'app/src/testDebug/java/a/ShotTest.kt']) assert.ok(isTestFile(f), f);
+  for (const f of ['src/bin/honcho-test.mjs', 'scripts/staple-test-install.mjs', 'app/staple-tests.txt', 'app/server/src/__tests__/helper.ts', 'src/test/fetchGuard.mjs', 'app/src/test/java/a/FakeServer.kt', 'app/src/main/java/a/FeedTest.kt',
+    'cockpit/test-x.js', 'tools/test-data.json', 'tools/sub/test-x.js', 'tools/latest-x.js', 'x.test.mjs.bak', '.github/workflows/tests.yml', 'carbon-buzz/test.mjs']) assert.ok(!isTestFile(f), f);
+  assert.match(rulesText(), /lines added\s+to test files \(\*\.test\.js\/ts and kin, tools\/test-\*\.js, app\/src\/test\*\/\.\.\.Test\.kt\)/);
+});
+
+test('GH-308: ready and brief tell the checker it can confirm in the same chat, and only then', () => {
+  const fail = failWith();
+  const c = readyCase({ comments: [fail], compare: [fixed, added()] });
+  assert.equal(who(c), 'Carbon');
+  assert.match(c.room[0], /Only your patch and added tests \(tools\/test-loop\.js\) changed, so you can confirm in the same chat/);
+  assert.ok(!/use a new chat/.test(c.room[0]));
+  const other = readyCase({ comments: [fail], compare: [fixed, added('tools/other.js')] });
+  assert.equal(who(other), 'Carbon'); assert.match(other.room[0], /use a new chat and say "fresh"/);
+  const another = readyCase({ comments: [fail], compare: [fixed, added()] }); another.go('--to', 'Gravity');
+  assert.match(another.room[0], /^@Gravity[\s\S]*use a new chat and say "fresh"/, 'not the one who wrote the patch');
+  const b = fix => briefText({ pr: pr(), files: [], issue: issue(), comments: [fail], fix, ci: [] });
+  assert.match(b([fixed, added()]), /added tests \(tools\/test-loop\.js\) changed\. Whoever failed it can confirm in the same chat/);
+  assert.ok(!/same chat/.test(b([fixed, added('tools/other.js')])));
 });

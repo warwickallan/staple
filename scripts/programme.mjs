@@ -375,6 +375,21 @@ export function sameChanges(a, b) {
   const x = changesOf(a), y = changesOf(b);
   return x.size > 0 && x.size === y.size && [...x].every(([f, l]) => JSON.stringify(y.get(f)) === JSON.stringify(l));
 }
+// GH-308: what counts as a test file, in all four repos: *.test.js/ts and kin (here and brain), tools/test-*.js (MABEL) and
+// app/src/test*/...Test.kt (staple-app). Helpers, fixtures, test lists and folders named "test" don't count.
+const TEST_FILE = /\.test\.[cm]?[jt]sx?$|^tools\/test-[^/]+\.js$|^app\/src\/test(Debug)?\/.+Test\.kt$/;
+export const isTestFile = f => TEST_FILE.test(f);
+// What a change holds beyond the checker's own patch: [] when nothing, the test files when it only adds lines to those, else
+// null. files is GitHub's compare list. A file it can't show in full (too big, binary, renamed, past its 300) gives null.
+export function testsBeside(patch, files = []) {
+  const mine = changesOf(patch), extra = files.filter(f => !mine.has(f.filename));
+  if (files.length >= 300 || !sameChanges(patch, files.filter(f => mine.has(f.filename)))) return null;
+  const onlyAdds = f => { const l = changesOf([f]).get(f.filename); return ['added', 'modified'].includes(f.status) && f.deletions === 0 && l.length > 0 && l.length === f.additions; };
+  return extra.every(f => isTestFile(f.filename) && onlyAdds(f)) ? extra.map(f => f.filename) : null;
+}
+const RAN = /^[\s*-]*Ran:\s*\S/im;
+// Does a verdict name this test file, by its path, its name, or its name without the ending?
+const namesFile = (body, f) => new RegExp(`(?<![\\w-])${f.split('/').at(-1).replace(/(\.test)?\.\w+$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(body ?? '');
 // The patch a checker attached to a FAIL, in ```diff or ```patch blocks.
 export const patchOf = body => [...String(body ?? '').replace(/\r/g, '').matchAll(/```(?:diff|patch)\n([\s\S]*?)```/g)].map(m => m[1]).join('\n') || null;
 const agentOf = login => String(login ?? '').replace(/(-wa)?\[bot\]$/, '').toLowerCase();
@@ -470,11 +485,15 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   const recheck = verdicts.at(-2)?.verdict === 'FAIL', fails = verdicts.filter(v => v.verdict === 'FAIL').length;
   // The checker's own patch, applied unchanged (rule 5): that checker may confirm it at the new head without a fresh
   // session, because nothing changed since its FAIL but its patch. It keeps the FAIL's own standing (fresh or not).
+  // GH-308: the same when the builder also added tests, if the verdict names them and says what it ran.
   const prev = recheck ? verdicts.at(-2) : null, prevPatch = prev ? patchOf(prev.body) : null, agent = w => agentsNamed(w)[0];
-  const patchOnly = Boolean(prevPatch && compare && prev.sha && agent(prev.who) && agent(prev.who) === agent(last.who)
-    && prev.poster === last.poster && sameChanges(prevPatch, compare(prev.sha) ?? []));
+  const beside = prevPatch && compare && prev.sha && agent(prev.who) && agent(prev.who) === agent(last.who)
+    && prev.poster === last.poster ? testsBeside(prevPatch, compare(prev.sha) ?? []) : null;
+  const patchOnly = Boolean(beside), unnamed = (beside ?? []).filter(f => !namesFile(last.body, f));
   const fresh = /\bfresh\b/i.test(last.who) || (patchOnly && /\bfresh\b/i.test(prev.who));
   if (recheck && !fresh && !patchOnly) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
+  if (beside?.length && !/\bfresh\b/i.test(last.who) && (unnamed.length || !RAN.test(last.body ?? '')))
+    return [`the change since the FAIL is the checker's patch plus tests, so the verdict must name them (${beside.join(', ')}) and say what it ran on a "Ran:" line`];
   if (builder === checker) {
     if (risk === 'high') return [`high risk needs a checker from another provider; builder and checker are both ${builder}`];
     if (!fresh) return [`builder and checker are both ${builder}: use another provider, or a fresh checker whose verdict says "fresh"`];
@@ -618,7 +637,7 @@ export function dispatchText({ repo = REPO, issue, merged = [], gap = null }) {
 export const CHECKERS = Object.freeze(['Gravity', 'Veritas', 'Carbon']);
 export const roomFor = repo => rulesFor(repo).room ?? 'staple';
 const verdictsOn = ({ pr, comments = [] }) => comments.filter(c => TRUSTED.has(c.user?.login)).map(c => ({ v: parseVerdict(c, pr.head.sha), body: c.body })).filter(x => x.v)
-  .map(x => ({ ...x.v, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(x.body)?.[1] ?? '' }));
+  .map(x => ({ ...x.v, body: x.body, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(x.body)?.[1] ?? '' }));
 const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
 
 // Who could give a PASS that counts? Each checker's PASS is tried against checkProblems itself, so the asking and the
@@ -647,15 +666,22 @@ export function readyPlan({ problems = [], ci, to = null, ...x }) {
   const can = whoMayCheck(x);
   if (!can.length) return { refuse: ['no checker\'s verdict would count here: ask Marley'] };
   if (to && !can.some(n => n.toLowerCase() === to.toLowerCase())) return { refuse: [`${to}'s verdict wouldn't count here (${risk} risk, built by ${builtBy(pr).replace(/@/g, '')}); ask ${can.join(' or ')}`] };
-  return { ask: to ? can.filter(n => n.toLowerCase() === to.toLowerCase()) : can, risk, room: roomFor(repo), recheck: last?.verdict === 'FAIL', needs: open };
+  const ask = to ? can.filter(n => n.toLowerCase() === to.toLowerCase()) : can, recheck = last?.verdict === 'FAIL';
+  return { ask, risk, room: roomFor(repo), recheck, confirm: recheck && agentsNamed(last.who)[0] === ask[0].toLowerCase() ? testsToConfirm(last, x.compare?.(last.sha)) : null, needs: open };
+}
+// GH-308: the tests added beside the checker's own patch since its FAIL, or null when that isn't all that changed.
+function testsToConfirm(fail, files) {
+  const patch = patchOf(fail.body), tests = patch && files ? testsBeside(patch, files) : null;
+  return tests?.length ? tests : null;
 }
 
 // The start of every ask. Finding it in the room is how a repeat is recognised, so it holds the PR and the whole commit.
 export const askStart = (name, pr) => `@${name} ready to check: ${pr.html_url} at \`${pr.head.sha}\``;
-export function askText({ name, pr, repo = REPO, risk, recheck }) {
+export function askText({ name, pr, repo = REPO, risk, recheck, confirm }) {
   const plain = (s, n) => String(s ?? '').replace(/@/g, '').replace(/\s+/g, ' ').trim().slice(0, n);   // only the checker is mentioned
   return [`${askStart(name, pr)}. Risk ${risk.toUpperCase()}.`, `${plain(pr.title, 160)} (built by ${plain(builtBy(pr), 80)})`,
-    ...(recheck ? ['This is a RE-CHECK of a FAIL: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
+    ...(confirm ? [`This is a RE-CHECK of your FAIL. Only your patch and added tests (${plain(confirm.join(', '), 300)}) changed, so you can confirm in the same chat: name those tests and say what you ran on a "Ran:" line.`]
+      : recheck ? ['This is a RE-CHECK of a FAIL: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
     ...(rulesFor(repo).ci ? [] : ['This repo has no CI: put your own test run on a "Ran:" line.']),
     `Brief: node scripts/programme.mjs brief ${repo === REPO ? '' : `${repo}#`}${pr.number}`].join('\n');
 }
@@ -666,12 +692,14 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REP
   const where = repo === REPO ? '' : `${repo} `;
   const noCi = rulesFor(repo).ci ? [] : ['', `${repo} has no CI: run its tests yourself and put what ran, with the counts, on a "Ran:" line. A PASS without one doesn't count.`];
   const verdict = re => `Your verdict's first line: Cross-family check (<your name>${re}, at \`${at}\`): **PASS** or **FAIL**`;
+  const confirm = fail && testsToConfirm(fail, fix);
   if (fail) return [
     `RE-CHECK of ${where}PR ${pr.number} (${pr.html_url ?? ''}): the fixes since \`${fail.sha}\`, now at \`${at}\`.`,
     '', 'The FAIL being answered:', fail.body.trim(),
     '', 'The fix:', ...(fix ?? []).map(f => `--- ${f.filename}\n${f.patch ?? '(no text diff)'}`),
     '', 'Tests on this commit:', ...(ci ?? []).map(r => `  ${r.status}  ${r.name}`),
     '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.', ...noCi,
+    ...(confirm ? ['', `Only the checker's own patch and added tests (${confirm.join(', ')}) changed. Whoever failed it can confirm in the same chat, leaving out "fresh re-check": name those tests and put what you ran on a "Ran:" line.`] : []),
     `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), 'Then @mention Marley in Buzz #staple with the verdict.',
   ].join('\n');
   const intro = String(issue?.body ?? '').replace(/\r/g, '').split(/\n\s*\n|\n#/)[0].trim();
@@ -686,7 +714,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, repo = REP
     '', `Files changed (${files.length}):`, ...files.slice(0, 40).map(f => `  ${f}`), ...(files.length > 40 ? ['  ...'] : []),
     '', 'Run the tests that prove each point and the suites for these files. List what ran, and what you couldn\'t run, on a "Ran:" line.', ...noCi,
     `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
-    'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check.',
+    'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check. If you also ask for a test, you can confirm both in the same chat.',
     'At most 5 findings, ranked; each note one line. Out of scope: style, naming, refactors, anything outside the diff.',
     verdict(''), 'A new chat from the builder\'s own provider adds ", fresh". Then @mention Marley in Buzz #staple with the verdict.',
   ].join('\n');
@@ -719,7 +747,9 @@ export function rulesText() {
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
    diff block; if the builder applies it unchanged, no re-check, and the same checker may confirm it at the new
-   commit without a fresh session (only while the change since its FAIL is exactly that patch). Otherwise one re-check by a fresh session given
+   commit without a fresh session, while the change since its FAIL is exactly that patch, or that patch plus lines added
+   to test files (*.test.js/ts and kin, tools/test-*.js, app/src/test*/...Test.kt). Then its verdict names those test files and
+   has a "Ran:" line. A test line removed or changed, or any other file, needs a fresh one. Otherwise one re-check by a fresh session given
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
