@@ -58,15 +58,19 @@ async function render() {
   await act(() => undefined);
 }
 
-function byLabel<T extends Element>(label: string) {
-  const el = container!.querySelector<T>(`[aria-label="${label}"]`);
-  if (!el) throw new Error(`No element labelled "${label}"`);
-  return el;
+async function byLabel<T extends Element>(label: string): Promise<T> {
+  return vi.waitFor(() => {
+    const el = container!.querySelector<T>(`[aria-label="${label}"]`);
+    if (!el) throw new Error(`No element labelled "${label}"`);
+    return el;
+  });
 }
-function button(text: string) {
-  const el = [...container!.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
-  if (!el) throw new Error(`No button "${text}"`);
-  return el;
+async function button(text: string): Promise<HTMLButtonElement> {
+  return vi.waitFor(() => {
+    const el = [...container!.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
+    if (!el) throw new Error(`No button "${text}"`);
+    return el;
+  });
 }
 async function type(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) {
   const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype
@@ -104,33 +108,46 @@ describe("ProjectDocuments (GH-31)", () => {
 
   it("shows the tree and creates a new page under the chosen parent", async () => {
     await render();
-    const nav = byLabel<HTMLElement>("Project pages");
-    expect([...nav.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["About", "Runbook", "Release steps"]);
+    const nav = await byLabel<HTMLElement>("Project pages");
+    await vi.waitFor(() => {
+      expect([...nav.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["About", "Runbook", "Release steps"]);
+    });
     expect((nav.querySelectorAll("button")[2] as HTMLElement).style.paddingLeft).toBe("1.5rem");
 
     api.upsert.mockResolvedValue({ ...page("rollback", "runbook", "Rollback"), body: "# Rollback\n" });
-    await type(byLabel<HTMLInputElement>("Page title"), "Rollback");
-    await type(byLabel<HTMLSelectElement>("Parent page"), "runbook");
-    await click(button("Create page"));
-    expect(api.upsert).toHaveBeenCalledWith("p1", "rollback", expect.objectContaining({ title: "Rollback", parentKey: "runbook", baseRevisionId: null }));
+    await type(await byLabel<HTMLInputElement>("Page title"), "Rollback");
+    await type(await byLabel<HTMLSelectElement>("Parent page"), "runbook");
+    await click(await button("Create page"));
+    await vi.waitFor(() => {
+      expect(api.upsert).toHaveBeenCalledWith("p1", "rollback", expect.objectContaining({ title: "Rollback", parentKey: "runbook", baseRevisionId: null }));
+    });
   });
 
   it("keeps the person's text and says so when someone else saved first", async () => {
     await render();
-    await click(button("Runbook"));
-    await type(byLabel<HTMLTextAreaElement>("Page text"), "# my edit\n");
+    await click(await button("Runbook"));
+    const editor = await byLabel<HTMLTextAreaElement>("Page text");
+    await vi.waitFor(() => expect(editor.value).toBe("# v1\n"));
+    await type(editor, "# my edit\n");
     api.upsert.mockRejectedValue(new ApiError("Document was updated by someone else", 409, { error: "Document was updated by someone else" }));
-    await click(button("Save"));
-    expect(api.upsert).toHaveBeenCalledWith("p1", "runbook", expect.objectContaining({ body: "# my edit\n", baseRevisionId: "rev-runbook-1" }));
-    expect(container!.querySelector('[role="alert"]')?.textContent).toContain("Someone else saved this page");
-    expect(byLabel<HTMLTextAreaElement>("Page text").value).toBe("# my edit\n");
+    await click(await button("Save"));
+    await vi.waitFor(() => {
+      expect(api.upsert).toHaveBeenCalledWith("p1", "runbook", expect.objectContaining({ body: "# my edit\n", baseRevisionId: "rev-runbook-1" }));
+      expect(container!.querySelector('[role="alert"]')?.textContent).toContain("Someone else saved this page");
+    });
+    expect((await byLabel<HTMLTextAreaElement>("Page text")).value).toBe("# my edit\n");
 
     api.get.mockResolvedValue({ ...page("runbook", null, "Runbook", 2), body: "# their edit\n", links: [] });
-    await click(button("Keep my text and save over theirs next"));
-    expect(byLabel<HTMLTextAreaElement>("Page text").value).toBe("# my edit\n");
+    await click(await button("Keep my text and save over theirs next"));
+    await vi.waitFor(() => {
+      expect(container!.textContent).toContain("Version 2");
+    });
+    expect((await byLabel<HTMLTextAreaElement>("Page text")).value).toBe("# my edit\n");
     api.upsert.mockResolvedValue({ ...page("runbook", null, "Runbook", 3), body: "# my edit\n" });
-    await click(button("Save"));
-    expect(api.upsert).toHaveBeenLastCalledWith("p1", "runbook", expect.objectContaining({ body: "# my edit\n", baseRevisionId: "rev-runbook-2" }));
+    await click(await button("Save"));
+    await vi.waitFor(() => {
+      expect(api.upsert).toHaveBeenLastCalledWith("p1", "runbook", expect.objectContaining({ body: "# my edit\n", baseRevisionId: "rev-runbook-2" }));
+    });
   });
 
   it("restores an earlier version", async () => {
@@ -141,9 +158,13 @@ describe("ProjectDocuments (GH-31)", () => {
     ]);
     api.restore.mockResolvedValue({ ...page("runbook", null, "Runbook", 3), body: "# v1\n" });
     await render();
-    await click(button("Runbook"));
-    expect(container!.textContent).toContain("by an agent");
-    await click(button("Restore version 1"));
-    expect(api.restore).toHaveBeenCalledWith("p1", "runbook", "rev-runbook-1");
+    await click(await button("Runbook"));
+    await vi.waitFor(() => {
+      expect(container!.textContent).toContain("by an agent");
+    });
+    await click(await button("Restore version 1"));
+    await vi.waitFor(() => {
+      expect(api.restore).toHaveBeenCalledWith("p1", "runbook", "rev-runbook-1");
+    });
   });
 });
