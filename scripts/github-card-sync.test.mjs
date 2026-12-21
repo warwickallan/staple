@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sync } from './github-card-sync.mjs';
+import { firstIssueNumber, plan, sync } from './github-card-sync.mjs';
 
 const config = { repo: 'owner/name', label: 'staple', company: 'company', paperclip: 'http://127.0.0.1:3200' };
 const url = number => `https://github.com/owner/name/issues/${number}`;
@@ -99,4 +99,17 @@ test('a refused status change (403) is reported and the run carries on; other fa
   assert.ok(logged.some(entry => entry.type === 'update-refused'));
   const g = fixture(issues, [card('a', 12)], 500);
   await assert.rejects(g.run(true), /HTTP 500/);
+});
+
+test('plan reports reopened issues and compares all linked cards when label is omitted', () => {
+  assert.equal(firstIssueNumber(`See ${url(7)} and ${url(8)}`, 'owner/name'), 7);
+  const actions = plan(
+    [issue(13, { state: 'open' }), issue(14, { state: 'closed', state_reason: 'completed', labels: [] })],
+    [card('done-card', 13, { status: 'done' }), card('open-card', 14, { status: 'todo' })],
+    { repo: 'owner/name' },
+  );
+  assert.deepEqual(actions, [
+    { type: 'reopened', number: 13, card: 'done-card' },
+    { type: 'update', number: 14, card: 'open-card', status: 'done' },
+  ]);
 });

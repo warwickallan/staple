@@ -4,6 +4,7 @@
 //
 //   node scripts/programme.mjs rules                print the procedure
 //   node scripts/programme.mjs status               every open release, its items, and anything out of place
+//   node scripts/programme.mjs mismatches [--repo <owner/name>] [--board <url>] [--company <id>] [--key <file>]  where GitHub and the board disagree (read-only)
 //   node scripts/programme.mjs overnight            overnight scheduled checks on the HP and their last run
 //   node scripts/programme.mjs setup                create or repair the labels
 //   node scripts/programme.mjs pr <n>               may this PR be built and merged under the rules? (the gate runs this)
@@ -28,6 +29,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { issueOfPr, parseVerdict, summariseCi, traceLine } from './trace.mjs';
 import { DISK, diskCheck } from './disk-room.mjs';
 import { EXIT_FINDINGS, REPORT_DIR } from './memory-routine.mjs';
+import { firstIssueNumber, plan as cardSyncPlan } from './github-card-sync.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -70,6 +72,8 @@ export const REPOS = Object.freeze({
   'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'mabel', base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
+// GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues).
+export const ISSUE_REPOS = Object.freeze(Object.keys(REPOS).filter(r => r === REPO || REPOS[r].ownIssues));
 // "<n>", "<owner/name>#<n>" or "<name>#<n>"; null if it isn't a PR in a governed repo.
 export function parseTarget(arg) {
   const s = String(arg ?? '').trim();
@@ -643,6 +647,93 @@ export function dispatchText({ repo = REPO, issue, merged = [], gap = null }) {
   return lines.join('\n');
 }
 
+// ---- GH-314: board vs GitHub mismatches (read-only, no AI) -----------------------------------------------------
+
+export const NO_ISSUE_LABELS = Object.freeze(['no-issue', 'operations', 'research']);
+
+// Cards that properly have no GitHub issue (operations, research) can carry "No issue: <reason>" in their description
+// or one of the NO_ISSUE_LABELS on the card itself.
+export function cardHasNoIssueMark(card) {
+  if (/^\s*No issue:\s*\S/im.test(String(card?.description ?? ''))) return true;
+  return (card?.labels ?? []).some(l => NO_ISSUE_LABELS.includes(String(typeof l === 'string' ? l : l?.name ?? '').trim().toLowerCase()));
+}
+
+// Reuses github-card-sync's plan() for issue-linked disagreements, and flags open parent cards with no issue link
+// unless marked as properly having no issue.
+export function findMismatches({ repos = ISSUE_REPOS, issuesByRepo = {}, cards = [] }) {
+  const byId = new Map(cards.map(c => [c.id, c]));
+  const cardLabel = id => byId.get(id)?.identifier || id;
+  const out = [];
+  for (const repo of repos) {
+    const actions = cardSyncPlan(issuesByRepo[repo] ?? [], cards, { repo });
+    for (const a of actions) {
+      if (a.type === 'duplicate') {
+        out.push({ kind: 'duplicate', repo, number: a.number, cards: a.cards.map(cardLabel) });
+      } else if (a.type === 'reopened') {
+        const c = byId.get(a.card);
+        out.push({ kind: 'open-issue', repo, number: a.number, card: cardLabel(a.card), status: c?.status ?? 'done', title: c?.title ?? '' });
+      } else if (a.type === 'update' || a.type === 'assigned-skip') {
+        const c = byId.get(a.card);
+        out.push({ kind: 'closed-issue', repo, number: a.number, desired: a.status ?? a.desired, assigned: a.type === 'assigned-skip', card: cardLabel(a.card), status: c?.status ?? '', title: c?.title ?? '' });
+      }
+    }
+  }
+  for (const card of cards) {
+    if (card.parentId || card.status === 'done' || card.status === 'cancelled') continue;
+    if (repos.some(repo => firstIssueNumber(card.description, repo) !== null)) continue;
+    if (cardHasNoIssueMark(card)) continue;
+    out.push({ kind: 'no-issue', card: card.identifier || card.id, status: card.status, title: card.title ?? '' });
+  }
+  return out;
+}
+
+export function formatMismatches({ repos = ISSUE_REPOS, cardsCount = 0, mismatches = [] }) {
+  if (!mismatches.length) return `No mismatches (${repos.join(', ')}; ${cardsCount} cards).`;
+  const ref = m => (m.repo === REPO ? `#${m.number}` : `${m.repo}#${m.number}`);
+  const lines = [`MISMATCHES (${mismatches.length}):`];
+  for (const m of mismatches) {
+    if (m.kind === 'closed-issue') lines.push(`  - closed issue, open card: ${ref(m)} is closed (${m.desired}), but ${m.card} is ${m.status}${m.assigned ? ' (assigned to a person)' : ''} — ${m.title}`);
+    else if (m.kind === 'open-issue') lines.push(`  - open issue, finished card: ${ref(m)} is open, but ${m.card} is ${m.status} — ${m.title}`);
+    else if (m.kind === 'duplicate') lines.push(`  - duplicate cards: ${ref(m)} has ${m.cards.length} live cards (${m.cards.join(', ')})`);
+    else if (m.kind === 'no-issue') lines.push(`  - no issue link: ${m.card} [${m.status}] ${m.title}`);
+  }
+  if (mismatches.some(m => m.kind === 'no-issue')) {
+    lines.push('For cards that properly have no issue (operations, research), add "No issue: <reason>" to the description or label them "no-issue".');
+  }
+  return lines.join('\n');
+}
+
+export function readBoard(opts = {}, env = process.env, run = exec, exists = existsSync) {
+  const args = [join(dirname(fileURLToPath(import.meta.url)), 'board-read.mjs')];
+  if (opts.board) args.push('--board', opts.board);
+  if (opts.company) args.push('--company', opts.company);
+  let keyFile = opts.keyFile ?? null;
+  if (!keyFile && !env.STAPLE_BOARD_KEY && !env.PAPERCLIP_API_KEY) {
+    const me = ghAgent(env.STAPLE_GH);
+    const candidate = me ? `${env.STAPLE_AGENT_ROOT || AGENT_ROOT}/${me}/claim-response.json` : null;
+    if (candidate && exists(candidate)) keyFile = candidate;
+  }
+  if (keyFile) args.push('--key', keyFile);
+  return JSON.parse(run(process.execPath, args));
+}
+
+function parseMismatchesArgs(args) {
+  const out = { repos: [], board: null, company: null, keyFile: null };
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i], next = args[i + 1];
+    if (w === '--repo' && next) {
+      const resolved = Object.keys(REPOS).find(r => r.toLowerCase() === next.toLowerCase()) ?? SHORT[next.toLowerCase()];
+      if (!resolved) return { bad: `"${next}" is not a governed repo (${Object.keys(REPOS).join(', ')})` };
+      if (!out.repos.includes(resolved)) out.repos.push(resolved);
+      i++;
+    } else if ((w === '--board' || w === '--paperclip') && next) { out.board = next; i++; }
+    else if (w === '--company' && next) { out.company = next; i++; }
+    else if (w === '--key' && next) { out.keyFile = next; i++; }
+    else return { bad: 'usage: mismatches [--repo <owner/name>] [--board <url>] [--company <id>] [--key <file>]' };
+  }
+  return out;
+}
+
 // ---- GH-24: asking for the check --------------------------------------------------------------------------------
 // The agents who check, in the order they're asked (AGENTS.md names Gravity and Veritas; Carbon is the spare).
 export const CHECKERS = Object.freeze(['Gravity', 'Veritas', 'Carbon']);
@@ -961,10 +1052,22 @@ function readyArgs(rest) {
   return out;
 }
 
-export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv))) {
+export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = opts => readBoard(opts)) {
   const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
+  if (command === 'mismatches') {
+    const parsed = parseMismatchesArgs(argv.slice(1));
+    if (parsed.bad) return say([parsed.bad]);
+    const repos = parsed.repos.length ? parsed.repos : [...ISSUE_REPOS];
+    const clients = {};
+    const client = r => (r === REPO ? gh : (clients[r] ??= ghFor(r)));
+    const issuesByRepo = Object.fromEntries(repos.map(r => [r, client(r).list('issues?state=all').filter(i => !i.pull_request)]));
+    const cards = board({ board: parsed.board, company: parsed.company, keyFile: parsed.keyFile });
+    const mismatches = findMismatches({ repos, issuesByRepo, cards });
+    console.log(formatMismatches({ repos, cardsCount: cards.length, mismatches }));
+    return mismatches.length ? 1 : 0;
+  }
   if (command === 'overnight') {
     const report = overnight();
     console.log(formatOvernight(report));
