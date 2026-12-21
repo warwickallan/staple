@@ -293,7 +293,7 @@ test('one release a day: a second release the same UTC day is refused, the next 
 });
 
 // ---- GH-262: the FusionOSv2 repos, under the same rules ----
-const BRAIN = 'FusionOSv2/brain', APP = 'FusionOSv2/staple-app';
+const BRAIN = 'FusionOSv2/brain', APP = 'FusionOSv2/staple-app', MABEL = 'FusionOSv2/mabel';
 
 test('GH-262 Done when 1: brief, pr and merge take "<owner/name>#<n>" for the allow-listed repos; a plain number is still staple', () => {
   assert.deepEqual(parseTarget('12'), { repo: REPO, number: 12 });
@@ -301,7 +301,7 @@ test('GH-262 Done when 1: brief, pr and merge take "<owner/name>#<n>" for the al
   assert.deepEqual(parseTarget('fusionosv2/Staple-App#3'), { repo: APP, number: 3 });
   assert.deepEqual(parseTarget('brain#7'), { repo: BRAIN, number: 7 });
   for (const bad of ['other/brain#5', 'FusionOSv2/other#1', 'brain#', '#5', 'brain#5x', '../x#1', '']) assert.equal(parseTarget(bad), null, bad);
-  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, REPO].sort());
+  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, REPO].sort(), 'GH-296 adds MABEL; the list is still exact');
   // Their issues live in staple: GH-<n> or an explicit staple reference; a bare "#n" there is that repo's own issue.
   assert.equal(issueOf({ title: 'GH-259: rebuild', body: '' }, BRAIN), 259);
   assert.equal(issueOf({ title: 'x', head: { ref: 'gh-261-lens' }, body: '' }, BRAIN), 261);
@@ -915,4 +915,83 @@ test('GH-222: exit code 3 is FINDINGS (with agent count from latest reports when
     assert.ok(sMixed.text.indexOf('OVERNIGHT FINDINGS:') < sMixed.text.indexOf('Release 6: Next'));
     assert.match(sMixed.text, /REFUSED/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- GH-296: MABEL (FusionOSv2/mabel) runs on this process like brain: no CI, so a PASS carries a "Ran:" line ----
+const quietly = fn => { const logs = [], real = console.log; console.log = m => logs.push(String(m)); try { return { code: fn(), logs }; } finally { console.log = real; } };
+test('GH-296: mabel#n and FusionOSv2/mabel#n name the MABEL repo', () => {
+  assert.deepEqual(parseTarget('mabel#7'), { repo: MABEL, number: 7 });
+  assert.deepEqual(parseTarget('FusionOSv2/mabel#5'), { repo: MABEL, number: 5 });
+  assert.deepEqual(parseTarget('fusionosv2/MABEL#3'), { repo: MABEL, number: 3 });
+  for (const bad of ['other/mabel#5', 'mabel#', 'mabel#5x']) assert.equal(parseTarget(bad), null, bad);
+});
+
+test('GH-296: MABEL has no CI, is not released, and treats the same paths as high risk as brain', () => {
+  const m = REPOS[MABEL];
+  assert.ok(m, 'MABEL is in REPOS');
+  assert.equal(m.ci, null);
+  assert.equal(m.released, false);
+  assert.deepEqual(m.high.map(String), REPOS[BRAIN].high.map(String));
+  assert.ok(Object.isFrozen(m));
+  assert.deepEqual(ciProblems(MABEL, { status: 'no CI', runs: [] }), [], 'no CI is fine for MABEL');
+  assert.match(briefText({ pr: { number: 3, body: 'Built by: Percy / Claude Code / claude-opus-5-5', head: { sha: SHA } }, files: ['src/x.ts'], issue: issue(), issuePrs: 1, siblings: null, repo: MABEL }), /has no CI: run its tests yourself/);
+  const job = { pr: { number: 3, body: 'Built by: Percy / Claude Code / claude-opus-5-5', head: { sha: SHA } }, files: ['src/x.ts'], issue: issue(), issuePrs: 1, siblings: null, repo: MABEL };
+  const v = rest => checkProblems({ ...job, comments: [say(`Cross-family check (Carbon, at \`${SHA.slice(0, 8)}\`): **PASS**\n${rest}`)] });
+  assert.ok(v('Looks good.').some(p => /FusionOSv2\/mabel has no CI, so the PASS must state the checker's own test run on a "Ran:" line/.test(p)), 'a MABEL verdict without Ran: is refused');
+  assert.deepEqual(v('Ran: npm test, 12/12 pass'), []);
+  assert.equal(riskOf({ files: ['.github/workflows/ci.yml'], repo: MABEL, issue: issue() }), 'high');
+  assert.equal(riskOf({ files: ['src/app.ts'], repo: MABEL, issue: issue() }), 'normal');
+});
+
+test('GH-296: writes to MABEL go through the caller\'s own identity, told the repo', () => {
+  const seen = [], run = (cmd, args) => { seen.push([cmd, ...args]); return '{}'; };
+  const env = { STAPLE_GH: 'node C:/x/85-gh-as.mjs Percy gh' };
+  github(env, run, MABEL).write(['pr', 'merge', '5', '-R', MABEL]);
+  assert.deepEqual(seen[0], ['node', 'C:/x/85-gh-as.mjs', 'Percy', '--repo', MABEL, 'gh', 'pr', 'merge', '5', '-R', MABEL]);
+});
+
+test('GH-296: merge mabel#5 is refused without a "Ran:" line and merges at the head SHA with one', () => {
+  const head = SHA, writes = [];
+  const staple = { repo: REPO, get: p => (p === 'issues/296' ? issue({ number: 296 }) : null), list: () => [], write: () => { throw new Error('staple write'); } };
+  const mabelPr = { number: 5, title: 'GH-296: first MABEL change', body: 'Built by: Percy / Claude Code / claude-opus-5-5', state: 'open', draft: false, changed_files: 1, created_at: '2026-12-20T18:00:00Z', head: { sha: head, ref: 'gh-296-first' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+  const mabel = comments => ({
+    repo: MABEL,
+    get: p => (p === 'pulls/5' ? mabelPr : null),
+    list: p => (p.startsWith('pulls/5/files') ? [{ filename: 'src/app.ts' }] : p.startsWith('issues/5/comments') ? comments : p.startsWith('commits/') ? [] : p.startsWith('pulls?state=all&head=') ? [] : p.startsWith('pulls?') ? [mabelPr] : []),
+    write: args => { writes.push(args); return ''; },
+  });
+  const pass = say(`Cross-family check (Carbon, at \`${head.slice(0, 8)}\`): **PASS**\nRan: npm test, 12/12 pass`);
+  const noRan = quietly(() => main(['merge', 'mabel#5'], staple, () => mabel([say(pass.body.replace(/\nRan:.*/, ''))])));
+  assert.equal(noRan.code, 1);
+  assert.match(noRan.logs.at(-1), /Ran:/);
+  assert.equal(writes.length, 0, 'nothing merged while refused');
+  const ok = quietly(() => main(['merge', 'mabel#5'], staple, () => mabel([pass])));
+  assert.equal(ok.code, 0, ok.logs.join('\n'));
+  assert.deepEqual(writes, [['pr', 'merge', '5', '-R', MABEL, '--merge', '--match-head-commit', head]]);
+  assert.match(ok.logs.at(-1), /^FusionOSv2\/mabel PR 5 merged\./);
+});
+
+test('GH-296: dispatch mabel#n reads the MABEL issue and its PRs, not staple\'s', () => {
+  const client = (repo, issues, prs) => ({
+    repo,
+    get: p => { const m = /^issues\/(\d+)$/.exec(p); return m ? issues[Number(m[1])] ?? null : null; },
+    list: p => (p.startsWith('pulls?') ? prs : []),
+    write: () => { throw new Error('dispatch must never write'); },
+  });
+  const staple = client(REPO, {}, [{ number: 10, title: 'Fix #4 in staple', body: 'Closes #4', merged_at: '2026-12-18T10:00:00Z' }]);
+  const mabel = client(MABEL, { 4: issue({ number: 4, title: 'MABEL login', body: '## Done when\n1. sign in\n2. sign out' }) }, []);
+  const fresh = quietly(() => main(['dispatch', 'mabel#4'], staple, r => (r === MABEL ? mabel : client(r, {}, []))));
+  assert.equal(fresh.code, 0, fresh.logs.join('\n'));
+  const text = fresh.logs.join('\n');
+  assert.match(text, /DISPATCH FusionOSv2\/mabel #4: MABEL login/);
+  assert.doesNotMatch(text, /PR #10/);
+  const usage = quietly(() => main(['dispatch'], staple, () => mabel));
+  assert.match(usage.logs.join('\n'), /mabel#n/);
+});
+
+test('GH-296: the rules name both builders, Keel for Staple and Percy for MABEL, once each', () => {
+  const r = rulesText();
+  assert.match(r, /Keel builds Staple/);
+  assert.match(r, /Percy builds MABEL \(FusionOSv2\/mabel\)/);
+  assert.equal((r.match(/Percy/g) ?? []).length, 1);
 });

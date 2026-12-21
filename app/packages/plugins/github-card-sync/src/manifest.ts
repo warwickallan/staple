@@ -19,6 +19,22 @@ const manifest: PaperclipPluginManifestV1 = {
       interval: { type: "integer", title: "Sync interval (minutes)", default: 15, minimum: 1, maximum: 1440 },
       dryRun: { type: "boolean", title: "Dry run", default: true },
       githubTokenRef: { type: "string", format: "secret-ref", title: "GitHub token (optional)" },
+      project: { type: "string", title: "Board project for new cards (optional)" },
+      // GH-296: more repositories for the same company, each with its own label, project and token.
+      repos: {
+        type: "array",
+        title: "More repositories (optional)",
+        items: {
+          type: "object",
+          properties: {
+            repo: { type: "string", title: "GitHub repository (owner/name)" },
+            label: { type: "string", title: "Issue label" },
+            project: { type: "string", title: "Board project for new cards (optional)" },
+            githubTokenRef: { type: "string", format: "secret-ref", title: "GitHub token (needed for a private repository)" },
+          },
+          required: ["repo", "label"],
+        },
+      },
     },
     required: ["repo", "label", "company"],
   },
