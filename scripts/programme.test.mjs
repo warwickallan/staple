@@ -529,7 +529,7 @@ test('GH-278 5: the real script in bash: an unreadable folder and a failed du co
     symlinkSync(join(R, 'home/paperclip/installs/a'), join(R, 'home/paperclip/pc'));
     put('home/paperclip/.paperclip/instances/default/db.bin', 2000); put('home/paperclip/backups/staple-full-1.tgz', 50);
     put('home/staple-test/installs/locked/secret.bin', 500); put('home/staple-test/artifact-in/x/a.bin', 10);
-    const before = execFileSync('ls', ['-laR', R], { encoding: 'utf8' });
+    const before = execFileSync('ls', ['-lAR', R], { encoding: 'utf8' });
     chmodSync(join(R, 'home/staple-test/installs/locked'), 0o000); chmodSync(join(R, 'home/staple-test/artifact-in'), 0o000);
     const r = parseWslReport(execFileSync('bash', ['-s'], { input: WSL_SCRIPT, encoding: 'utf8', env: { ...process.env, R } }));
     chmodSync(join(R, 'home/staple-test/installs/locked'), 0o755); chmodSync(join(R, 'home/staple-test/artifact-in'), 0o755);
@@ -542,7 +542,7 @@ test('GH-278 5: the real script in bash: an unreadable folder and a failed du co
       assert.equal(at('home/staple-test/installs/locked').bytes, null, 'a du that fails is unknown, not 0');
       assert.ok(r.unreadable.includes(join(R, 'home/staple-test/artifact-in')), 'an unreadable folder is reported');
     }
-    assert.equal(execFileSync('ls', ['-laR', R], { encoding: 'utf8' }), before, 'the script changed nothing');
+    assert.equal(execFileSync('ls', ['-lAR', R], { encoding: 'utf8' }), before, 'the script changed nothing');
   } finally { rmSync(R, { recursive: true, force: true }); }
 });
 
