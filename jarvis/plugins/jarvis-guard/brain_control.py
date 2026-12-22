@@ -64,7 +64,7 @@ _NON_BRAIN_USE_WORDS = frozenset({
 _SLASH_MODEL_RE = re.compile(r"^\s*/model\s+([^\s]+)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _SWITCH_VERB_RE = re.compile(
     r"^\s*(?:(?:hey|ok|okay)\s+)?(?:jarvis[,:\s]+)?(?:please\s+)?"
-    r"(?:switch|change|swap|move)\s+(?:(?:your|the)\s+)?(?:(?:brain|model)\s+)?(?:to|over\s+to)\s+"
+    r"(?:switch|change|swap|move)\s+(?:(?:your|the)\s+)?(?:(?:brain|model)\s+)?(?:to|over\s+to)\s+(?:(?:the|your)\s+)?"
     r"[\"']?([A-Za-z0-9._:/-]+)[\"']?(.*)$",
     re.IGNORECASE | re.DOTALL,
 )

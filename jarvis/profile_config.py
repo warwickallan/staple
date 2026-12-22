@@ -57,6 +57,7 @@ def apply_jarvis_profile_settings(existing: dict[str, Any] | None) -> dict[str, 
 
     # Never fall back automatically to a paid route.
     cfg["fallback_providers"] = []
+    cfg.pop("fallback_model", None)  # legacy key: Hermes still appends it to the fallback chain
 
     # Plugins: enable jarvis-guard + subscription providers, disable unattended auto-updates.
     plugins = cfg.setdefault("plugins", {})

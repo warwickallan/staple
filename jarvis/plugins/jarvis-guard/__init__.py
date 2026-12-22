@@ -298,7 +298,7 @@ def register(ctx) -> None:
         out = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
         equiv = estimate_equiv_usd(eff_model, input_tokens=inp, cache_read_tokens=cr, cache_write_tokens=cw, output_tokens=out)
         ttft = (first_chunk_at - started_at) if (first_chunk_at and started_at) else None
-        if session_id:
+        if session_id and not _.get("aux_task"):
             _LAST_BRAIN_BY_SESSION[session_id] = (str(provider or ""), eff_model)
         append_usage_event(
             _usage_log_path(),
@@ -395,6 +395,8 @@ def register(ctx) -> None:
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("post_api_request", on_post_api_request)
+    # Side jobs (chat shortening, titles) are reported separately by Hermes; count them too.
+    ctx.register_hook("post_auxiliary_call", on_post_api_request)
     # Non-blocking transform_llm_output (hold_stream=False) preserves sentence-level streaming TTS.
     ctx.register_hook("transform_llm_output", on_transform_llm_output, hold_stream=False)
 
