@@ -1,0 +1,163 @@
+"""Pure-Python config builder for the JARVIS Hermes profile (no secrets)."""
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+REQUIRED_PLUGINS: tuple[str, ...] = (
+    "claude-subscription-directsdk-experimental",
+    "google",
+    "jarvis-guard",
+)
+
+REQUIRED_TOOLSETS: tuple[str, ...] = (
+    "staple",
+    "memory",
+    "todo",
+    "clarify",
+    "jarvis",
+)
+
+REQUIRED_DISABLED_TOOLSETS: tuple[str, ...] = (
+    "web", "search", "x_search", "vision", "video", "image_gen", "video_gen",
+    "computer_use", "terminal", "skills", "browser", "cronjob", "file",
+    "session_search", "connections", "project", "bot_room", "desktop_ui",
+    "onboarding", "catalog", "code_execution", "delegation", "kanban",
+    "discord", "discord_admin", "debugging", "coding", "a2a", "mobile_device",
+)
+
+
+def apply_jarvis_profile_settings(existing: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a copy of *existing* config.yaml with JARVIS v1 rules applied.
+
+    Preserves existing secrets/env references, MCP endpoints, STT/TTS endpoints,
+    and subscription extra_usage=stop settings.
+    """
+    cfg: dict[str, Any] = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+
+    # Default brain: Claude Sonnet 5.5 via subscription DirectSDK (extra_usage=stop).
+    model = cfg.setdefault("model", {})
+    if not isinstance(model, dict):
+        model = {}
+        cfg["model"] = model
+    model.setdefault("provider", "claude-subscription-directsdk-experimental")
+    model.setdefault("default", "claude-sonnet-5-5")
+    model.setdefault("base_url", "process://claude-subscription-directsdk-experimental")
+    model.setdefault("api_mode", "chat_completions")
+
+    # Aliases so `/model gemini` and `/model claude` resolve cleanly across surfaces.
+    aliases = cfg.setdefault("model_aliases", {})
+    if not isinstance(aliases, dict):
+        aliases = {}
+        cfg["model_aliases"] = aliases
+    aliases["claude"] = {"model": "claude-sonnet-5-5", "provider": "claude-subscription-directsdk-experimental"}
+    aliases["sonnet"] = {"model": "claude-sonnet-5-5", "provider": "claude-subscription-directsdk-experimental"}
+    aliases["gemini"] = {"model": "gemini-4-hydrogen", "provider": "google-ai-ultra"}
+    aliases["hydrogen"] = {"model": "gemini-4-hydrogen", "provider": "google-ai-ultra"}
+
+    # Never fall back automatically to a paid route.
+    cfg["fallback_providers"] = []
+    cfg.pop("fallback_model", None)  # legacy key: Hermes still appends it to the fallback chain
+
+    # Plugins: enable jarvis-guard + subscription providers, disable unattended auto-updates.
+    plugins = cfg.setdefault("plugins", {})
+    if not isinstance(plugins, dict):
+        plugins = {}
+        cfg["plugins"] = plugins
+    plugins["auto_update_check_hours"] = 0
+    enabled = list(plugins.get("enabled") or [])
+    for p in REQUIRED_PLUGINS:
+        if p not in enabled:
+            enabled.append(p)
+    plugins["enabled"] = enabled
+
+    entries = plugins.setdefault("entries", {})
+    if not isinstance(entries, dict):
+        entries = {}
+        plugins["entries"] = entries
+    csdk = entries.setdefault("claude-subscription-directsdk-experimental", {})
+    if isinstance(csdk, dict):
+        csdk_settings = csdk.setdefault("settings", {})
+        if isinstance(csdk_settings, dict):
+            csdk_settings["extra_usage"] = "stop"
+            csdk_settings.setdefault("extra_usage_reserve_percent", 97)
+
+    jg = entries.setdefault("jarvis-guard", {})
+    if isinstance(jg, dict):
+        jg_settings = jg.setdefault("settings", {})
+        if isinstance(jg_settings, dict):
+            jg_settings.setdefault("daily_call_limit", 200)
+            jg_settings.setdefault("daily_equiv_usd_limit", 4.0)
+            jg_settings.setdefault("warn_fraction", 0.7)
+            jg_settings.setdefault("allow_live_session_switch", True)
+
+    # Tool lock-down: only read-only staple board + memory + todo + clarify + jarvis guard tools.
+    pt = cfg.setdefault("platform_toolsets", {})
+    if not isinstance(pt, dict):
+        pt = {}
+        cfg["platform_toolsets"] = pt
+    toolsets_list = list(REQUIRED_TOOLSETS)
+    pt["cli"] = list(toolsets_list)
+    pt["api_server"] = list(toolsets_list)
+
+    agent = cfg.setdefault("agent", {})
+    if not isinstance(agent, dict):
+        agent = {}
+        cfg["agent"] = agent
+    disabled = list(agent.get("disabled_toolsets") or [])
+    for t in REQUIRED_DISABLED_TOOLSETS:
+        if t not in disabled:
+            disabled.append(t)
+    agent["disabled_toolsets"] = disabled
+    agent["reasoning_effort"] = "none"
+
+    # Disable tool_search so the 3 read-only board tools + 3 jarvis tools are directly callable
+    # without an extra ~1.1s LLM round-trip per board question.
+    tools_cfg = cfg.setdefault("tools", {})
+    if not isinstance(tools_cfg, dict):
+        tools_cfg = {}
+        cfg["tools"] = tools_cfg
+    tools_cfg["tool_search"] = {"enabled": "off"}
+
+    # Compaction & cost control: compact at ~40k tokens instead of 500k; keep side jobs on subscription.
+    compression = cfg.setdefault("compression", {})
+    if not isinstance(compression, dict):
+        compression = {}
+        cfg["compression"] = compression
+    compression["enabled"] = True
+    compression["threshold_tokens"] = 40000
+    compression["proactive_prune_tokens"] = 10000
+
+    auxiliary = cfg.setdefault("auxiliary", {})
+    if not isinstance(auxiliary, dict):
+        auxiliary = {}
+        cfg["auxiliary"] = auxiliary
+    auxiliary["compression"] = {
+        "provider": "claude-subscription-directsdk-experimental",
+        "model": "claude-sonnet-5-5",
+    }
+    auxiliary["title_generation"] = {
+        "provider": "claude-subscription-directsdk-experimental",
+        "model": "claude-sonnet-5-5",
+        "model_upgrade_enabled": False,
+    }
+    auxiliary["background_review"] = {"enabled": False}
+    auxiliary["voice_chat"] = {"provider": "auto", "model": ""}
+
+    # Voice settings: keep chained local voice, avoid extra latency.
+    voice = cfg.setdefault("voice", {})
+    if not isinstance(voice, dict):
+        voice = {}
+        cfg["voice"] = voice
+    voice.setdefault("voice_chat_mode", "chained")
+    voice.setdefault("client_direct", False)
+    voice["concise_responses"] = True
+
+    tts = cfg.setdefault("tts", {})
+    if isinstance(tts, dict):
+        streaming = tts.setdefault("streaming", {})
+        if isinstance(streaming, dict):
+            streaming["enabled"] = True
+            streaming.setdefault("min_len", 16)
+
+    return cfg

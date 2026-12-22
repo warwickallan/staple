@@ -1,0 +1,29 @@
+name: jarvis-guard
+version: 0.1.0
+manifest_version: 2
+description: JARVIS brain allowlist, read-only tool wall, spoken brain indicator, and daily usage/paid-route guard.
+author: Stark
+license: MIT
+requires_hermes: ">=0.20.0"
+platforms: []
+config_schema:
+  daily_call_limit:
+    type: int
+    default: 200
+    label: Daily API call limit
+    description: Maximum LLM calls per UTC day before JARVIS stops and asks instead of spending further.
+  daily_equiv_usd_limit:
+    type: float
+    default: 4.0
+    label: Daily equivalent spend limit (USD)
+    description: Maximum estimated daily API equivalent (USD) before JARVIS stops and asks.
+  warn_fraction:
+    type: float
+    default: 0.7
+    label: Warning threshold fraction
+    description: Warn when daily calls or equivalent spend reach this fraction of the cap.
+  allow_live_session_switch:
+    type: bool
+    default: true
+    label: Allow live spoken brain switch
+    description: Allow spoken switch requests for approved subscription brains inside a live session.
