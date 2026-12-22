@@ -431,9 +431,9 @@ function ProjectDocumentPage({ projectId, docKey, pages, onDeleted, onChanged }:
           <ul className="space-y-1 text-sm">
             {doc.data.links.map((link) => (
               <li key={link.id} className="flex min-w-0 items-center gap-2">
-                <span className="shrink-0 text-muted-foreground">{link.targetType === "issue" ? "Task" : "Decision"}</span>
+                {link.private ? null : <span className="shrink-0 text-muted-foreground">{link.targetType === "issue" ? "Task" : "Decision"}</span>}
                 <span className="min-w-0 truncate">
-                  {link.target
+                  {link.private ? (link.targetType === "issue" ? "Private task" : "Private decision") : link.target
                     ? link.target.identifier
                       ? <><span className="font-mono">{link.target.identifier}</span> {link.target.title ?? ""}</>
                       : link.target.title

@@ -344,6 +344,11 @@ import {
   issueNotFoundBody,
 } from "./authz.js";
 import {
+  assertDocumentMutationAllowedByRunContext,
+  isStatusOnlyRecoveryContext,
+  loadActorRunContext,
+} from "./run-context.js";
+import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
 } from "./workspace-command-authz.js";
@@ -7349,45 +7354,6 @@ export function issueRoutes(
     return { scope, discovery, sourceIssue, watchdogIssue };
   }
 
-  function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
-    if (
-      !contextSnapshot ||
-      typeof contextSnapshot !== "object" ||
-      Array.isArray(contextSnapshot)
-    )
-      return false;
-    const context = contextSnapshot as Record<string, unknown>;
-    return (
-      context.recoveryIntent === "status_only" &&
-      context.allowDeliverableWork === false &&
-      context.allowDocumentUpdates === false &&
-      context.resumeRequiresNormalModel === true
-    );
-  }
-
-  async function loadActorRunContext(req: Request, companyId: string) {
-    if (req.actor.type !== "agent") return null;
-    const runId = req.actor.runId?.trim();
-    if (!runId || !isUuidLike(runId)) return null;
-    const run = await db
-      .select({
-        id: heartbeatRuns.id,
-        companyId: heartbeatRuns.companyId,
-        agentId: heartbeatRuns.agentId,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
-      })
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
-      .then((rows) => rows[0] ?? null);
-    if (
-      !run ||
-      run.companyId !== companyId ||
-      run.agentId !== req.actor.agentId
-    )
-      return null;
-    return run;
-  }
-
   function readObject(value: unknown): Record<string, unknown> {
     return value && typeof value === "object" && !Array.isArray(value)
       ? (value as Record<string, unknown>)
@@ -7399,7 +7365,7 @@ export function issueRoutes(
     companyId: string,
     body: string,
   ): Promise<IssueCommentPresentation | null> {
-    const run = await loadActorRunContext(req, companyId);
+    const run = await loadActorRunContext(db, req, companyId);
     if (!run) return null;
 
     const context = readObject(run.contextSnapshot);
@@ -7443,21 +7409,11 @@ export function issueRoutes(
     res: Response,
     issue: { id: string; companyId: string },
   ) {
-    const run = await loadActorRunContext(req, issue.companyId);
-    if (!run) return true;
-    if (!isStatusOnlyRecoveryContext(run.contextSnapshot)) return true;
-
-    res.status(403).json({
+    return assertDocumentMutationAllowedByRunContext(db, req, res, issue.companyId, {
       error:
         "Status-only recovery runs cannot update issue documents, plans, or deliverable artifacts",
-      details: {
-        issueId: issue.id,
-        runId: run.id,
-        recoveryIntent: "status_only",
-        resumeRequiresNormalModel: true,
-      },
+      subject: { issueId: issue.id },
     });
-    return false;
   }
 
   async function assertApprovalMutationAllowedByRunContext(
@@ -7465,7 +7421,7 @@ export function issueRoutes(
     res: Response,
     issue: { id: string; companyId: string },
   ) {
-    const run = await loadActorRunContext(req, issue.companyId);
+    const run = await loadActorRunContext(db, req, issue.companyId);
     if (!run) return true;
     if (!isStatusOnlyRecoveryContext(run.contextSnapshot)) return true;
 

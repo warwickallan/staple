@@ -38,11 +38,14 @@ import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, workspaceOperationService } from "../services/index.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { projectDocumentMarkdown, projectDocumentService, type DocumentActor } from "../services/project-documents.js";
+import { projectDocumentMarkdown, projectDocumentService, type CanReadLinkTarget, type DocumentActor } from "../services/project-documents.js";
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { canReadIssue } from "./readable-issue.js";
+import { assertDocumentMutationAllowedByRunContext } from "./run-context.js";
+import { canReadDecisionSource } from "../services/decision-queues.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -1191,8 +1194,22 @@ export function projectRoutes(db: Db) {
         resource: { type: "project", companyId: project.companyId, projectId: project.id },
       });
       if (!mutate.allowed) throw forbidden(mutate.explanation, authorizationDeniedDetails(mutate));
+      if (!(await assertDocumentMutationAllowedByRunContext(db, req, res, project.companyId, {
+        error: "Status-only recovery runs cannot update project documents",
+        subject: { projectId: project.id },
+      }))) return null;
     }
     return project;
+  }
+
+  // GH-330: a page's links show only what this caller could open directly. For a decision that is both the rule on
+  // GET /decisions/:id (an agent reads only its own) and the decision's own task being readable.
+  function canReadLinkTarget(req: Request): CanReadLinkTarget {
+    return async (target) => {
+      if (target.type === "issue") return canReadIssue(access, req.actor, target);
+      if (req.actor.type === "agent" && req.actor.agentId !== target.originAgentId) return false;
+      return canReadDecisionSource(db, req.actor, target.companyId, "decision", target.id);
+    };
   }
 
   function parseProjectDocumentKey(req: Request, res: Response) {
@@ -1246,7 +1263,7 @@ export function projectRoutes(db: Db) {
       res.status(404).json({ error: "Document not found" });
       return;
     }
-    res.json({ ...doc, links: await projectDocs.listLinks(doc.id) });
+    res.json({ ...doc, links: await projectDocs.listLinks(doc.id, canReadLinkTarget(req)) });
   });
 
   router.get("/projects/:id/documents/:key/export.md", async (req, res) => {
@@ -1259,7 +1276,7 @@ export function projectRoutes(db: Db) {
       res.status(404).json({ error: "Document not found" });
       return;
     }
-    const markdown = projectDocumentMarkdown(doc, await projectDocs.listLinks(doc.id));
+    const markdown = projectDocumentMarkdown(doc, await projectDocs.listLinks(doc.id, canReadLinkTarget(req)));
     res.type("text/markdown").set("Content-Disposition", `attachment; filename="${doc.key}.md"`).send(markdown);
   });
 
@@ -1358,13 +1375,15 @@ export function projectRoutes(db: Db) {
       targetType: body.targetType,
       targetId: body.targetId,
       actor: projectDocumentActor(req),
+      canRead: canReadLinkTarget(req),
     });
+    // The activity feed is read by people who may not see the target, so it names the link, not the target.
     if (link) {
       await logProjectDocument(req, project.companyId, project.id, "project.document_linked", {
-        key, documentId: doc.id, targetType: body.targetType, targetId: body.targetId,
+        key, documentId: doc.id, targetType: body.targetType, linkId: link.id,
       });
     }
-    res.status(link ? 201 : 200).json(await projectDocs.listLinks(doc.id));
+    res.status(link ? 201 : 200).json(await projectDocs.listLinks(doc.id, canReadLinkTarget(req)));
   });
 
   router.delete("/projects/:id/documents/:key/links/:linkId", async (req, res) => {
@@ -1380,9 +1399,9 @@ export function projectRoutes(db: Db) {
       return;
     }
     await logProjectDocument(req, project.companyId, project.id, "project.document_unlinked", {
-      key, documentId: doc!.id, targetType: removed.targetType, targetId: removed.targetId,
+      key, documentId: doc!.id, targetType: removed.targetType, linkId: removed.id,
     });
-    res.json(await projectDocs.listLinks(doc!.id));
+    res.json(await projectDocs.listLinks(doc!.id, canReadLinkTarget(req)));
   });
 
   return router;
