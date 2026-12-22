@@ -129,6 +129,8 @@ server/src/__tests__/issue-document-restore-routes.test.ts
 # GH-31: project documents (nested pages, links, export).
 server/src/__tests__/project-documents-routes.test.ts
 ui/src/components/ProjectDocuments.test.tsx
+# GH-328: Docs tab design pass (page key from title, task number links, decision picker, named history).
+ui/src/components/ProjectDocuments.design.test.tsx
 # GH-293: company search finds project pages the caller may read.
 server/src/__tests__/company-search-project-pages.test.ts
 ui/src/components/search/SearchResultRow.page.test.tsx
