@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
@@ -53,6 +53,20 @@ function boardUserId(req: Parameters<typeof getActorInfo>[0]) {
 export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
   const router = Router();
   const svc = decisionService(db, options);
+
+  // GH-334: a person sees a decision only if they may see the task it came from.
+  const canPersonRead = (req: Request, decision: { id: string; companyId: string }) =>
+    canReadDecisionSource(db, req.actor, decision.companyId, "decision", decision.id, { includeHiddenTask: true });
+
+  /** The decision, or the same 404 as a missing one when this person may not see its task. Agents keep their own rule. */
+  async function loadDecision(req: Request, res: Response) {
+    const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
+    if (!decision) return null;
+    if (req.actor.type === "agent" || await canPersonRead(req, decision)) return decision;
+    res.status(404).json({ error: "Decision not found" });
+    return null;
+  }
+
   router.post(
     "/companies/:companyId/decision-archive-proposals",
     validate(createDecisionArchiveProposalSchema),
@@ -150,7 +164,7 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
     const companyId = req.params.companyId as string; assertBoard(req); assertCompanyAccess(req, companyId);
     const query = z.object({ status: z.enum(["open", "decided", "expired", "cancelled"]).optional(), bundleId: z.string().guid().optional(), targetIssueId: z.string().guid().optional(), originAgentId: z.string().guid().optional(), limit: z.coerce.number().int().positive().max(100).optional() }).safeParse(req.query);
     if (!query.success) { res.status(400).json({ error: "Invalid decision filters", details: query.error.flatten() }); return; }
-    res.json(await svc.list(companyId, query.data));
+    res.json(await svc.list(companyId, query.data, (decision) => canPersonRead(req, decision)));
   });
   /**
    * Gardener telemetry contract:
@@ -174,14 +188,14 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
   });
   router.get("/decisions/:id", async (req, res) => {
     assertBoardOrAgent(req);
-    const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
+    const decision = await loadDecision(req, res);
     if (!decision) return;
     if (req.actor.type === "agent" && req.actor.agentId !== decision.originAgentId) { res.status(403).json({ error: "Only the origin agent may read this decision" }); return; }
     res.json(await svc.outcome(decision.id));
   });
   router.post("/decisions/:id/decide", validate(decideSchema), async (req, res) => {
     const userId = boardUserId(req);
-    const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
+    const decision = await loadDecision(req, res);
     if (!decision) return;
     // Who the card was for, read before the answer (PAP-749 plan §6).
     const handledFor = await attentionHandledFor(db, decision.companyId, { sourceKind: "decision", sourceId: decision.id }, userId);
@@ -190,13 +204,13 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
   });
   router.post("/decisions/:id/dismiss", validate(dismissSchema), async (req, res) => {
     const userId = boardUserId(req);
-    const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
+    const decision = await loadDecision(req, res);
     if (!decision) return;
     res.json(await svc.dismiss(decision.id, userId, req.actor, req.body.reason));
   });
   router.post("/decisions/:id/cancel", async (req, res) => {
     assertBoardOrAgent(req);
-    const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
+    const decision = await loadDecision(req, res);
     if (!decision) return;
     const actor = getActorInfo(req);
     const handledFor = actor.actorType === "user"

@@ -189,7 +189,12 @@ function toTriage(row: typeof decisionTriage.$inferSelect): DecisionTriage {
   };
 }
 
-async function loadIssueResource(db: Db, companyId: string, issueId: string): Promise<AuthorizationResource | null> {
+async function loadIssueResource(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  includeHiddenTask = false,
+): Promise<AuthorizationResource | null> {
   return db
     .select({
       issueId: issues.id,
@@ -203,7 +208,11 @@ async function loadIssueResource(db: Db, companyId: string, issueId: string): Pr
       status: issues.status,
     })
     .from(issues)
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), isNull(issues.hiddenAt)))
+    .where(and(
+      eq(issues.companyId, companyId),
+      eq(issues.id, issueId),
+      includeHiddenTask ? undefined : isNull(issues.hiddenAt),
+    ))
     .then((rows) => rows[0] ? ({ type: "issue", ...rows[0] } as const) : null);
 }
 
@@ -299,12 +308,15 @@ export async function canReadDecisionSource(
   companyId: string,
   sourceKind: AttentionSourceKind,
   sourceId: string,
+  // GH-334: a decision outlives its task being hidden. Reading one directly asks only whether this person may read
+  // that task; the queues leave hidden tasks out altogether.
+  options: { includeHiddenTask?: boolean } = {},
 ) {
   const source = await sourceIssueId(db, companyId, sourceKind, sourceId);
   if (!source.exists) return false;
   const authz = authorizationService(db);
   if (source.issueId) {
-    const resource = await loadIssueResource(db, companyId, source.issueId);
+    const resource = await loadIssueResource(db, companyId, source.issueId, options.includeHiddenTask);
     if (!resource) return false;
     return (await authz.decide({ actor, action: "issue:read", resource })).allowed;
   }

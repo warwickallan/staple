@@ -281,7 +281,8 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
     return { ...decision, executions };
   }
 
-  async function list(companyId: string, filter: { status?: string; bundleId?: string; targetIssueId?: string; originAgentId?: string; limit?: number } = {}) {
+  async function list(companyId: string, filter: { status?: string; bundleId?: string; targetIssueId?: string; originAgentId?: string; limit?: number } = {},
+    canRead?: (decision: typeof decisions.$inferSelect) => Promise<boolean>) {
     const conditions = [eq(decisions.companyId, companyId)];
     if (filter.status) conditions.push(eq(decisions.status, filter.status));
     if (filter.bundleId) conditions.push(eq(decisions.bundleId, filter.bundleId));
@@ -291,7 +292,31 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
       if (!links.length) return [];
       conditions.push(inArray(decisions.id, links.map((row) => row.id)));
     }
-    const rows = await db.select().from(decisions).where(and(...conditions)).orderBy(desc(decisions.createdAt)).limit(Math.min(filter.limit ?? 50, 100));
+    const limit = Math.min(filter.limit ?? 50, 100);
+    const page = (after: string | null, size: number) => db.select().from(decisions)
+      // Compared inside the database, because a JS Date drops the microseconds.
+      .where(and(...conditions, after
+        ? sql`(${decisions.createdAt}, ${decisions.id}) < (select d.created_at, d.id from decisions d where d.id = ${after})`
+        : undefined))
+      .orderBy(desc(decisions.createdAt), desc(decisions.id)).limit(size);
+    let rows = await page(null, limit);
+    if (canRead) {
+      // GH-334: keep reading past the ones left out until the limit is met. Decisions from one task share an answer.
+      const readableByIssue = new Map<string, Promise<boolean>>();
+      const readable: typeof rows = [];
+      for (let size = limit; ;) {
+        const allowed = await Promise.all(rows.map((row) => {
+          const known = readableByIssue.get(row.originIssueId) ?? canRead(row);
+          readableByIssue.set(row.originIssueId, known);
+          return known;
+        }));
+        readable.push(...rows.filter((_, index) => allowed[index]));
+        if (readable.length >= limit || rows.length < size) break;
+        size = 100;
+        rows = await page(rows[rows.length - 1]!.id, size);
+      }
+      rows = readable.slice(0, limit);
+    }
     const openDecisionIds = rows.filter((decision) => decision.status === "open").map((decision) => decision.id);
     const currentIssueTargetIds = rows.flatMap((decision) => Object.keys(decision.targetSnapshots as Record<string, Snapshot>))
       .filter((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id));
