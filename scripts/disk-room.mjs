@@ -84,6 +84,21 @@ export function parseWslReport(text) {
   return out;
 }
 
+// GH-337: what the program reads when it starts, under the service user's home. If any of it goes, live won't start again:
+// on 22 Dec 2026 a clean-up had removed a folder the CLI's install record still named. A test holds this list to the
+// program's own list of paths. These are never offered for removal, and every refusal names them.
+export const START_READS = Object.freeze({
+  '.paperclip/cli': "the CLI's install record and the folders it names, even though live runs from pc",
+  '.local/bin/paperclipai': 'the CLI command that goes with that record',
+  '.paperclip/instances/default': "live's settings, keys, database and files",
+  '.config/systemd/user': 'the service file and its overrides',
+  pc: 'the link to the version in use',
+});
+const HOMES = ['/home/paperclip', '/home/staple-test'];
+const within = (p, dir) => p === dir || p.startsWith(`${dir}/`);
+/** True when removing `path` would take away something the start-up check reads. */
+export const startNeeds = (path) => HOMES.some(h => Object.keys(START_READS).some(r => within(path, `${h}/${r}`) || within(`${h}/${r}`, path)));
+
 const LABELS = {
   'live-install': 'old live install', 'live-backup': 'old full backup', 'live-pre-backup': 'pre-release backup',
   'live-instance-copy': 'old live instance copy', 'test-install': 'old test install', 'test-instance-copy': 'test instance copy',
@@ -110,7 +125,7 @@ export function plan(report, { releaseGb = DISK.releaseGb, backupGb = DISK.backu
     ...beyond(of('test-artifact'), 1),
     ...of('test-checkout'),
     ...of('test-leftover'),
-  ].filter((i) => i.bytes !== 0 && !/\/instances\/default$/.test(i.path))
+  ].filter((i) => i.bytes !== 0 && !startNeeds(i.path))
     .map((i) => ({ label: LABELS[i.kind], where: i.path, bytes: i.bytes }))
     .sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1));
   const install = of('live-install').find((i) => i.path === report.pc)?.bytes ?? null;
@@ -133,6 +148,7 @@ export function diskProblems({ error = null, drive, free, reusable = null, need,
   const lines = removable.length
     ? removable.slice(0, 14).map((i) => `      ${size(i.bytes)}  ${i.label}: ${i.where}${i.bytes === null ? ' (size unknown: no permission)' : ''}`)
     : ['      nothing readable on the keep-list is removable; ask Mack what is taking the space'];
+  lines.push('      NEVER remove these from /home/paperclip or /home/staple-test. The start-up check reads them, and it won\'t start without them:', ...Object.entries(START_READS).map(([p, why]) => `        ~/${p}: ${why}`));
   if (unreadable.length) lines.push(`      not readable${user ? ` as ${user}` : ''}, so not measured: ${unreadable.join(', ')}`);
   if (reusable !== null) lines.push(`      ${size(reusable)}  reusable inside WSL (not counted)`);
   if (docker) lines.push(`      ${size(docker)}  Docker's disk on the same drive (for information; not removable)`);

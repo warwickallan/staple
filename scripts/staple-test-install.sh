@@ -408,7 +408,10 @@ download="$installs/.download-$sha-$$"
 mkdir -- "$download"
 log="$installs/install-$sha-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
 echo "Installer log: $log"
+exec 3>&2   # GH-337: a refusal is said on the terminal too, not only in the log
 exec >> "$log" 2>&1
+refuse() { printf '%s\n' "$1" >&2; printf '%s\n' "$1" >&3; exit 1; }
+move_aside() { printf '  mv -- %q %q' "$1" "$1.set-aside-$(date -u +%Y%m%dT%H%M%SZ)"; }
 if [[ -n "$artifact_dir" ]]; then
   echo "Installing main $sha from local artifact folder $artifact_dir; log: $log"
   verified=$(node "$helper" copy-artifact "$artifact_dir" "$download" "$sha")
@@ -419,7 +422,10 @@ else
 fi
 version=$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$verified")
 new_dir="$installs/$version"
-[[ ! -e "$new_dir" && ! -L "$new_dir" ]] || { echo "Install already exists: $new_dir" >&2; exit 1; }
+[[ "$new_dir" != "$old_target" ]] || refuse "$version is already the version in use ($new_dir); nothing changed."
+[[ ! -e "$new_dir" && ! -L "$new_dir" ]] || refuse "Install already exists: $new_dir
+It is from an earlier attempt or install, and nothing is running from it. Nothing changed. Move it aside, then run the same command again:
+$(move_aside "$new_dir")"
 mkdir -- "$new_dir"
 printf '%s\n' "$verified" > "$new_dir/verified.json"
 printf '@paperclipai:registry=http://127.0.0.1:9/\n' > "$new_dir/.npmrc"
@@ -675,6 +681,24 @@ restart_old() {
     echo "Staged candidate retained at $new_dir; move it aside before retrying this release."
   fi
 }
+
+# GH-337: will it start? Asked while the service is still running: the service file, the new version and the one a failed
+# install goes back to. Live refuses on any doubt. The test copy only reports, so its run shows what live would say.
+start_unit=$(detect_service_unit)
+if [[ $target == live && -z $start_unit ]]; then
+  refuse "Can't tell which service $start_script starts, so can't check that it would start. Live was not stopped."
+fi
+if start_report=$(node "$helper" start-check "$pc" "$instance/config.json" "$start_unit" "$new_dir" "$old_target" 2>&1); then
+  echo "$start_report"
+elif [[ $target == live ]]; then
+  refuse "Live was not stopped, and nothing changed: it would not come back up.
+$start_report
+Put that right first. Then move this attempt's folder aside and run the same command again:
+$(move_aside "$new_dir")"
+else
+  echo "Start-up check (on live this would refuse; the test copy goes on):"; echo "$start_report"
+fi
+exec 3>&-   # nothing started from here on may hold the terminal
 
 [[ ! -L "$backup_dir" ]] || { echo 'Backups folder must not be a symlink.' >&2; exit 1; }
 [[ ! -e "$backup_dir" || -d "$backup_dir" ]] || { echo 'Backups path exists and is not a directory.' >&2; exit 1; }

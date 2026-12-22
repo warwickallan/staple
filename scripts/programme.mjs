@@ -870,7 +870,7 @@ export function rulesText() {
    prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
    Both it and the live installer refuse when the real free space on the WSL disk's drive is less than a release needs
    (the live install, a copy of the live instance and a backup, measured, else ${DISK.releaseGb} GB) plus a ${DISK.marginGb} GB margin,
-   and list what Mack's keep-list would remove. Space reusable inside WSL is shown, never counted. They only read:
+   and list what Mack's keep-list would remove, and what a clean-up must never remove because live reads it to start. Space reusable inside WSL is shown, never counted. They only read:
    deleting is Warwick's yes.
 8. HOT FIX only when live is broken, losing data or leaking: "Hot fix N: name", one issue, from live's commit. Same yes, no waiting.
 The live installer refuses any commit that breaks these.`;

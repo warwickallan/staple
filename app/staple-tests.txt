@@ -143,3 +143,5 @@ server/src/__tests__/decision-queues-routes.test.ts
 server/src/__tests__/decisions-service.test.ts
 # GH-324: agent-created approvals always record the calling agent as requester.
 server/src/__tests__/approval-requester-attribution-routes.test.ts
+# GH-337: the live installer reads the real CLI's start-up checks, and the clean-up keep-list covers what they read.
+cli/src/__tests__/live-start-check.test.ts
