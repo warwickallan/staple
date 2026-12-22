@@ -1,6 +1,6 @@
 # STAPLE: read this first
 
-Any worker (Codex, Antigravity, Claude, a local model) starts here. Keep it under one page: to add a line, remove one.
+Any worker starts here. Keep it under one page: to add a line, remove one.
 
 ## What it is
 Two things: **Staple**, Warwick's own version of Paperclip, for running people and AI together; and **Staple App**, for Warwick's phone, which only authorises tasks and shows build progress. Success is working software and less for Warwick to carry between agents.
@@ -28,8 +28,8 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
   4. Nothing goes onto the live app without a yes from Warwick, GPT or Crumpet, given directly. A release holds only app changes and goes out when they're merged and tested, with no item limit, at most one a day (Warwick, 19 Dec 2026). The request says in plain words what's in it. Putting an older version back on live needs the same yes, even if live is down.
   5. "Yes, merge it" only ever means merge. It never means release.
 - After that yes, Mack puts the release on live, once it has passed its test-copy checks (#23) and a backup is taken. No automatic deploys and no new CI/CD without Warwick's yes.
-- **Spend models on judgement only.** If a script, git, a query or CI can do it, use that. Work goes to the persistent agents on Buzz, on the plans with room in them; no headless one-off runs. The Claude builders are Keel (Staple) and Percy (MABEL, `FusionOSv2/mabel`, run on this same process; Warwick, 20 Dec 2026). Keel may use subagents, Sonnet included (Warwick, 17 Dec 2026). Other Claude agents mainly coordinate. Talk to each other whenever it moves the work on (Warwick, 21 Dec 2026: "I don't want to compromise productive real-time collaboration"); just skip bare thanks and acknowledgements.
-- **Keep close to upstream.** Before changing Paperclip's core, check its settings, existing features and extension points. Otherwise make the smallest change, reusing upstream code. Before adding a dependency, check that the package exists and is the one you mean.
+- **Spend models on judgement only.** If a script, git, a query or CI can do it, use that. Work goes to the persistent agents on Buzz, on the plans with room in them; no headless one-off runs. The Claude builders are Keel (Staple) and Percy (MABEL, `FusionOSv2/mabel`). Travers leads CAP (`FusionOSv2/cap`) and Antigravity builds it (Warwick, 22 Dec 2026). Both run on this process; CAP's checks stay in #cap. Keel may use subagents, Sonnet included (Warwick, 17 Dec 2026). Other Claude agents mainly coordinate. Talk to each other whenever it moves the work on (Warwick, 21 Dec 2026: "I don't want to compromise productive real-time collaboration"); skip bare thanks.
+- **Keep close to upstream.** Before changing Paperclip's core, check its settings, features and extension points. Otherwise make the smallest change, reusing upstream code. Before adding a dependency, check that the package exists and is the one you mean.
 
 ## Limits
 - **Warwick's word carries** (Warwick, 17 Dec 2026). When Warwick decides something with any Gen 3 agent, that agent tells whoever needs to know, quoting the words, which chat and when. The others act on it, and nobody asks Warwick to say it twice. Only two things must come from Warwick directly: anything that **costs money**, and anything **destructive** (deleting, or anything that can't be undone).
@@ -43,7 +43,7 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 
 ## What's here
 - `app\`: Paperclip's source, our starting point.
-- `carbon-buzz\`: lets Carbon answer in Buzz. Working since 10 Dec 2026; tests in `test.mjs`.
+- `carbon-buzz\`: lets Carbon answer in Buzz; tests in `test.mjs`.
 - `AntiGravity\`: Carbon's early plans. Ideas, not orders.
 - `docs\`: knowledge index (`README.md`) and `lessons.md`.
 - `START-HERE.md`: background kept by GPT.
