@@ -128,6 +128,8 @@ server/src/__tests__/documents-service.test.ts
 server/src/__tests__/issue-document-restore-routes.test.ts
 # GH-31: project documents (nested pages, links, export).
 server/src/__tests__/project-documents-routes.test.ts
+# GH-330: project pages hide private link targets and refuse status-only recovery runs.
+server/src/__tests__/project-documents-privacy-routes.test.ts
 ui/src/components/ProjectDocuments.test.tsx
 # GH-328: Docs tab design pass (page key from title, task number links, decision picker, named history).
 ui/src/components/ProjectDocuments.design.test.tsx
