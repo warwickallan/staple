@@ -1208,7 +1208,7 @@ export function projectRoutes(db: Db) {
     return async (target) => {
       if (target.type === "issue") return canReadIssue(access, req.actor, target);
       if (req.actor.type === "agent" && req.actor.agentId !== target.originAgentId) return false;
-      return canReadDecisionSource(db, req.actor, target.companyId, "decision", target.id);
+      return canReadDecisionSource(db, req.actor, target.companyId, "decision", target.id, { includeHiddenTask: true });
     };
   }
 
