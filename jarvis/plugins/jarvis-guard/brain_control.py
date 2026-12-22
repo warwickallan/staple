@@ -59,18 +59,30 @@ _NON_BRAIN_USE_WORDS = frozenset({
     "the", "a", "an", "this", "that", "it", "them", "these", "those", "my", "your", "our",
     "his", "her", "their", "board", "staple", "memory", "todo", "tools", "tool", "one", "two",
     "english", "plain", "short", "voice", "text", "notes", "note", "card", "cards",
+    "next", "previous", "last", "first", "done", "backlog", "review", "blocked", "shorter",
+})
+
+# Known external/non-approved model or provider tokens that SHOULD trigger unknown-brain refusal
+# even when the user does not include the word "brain" or "model" (e.g. "Switch to Astra").
+_MODEL_FAMILY_WORDS = frozenset({
+    "astra", "gpt", "chatgpt", "opus", "haiku", "fable", "mythos", "sol", "luna", "terra",
+    "grok", "qwen", "llama", "codellama", "deepseek", "mistral", "mixtral", "kimi",
+    "openai", "anthropic", "google", "openrouter", "ollama", "lmstudio", "nous",
+    "helium", "neon", "carbon", "flash",
 })
 
 _SLASH_MODEL_RE = re.compile(r"^\s*/model\s+([^\s]+)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
-_SWITCH_VERB_RE = re.compile(
+_SWITCH_WITH_KEYWORD_RE = re.compile(
     r"^\s*(?:(?:hey|ok|okay)\s+)?(?:jarvis[,:\s]+)?(?:please\s+)?"
-    r"(?:switch|change|swap|move)\s+(?:(?:your|the)\s+)?(?:(?:brain|model)\s+)?(?:to|over\s+to)\s+(?:(?:the|your)\s+)?"
+    r"(?:(?:switch|change|swap|move)\s+(?:(?:your|the)\s+)?(?:(?:brain|model)\s+)?(?:to|over\s+to)\s+(?:(?:the|your)\s+)?|"
+    r"use\s+(?:the\s+)?(?:brain|model)\s+)"
     r"[\"']?([A-Za-z0-9._:/-]+)[\"']?(.*)$",
     re.IGNORECASE | re.DOTALL,
 )
-_USE_BRAIN_MODEL_RE = re.compile(
+_BARE_SWITCH_RE = re.compile(
     r"^\s*(?:(?:hey|ok|okay)\s+)?(?:jarvis[,:\s]+)?(?:please\s+)?"
-    r"use\s+(?:the\s+)?(?:brain|model)\s+[\"']?([A-Za-z0-9._:/-]+)[\"']?(.*)$",
+    r"(?:switch|change|swap)\s+(?:to|over\s+to)\s+(?:(?:the|your)\s+)?"
+    r"[\"']?([A-Za-z0-9._:/-]+)[\"']?(.*)$",
     re.IGNORECASE | re.DOTALL,
 )
 _USE_NAMED_RE = re.compile(
@@ -80,6 +92,19 @@ _USE_NAMED_RE = re.compile(
     r"(?:\s*[,.;!?]?\s*|\s+(?:now|please|from\s+now\s+on|for\s+this|and\s+.*|then\s+.*))?$",
     re.IGNORECASE | re.DOTALL,
 )
+
+
+def _looks_like_brain_target(raw_target: str) -> bool:
+    if resolve_brain(raw_target) is not None:
+        return True
+    low = normalize_brain_token(raw_target)
+    if not low or low in _NON_BRAIN_USE_WORDS:
+        return False
+    if low.endswith(("brain", "model")):
+        return True
+    if any(ch in low for ch in ("/", ":", "-", "_")) or any(ch.isdigit() for ch in low):
+        return True
+    return low in _MODEL_FAMILY_WORDS
 
 
 def normalize_brain_token(raw: str) -> str:
@@ -133,12 +158,38 @@ def parse_switch_intent(user_text: str) -> SwitchIntent:
     if not clean:
         return SwitchIntent(requested=False)
 
-    for pattern in (_SLASH_MODEL_RE, _SWITCH_VERB_RE, _USE_BRAIN_MODEL_RE):
-        m = pattern.match(clean)
+    m = _SLASH_MODEL_RE.match(clean)
+    if m:
+        raw_target = m.group(1).strip().strip("\"'`.,!?;:")
+        trailing = (m.group(2) or "").strip()
+        return SwitchIntent(
+            requested=True,
+            raw_target=raw_target,
+            brain=resolve_brain(raw_target),
+            trailing_text=trailing,
+        )
+
+    has_brain_keyword = bool(re.search(r"\b(?:brain|model)\b", clean, re.IGNORECASE))
+    if has_brain_keyword:
+        m = _SWITCH_WITH_KEYWORD_RE.match(clean)
         if m:
             raw_target = m.group(1).strip().strip("\"'`.,!?;:")
             trailing = (m.group(2) or "").strip()
-            # Clean filler connectors from trailing text ("and tell me..." -> "tell me...")
+            trailing = re.sub(r"^(?:brain|model)\b\s*[,.;!?]*\s*", "", trailing, flags=re.IGNORECASE)
+            trailing = re.sub(r"^(?:now|please)\b\s*[,.;!?]*\s*", "", trailing, flags=re.IGNORECASE)
+            trailing = re.sub(r"^(?:and|then)\b\s*", "", trailing, flags=re.IGNORECASE).strip()
+            return SwitchIntent(
+                requested=True,
+                raw_target=raw_target,
+                brain=resolve_brain(raw_target),
+                trailing_text=trailing,
+            )
+
+    m = _BARE_SWITCH_RE.match(clean)
+    if m:
+        raw_target = m.group(1).strip().strip("\"'`.,!?;:")
+        if _looks_like_brain_target(raw_target):
+            trailing = (m.group(2) or "").strip()
             trailing = re.sub(r"^(?:brain|model)\b\s*[,.;!?]*\s*", "", trailing, flags=re.IGNORECASE)
             trailing = re.sub(r"^(?:now|please)\b\s*[,.;!?]*\s*", "", trailing, flags=re.IGNORECASE)
             trailing = re.sub(r"^(?:and|then)\b\s*", "", trailing, flags=re.IGNORECASE).strip()
@@ -152,9 +203,7 @@ def parse_switch_intent(user_text: str) -> SwitchIntent:
     m = _USE_NAMED_RE.match(clean)
     if m:
         raw_target = m.group(1).strip().strip("\"'`.,!?;:")
-        low = raw_target.lower()
-        explicit_brain_word = bool(re.search(r"\b(?:brain|model)\b", clean, re.IGNORECASE))
-        if explicit_brain_word or (low not in _NON_BRAIN_USE_WORDS and resolve_brain(raw_target) is not None):
+        if has_brain_keyword or _looks_like_brain_target(raw_target):
             return SwitchIntent(
                 requested=True,
                 raw_target=raw_target,

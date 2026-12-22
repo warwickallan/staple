@@ -27,6 +27,12 @@ i1 = parse_switch_intent("Switch to Gemini and tell me what is waiting on me")
 i2 = parse_switch_intent("Switch to BananaBrain")
 i3 = parse_switch_intent("What is waiting on me?")
 i4 = parse_switch_intent("Use the board tools to check STA-143")
+i5 = parse_switch_intent("Switch to the Gemini brain")
+i6 = parse_switch_intent("Switch to your Claude brain")
+i7 = parse_switch_intent("Move to the next card")
+i8 = parse_switch_intent("Switch to plain English")
+i9 = parse_switch_intent("Switch to Astra")
+i10 = parse_switch_intent("Move your brain to Gemini")
 refusal = unknown_brain_refusal("BananaBrain", "Claude")
 prefixed = ensure_brain_prefix("Your dog is Baxter.", "Gemini")
 kept = ensure_brain_prefix("Gemini: Your dog is Baxter.", "Gemini")
@@ -39,6 +45,12 @@ print(json.dumps({
     "i2": [i2.requested, i2.brain is None, i2.raw_target],
     "i3": i3.requested,
     "i4": i4.requested,
+    "i5": [i5.requested, i5.brain.key if i5.brain else None],
+    "i6": [i6.requested, i6.brain.key if i6.brain else None],
+    "i7": i7.requested,
+    "i8": i8.requested,
+    "i9": [i9.requested, i9.brain is None, i9.raw_target],
+    "i10": [i10.requested, i10.brain.key if i10.brain else None],
     "refusal": refusal,
     "prefixed": prefixed,
     "kept": kept,
@@ -52,6 +64,12 @@ print(json.dumps({
   assert.deepEqual(res.i2, [true, true, 'BananaBrain']);
   assert.equal(res.i3, false);
   assert.equal(res.i4, false);
+  assert.deepEqual(res.i5, [true, 'gemini']);
+  assert.deepEqual(res.i6, [true, 'claude']);
+  assert.equal(res.i7, false);
+  assert.equal(res.i8, false);
+  assert.deepEqual(res.i9, [true, true, 'Astra']);
+  assert.deepEqual(res.i10, [true, 'gemini']);
   assert.match(res.refusal, /Claude.*BananaBrain/);
   assert.equal(res.prefixed, 'Gemini: Your dog is Baxter.');
   assert.equal(res.kept, 'Gemini: Your dog is Baxter.');
@@ -78,23 +96,22 @@ print(json.dumps({"allowed": allowed, "blocked": blocked}))
   assert.ok(res.blocked.every((v) => v === false));
 });
 
-test('jarvis-guard usage_guard: tracks JSONL + state.db, refuses paid routes and caps', () => {
+test('jarvis-guard usage_guard: tracks JSONL usage, refuses paid routes and caps', () => {
   const res = runPythonTest(`
-import json, sqlite3, sys, tempfile, time
+import json, sys, tempfile, time
 from pathlib import Path
 sys.path.insert(0, "jarvis/plugins/jarvis-guard")
-from usage_guard import append_usage_event, combined_daily_usage, check_budget_and_route, utc_day_str
+from usage_guard import append_usage_event, daily_usage, check_budget_and_route, utc_day_str
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
-    db = td / "state.db"
     log = td / "usage.jsonl"
     today = utc_day_str()
     append_usage_event(log, {
         "ts": time.time(), "day_utc": today, "model": "claude-sonnet-5-5",
         "input_tokens": 1000, "cache_read_tokens": 9000, "cache_write_tokens": 500, "output_tokens": 200
     })
-    summary = combined_daily_usage(db, log, day=today)
+    summary = daily_usage(log, day=today)
     ok_sub, _ = check_budget_and_route(
         provider="claude-subscription-directsdk-experimental",
         model="claude-sonnet-5-5",
@@ -188,4 +205,74 @@ print(json.dumps({"ready": ready, "tail": tail, "ready_end": ready_end, "tail_en
   assert.equal(res.tail_end, '');
   assert.deepEqual(res.ready_num, []);
   assert.equal(res.tail_num, 'Version 1.');
+});
+
+test('jarvis voice_client: interrupt check fails when agent does not stop and passes only when both stop', () => {
+  const res = runPythonTest(`
+import json, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+sys.path.insert(0, "jarvis")
+import voice_client
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+        for _ in range(10):
+            try:
+                self.wfile.write(b"\\x00" * 4096)
+                self.wfile.flush()
+                time.sleep(0.05)
+            except OSError:
+                break
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+base = f"http://127.0.0.1:{srv.server_port}/v1"
+
+class BrokenAgent:
+    provider = "p"
+    model = "m"
+    def interrupt(self, reason=""): pass
+    def run_conversation(self, msg, conversation_history=None, stream_callback=None):
+        for s in ("First sentence here. ", "Second sentence here. ", "Third sentence here."):
+            stream_callback(s)
+            time.sleep(0.08)
+        return {"final_response": "First sentence here. Second sentence here. Third sentence here.", "interrupted": False}
+
+class StoppingAgent:
+    provider = "p"
+    model = "m"
+    def __init__(self): self.ev = threading.Event()
+    def interrupt(self, reason=""): self.ev.set()
+    def run_conversation(self, msg, conversation_history=None, stream_callback=None):
+        stream_callback("First sentence here. ")
+        stopped = self.ev.wait(timeout=1.0)
+        return {"final_response": "First sentence here.", "interrupted": bool(stopped)}
+
+try:
+    m_broken = voice_client.run_spoken_turn(
+        BrokenAgent(), "x.wav",
+        transcribe_fn=lambda p: {"success": True, "transcript": "tell a story"},
+        tts_base_url=base, interrupt_after_first_audio=True,
+    )
+    m_ok = voice_client.run_spoken_turn(
+        StoppingAgent(), "x.wav",
+        transcribe_fn=lambda p: {"success": True, "transcript": "tell a story"},
+        tts_base_url=base, interrupt_after_first_audio=True,
+    )
+finally:
+    srv.shutdown()
+
+print(json.dumps({
+    "broken": [m_broken.interrupted, m_broken.agent_stopped, m_broken.tts_stopped],
+    "ok": [m_ok.interrupted, m_ok.agent_stopped, m_ok.tts_stopped],
+}))
+`);
+  assert.deepEqual(res.broken, [false, false, true]);
+  assert.deepEqual(res.ok, [true, true, true]);
 });
