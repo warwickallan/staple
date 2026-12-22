@@ -230,6 +230,24 @@ describe("ProjectDocuments design pass (GH-328)", () => {
     expect((await button("Link")).disabled).toBe(true);
   });
 
+  it("shows a private task or decision as private, still removable, beside one the reader can open (GH-330)", async () => {
+    const link = { documentId: "doc-runbook", createdAt: "2026-12-22T09:00:00.000Z" };
+    api.get.mockResolvedValue({ ...page("runbook", null, "Runbook"), body: "# v1\n", links: [
+      { ...link, id: "l1", targetType: "issue", targetId: null, target: null, private: true },
+      { ...link, id: "l2", targetType: "decision", targetId: null, target: null, private: true },
+      { ...link, id: "l3", targetType: "issue", targetId: ISSUE_ID, target: { id: ISSUE_ID, identifier: "STA-19", title: "Fix the login" }, private: false },
+      { ...link, id: "l4", targetType: "issue", targetId: DECISION_ID, target: null, private: false },
+    ] });
+    await render();
+    await click(await button("Runbook"));
+    const links = await byLabel<HTMLElement>("Links");
+    await vi.waitFor(() => {
+      expect([...links.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+        "Private taskRemove", "Private decisionRemove", "TaskSTA-19 Fix the loginRemove", "TaskNo longer existsRemove",
+      ]);
+    });
+  });
+
   it("names who saved each version", async () => {
     api.get.mockResolvedValue({ ...page("runbook", null, "Runbook", 3), body: "# v3\n", links: [] });
     api.revisions.mockResolvedValue([

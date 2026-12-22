@@ -18,6 +18,35 @@ export type DocumentActor = {
 export type DocumentLinkTargetType = "issue" | "decision";
 export const DOCUMENT_LINK_TARGET_TYPES: readonly DocumentLinkTargetType[] = ["issue", "decision"];
 
+// A linked task or decision, with the fields its own read check needs.
+export type DocumentLinkTarget =
+  | {
+    type: "issue";
+    id: string;
+    companyId: string;
+    projectId: string | null;
+    parentId: string | null;
+    assigneeAgentId: string | null;
+    assigneeUserId: string | null;
+    status: string;
+  }
+  | { type: "decision"; id: string; companyId: string; originAgentId: string };
+
+// GH-330: reading a project does not mean reading everything its pages link to, so every link read and write
+// must say who is asking.
+export type CanReadLinkTarget = (target: DocumentLinkTarget) => Promise<boolean>;
+
+const linkedIssueFields = {
+  id: issues.id,
+  companyId: issues.companyId,
+  projectId: issues.projectId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  status: issues.status,
+};
+const linkedDecisionFields = { id: decisions.id, companyId: decisions.companyId, originAgentId: decisions.originAgentId };
+
 const MAX_DEPTH = 20;
 
 function normalizeKey(raw: string) {
@@ -305,23 +334,32 @@ export function projectDocumentService(db: Db) {
       });
     },
 
-    listLinks: async (documentId: string) => {
+    // A target the reader may not open keeps its row, so it can still be removed, but gives away no id, number or title.
+    listLinks: async (documentId: string, canRead: CanReadLinkTarget) => {
       const links = await db.select().from(documentLinks)
         .where(eq(documentLinks.documentId, documentId))
         .orderBy(asc(documentLinks.createdAt));
       const issueIds = links.filter((l) => l.targetType === "issue").map((l) => l.targetId);
       const decisionIds = links.filter((l) => l.targetType === "decision").map((l) => l.targetId);
       const issueRows = issueIds.length
-        ? await db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inArray(issues.id, issueIds))
+        ? await db.select({ ...linkedIssueFields, identifier: issues.identifier, title: issues.title }).from(issues).where(inArray(issues.id, issueIds))
         : [];
       const decisionRows = decisionIds.length
-        ? await db.select({ id: decisions.id, title: decisions.title, status: decisions.status }).from(decisions).where(inArray(decisions.id, decisionIds))
+        ? await db.select({ ...linkedDecisionFields, title: decisions.title, status: decisions.status }).from(decisions).where(inArray(decisions.id, decisionIds))
         : [];
       const issueById = new Map(issueRows.map((r) => [r.id, r]));
       const decisionById = new Map(decisionRows.map((r) => [r.id, r]));
-      return links.map((link) => ({
-        ...link,
-        target: link.targetType === "issue" ? issueById.get(link.targetId) ?? null : decisionById.get(link.targetId) ?? null,
+      return Promise.all(links.map(async (link) => {
+        if (link.targetType === "issue") {
+          const row = issueById.get(link.targetId);
+          if (!row) return { ...link, target: null, private: false };
+          if (!(await canRead({ type: "issue", ...row }))) return { ...link, targetId: null, target: null, private: true };
+          return { ...link, target: { id: row.id, identifier: row.identifier, title: row.title }, private: false };
+        }
+        const row = decisionById.get(link.targetId);
+        if (!row) return { ...link, target: null, private: false };
+        if (!(await canRead({ type: "decision", ...row }))) return { ...link, targetId: null, target: null, private: true };
+        return { ...link, target: { id: row.id, title: row.title, status: row.status }, private: false };
       }));
     },
 
@@ -331,16 +369,20 @@ export function projectDocumentService(db: Db) {
       targetType: string;
       targetId: string;
       actor: DocumentActor;
+      canRead: CanReadLinkTarget;
     }) => {
       if (!(DOCUMENT_LINK_TARGET_TYPES as readonly string[]).includes(input.targetType)) {
         throw badRequest("targetType must be issue or decision");
       }
-      const table = input.targetType === "issue" ? issues : decisions;
-      const target = await db.select({ id: table.id }).from(table)
-        .where(and(eq(table.id, input.targetId), eq(table.companyId, input.companyId)))
-        .then((r) => r[0] ?? null);
-      // Another company's task or decision looks the same as a missing one.
-      if (!target) throw notFound(input.targetType === "issue" ? "Issue not found" : "Decision not found");
+      const target: DocumentLinkTarget | null = input.targetType === "issue"
+        ? await db.select(linkedIssueFields).from(issues)
+          .where(and(eq(issues.id, input.targetId), eq(issues.companyId, input.companyId)))
+          .then((r) => r[0] ? { type: "issue" as const, ...r[0] } : null)
+        : await db.select(linkedDecisionFields).from(decisions)
+          .where(and(eq(decisions.id, input.targetId), eq(decisions.companyId, input.companyId)))
+          .then((r) => r[0] ? { type: "decision" as const, ...r[0] } : null);
+      // Another company's task or decision, or one the caller may not read, looks the same as a missing one.
+      if (!target || !(await input.canRead(target))) throw notFound(input.targetType === "issue" ? "Issue not found" : "Decision not found");
       const [link] = await db.insert(documentLinks).values({
         companyId: input.companyId,
         documentId: input.documentId,
@@ -372,7 +414,7 @@ export function projectDocumentMarkdown(doc: {
   latestRevisionNumber: number;
   updatedAt: Date;
   body: string;
-}, links: Array<{ targetType: string; targetId: string; target: { identifier?: string | null; title?: string | null } | null }>) {
+}, links: Array<{ targetType: string; targetId: string | null; private: boolean; target: { identifier?: string | null; title?: string | null } | null }>) {
   const q = (value: string) => JSON.stringify(value);
   const lines = [
     "---",
@@ -389,8 +431,12 @@ export function projectDocumentMarkdown(doc: {
   if (links.length) {
     lines.push("links:");
     for (const link of links) {
+      if (link.private) {
+        lines.push(`  - { type: ${q(link.targetType)}, label: ${q(link.targetType === "issue" ? "Private task" : "Private decision")} }`);
+        continue;
+      }
       const label = link.target?.identifier ?? link.target?.title ?? null;
-      lines.push(`  - { type: ${q(link.targetType)}, id: ${q(link.targetId)}${label ? `, label: ${q(label)}` : ""} }`);
+      lines.push(`  - { type: ${q(link.targetType)}, id: ${q(link.targetId ?? "")}${label ? `, label: ${q(label)}` : ""} }`);
     }
   } else {
     lines.push("links: []");

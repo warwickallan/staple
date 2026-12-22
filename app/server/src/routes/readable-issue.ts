@@ -2,7 +2,7 @@ import type { Request, Response } from "express";
 import type { accessService } from "../services/index.js";
 import { getAccessibleResource } from "./authz.js";
 
-interface ReadableIssueFields {
+export interface ReadableIssueFields {
   id: string;
   companyId: string;
   projectId: string | null;
@@ -10,6 +10,36 @@ interface ReadableIssueFields {
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
   status: string;
+}
+
+/** Whether the actor may read this task: the issue:read check, without answering the request. */
+export async function canReadIssue(
+  access: ReturnType<typeof accessService>,
+  actor: Request["actor"],
+  issue: ReadableIssueFields,
+): Promise<boolean> {
+  const decision = await access.decide({
+    actor,
+    action: "issue:read",
+    resource: {
+      type: "issue",
+      companyId: issue.companyId,
+      issueId: issue.id,
+      projectId: issue.projectId,
+      parentIssueId: issue.parentId,
+      assigneeAgentId: issue.assigneeAgentId,
+      assigneeUserId: issue.assigneeUserId,
+      status: issue.status,
+    },
+    scope: {
+      issueId: issue.id,
+      projectId: issue.projectId,
+      parentIssueId: issue.parentId,
+      assigneeAgentId: issue.assigneeAgentId,
+      assigneeUserId: issue.assigneeUserId,
+    },
+  });
+  return decision.allowed;
 }
 
 /**
@@ -26,28 +56,7 @@ export async function getReadableIssue<T extends ReadableIssueFields>(
 ): Promise<T | null> {
   const resolved = await getAccessibleResource(req, res, issue, notFoundMessage);
   if (!resolved) return null;
-  const decision = await access.decide({
-    actor: req.actor,
-    action: "issue:read",
-    resource: {
-      type: "issue",
-      companyId: resolved.companyId,
-      issueId: resolved.id,
-      projectId: resolved.projectId,
-      parentIssueId: resolved.parentId,
-      assigneeAgentId: resolved.assigneeAgentId,
-      assigneeUserId: resolved.assigneeUserId,
-      status: resolved.status,
-    },
-    scope: {
-      issueId: resolved.id,
-      projectId: resolved.projectId,
-      parentIssueId: resolved.parentId,
-      assigneeAgentId: resolved.assigneeAgentId,
-      assigneeUserId: resolved.assigneeUserId,
-    },
-  });
-  if (decision.allowed) return resolved;
+  if (await canReadIssue(access, req.actor, resolved)) return resolved;
   res.status(404).json({ error: notFoundMessage });
   return null;
 }

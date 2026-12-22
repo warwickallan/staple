@@ -24,7 +24,9 @@ export type ProjectDocumentLink = {
   id: string;
   documentId: string;
   targetType: "issue" | "decision";
-  targetId: string;
+  // Null, with private true, when the reader may not open the linked task or decision.
+  targetId: string | null;
+  private?: boolean;
   target: { id: string; identifier?: string | null; title?: string | null; status?: string | null } | null;
   createdAt: string;
 };
