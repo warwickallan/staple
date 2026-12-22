@@ -13,6 +13,7 @@ ALLOWED_TOOLS: frozenset[str] = frozenset({
     "jarvis_usage_today",
     "jarvis_switch_brain",
     "jarvis_status",
+    "jarvis_dials",
 })
 
 DENIED_REASON = (

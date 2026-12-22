@@ -276,3 +276,121 @@ print(json.dumps({
   assert.deepEqual(res.broken, [false, false, true]);
   assert.deepEqual(res.ok, [true, true, true]);
 });
+
+test('jarvis-guard brain_control: ignores Use STA-143 and Switch to my notes in the Brain', () => {
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from brain_control import parse_switch_intent
+
+i_card = parse_switch_intent("Use STA-143")
+i_notes = parse_switch_intent("Switch to my notes in the Brain")
+i_gem = parse_switch_intent("Switch to the Gemini brain")
+print(json.dumps({
+    "card": i_card.requested,
+    "notes": i_notes.requested,
+    "gem": [i_gem.requested, i_gem.brain.key if i_gem.brain else None],
+}))
+`);
+  assert.equal(res.card, false);
+  assert.equal(res.notes, false);
+  assert.deepEqual(res.gem, [true, 'gemini']);
+});
+
+test('jarvis-guard character: dials, serious mode, honesty fixed, and non-repeating fresh lines', () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from character import (
+    build_character_directive, is_serious_context, load_character_state,
+    parse_dial_command, pick_fresh_line, set_dial
+)
+
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d) / "dials.json"
+    ok_h, d1, _ = set_dial(p, "humour", 120)
+    ok_hon, _, hon_msg = set_dial(p, "honesty", 10)
+    parsed = parse_dial_command("Set bluntness to 85")
+    ser1 = is_serious_context("I got bad news about the hospital invoice")
+    ser2 = is_serious_context("What cards are in review?")
+    l1 = pick_fresh_line(p, day="2026-12-22")
+    l2 = pick_fresh_line(p, day="2026-12-22")
+    directive_ser = build_character_directive(d1, serious=True, fresh_line=l1)
+    print(json.dumps({
+        "ok_h": ok_h, "humour": d1["humour"],
+        "ok_hon": ok_hon, "hon_msg": hon_msg,
+        "parsed": list(parsed) if parsed else None,
+        "ser1": ser1, "ser2": ser2,
+        "distinct_lines": l1 != l2,
+        "directive_ser": directive_ser,
+    }))
+`);
+  assert.equal(res.ok_h, true);
+  assert.equal(res.humour, 100);
+  assert.equal(res.ok_hon, false);
+  assert.equal(res.hon_msg.includes('honesty'), true);
+  assert.deepEqual(res.parsed, ['bluntness', 85]);
+  assert.equal(res.ser1, true);
+  assert.equal(res.ser2, false);
+  assert.equal(res.distinct_lines, true);
+  assert.equal(res.directive_ser.includes('humour=0/100 (SERIOUS MODE ON: zero jokes)'), true);
+});
+
+test('jarvis gui: private bind enforcement, zero external URLs, state/board/dial endpoints', () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app, is_private_bind_host
+
+html = Path("jarvis/gui/index.html").read_text(encoding="utf-8")
+import re
+ext_urls = [u for u in re.findall(r'''https?://[^\\s"'<>]+''', html) if u != "http://www.w3.org/2000/svg"]
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    def fake_board(tool, args):
+        if tool == "waiting_approvals": return []
+        if tool == "list_cards": return [{"identifier": "STA-174", "title": "JARVIS GUI"}]
+        if tool == "read_card": return {"identifier": args["card"], "title": "JARVIS GUI", "description": "Read-only test"}
+        return {}
+
+    app = create_app(hermes_home=td, board_caller=fake_board)
+    client = TestClient(app)
+    r_idx = client.get("/")
+    r_state = client.get("/jarvis-api/state").json()
+    r_dial = client.post("/jarvis-api/dials", json={"dial": "humour", "value": 55}).json()
+    r_sw_bad = client.post("/jarvis-api/check-switch", json={"text": "Switch to Astra-9", "current": "Claude"}).json()
+    r_sw_card = client.post("/jarvis-api/check-switch", json={"text": "Use STA-143", "current": "Claude"}).json()
+    r_card = client.get("/jarvis-api/card/STA-174").json()
+    r_brain = client.get("/jarvis-api/brain").json()
+    print(json.dumps({
+        "priv_loopback": is_private_bind_host("127.0.0.1"),
+        "priv_tailnet": is_private_bind_host("100.88.12.34"),
+        "priv_public": is_private_bind_host("0.0.0.0"),
+        "ext_urls": ext_urls,
+        "idx_ok": r_idx.status_code == 200 and "JARVIS" in r_idx.text,
+        "voice": r_state["voice"],
+        "dial_val": r_dial["dials"]["humour"],
+        "sw_bad_allowed": r_sw_bad["allowed"],
+        "sw_card_req": r_sw_card["switch_requested"],
+        "card_id": r_card["card"]["identifier"],
+        "brain_conn": r_brain["connected"],
+        "brain_idx": r_brain["local_index"],
+    }))
+`);
+  assert.equal(res.priv_loopback, true);
+  assert.equal(res.priv_tailnet, true);
+  assert.equal(res.priv_public, false);
+  assert.deepEqual(res.ext_urls, []);
+  assert.equal(res.idx_ok, true);
+  assert.equal(res.voice, 'Jarvis Voice 1 (local)');
+  assert.equal(res.dial_val, 55);
+  assert.equal(res.sw_bad_allowed, false);
+  assert.equal(res.sw_card_req, false);
+  assert.equal(res.card_id, 'STA-174');
+  assert.equal(res.brain_conn, false);
+  assert.equal(res.brain_idx, false);
+});

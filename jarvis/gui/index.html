@@ -1,0 +1,1040 @@
+<!DOCTYPE html>
+<html lang="en" data-look="presence">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>JARVIS</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; padding: 0; height: 100%; -webkit-font-smoothing: antialiased; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+
+  /* Look 1: Presence First ("The Study") — chosen as default, alterable later */
+  :root {
+    --bg: #f6f0e5;
+    --bg-card: #fcf9f2;
+    --bg-soft: #ebe2d2;
+    --bg-overlay: rgba(28, 24, 19, 0.30);
+    --ink: #1d1915;
+    --ink-soft: #595045;
+    --ink-faint: #786d5f;
+    --line: #d9cebc;
+    --line-strong: #b9a68a;
+    --accent: #a85c16;
+    --accent-soft: rgba(168, 92, 22, 0.12);
+    --accent-ink: #fcf9f2;
+    --listen: #236e4d;
+    --listen-soft: rgba(35, 110, 77, 0.15);
+    --think: #63479c;
+    --think-soft: rgba(99, 71, 156, 0.15);
+    --speak: #b86614;
+    --speak-soft: rgba(184, 102, 20, 0.16);
+    --stop: #b63d28;
+    --stop-soft: rgba(182, 61, 40, 0.15);
+    --claude: #9c5116;
+    --gemini: #1f6782;
+    --font-display: Georgia, "Times New Roman", serif;
+    --font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    --radius: 18px;
+    --radius-sm: 11px;
+    --shadow: 0 8px 24px rgba(34, 24, 12, 0.07);
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-body);
+    line-height: 1.5;
+    height: 100dvh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .top-strip {
+    flex-shrink: 0;
+    height: 52px;
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--bg-card) 88%, transparent);
+    z-index: 20;
+  }
+  .brand-lockup { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-name { font-family: var(--font-display); font-size: 18px; font-weight: 700; margin: 0; }
+  .top-actions { display: flex; align-items: center; gap: 7px; }
+  .quiet-pill {
+    border: 1px solid var(--line);
+    background: var(--bg-card);
+    color: var(--ink-soft);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .quiet-pill:hover { border-color: var(--line-strong); color: var(--ink); }
+  .quiet-pill[aria-expanded="true"] { border-color: var(--accent); color: var(--ink); background: var(--accent-soft); }
+  .brain-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot-claude { background: var(--claude); }
+  .dot-gemini { background: var(--gemini); }
+
+  /* Marley copy fix #1: Open map hidden on desktop, available only on small viewports if toggled */
+  .mobile-only-pill { display: none; }
+
+  .stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 12px 18px 14px;
+    gap: 10px;
+    overflow: hidden;
+  }
+
+  .presence-hero {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .presence-orb {
+    width: 200px;
+    height: 200px;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+  }
+  .presence-svg { width: 100%; height: 100%; }
+  .p-halo { fill: var(--accent-soft); transform-origin: 120px 120px; transition: fill 0.25s ease, transform 0.3s ease; }
+  .p-orbit-outer { fill: none; stroke: var(--line-strong); stroke-width: 2.5; stroke-dasharray: 14 10; transform-origin: 120px 120px; }
+  .p-orbit-mid { fill: none; stroke: var(--accent); stroke-width: 3.5; stroke-linecap: round; stroke-dasharray: 92 24 22 24; transform-origin: 120px 120px; }
+  .p-core { fill: var(--accent); transform-origin: 120px 120px; transition: fill 0.2s ease, transform 0.2s ease; }
+
+  .glyph-idle, .glyph-listen, .glyph-think, .glyph-speak, .glyph-stop { display: none; transform-origin: 120px 120px; }
+  body[data-voice-state="idle"] .glyph-idle { display: block; }
+  body[data-voice-state="idle"] .p-halo { animation: idleBreath 4.2s ease-in-out infinite; }
+  body[data-voice-state="idle"] .p-orbit-mid { animation: spinCW 28s linear infinite; opacity: 0.6; }
+
+  body[data-voice-state="listening"] .glyph-listen { display: block; }
+  body[data-voice-state="listening"] .p-halo { fill: var(--listen-soft); animation: listenExpand 1.4s ease-out infinite; }
+  body[data-voice-state="listening"] .p-orbit-outer { stroke: var(--listen); stroke-dasharray: 5 7; animation: spinCCW 10s linear infinite; }
+  body[data-voice-state="listening"] .p-orbit-mid { stroke: var(--listen); stroke-width: 4; stroke-dasharray: 150 28; }
+  body[data-voice-state="listening"] .p-core { fill: var(--listen); transform: scale(1.06); }
+
+  body[data-voice-state="thinking"] .glyph-think { display: block; animation: spinCW 2.4s linear infinite; }
+  body[data-voice-state="thinking"] .p-halo { fill: var(--think-soft); animation: thinkPulse 1.3s ease-in-out infinite alternate; }
+  body[data-voice-state="thinking"] .p-orbit-outer { stroke: var(--think); stroke-dasharray: 38 18; animation: spinCW 3.6s linear infinite; }
+  body[data-voice-state="thinking"] .p-orbit-mid { stroke: var(--think); stroke-dasharray: 28 22; animation: spinCCW 2.2s linear infinite; }
+  body[data-voice-state="thinking"] .p-core { fill: var(--think); }
+
+  body[data-voice-state="speaking"] .glyph-speak { display: block; }
+  body[data-voice-state="speaking"] .p-halo { fill: var(--speak-soft); animation: speakHalo 0.72s ease-in-out infinite alternate; }
+  body[data-voice-state="speaking"] .p-orbit-outer { stroke: var(--speak); stroke-dasharray: none; opacity: 0.45; }
+  body[data-voice-state="speaking"] .p-orbit-mid { stroke: var(--speak); stroke-width: 4.5; animation: spinCW 9s linear infinite; }
+  body[data-voice-state="speaking"] .p-core { fill: var(--speak); }
+  body[data-voice-state="speaking"] .speak-bar { transform-origin: center; animation: barSpeak 0.34s ease-in-out infinite alternate; }
+  .speak-bar:nth-child(2) { animation-delay: 0.08s; }
+  .speak-bar:nth-child(3) { animation-delay: 0.16s; }
+  .speak-bar:nth-child(4) { animation-delay: 0.10s; }
+  .speak-bar:nth-child(5) { animation-delay: 0.21s; }
+
+  body[data-voice-state="interrupted"] .glyph-stop { display: block; }
+  body[data-voice-state="interrupted"] .p-halo { fill: var(--stop-soft); transform: scale(0.94); }
+  body[data-voice-state="interrupted"] .p-orbit-outer { stroke: var(--stop); stroke-dasharray: 8 16; }
+  body[data-voice-state="interrupted"] .p-orbit-mid { stroke: var(--stop); stroke-dasharray: 10 20; stroke-width: 4; }
+  body[data-voice-state="interrupted"] .p-core { fill: var(--stop); transform: scale(0.94); }
+
+  @keyframes spinCW { to { transform: rotate(360deg); } }
+  @keyframes spinCCW { to { transform: rotate(-360deg); } }
+  @keyframes idleBreath { 0%,100% { transform: scale(0.95); } 50% { transform: scale(1.03); } }
+  @keyframes listenExpand { 0% { transform: scale(0.88); opacity: 0.9; } 100% { transform: scale(1.12); opacity: 0.28; } }
+  @keyframes thinkPulse { from { transform: scale(0.92); } to { transform: scale(1.03); } }
+  @keyframes speakHalo { from { transform: scale(0.95); } to { transform: scale(1.09); } }
+  @keyframes barSpeak { from { transform: scaleY(0.38); } to { transform: scaleY(1.26); } }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition-duration: 0.01ms !important; }
+  }
+
+  .presence-caption { font-size: 12.5px; color: var(--ink-soft); display: inline-flex; align-items: center; gap: 7px; }
+
+  .thread-wrap {
+    width: 100%;
+    max-width: 700px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px 10px 8px 4px;
+  }
+  .msg { max-width: 90%; display: flex; flex-direction: column; gap: 5px; }
+  .msg-user {
+    align-self: flex-end;
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    padding: 9px 14px;
+    border-radius: 16px;
+    border-bottom-right-radius: 4px;
+    font-size: 14.5px;
+  }
+  .msg-jarvis {
+    align-self: flex-start;
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    padding: 12px 15px;
+    border-radius: 16px;
+    border-bottom-left-radius: 4px;
+    box-shadow: var(--shadow);
+  }
+  .msg-who { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-soft); font-weight: 600; }
+  .msg-text { font-size: 15px; }
+  .msg-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .src-pill {
+    border: 1px solid var(--line-strong);
+    background: var(--bg);
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .src-pill:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .thread-note {
+    align-self: center;
+    font-size: 11.5px;
+    color: var(--ink-soft);
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    padding: 3px 11px;
+    border-radius: 999px;
+  }
+  .refusal-note {
+    align-self: stretch;
+    background: var(--stop-soft);
+    border: 1px solid var(--stop);
+    border-radius: var(--radius-sm);
+    padding: 9px 12px;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .talk-dock { width: 100%; max-width: 700px; flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; }
+  .live-transcript {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--listen-soft);
+    border: 1px solid var(--listen);
+    border-radius: var(--radius-sm);
+    padding: 7px 11px;
+    font-size: 13px;
+  }
+  .dock-row { display: flex; align-items: center; gap: 8px; }
+  .talk-btn {
+    border: none;
+    border-radius: 999px;
+    padding: 11px 18px;
+    font-weight: 700;
+    font-size: 14px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    flex-shrink: 0;
+    box-shadow: var(--shadow);
+  }
+  .talk-btn.is-listening { background: var(--listen); color: #fff; }
+  .talk-btn.is-speaking { background: var(--stop); color: #fff; }
+  .type-form {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    gap: 6px;
+    background: var(--bg-card);
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    padding: 4px 5px 4px 14px;
+  }
+  .type-input { flex: 1; min-width: 0; border: none; background: transparent; outline: none; font-size: 14px; }
+  .send-btn {
+    border: none;
+    background: var(--bg-soft);
+    color: var(--ink);
+    font-weight: 600;
+    font-size: 13px;
+    border-radius: 999px;
+    padding: 7px 14px;
+    flex-shrink: 0;
+  }
+
+  /* One-tap Map panel (landscape on desktop, portrait/vertical spine on phone so labels stay crisp) */
+  .map-overlay {
+    position: fixed;
+    inset: 0;
+    background: #0b1018;
+    color: #eaf1f8;
+    z-index: 45;
+    display: flex;
+    flex-direction: column;
+  }
+  .map-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 16px;
+    border-bottom: 1px solid #233146;
+    background: #121a26;
+    font-size: 12.5px;
+  }
+  .map-canvas { flex: 1; width: 100%; min-height: 0; cursor: grab; touch-action: none; user-select: none; }
+  .map-canvas:active { cursor: grabbing; }
+  .map-edge { stroke: #374b68; stroke-width: 1.8; opacity: 0.65; }
+  .map-edge.lit { stroke: #2dd4bf; stroke-width: 2.8; opacity: 1; }
+  .map-node { cursor: pointer; }
+  .map-node-circle { fill: #121a26; stroke: #374b68; stroke-width: 2; }
+  .map-node.lit .map-node-circle { stroke: #2dd4bf; stroke-width: 3; fill: #182334; }
+  .map-node.selected .map-node-circle { stroke: #fbbf24; stroke-width: 3.5; }
+  .map-node-title { fill: #eaf1f8; font-size: 12.5px; font-weight: 600; text-anchor: middle; paint-order: stroke; stroke: #0b1018; stroke-width: 5px; stroke-linejoin: round; }
+  .map-node-kind { fill: #a4b7cd; font-size: 11px; text-anchor: middle; paint-order: stroke; stroke: #0b1018; stroke-width: 4px; stroke-linejoin: round; }
+  .map-float {
+    margin: 0 14px 14px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: #121a26;
+    border: 1px solid #374b68;
+    font-size: 13px;
+  }
+
+  .drawer-backdrop { position: fixed; inset: 0; background: var(--bg-overlay); z-index: 50; }
+  .drawer {
+    position: fixed;
+    top: 0; right: 0; bottom: 0;
+    width: min(410px, 100vw);
+    background: var(--bg-card);
+    border-left: 1px solid var(--line-strong);
+    box-shadow: var(--shadow);
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+  }
+  .drawer-head { padding: 14px 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; }
+  .drawer-title { font-family: var(--font-display); font-size: 17px; font-weight: 700; margin: 0; }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+  .panel-box {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .panel-box h3 { margin: 0; font-size: 14px; font-family: var(--font-display); }
+  .passage-quote { margin: 0; padding: 9px 11px; background: var(--bg-soft); border-left: 3px solid var(--accent); border-radius: 4px; font-size: 13.5px; }
+  .kv-grid { display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; font-size: 13px; }
+  .kv-k { color: var(--ink-soft); }
+  .kv-v { font-family: var(--font-mono); font-weight: 600; text-align: right; }
+  .kv-unknown { color: var(--ink-faint); font-style: italic; }
+  .ctx-bar { height: 11px; border-radius: 999px; background: var(--bg-soft); overflow: hidden; display: flex; border: 1px solid var(--line); }
+  .seg-sys { background: var(--ink-faint); }
+  .seg-tools { background: var(--gemini); }
+  .seg-mem { background: var(--listen); }
+  .seg-chat { background: var(--accent); }
+  .dial-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+  .dial-row input[type="range"] { flex: 1; accent-color: var(--accent); }
+  .action-btn { border: 1px solid var(--line-strong); background: var(--bg-card); padding: 8px 12px; border-radius: var(--radius-sm); font-weight: 600; font-size: 13px; }
+  .action-btn.primary { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+  .brain-choice {
+    text-align: left;
+    border: 1px solid var(--line);
+    background: var(--bg-card);
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .brain-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+
+  @media (max-width: 800px) {
+    .top-strip { height: 50px; padding: 0 10px; gap: 6px; flex-wrap: nowrap; }
+    .brand-name { font-size: 16px; }
+    .quiet-pill { padding: 4px 8px; font-size: 11px; }
+    .map-bar { flex-wrap: wrap; padding: 8px 10px; }
+    .stage { padding: 6px 12px 10px; gap: 8px; }
+    .presence-orb { width: 148px; height: 148px; }
+    .drawer {
+      top: auto;
+      height: 76dvh;
+      width: 100%;
+      border-left: none;
+      border-top: 1px solid var(--line-strong);
+      border-top-left-radius: 18px;
+      border-top-right-radius: 18px;
+    }
+  }
+</style>
+</head>
+<body data-voice-state="idle">
+  <header class="top-strip">
+    <div class="brand-lockup">
+      <h1 class="brand-name">JARVIS</h1>
+      <button class="quiet-pill" id="btnOpenBrain" type="button" aria-expanded="false">
+        <span class="brain-dot dot-claude" id="topBrainDot"></span>
+        <span id="topBrainLabel">Claude</span>
+      </button>
+    </div>
+    <div class="top-actions">
+      <button class="quiet-pill" id="btnOpenMap" type="button" aria-expanded="false">Brain map</button>
+      <button class="quiet-pill" id="btnOpenSources" type="button" aria-expanded="false">Sources</button>
+      <button class="quiet-pill" id="btnOpenUsage" type="button" aria-expanded="false">Usage</button>
+    </div>
+  </header>
+
+  <main class="stage">
+    <div class="presence-hero">
+      <div class="presence-orb" aria-label="JARVIS presence">
+        <svg class="presence-svg" viewBox="0 0 240 240">
+          <circle class="p-halo" cx="120" cy="120" r="96" />
+          <circle class="p-orbit-outer" cx="120" cy="120" r="84" />
+          <circle class="p-orbit-mid" cx="120" cy="120" r="68" />
+          <circle class="p-core" cx="120" cy="120" r="42" />
+          <g class="glyph-idle">
+            <circle cx="120" cy="120" r="20" fill="none" stroke="#fcf9f2" stroke-width="2" opacity="0.55" />
+            <circle cx="120" cy="120" r="7" fill="#fcf9f2" />
+          </g>
+          <g class="glyph-listen">
+            <path d="M84,96 A44,44 0 0,0 84,144" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" />
+            <path d="M156,96 A44,44 0 0,1 156,144" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" />
+            <rect x="112" y="100" width="16" height="26" rx="8" fill="#ffffff" />
+            <path d="M104,120 A16,16 0 0,0 136,120 M120,136 L120,143 M112,143 L128,143" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" />
+          </g>
+          <g class="glyph-think">
+            <circle cx="120" cy="120" r="22" fill="none" stroke="#ffffff" stroke-width="2" stroke-dasharray="5 7" opacity="0.7" />
+            <circle cx="120" cy="96" r="6.5" fill="#ffffff" />
+            <circle cx="141" cy="132" r="5.5" fill="#ffffff" opacity="0.88" />
+            <circle cx="99" cy="132" r="5.5" fill="#ffffff" opacity="0.75" />
+          </g>
+          <g class="glyph-speak">
+            <rect class="speak-bar" x="95" y="110" width="6" height="20" rx="3" fill="#ffffff" />
+            <rect class="speak-bar" x="106" y="101" width="6" height="38" rx="3" fill="#ffffff" />
+            <rect class="speak-bar" x="117" y="94" width="6" height="52" rx="3" fill="#ffffff" />
+            <rect class="speak-bar" x="128" y="101" width="6" height="38" rx="3" fill="#ffffff" />
+            <rect class="speak-bar" x="139" y="110" width="6" height="20" rx="3" fill="#ffffff" />
+          </g>
+          <g class="glyph-stop">
+            <line x1="92" y1="120" x2="106" y2="120" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" opacity="0.7" />
+            <rect x="110" y="110" width="20" height="20" rx="3" fill="#ffffff" />
+            <line x1="134" y1="120" x2="148" y2="120" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" opacity="0.7" />
+          </g>
+        </svg>
+      </div>
+      <div class="presence-caption">
+        <span id="presenceLabel">Ready · tap Talk or type below</span>
+        <span>·</span>
+        <span id="presenceBrainLabel">Claude answering</span>
+      </div>
+    </div>
+
+    <div class="thread-wrap" id="threadWrap"></div>
+
+    <div class="talk-dock">
+      <div class="live-transcript" id="liveTranscript" hidden>
+        <span id="liveSpeechText">Listening…</span>
+      </div>
+      <div class="dock-row">
+        <button class="talk-btn" id="btnTalkStop" type="button">Talk</button>
+        <form class="type-form" id="typeForm">
+          <input class="type-input" id="typeInput" type="text" placeholder="Message JARVIS…" autocomplete="off">
+          <button class="send-btn" id="btnSendTyped" type="submit">Send</button>
+        </form>
+      </div>
+    </div>
+  </main>
+
+  <section class="map-overlay" id="mapOverlay" hidden aria-label="Brain and Board map">
+    <div class="map-bar">
+      <span>Drag to move around · tap any card or Brain status</span>
+      <div style="display:flex;gap:6px;">
+        <button class="quiet-pill" id="btnMapOut" type="button" style="background:#182334;color:#eaf1f8;border-color:#374b68;">−</button>
+        <button class="quiet-pill" id="btnMapCentre" type="button" style="background:#182334;color:#eaf1f8;border-color:#374b68;">Centre</button>
+        <button class="quiet-pill" id="btnMapIn" type="button" style="background:#182334;color:#eaf1f8;border-color:#374b68;">+</button>
+        <button class="quiet-pill" id="btnCloseMap" type="button" style="background:#182334;color:#eaf1f8;border-color:#374b68;">Close</button>
+      </div>
+    </div>
+    <svg class="map-canvas" id="mapSvg" viewBox="0 0 800 520">
+      <g id="mapViewport" transform="translate(0,0) scale(1)"></g>
+    </svg>
+    <div class="map-float" id="mapFloat"></div>
+  </section>
+
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+  <aside class="drawer" id="drawer" hidden aria-label="Details">
+    <div class="drawer-head">
+      <h2 class="drawer-title" id="drawerTitle">Details</h2>
+      <button class="quiet-pill" id="btnCloseDrawer" type="button">Close</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  const app = {
+    voiceState: "idle",
+    brain: "Claude",
+    model: "claude-sonnet-5-5",
+    voice: "Jarvis Voice 1 (local)",
+    dials: { humour: 40, bluntness: 65, speak_up: 30 },
+    usage: null,
+    board: null,
+    selectedCard: null,
+    drawer: null,
+    refusal: "",
+    sessionId: "",
+    ws: null,
+    messages: [],
+    mediaRecorder: null,
+    audioAbort: null,
+  };
+
+  async function apiJson(url, opts) {
+    const res = await fetch(url, opts);
+    return { status: res.status, data: await res.json() };
+  }
+
+  async function loadInitialState() {
+    try {
+      const { data } = await apiJson("/jarvis-api/state");
+      app.brain = data.active_brain || "Claude";
+      app.model = data.active_model || "claude-sonnet-5-5";
+      app.voice = data.voice || "Jarvis Voice 1 (local)";
+      app.dials = data.dials || app.dials;
+      app.usage = data.usage || null;
+      const th = data.thread || {};
+      app.sessionId = th.session_id || "";
+      if (Array.isArray(th.messages) && th.messages.length) {
+        app.messages = th.messages;
+      } else {
+        app.messages = [{ role: "note", text: "Shared JARVIS thread ready" }];
+      }
+      render();
+    } catch {
+      app.messages = [{ role: "note", text: "Waiting for JARVIS gateway connection" }];
+      render();
+    }
+  }
+
+  async function ensureWs() {
+    if (app.ws && app.ws.readyState === WebSocket.OPEN) return app.ws;
+    try {
+      const tRes = await fetch("/api/webapp/socket-ticket?socket=gateway", { method: "POST" });
+      if (!tRes.ok) return null;
+      const { ticket } = await tRes.json();
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/api/ws?profile=jarvis&ticket=${encodeURIComponent(ticket)}`);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "delta" || msg.type === "text") {
+            app.voiceState = "speaking";
+            const last = app.messages[app.messages.length - 1];
+            if (last && last.role === "assistant" && last.streaming) {
+              last.text += msg.text || msg.delta || "";
+            } else {
+              app.messages.push({ role: "assistant", text: msg.text || msg.delta || "", streaming: true, sources: [] });
+            }
+            render();
+          } else if (msg.type === "done" || msg.type === "final") {
+            const last = app.messages[app.messages.length - 1];
+            if (last) last.streaming = false;
+            app.voiceState = "idle";
+            render();
+            loadInitialState();
+          }
+        } catch {}
+      };
+      app.ws = ws;
+      return ws;
+    } catch {
+      return null;
+    }
+  }
+
+  async function stopSpeechNow() {
+    if (app.audioAbort) {
+      app.audioAbort.abort();
+      app.audioAbort = null;
+    }
+    if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+      app.ws.send(JSON.stringify({ method: "session.interrupt", params: { session_id: app.sessionId } }));
+    }
+    app.voiceState = "interrupted";
+    app.messages.push({ role: "note", text: "Stopped mid-reply" });
+    render();
+  }
+
+  async function sendChatText(raw) {
+    const text = raw.trim();
+    if (!text) return;
+    app.refusal = "";
+    const sw = await apiJson("/jarvis-api/check-switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, current: app.brain }),
+    });
+    if (sw.data.switch_requested && !sw.data.allowed) {
+      app.refusal = sw.data.message;
+      app.messages.push({ role: "user", text });
+      app.messages.push({ role: "assistant", text: sw.data.message, sources: [] });
+      app.voiceState = "idle";
+      render();
+      return;
+    }
+
+    app.messages.push({ role: "user", text });
+    app.voiceState = "thinking";
+    render();
+
+    const ws = await ensureWs();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({
+        method: "prompt.submit",
+        params: { session_id: app.sessionId, text },
+      }));
+    } else {
+      app.refusal = "Sign in to Hermes Webapp on this device to send live turns to JARVIS.";
+      app.voiceState = "idle";
+      render();
+    }
+  }
+
+  async function openCardSource(cardId) {
+    app.drawer = "sources";
+    render();
+    const { data } = await apiJson(`/jarvis-api/card/${encodeURIComponent(cardId)}`);
+    app.selectedCard = data.ok ? data.card : { id: cardId, error: data.error || "Could not read card" };
+    renderDrawer();
+  }
+
+  async function openSourcesDrawer() {
+    app.drawer = "sources";
+    render();
+    const { data } = await apiJson("/jarvis-api/board");
+    app.board = data;
+    renderDrawer();
+  }
+
+  function render() {
+    document.body.setAttribute("data-voice-state", app.voiceState);
+    const isGem = app.brain.toLowerCase().includes("gemini");
+    $("topBrainLabel").textContent = app.brain;
+    $("topBrainDot").className = `brain-dot ${isGem ? "dot-gemini" : "dot-claude"}`;
+
+    const captions = {
+      idle: "Ready · tap Talk or type below",
+      listening: "Listening… speak naturally",
+      thinking: "Thinking… checking your sources",
+      speaking: `Speaking · ${app.voice}`,
+      interrupted: "Stopped · waiting for you",
+    };
+    $("presenceLabel").textContent = captions[app.voiceState] || captions.idle;
+    $("presenceBrainLabel").textContent = `${app.brain} answering`;
+
+    const talkBtn = $("btnTalkStop");
+    talkBtn.className = "talk-btn";
+    if (app.voiceState === "speaking") {
+      talkBtn.classList.add("is-speaking");
+      talkBtn.textContent = "Stop";
+    } else if (app.voiceState === "listening") {
+      talkBtn.classList.add("is-listening");
+      talkBtn.textContent = "Listening…";
+    } else {
+      talkBtn.textContent = "Talk";
+    }
+    $("liveTranscript").hidden = app.voiceState !== "listening";
+
+    const wrap = $("threadWrap");
+    wrap.innerHTML = "";
+    if (app.refusal) {
+      const r = document.createElement("div");
+      r.className = "refusal-note";
+      r.innerHTML = `<span>${esc(app.refusal)}</span><button class="quiet-pill" type="button" id="btnDismissRefusal">OK</button>`;
+      wrap.appendChild(r);
+      $("btnDismissRefusal").onclick = () => { app.refusal = ""; render(); };
+    }
+    for (const m of app.messages) {
+      if (m.role === "note") {
+        const n = document.createElement("div");
+        n.className = "thread-note";
+        n.textContent = m.text;
+        wrap.appendChild(n);
+        continue;
+      }
+      const el = document.createElement("article");
+      el.className = `msg ${m.role === "user" ? "msg-user" : "msg-jarvis"}`;
+      if (m.role === "user") {
+        el.innerHTML = `<div class="msg-text">${esc(m.text)}</div>`;
+      } else {
+        const pills = (m.sources || []).map((cid) => `<button class="src-pill" type="button" data-card-id="${esc(cid)}">${esc(cid)}</button>`).join("");
+        el.innerHTML = `
+          <div class="msg-who">
+            <span class="brain-dot ${isGem ? "dot-gemini" : "dot-claude"}"></span>
+            <span>${esc(app.brain)} · ${esc(app.voice)}</span>
+          </div>
+          <div class="msg-text">${esc(m.text)}</div>
+          ${pills ? `<div class="msg-sources">${pills}</div>` : ""}
+        `;
+      }
+      wrap.appendChild(el);
+    }
+    wrap.querySelectorAll("[data-card-id]").forEach((btn) => {
+      btn.onclick = () => openCardSource(btn.dataset.cardId);
+    });
+    wrap.scrollTop = wrap.scrollHeight;
+
+    $("btnOpenBrain").setAttribute("aria-expanded", String(app.drawer === "brain"));
+    $("btnOpenSources").setAttribute("aria-expanded", String(app.drawer === "sources"));
+    $("btnOpenUsage").setAttribute("aria-expanded", String(app.drawer === "usage"));
+    renderDrawer();
+  }
+
+  function renderDrawer() {
+    const open = app.drawer !== null;
+    $("drawerBackdrop").hidden = !open;
+    $("drawer").hidden = !open;
+    if (!open) return;
+    const body = $("drawerBody");
+
+    if (app.drawer === "brain") {
+      $("drawerTitle").textContent = "Brain & Character";
+      body.innerHTML = `
+        <div class="panel-box">
+          <h3>Brain</h3>
+          <button class="brain-choice" type="button" id="pickClaude" aria-pressed="${!app.brain.toLowerCase().includes("gemini")}">
+            <span><strong>Claude</strong><br><span style="font-size:12px;color:var(--ink-soft)">claude-sonnet-5-5 · Subscription</span></span>
+            <span class="brain-dot dot-claude"></span>
+          </button>
+          <button class="brain-choice" type="button" id="pickGemini" aria-pressed="${app.brain.toLowerCase().includes("gemini")}">
+            <span><strong>Gemini</strong><br><span style="font-size:12px;color:var(--ink-soft)">gemini-4-hydrogen · Google Ultra</span></span>
+            <span class="brain-dot dot-gemini"></span>
+          </button>
+        </div>
+        <div class="panel-box">
+          <h3>Character dials</h3>
+          <div class="dial-row"><span>Humour</span><input type="range" min="0" max="100" value="${app.dials.humour}" data-dial="humour"><strong id="valHumour">${app.dials.humour}</strong></div>
+          <div class="dial-row"><span>Bluntness</span><input type="range" min="0" max="100" value="${app.dials.bluntness}" data-dial="bluntness"><strong id="valBluntness">${app.dials.bluntness}</strong></div>
+          <div class="dial-row"><span>Speak up</span><input type="range" min="0" max="100" value="${app.dials.speak_up}" data-dial="speak_up"><strong id="valSpeakUp">${app.dials.speak_up}</strong></div>
+          <div style="font-size:12px;color:var(--ink-soft);">Honesty is fixed and cannot be adjusted. Serious mode drops humour to 0 automatically.</div>
+        </div>
+      `;
+      $("pickClaude").onclick = () => { sendChatText("/model claude"); app.drawer = null; render(); };
+      $("pickGemini").onclick = () => { sendChatText("/model gemini"); app.drawer = null; render(); };
+      body.querySelectorAll("[data-dial]").forEach((inp) => {
+        inp.onchange = async () => {
+          const dial = inp.dataset.dial;
+          const value = Number(inp.value);
+          app.dials[dial] = value;
+          await apiJson("/jarvis-api/dials", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dial, value }),
+          });
+          renderDrawer();
+        };
+      });
+    } else if (app.drawer === "sources") {
+      $("drawerTitle").textContent = "Sources";
+      const card = app.selectedCard;
+      const b = app.board;
+      const listOf = (v) => Array.isArray(v) ? v : (v && Array.isArray(v.cards) ? v.cards : (v && Array.isArray(v.waiting) ? v.waiting : []));
+      const cardsList = b && b.ok ? [
+        ...listOf(b.waiting_approvals),
+        ...listOf(b.in_progress),
+        ...listOf(b.in_review),
+      ] : [];
+      const chips = cardsList.slice(0, 12).map((c) => {
+        const cid = c.card || c.identifier || c.id || "";
+        return `<button class="src-pill" type="button" data-pick-card="${esc(cid)}">${esc(cid)} · ${esc(c.title || "")}</button>`;
+      }).join("");
+      body.innerHTML = `
+        ${card ? `
+          <div class="panel-box">
+            <h3>${esc(card.card || card.identifier || card.id || "Card")} — ${esc(card.title || "")}</h3>
+            <div style="font-size:12px;color:var(--ink-soft);">Status: ${esc(card.status || "unknown")} · Owner: ${esc(card.owner || "unknown")}</div>
+            <blockquote class="passage-quote">${esc((card.description || card.summary || card.error || "Read-only board snapshot.").slice(0, 420))}</blockquote>
+            <div style="font-size:12px;color:var(--ink-soft);">Read directly from the board · edits disabled.</div>
+          </div>
+        ` : ""}
+        <div class="panel-box">
+          <h3>Board (read-only)</h3>
+          <div class="msg-sources">${chips || '<span style="font-size:12.5px;color:var(--ink-soft)">No cards loaded yet.</span>'}</div>
+        </div>
+        <div class="panel-box">
+          <h3>Brain</h3>
+          <div style="font-size:12.5px;color:var(--ink-soft);">Brain stays unwired until #321 Brain PR is accepted; no local copy or index kept.</div>
+        </div>
+      `;
+      body.querySelectorAll("[data-pick-card]").forEach((btn) => {
+        btn.onclick = () => openCardSource(btn.dataset.pickCard);
+      });
+    } else if (app.drawer === "usage") {
+      $("drawerTitle").textContent = "Usage";
+      const u = app.usage || {
+        calls: 0, input_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
+        equiv_usd: 0, compaction_target: 40000, last_shortened: "unknown",
+        claude_allowance_left: "unknown", gemini_reset_time: "unknown", paid_fallback: "Off (stops at limit)"
+      };
+      body.innerHTML = `
+        <div class="panel-box">
+          <h3>How full this chat is</h3>
+          <div class="kv-grid">
+            <span class="kv-k">Shortening target</span><span class="kv-v">${Number(u.compaction_target || 40000).toLocaleString()}</span>
+            <span class="kv-k">Last shortened</span><span class="kv-v">${esc(u.last_shortened)}</span>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:4px;">
+            <button class="action-btn primary" id="btnShortenChat" type="button" style="flex:1;">Shorten the chat</button>
+            <button class="action-btn" id="btnStartFresh" type="button">Start fresh</button>
+          </div>
+        </div>
+        <div class="panel-box">
+          <h3>Today's allowance</h3>
+          <div class="kv-grid">
+            <span class="kv-k">Calls today</span><span class="kv-v">${u.calls}</span>
+            <span class="kv-k">Words sent (tokens)</span><span class="kv-v">${Number(u.input_tokens).toLocaleString()}</span>
+            <span class="kv-k">Reused / saved</span><span class="kv-v">${Number(u.cache_read_tokens).toLocaleString()} / ${Number(u.cache_write_tokens).toLocaleString()}</span>
+            <span class="kv-k">Words back</span><span class="kv-v">${Number(u.output_tokens).toLocaleString()}</span>
+            <span class="kv-k">Plan status</span><span class="kv-v">Subscription ($0.00 extra)</span>
+            <span class="kv-k">If billed per use</span><span class="kv-v">~$${Number(u.equiv_usd || 0).toFixed(4)}</span>
+            <span class="kv-k">Claude left today</span><span class="kv-v kv-unknown">${esc(u.claude_allowance_left)}</span>
+            <span class="kv-k">Gemini reset time</span><span class="kv-v kv-unknown">${esc(u.gemini_reset_time)}</span>
+            <span class="kv-k">Paid fallback</span><span class="kv-v">${esc(u.paid_fallback)}</span>
+          </div>
+        </div>
+      `;
+      $("btnShortenChat").onclick = () => sendChatText("/compress");
+      $("btnStartFresh").onclick = () => sendChatText("/new");
+    }
+  }
+
+  $("btnTalkStop").onclick = async () => {
+    if (app.voiceState === "speaking") {
+      await stopSpeechNow();
+    } else if (app.voiceState === "listening") {
+      if (app.mediaRecorder && app.mediaRecorder.state !== "inactive") app.mediaRecorder.stop();
+      app.voiceState = "idle";
+      render();
+    } else {
+      app.voiceState = "listening";
+      render();
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const chunks = [];
+        const mr = new MediaRecorder(stream);
+        mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+        mr.onstop = async () => {
+          stream.getTracks().forEach((t) => t.stop());
+          const fd = new FormData();
+          fd.append("file", new Blob(chunks, { type: "audio/webm" }), "turn.webm");
+          const res = await fetch("/jarvis-api/voice/stt", { method: "POST", body: fd });
+          if (res.ok) {
+            const { transcript } = await res.json();
+            if (transcript) await sendChatText(transcript);
+          }
+        };
+        app.mediaRecorder = mr;
+        mr.start();
+      } catch {
+        $("liveSpeechText").textContent = "Microphone unavailable in this browser.";
+      }
+    }
+  };
+
+  $("typeForm").onsubmit = (e) => {
+    e.preventDefault();
+    const v = $("typeInput").value;
+    $("typeInput").value = "";
+    sendChatText(v);
+  };
+  let mapPanX = 0, mapPanY = 0, mapZoom = 1, mapSelectedId = "brain-status", mapOpen = false;
+
+  function renderMapOverlay() {
+    const ov = $("mapOverlay");
+    ov.hidden = !mapOpen;
+    $("btnOpenMap").setAttribute("aria-expanded", String(mapOpen));
+    if (!mapOpen) return;
+
+    const listOf = (v) => Array.isArray(v) ? v : (v && Array.isArray(v.cards) ? v.cards : (v && Array.isArray(v.waiting) ? v.waiting : []));
+    const b = app.board;
+    const cards = b && b.ok ? [...listOf(b.waiting_approvals), ...listOf(b.in_progress), ...listOf(b.in_review)].slice(0, 6) : [];
+    const portrait = window.innerWidth <= 800;
+    const svg = $("mapSvg");
+    svg.setAttribute("viewBox", portrait ? "0 0 390 560" : "0 0 1120 500");
+
+    const nodes = [
+      { id: "brain-status", title: "Brain (unwired)", kind: "Pending #321 acceptance", x: portrait ? 54 : 100, y: portrait ? 54 : 250, r: 22, lit: false, align: portrait ? "start" : "middle", detail: "Brain stays unwired until #321 Brain PR is accepted. No local copy or index is kept." },
+      { id: "board-hub", title: "Staple Board", kind: "Read-only live feed", x: portrait ? 54 : 290, y: portrait ? 130 : 250, r: 22, lit: true, align: portrait ? "start" : "middle", detail: `Connected live to jarvis-board (read-only). Showing ${cards.length} active cards.` },
+    ];
+    cards.forEach((c, idx) => {
+      const cid = c.card || c.identifier || c.id || `CARD-${idx}`;
+      if (portrait) {
+        const rawT = String(c.title || "");
+        const shortTitle = `${cid}: ${rawT.slice(0, 22)}${rawT.length > 22 ? "…" : ""}`;
+        nodes.push({ id: cid, title: shortTitle, kind: c.status || "card", x: 96, y: 205 + idx * 56, r: 14, lit: true, align: "start", card: c });
+      } else {
+        const rawT = String(c.title || "");
+        const shortTitle = `${cid}: ${rawT.slice(0, 15)}${rawT.length > 15 ? "…" : ""}`;
+        const col = idx % 3;
+        const row = Math.floor(idx / 3);
+        nodes.push({
+          id: cid,
+          title: shortTitle,
+          kind: c.status || "card",
+          x: 500 + col * 245,
+          y: row === 0 ? 110 : 355,
+          r: 20,
+          lit: true,
+          align: "middle",
+          row,
+          card: c,
+        });
+      }
+    });
+
+    const vp = $("mapViewport");
+    vp.setAttribute("transform", `translate(${mapPanX},${mapPanY}) scale(${mapZoom})`);
+    vp.innerHTML = "";
+    const ns = "http://www.w3.org/2000/svg";
+    const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
+    const hub = byId["board-hub"];
+    const brainNode = byId["brain-status"];
+    {
+      const l = document.createElementNS(ns, "line");
+      l.setAttribute("x1", brainNode.x); l.setAttribute("y1", brainNode.y);
+      l.setAttribute("x2", hub.x); l.setAttribute("y2", hub.y);
+      l.setAttribute("class", "map-edge");
+      vp.appendChild(l);
+    }
+    for (const n of nodes) {
+      if (!n.card) continue;
+      const p = document.createElementNS(ns, "path");
+      if (portrait) {
+        p.setAttribute("d", `M ${hub.x} ${hub.y + hub.r} L ${hub.x} ${n.y} L ${n.x - n.r} ${n.y}`);
+      } else {
+        // Route cleanly along the y=250 spine between row 0 (top) and row 1 (bottom) so edges never cross labels.
+        const edgeY = n.row === 0 ? (n.y + n.r + 52) : (n.y - n.r);
+        p.setAttribute("d", `M ${hub.x + hub.r} ${hub.y} L ${n.x} ${hub.y} L ${n.x} ${n.row === 0 ? (n.y + n.r + 50) : (n.y - n.r)}`);
+        if (n.row === 0) {
+          p.setAttribute("d", `M ${hub.x + hub.r} ${hub.y} L ${n.x} ${hub.y} L ${n.x} ${n.y + n.r + 48}`);
+        } else {
+          p.setAttribute("d", `M ${hub.x + hub.r} ${hub.y} L ${n.x} ${hub.y} L ${n.x} ${edgeY}`);
+        }
+      }
+      p.setAttribute("fill", "none");
+      p.setAttribute("class", "map-edge lit");
+      vp.appendChild(p);
+    }
+    for (const n of nodes) {
+      const g = document.createElementNS(ns, "g");
+      g.setAttribute("class", `map-node${n.lit ? " lit" : ""}${mapSelectedId === n.id ? " selected" : ""}`);
+      const c = document.createElementNS(ns, "circle");
+      c.setAttribute("cx", n.x); c.setAttribute("cy", n.y); c.setAttribute("r", n.r);
+      c.setAttribute("class", "map-node-circle");
+      g.appendChild(c);
+      const t = document.createElementNS(ns, "text");
+      const k = document.createElementNS(ns, "text");
+      if (n.align === "start") {
+        t.setAttribute("x", n.x + n.r + 12);
+        t.setAttribute("y", n.y - 2);
+        t.style.textAnchor = "start";
+        k.setAttribute("x", n.x + n.r + 12);
+        k.setAttribute("y", n.y + 14);
+        k.style.textAnchor = "start";
+      } else {
+        t.setAttribute("x", n.x);
+        t.setAttribute("y", n.y + n.r + 16);
+        k.setAttribute("x", n.x);
+        k.setAttribute("y", n.y + n.r + 30);
+      }
+      t.setAttribute("class", "map-node-title");
+      t.textContent = n.title;
+      g.appendChild(t);
+      k.setAttribute("class", "map-node-kind");
+      k.textContent = n.kind;
+      g.appendChild(k);
+      g.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        mapSelectedId = n.id;
+        if (n.card) {
+          const { data } = await apiJson(`/jarvis-api/card/${encodeURIComponent(n.id)}`);
+          if (data.ok) n.detail = `${data.card.title} (${data.card.status}, owner: ${data.card.owner}) — ${(data.card.description || "").slice(0, 220)}`;
+        }
+        renderMapOverlay();
+      });
+      vp.appendChild(g);
+    }
+    const sel = byId[mapSelectedId] || byId["board-hub"];
+    $("mapFloat").innerHTML = `<strong>${esc(sel.title)}</strong><div style="margin-top:4px;color:#a4b7cd;">${esc(sel.detail || (sel.card ? `${sel.card.title} · owner ${sel.card.owner}` : ""))}</div>`;
+  }
+
+  let mapDrag = false, mdX = 0, mdY = 0;
+  $("mapSvg").addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".map-node")) return;
+    mapDrag = true; mdX = e.clientX - mapPanX; mdY = e.clientY - mapPanY;
+  });
+  $("mapSvg").addEventListener("pointermove", (e) => {
+    if (!mapDrag) return;
+    mapPanX = Math.max(-220, Math.min(220, e.clientX - mdX));
+    mapPanY = Math.max(-180, Math.min(180, e.clientY - mdY));
+    $("mapViewport").setAttribute("transform", `translate(${mapPanX},${mapPanY}) scale(${mapZoom})`);
+  });
+  $("mapSvg").addEventListener("pointerup", () => { mapDrag = false; });
+  $("btnMapIn").onclick = () => { mapZoom = Math.min(1.6, +(mapZoom + 0.15).toFixed(2)); renderMapOverlay(); };
+  $("btnMapOut").onclick = () => { mapZoom = Math.max(0.7, +(mapZoom - 0.15).toFixed(2)); renderMapOverlay(); };
+  $("btnMapCentre").onclick = () => { mapPanX = 0; mapPanY = 0; mapZoom = 1; renderMapOverlay(); };
+  $("btnCloseMap").onclick = () => { mapOpen = false; renderMapOverlay(); };
+  $("btnOpenMap").onclick = async () => {
+    mapOpen = !mapOpen;
+    renderMapOverlay();
+    if (mapOpen && !app.board) {
+      const { data } = await apiJson("/jarvis-api/board");
+      app.board = data;
+      renderMapOverlay();
+    }
+  };
+  window.addEventListener("resize", () => { if (mapOpen) renderMapOverlay(); });
+
+  $("btnOpenBrain").onclick = () => { app.drawer = app.drawer === "brain" ? null : "brain"; render(); };
+  $("btnOpenSources").onclick = openSourcesDrawer;
+  $("btnOpenUsage").onclick = () => { app.drawer = app.drawer === "usage" ? null : "usage"; render(); };
+  $("btnCloseDrawer").onclick = () => { app.drawer = null; render(); };
+  $("drawerBackdrop").onclick = () => { app.drawer = null; render(); };
+
+  loadInitialState();
+})();
+</script>
+</body>
+</html>
