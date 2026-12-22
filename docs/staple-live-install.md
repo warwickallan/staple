@@ -41,6 +41,8 @@ scripts/staple-test-install.sh $L --key-file "$KEY" \
   --start-script /home/paperclip/staple-start.sh --stop-script /home/paperclip/staple-stop.sh "$RC"
 ```
 
+Before it stops live, it checks that live would come back up (GH-337): that the service would start the version in `~/pc`, and that the program's own start-up checks (`paperclipai doctor`, which `run` obeys) pass for the new version and for the one it would go back to. If any of them would refuse, it stops there, says why on the terminal, and live keeps running. On the test copy the same check only reports. A folder left by a failed attempt is refused with the command that moves it aside.
+
 It backs up the whole instance first (`.env`, `config.json`, `secrets/`, the embedded database and `data/storage/`), verified, mode 600 with a `.sha256`, into `~/backups/staple-pre-$RC-*.tgz`, then switches `~/pc`, starts, and checks health, unauthenticated refusal and an authenticated board read. Last line: `PASS installed <V> on :3100 from <sha>; old install retained at /home/paperclip/installs/legacy-2026.1207.0`. Any failure after the stop restores the old install.
 
 ## 4. Plugin

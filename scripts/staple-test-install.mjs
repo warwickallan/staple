@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
@@ -297,6 +298,78 @@ export async function smoke(loginPath, fetchImpl = fetch, mode = process.env.STA
   console.log(`PASS health and authenticated board API read on ${PORT}`);
 }
 
+// ---- GH-337: will it start? Asked before live is stopped ------------------------------------------------------------
+// On 22 Dec 2026 the CLI's own install record named a folder that had been cleaned up. The program refuses to start on
+// that, and so did the old version, so live was down until the record was mended. The checks are the program's own:
+// `paperclipai run` runs `doctor` and won't start the server if anything fails. This runs the same `doctor`, from each
+// install, with the service's own settings. It never repairs anything.
+
+/** What systemd will really start, from `systemctl --user show`. Drop-ins are already applied in its answer. */
+export function readService(text) {
+  const all = Object.fromEntries(String(text ?? '').split('\n').filter(l => l.includes('=')).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+  const start = /^\{ path=(.*?) ; argv\[\]=(.*?) ; ignore_errors=/.exec(all.ExecStart ?? '');
+  const env = {};
+  for (const [, quoted, plain] of (all.Environment ?? '').matchAll(/"((?:\\.|[^"\\])*)"|(\S+)/g)) {
+    const pair = quoted === undefined ? plain : quoted.replace(/\\(.)/g, '$1'), at = pair.indexOf('=');
+    if (at > 0) env[pair.slice(0, at)] = pair.slice(at + 1);
+  }
+  return { loaded: all.LoadState === 'loaded', stale: all.NeedDaemonReload === 'yes', program: start?.[1] ?? null, command: start?.[2] ?? null, env };
+}
+
+export function serviceProblems(service, unit, pc) {
+  if (!service.loaded || !service.command) return [`${unit}: systemd doesn't know this service or what it starts`];
+  const out = [];
+  if (service.stale) out.push(`${unit}: its files changed on disk after systemd read them, so a restart may not start what is running now. Check them with "systemctl --user cat ${unit}", then "systemctl --user daemon-reload"`);
+  let there = true;
+  try { accessSync(service.program, constants.X_OK); } catch { there = false; }
+  if (!there) out.push(`${unit} would start ${service.program}, which isn't there or can't be run. Has the service's override been lost?`);
+  if (!service.command.split(' ').includes(`${pc}/node_modules/paperclipai/dist/index.js`)) out.push(`${unit} would not start the version in ${pc}. It would run: ${service.command}`);
+  return out;
+}
+
+/** What `doctor` said: null when it would start, else the reasons. It exits 0 even when a check fails, so only its own
+ *  closing "all passed" line counts as a pass: no answer, a crash or new wording is a refusal, never a pass. */
+export function startProblems(output) {
+  const lines = String(output ?? '').replace(/\u001b\[[0-9;]*m/g, '').split('\n').map(l => l.replace(/^[\s\u2502|]+/, '').trimEnd());
+  const failed = lines.filter(l => l.startsWith('\u2717 ')).map(l => l.slice(2));
+  if (!failed.length && lines.some(l => /All checks passed!|All critical checks passed with some warnings\./.test(l))) return null;
+  return failed.length ? failed : [`its start-up checks gave no clear pass: ${lines.filter(Boolean).slice(-3).join(' / ') || 'no output'}`];
+}
+
+export function willItStart({ dir, config, node = process.execPath, env = {} }) {
+  // The service's settings, not this shell's.
+  const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PAPERCLIP_|DATABASE_URL$)/.test(k)));
+  const r = spawnSync(node, [join(dir, 'node_modules/paperclipai/dist/index.js'), 'doctor', '--config', config], {
+    encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'],
+    // SERVICE_MANAGED: as the service runs it, so it doesn't look for a second copy of itself. The rest: no side trips.
+    env: { ...base, ...env, PAPERCLIP_SERVICE_MANAGED: '1', PAPERCLIP_UPDATE_CHECK: '0', PAPERCLIP_TELEMETRY_DISABLED: '1', NO_COLOR: '1' },
+  });
+  if (r.error) return [`its start-up checks could not be run: ${r.error.message}`];
+  return startProblems(r.status === 0 ? r.stdout : `${r.stdout}\n${r.stderr}`.replace(/All (critical )?checks passed/g, 'exited with an error'));
+}
+
+/** Every reason a restart would fail, in plain words. Empty when the service, the new version and the old one are all fine. */
+export function startCheck({ pc, config, unit, show, dirs }) {
+  const problems = [];
+  let service = { env: {} };
+  if (unit) { service = readService(show(unit)); problems.push(...serviceProblems(service, unit, pc)); }
+  let node = service.program;
+  try { accessSync(node, constants.X_OK); } catch { node = null; }
+  if (!/(^|\/)node$/.test(node ?? '')) node = process.execPath;
+  for (const dir of dirs) {
+    const version = JSON.parse(readFileSync(join(dir, 'node_modules/paperclipai/package.json'), 'utf8')).version;
+    const why = willItStart({ dir, config, node, env: service.env });
+    if (why) problems.push(`${version} (${dir}) would not start:\n${why.map(w => `      ${w}`).join('\n')}`);
+  }
+  return problems;
+}
+
+const showService = (unit) => {
+  const r = spawnSync('systemctl', ['--user', 'show', '-p', 'LoadState', '-p', 'NeedDaemonReload', '-p', 'Environment', '-p', 'ExecStart', '--', unit],
+    { encoding: 'utf8', timeout: 30_000, env: { ...process.env, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}` } });
+  return r.status === 0 ? r.stdout : '';
+};
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [command, ...args] = process.argv.slice(2);
   try {
@@ -316,6 +389,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (command === 'health-version') await checkHealthVersion(args[0], args[1]);
     else if (command === 'no-login') await checkNoLoginRefused();
     else if (command === 'smoke') await smoke(args[0]);
+    else if (command === 'start-check') {
+      const [pc, config, unit, ...dirs] = args;
+      const problems = startCheck({ pc, config, unit, show: showService, dirs });
+      if (problems.length) throw new Error(problems.map(p => `  - ${p}`).join('\n'));
+      console.log('PASS the service, the new version and the one it would go back to would all start');
+    }
     else throw new Error(`unknown command: ${command}`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
