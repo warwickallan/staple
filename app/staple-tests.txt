@@ -137,5 +137,7 @@ ui/src/components/ProjectDocuments.design.test.tsx
 server/src/__tests__/company-search-project-pages.test.ts
 ui/src/components/search/SearchResultRow.page.test.tsx
 ui/src/lib/project-docs-link.test.tsx
+# GH-334: a decision from a private task is hidden from people who can't open the task.
+server/src/__tests__/decision-privacy-routes.test.ts
 # GH-324: agent-created approvals always record the calling agent as requester.
 server/src/__tests__/approval-requester-attribution-routes.test.ts
