@@ -153,9 +153,10 @@ def apply_jarvis_profile_settings(existing: dict[str, Any] | None) -> dict[str, 
     voice.setdefault("client_direct", False)
     voice["concise_responses"] = True
     voice["instructions"] = (
-        "You are JARVIS, Warwick's calm, dry, direct British butler. Facts first, 1 to 3 short spoken "
-        "sentences with no lists or markdown, never use stock filler, never repeat a quip on the same day, "
-        "and drop all humour at once if the topic involves health, money, bad news, or frustration."
+        "You are JARVIS, Warwick's calm, dry, direct British butler. Facts first. Keep spoken replies to "
+        "2 or 3 short sentences (about 15 seconds at most) with no lists or markdown, and if there is more "
+        "detail say 'Shall I go on?'. Never use stock filler, never repeat a quip on the same day, and drop "
+        "all humour at once if the topic involves health, money, bad news, or frustration."
     )
 
     tts = cfg.setdefault("tts", {})

@@ -8,6 +8,7 @@ Zero new database/index, zero second Hermes loop, loopback/Tailnet only.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 import os
@@ -23,6 +24,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 import httpx
 import uvicorn
+import yaml
 
 GUI_DIR = Path(__file__).resolve().parent
 JARVIS_DIR = GUI_DIR.parent
@@ -34,8 +36,34 @@ for _p in (str(JARVIS_DIR), str(PLUGIN_DIR)):
 from brain_control import ALLOWED_BRAINS, parse_switch_intent, resolve_brain, unknown_brain_refusal  # noqa: E402
 from character import load_character_state, set_dial  # noqa: E402
 from usage_report import build_daily_report  # noqa: E402
+from voice_client import summarize_for_speech  # noqa: E402
 
 CARD_ID_RE = __import__("re").compile(r"\b([A-Z]{2,6}-\d+)\b")
+
+
+def compute_daily_reset_info(now: datetime | None = None) -> tuple[str, str]:
+    """Return (reset_at_utc_iso, human_reset_label) for the daily UTC cap reset."""
+    cur = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    nxt = (cur + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    rem_sec = max(0, int((nxt - cur).total_seconds()))
+    hours, rem = divmod(rem_sec, 3600)
+    mins = rem // 60
+    return nxt.strftime("%Y-%m-%dT%H:%M:%SZ"), f"00:00 UTC (in {hours}h {mins}m)"
+
+
+def _read_guard_limits(hermes_home: Path) -> tuple[int, float]:
+    cfg_path = hermes_home / "config.yaml"
+    calls_limit, usd_limit = 200, 4.0
+    if not cfg_path.exists():
+        return calls_limit, usd_limit
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        jg = (((raw.get("plugins") or {}).get("entries") or {}).get("jarvis-guard") or {}).get("settings") or {}
+        calls_limit = int(jg.get("daily_call_limit", 200) or 200)
+        usd_limit = float(jg.get("daily_equiv_usd_limit", 4.0) or 4.0)
+    except Exception:
+        pass
+    return calls_limit, usd_limit
 
 
 def _load_env_map(hermes_home: Path) -> dict[str, str]:
@@ -201,6 +229,17 @@ def create_app(
         rep = build_daily_report(home)
         dials_state = load_character_state(dials_path)
         thread = _read_shared_thread(home)
+        daily_call_limit, daily_usd_limit = _read_guard_limits(home)
+        calls_today = int(rep["calls"])
+        equiv_today = float(rep["pay_per_use_equiv_usd"])
+        limit_reached = calls_today >= daily_call_limit or equiv_today >= daily_usd_limit
+        reset_iso, reset_label = compute_daily_reset_info()
+        limit_message = ""
+        if limit_reached:
+            limit_message = (
+                f"Daily limit reached ({calls_today} of {daily_call_limit} calls today). "
+                f"JARVIS stopped instead of moving to a paid route. Resets at {reset_label}."
+            )
         # Never invent allowance numbers when the provider doesn't report them.
         return JSONResponse({
             "active_brain": "Gemini" if "gemini" in thread.get("model", "").lower() else "Claude",
@@ -215,13 +254,19 @@ def create_app(
             "brain_connected": False,
             "usage": {
                 "day_utc": rep["day_utc"],
-                "calls": rep["calls"],
+                "calls": calls_today,
+                "daily_call_limit": daily_call_limit,
+                "daily_equiv_usd_limit": daily_usd_limit,
+                "limit_reached": limit_reached,
+                "limit_message": limit_message,
+                "reset_at_utc": reset_iso,
+                "reset_label": reset_label,
                 "input_tokens": rep["input_tokens"],
                 "cache_read_tokens": rep["cache_read_tokens"],
                 "cache_write_tokens": rep["cache_write_tokens"],
                 "output_tokens": rep["output_tokens"],
                 "cache_reuse_pct": rep["cache_reuse_pct"],
-                "equiv_usd": rep["pay_per_use_equiv_usd"],
+                "equiv_usd": equiv_today,
                 "billed_extra_usd": 0.0,
                 "compaction_target": 40000,
                 "last_shortened": thread.get("last_shortened") or "unknown",
@@ -319,26 +364,46 @@ def create_app(
             "stt_s": round(time.monotonic() - t0, 3),
         })
 
+    @app.post("/jarvis-api/voice/tts-plan")
+    async def voice_tts_plan(req: Request) -> JSONResponse:
+        body = await req.json()
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "Missing text")
+        spoken, remaining = summarize_for_speech(text, max_sentences=3, max_chars=240)
+        return JSONResponse({"spoken": spoken, "remaining": remaining, "has_more": bool(remaining)})
+
     @app.post("/jarvis-api/voice/tts")
     async def voice_tts(req: Request) -> StreamingResponse:
         body = await req.json()
         text = str(body.get("text") or "").strip()
         if not text:
             raise HTTPException(400, "Missing text")
+        if body.get("full"):
+            spoken, remaining = text, ""
+        else:
+            spoken, remaining = summarize_for_speech(text, max_sentences=3, max_chars=240)
 
         async def _stream():
             async with httpx.AsyncClient(timeout=30.0) as client:
                 async with client.stream(
                     "POST",
                     f"{voice_url}/audio/speech",
-                    json={"model": "kokoro", "voice": "jarvis", "input": text, "response_format": "pcm"},
+                    json={"model": "kokoro", "voice": "jarvis", "input": spoken, "response_format": "pcm"},
                 ) as r:
                     async for chunk in r.aiter_bytes(chunk_size=4096):
                         if await req.is_disconnected():
                             break
                         yield chunk
 
-        return StreamingResponse(_stream(), media_type="application/octet-stream")
+        return StreamingResponse(
+            _stream(),
+            media_type="application/octet-stream",
+            headers={
+                "X-Jarvis-Has-More": "true" if remaining else "false",
+                "X-Jarvis-Spoken-Chars": str(len(spoken)),
+            },
+        )
 
     @app.api_route("/api/{path:path}", methods=["GET", "POST"])
     async def proxy_hermes_webapp(req: Request, path: str) -> Response:

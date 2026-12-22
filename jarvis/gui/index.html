@@ -460,6 +460,7 @@
     <div class="thread-wrap" id="threadWrap"></div>
 
     <div class="talk-dock">
+      <div class="refusal-note" id="limitBanner" hidden></div>
       <div class="live-transcript" id="liveTranscript" hidden>
         <span id="liveSpeechText">Listening…</span>
       </div>
@@ -676,6 +677,13 @@
       talkBtn.textContent = "Talk";
     }
     $("liveTranscript").hidden = app.voiceState !== "listening";
+    const limitBanner = $("limitBanner");
+    if (app.usage && app.usage.limit_reached) {
+      limitBanner.hidden = false;
+      limitBanner.textContent = app.usage.limit_message || `Daily limit reached (${app.usage.calls} / ${app.usage.daily_call_limit || 200} calls today). Resets at ${app.usage.reset_label || "00:00 UTC"}.`;
+    } else {
+      limitBanner.hidden = true;
+    }
 
     const wrap = $("threadWrap");
     wrap.innerHTML = "";
@@ -804,11 +812,17 @@
     } else if (app.drawer === "usage") {
       $("drawerTitle").textContent = "Usage";
       const u = app.usage || {
-        calls: 0, input_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
+        calls: 0, daily_call_limit: 200, limit_reached: false, reset_label: "00:00 UTC",
+        input_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
         equiv_usd: 0, compaction_target: 40000, last_shortened: "unknown",
         claude_allowance_left: "unknown", gemini_reset_time: "unknown", paid_fallback: "Off (stops at limit)"
       };
       body.innerHTML = `
+        ${u.limit_reached ? `
+          <div class="refusal-note">
+            <span>${esc(u.limit_message || `Daily limit reached (${u.calls} of ${u.daily_call_limit} calls today). Resets at ${u.reset_label}.`)}</span>
+          </div>
+        ` : ""}
         <div class="panel-box">
           <h3>How full this chat is</h3>
           <div class="kv-grid">
@@ -823,7 +837,8 @@
         <div class="panel-box">
           <h3>Today's allowance</h3>
           <div class="kv-grid">
-            <span class="kv-k">Calls today</span><span class="kv-v">${u.calls}</span>
+            <span class="kv-k">Calls today</span><span class="kv-v" style="${u.limit_reached ? "color:var(--stop)" : ""}">${u.calls} / ${u.daily_call_limit || 200}</span>
+            <span class="kv-k">Daily limit resets</span><span class="kv-v">${esc(u.reset_label || "00:00 UTC")}</span>
             <span class="kv-k">Words sent (tokens)</span><span class="kv-v">${Number(u.input_tokens).toLocaleString()}</span>
             <span class="kv-k">Reused / saved</span><span class="kv-v">${Number(u.cache_read_tokens).toLocaleString()} / ${Number(u.cache_write_tokens).toLocaleString()}</span>
             <span class="kv-k">Words back</span><span class="kv-v">${Number(u.output_tokens).toLocaleString()}</span>

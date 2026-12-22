@@ -15,6 +15,52 @@ import urllib.request
 
 
 _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+|\n+|(?<=[A-Za-z][.!?])$")
+_MD_CLEAN_RE = re.compile(r"[`*_#]+")
+
+
+def _clean_for_speech(text: str) -> str:
+    cleaned = _MD_CLEAN_RE.sub("", text or "")
+    cleaned = re.sub(r"^\s*[-•]\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def summarize_for_speech(
+    text: str,
+    *,
+    max_sentences: int = 3,
+    max_chars: int = 240,
+    follow_up_prompt: str = "Shall I go on?",
+) -> tuple[str, str]:
+    """Keep spoken replies short (~15s max: 2-3 sentences), offering the rest when longer."""
+    cleaned = _clean_for_speech(text)
+    if not cleaned:
+        return "", ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    if len(sentences) <= max_sentences and len(cleaned) <= max_chars:
+        return cleaned, ""
+
+    chosen: list[str] = []
+    total_len = 0
+    for s in sentences[:max_sentences]:
+        added = len(s) + (1 if chosen else 0)
+        if chosen and total_len + added > max_chars:
+            break
+        if not chosen and len(s) > max_chars:
+            cut = s[:max_chars].rsplit(" ", 1)[0].rstrip(",;:")
+            chosen.append((cut or s[:max_chars]) + ".")
+            break
+        chosen.append(s)
+        total_len += added
+
+    spoken_head = " ".join(chosen).strip()
+    consumed = len(" ".join(sentences[:len(chosen)]))
+    remaining = cleaned[consumed:].strip()
+    if not remaining and len(cleaned) > len(spoken_head):
+        remaining = cleaned[len(spoken_head):].strip()
+    if follow_up_prompt and not spoken_head.lower().endswith(follow_up_prompt.lower()):
+        spoken_head = f"{spoken_head} {follow_up_prompt}".strip()
+    return spoken_head, remaining
 
 
 def split_ready_sentences(buf: str, *, min_len: int = 12) -> tuple[list[str], str]:
@@ -50,6 +96,8 @@ class VoiceTurnMetrics:
     start_speaking_s: float
     total_s: float
     audio_bytes: int
+    spoken_text: str = ""
+    has_more_spoken: bool = False
     interrupted: bool = False
     agent_stopped: bool = False
     tts_stopped: bool = False
@@ -126,6 +174,8 @@ def run_spoken_turn(
     tts_base_url: str = "http://127.0.0.1:8463/v1",
     conversation_history: Optional[list[dict[str, Any]]] = None,
     interrupt_after_first_audio: bool = False,
+    max_spoken_sentences: int = 3,
+    max_spoken_chars: int = 240,
 ) -> VoiceTurnMetrics:
     """Execute one real spoken turn: WAV -> local STT -> JARVIS turn -> streaming PCM TTS."""
     t_turn0 = time.monotonic()
@@ -144,6 +194,9 @@ def run_spoken_turn(
     tts_q: queue.Queue[Optional[str]] = queue.Queue()
     audio_bytes_total = 0
     buf = ""
+    queued_chunks: list[str] = []
+    queued_chars = 0
+    spoken_capped = False
 
     def tts_worker() -> None:
         nonlocal first_audio_at, audio_bytes_total
@@ -176,15 +229,27 @@ def run_spoken_turn(
     worker.start()
 
     def on_delta(delta: str) -> None:
-        nonlocal first_token_at, buf
+        nonlocal first_token_at, buf, queued_chars, spoken_capped
         if cancel_ev.is_set() or not delta:
             return
         if first_token_at is None:
             first_token_at = time.monotonic()
+        if spoken_capped:
+            return
         buf += delta
         ready, buf = split_ready_sentences(buf, min_len=12)
         for chunk in ready:
-            tts_q.put(chunk)
+            if not interrupt_after_first_audio and (
+                len(queued_chunks) >= max_spoken_sentences
+                or (queued_chunks and queued_chars + len(chunk) > max_spoken_chars)
+            ):
+                spoken_capped = True
+                break
+            clean_chunk = _clean_for_speech(chunk)
+            if clean_chunk:
+                queued_chunks.append(clean_chunk)
+                queued_chars += len(clean_chunk)
+                tts_q.put(clean_chunk)
 
     result = agent.run_conversation(
         transcript,
@@ -192,14 +257,35 @@ def run_spoken_turn(
         stream_callback=on_delta,
     )
     final_text = str(result.get("final_response") or "").strip()
+    has_more_spoken = False
     if not cancel_ev.is_set():
         tail = buf.strip()
         if not tail and final_text and first_token_at is None:
-            # Blocked/short-circuited turn (e.g. pre_llm_call veto) had no streaming deltas: speak final_text.
+            # Blocked/short-circuited turn (e.g. pre_llm_call veto) had no streaming deltas: speak summarized text.
             first_token_at = time.monotonic()
-            tail = final_text
-        if tail:
-            tts_q.put(tail)
+            spoken_head, remaining = summarize_for_speech(
+                final_text,
+                max_sentences=max_spoken_sentences,
+                max_chars=max_spoken_chars,
+            )
+            has_more_spoken = bool(remaining)
+            if spoken_head:
+                queued_chunks.append(spoken_head)
+                tts_q.put(spoken_head)
+        elif spoken_capped or (
+            not interrupt_after_first_audio
+            and tail
+            and (len(queued_chunks) >= max_spoken_sentences or queued_chars + len(tail) > max_spoken_chars)
+        ):
+            has_more_spoken = True
+            offer = "Shall I go on?"
+            queued_chunks.append(offer)
+            tts_q.put(offer)
+        elif tail:
+            clean_tail = _clean_for_speech(tail)
+            if clean_tail:
+                queued_chunks.append(clean_tail)
+                tts_q.put(clean_tail)
     tts_q.put(None)
     worker.join(timeout=30.0)
     t_end = time.monotonic()
@@ -222,6 +308,8 @@ def run_spoken_turn(
         start_speaking_s=round(start_speaking_s, 3),
         total_s=round(t_end - t_turn0, 3),
         audio_bytes=audio_bytes_total,
+        spoken_text=" ".join(queued_chunks).strip(),
+        has_more_spoken=has_more_spoken,
         interrupted=interrupted_ok,
         agent_stopped=agent_stopped,
         tts_stopped=tts_stopped,

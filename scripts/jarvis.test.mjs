@@ -394,3 +394,106 @@ with tempfile.TemporaryDirectory() as d:
   assert.equal(res.brain_conn, false);
   assert.equal(res.brain_idx, false);
 });
+
+test('jarvis voice_client & gui: spoken replies cap at ~15s + Shall I go on, and 200-call daily limit + reset show plainly', () => {
+  const res = runPythonTest(`
+import json, sys, tempfile, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+import voice_client
+from gui.server import create_app
+
+long_answer = (
+    "Claude: STA-186 is about the weekly plan and is owned by Marley. "
+    "STA-187 covers shared memory across Gen 3 agents and is owned by Pax. "
+    "STA-188 tracks the Staple Brain work assigned to Keel. "
+    "STA-117 holds the original Brain RAG card in progress. "
+    "STA-133 and STA-116 are Android app items waiting in review."
+)
+spoken, rem = voice_client.summarize_for_speech(long_answer, max_sentences=3, max_chars=240)
+short_spoken, short_rem = voice_client.summarize_for_speech("Claude: Nothing is waiting on you.", max_sentences=3, max_chars=240)
+
+spoken_chunks = []
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        spoken_chunks.append(json.loads(raw.decode())["input"])
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+        self.wfile.write(b"\\x00" * 1024)
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{srv.server_port}/v1"
+
+class LongAgent:
+    provider = "p"
+    model = "m"
+    def interrupt(self, reason=""): pass
+    def run_conversation(self, msg, conversation_history=None, stream_callback=None):
+        for part in [
+            "Claude: STA-186 is owned by Marley. ",
+            "STA-187 is owned by Pax. ",
+            "STA-188 is owned by Keel. ",
+            "STA-117 is owned by Marley too. ",
+            "STA-133 is in review now. ",
+        ]:
+            stream_callback(part)
+        return {"final_response": long_answer, "interrupted": False}
+
+try:
+    m = voice_client.run_spoken_turn(
+        LongAgent(), "x.wav",
+        transcribe_fn=lambda p: {"success": True, "transcript": "what is on the board"},
+        tts_base_url=base,
+    )
+finally:
+    srv.shutdown()
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    p = td / "plugin-data" / "jarvis-guard" / "usage.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    from datetime import datetime, timezone
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    lines = [json.dumps({"day_utc": day, "model": "claude-sonnet-5-5", "input_tokens": 10, "output_tokens": 5}) for _ in range(200)]
+    p.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+    app = create_app(hermes_home=td)
+    client = TestClient(app)
+    st = client.get("/jarvis-api/state").json()
+    plan = client.post("/jarvis-api/voice/tts-plan", json={"text": long_answer}).json()
+
+print(json.dumps({
+    "spoken": spoken,
+    "has_rem": bool(rem),
+    "short_spoken": short_spoken,
+    "short_rem": short_rem,
+    "turn_has_more": m.has_more_spoken,
+    "turn_full_kept": ("STA-133" in m.response_text),
+    "tts_offered_go_on": ("Shall I go on?" in " ".join(spoken_chunks)),
+    "tts_stopped_before_5th": ("STA-133" not in " ".join(spoken_chunks)),
+    "limit_reached": st["usage"]["limit_reached"],
+    "limit_calls": st["usage"]["calls"],
+    "limit_msg": st["usage"]["limit_message"],
+    "reset_label": st["usage"]["reset_label"],
+    "plan_has_more": plan["has_more"],
+}))
+`);
+  assert.equal(res.spoken.endsWith('Shall I go on?'), true);
+  assert.equal(res.has_rem, true);
+  assert.equal(res.short_spoken, 'Claude: Nothing is waiting on you.');
+  assert.equal(res.short_rem, '');
+  assert.equal(res.turn_has_more, true);
+  assert.equal(res.turn_full_kept, true);
+  assert.equal(res.tts_offered_go_on, true);
+  assert.equal(res.tts_stopped_before_5th, true);
+  assert.equal(res.limit_reached, true);
+  assert.equal(res.limit_calls, 200);
+  assert.equal(res.limit_msg.includes('200'), true);
+  assert.equal(res.reset_label.includes('00:00 UTC'), true);
+  assert.equal(res.plan_has_more, true);
+});
