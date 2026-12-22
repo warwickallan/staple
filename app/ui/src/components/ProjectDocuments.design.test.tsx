@@ -142,8 +142,19 @@ describe("ProjectDocuments design pass (GH-328)", () => {
     await type(await byLabel<HTMLInputElement>("Page title"), "Runbook");
     await click(await button("Create page"));
     await vi.waitFor(() => {
-      expect(api.upsert).toHaveBeenCalledWith("p1", "runbook-2", expect.objectContaining({ title: "Runbook", parentKey: null, baseRevisionId: null }));
+      // The title is the heading; the text starts empty so the title doesn't show twice.
+      expect(api.upsert).toHaveBeenCalledWith("p1", "runbook-2", expect.objectContaining({ title: "Runbook", body: "", parentKey: null, baseRevisionId: null }));
     });
+  });
+
+  it("folds the new-page form away while a page is open, so the page sits under the list on a phone", async () => {
+    await render();
+    const form = await byLabel<HTMLFormElement>("New page");
+    const details = form.closest("details")!;
+    expect(details.open).toBe(true);
+    await click(await button("Runbook"));
+    await vi.waitFor(() => expect(details.open).toBe(false));
+    expect(details.querySelector("summary")!.textContent).toBe("New page");
   });
 
   it("links a task by the number people see", async () => {

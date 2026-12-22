@@ -4,7 +4,7 @@
 // the title; tasks link by the number people see (STA-19); decisions are picked by title; History names who saved.
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FileText, History, Link2 } from "lucide-react";
+import { FileText, History, Link2, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MarkdownEditor } from "./MarkdownEditor";
@@ -96,6 +96,9 @@ export function ProjectDocuments({ projectId }: { projectId: string }) {
   });
   const [newTitle, setNewTitle] = useState("");
   const [newParent, setNewParent] = useState("");
+  // GH-328: the new-page form folds away while a page is open, so on a phone the page sits straight under the list.
+  const [newOpen, setNewOpen] = useState(false);
+  const formOpen = !selectedKey || newOpen;
 
   const list = useQuery({
     queryKey: projectDocumentKeys.list(projectId, query),
@@ -115,7 +118,8 @@ export function ProjectDocuments({ projectId }: { projectId: string }) {
     mutationFn: () => projectDocumentsApi.upsert(projectId, newKey, {
       title: newTitle.trim(),
       format: "markdown",
-      body: `# ${newTitle.trim()}\n`,
+      // GH-328: the title field is the page's heading; starting the text with "# Title" showed it twice.
+      body: "",
       baseRevisionId: null,
       parentKey: newParent || null,
     }),
@@ -123,6 +127,7 @@ export function ProjectDocuments({ projectId }: { projectId: string }) {
       setSelectedKey(doc.key);
       setNewTitle("");
       setNewParent("");
+      setNewOpen(false);
       void invalidate();
     },
   });
@@ -168,15 +173,18 @@ export function ProjectDocuments({ projectId }: { projectId: string }) {
             })}
           </ul>
         </nav>
+        <details className="border-t pt-4" open={formOpen} onToggle={(event) => setNewOpen(event.currentTarget.open)}>
+        <summary className="flex h-9 cursor-pointer list-none items-center gap-2 rounded-md px-2 text-sm font-medium outline-none hover:bg-accent focus-visible:ring-ring/50 focus-visible:ring-(length:--rad-3)">
+          <Plus className="size-4" aria-hidden="true" />New page
+        </summary>
         <form
-          className="space-y-2 border-t pt-4"
+          className="mt-2 space-y-2"
           aria-label="New page"
           onSubmit={(event) => {
             event.preventDefault();
             if (newTitle.trim()) create.mutate();
           }}
         >
-          <h3 className="text-sm font-medium">New page</h3>
           <Input aria-label="Page title" placeholder="Title" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} />
           <select
             aria-label="Parent page"
@@ -199,6 +207,7 @@ export function ProjectDocuments({ projectId }: { projectId: string }) {
             {create.isPending ? "Creating…" : "Create page"}
           </Button>
         </form>
+        </details>
       </aside>
       <section className="min-w-0">
         {selectedKey ? (
