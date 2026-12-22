@@ -173,7 +173,15 @@ export function ProjectDocuments({ projectId }: { projectId: string }) {
             })}
           </ul>
         </nav>
-        <details className="border-t pt-4" open={formOpen} onToggle={(event) => setNewOpen(event.currentTarget.open)}>
+        {/* The browser also fires toggle when the form first opens with no page chosen. Count only the person's own
+            toggles while a page is open, or the form would never fold away. */}
+        <details
+          className="border-t pt-4"
+          open={formOpen}
+          onToggle={(event) => {
+            if (selectedKey) setNewOpen(event.currentTarget.open);
+          }}
+        >
         <summary className="flex h-9 cursor-pointer list-none items-center gap-2 rounded-md px-2 text-sm font-medium outline-none hover:bg-accent focus-visible:ring-ring/50 focus-visible:ring-(length:--rad-3)">
           <Plus className="size-4" aria-hidden="true" />New page
         </summary>
@@ -213,6 +221,7 @@ export function ProjectDocuments({ projectId }: { projectId: string }) {
         {selectedKey ? (
           <ProjectDocumentPage key={selectedKey} projectId={projectId} docKey={selectedKey} pages={allPages.data ?? list.data ?? []} onDeleted={() => {
             setSelectedKey(null);
+            setNewOpen(false);
             void invalidate();
           }} onChanged={() => void invalidate()} />
         ) : (
