@@ -159,9 +159,14 @@ def check_point_1_voice(turns: int = 30) -> dict:
             m = run_spoken_turn(agent, wavs[i % len(wavs)], transcribe_fn=transcribe_audio)
             results.append(m)
 
-        # Interrupt 3 times out of 3 on a longer spoken reply.
+        # Interrupt 3 times out of 3 on a long spoken reply, proving BOTH TTS and the agent stopped.
         long_wav = Path(tmpdir) / "long.wav"
-        long_wav.write_bytes(synthesize_wav("Tell me a five sentence story about an old lighthouse."))
+        long_wav.write_bytes(
+            synthesize_wav(
+                "Tell me a detailed twelve sentence story about an old lighthouse keeper, "
+                "his cat, and a winter storm, speaking every sentence in full."
+            )
+        )
         interrupts = []
         for _ in range(3):
             m_int = run_spoken_turn(
@@ -170,11 +175,19 @@ def check_point_1_voice(turns: int = 30) -> dict:
                 transcribe_fn=transcribe_audio,
                 interrupt_after_first_audio=True,
             )
-            interrupts.append({"interrupted": m_int.interrupted, "tts_first_audio_s": m_int.tts_first_audio_s, "audio_bytes": m_int.audio_bytes})
+            interrupts.append({
+                "interrupted": m_int.interrupted,
+                "agent_stopped": m_int.agent_stopped,
+                "tts_stopped": m_int.tts_stopped,
+                "tts_first_audio_s": m_int.tts_first_audio_s,
+                "audio_bytes": m_int.audio_bytes,
+            })
 
     under_2s_total = sum(1 for r in results if r.start_speaking_s <= 2.0)
     under_2s_reply = sum(1 for r in results if r.tts_first_audio_s <= 2.0)
-    passed = under_2s_total >= (turns // 2) and all(x["interrupted"] for x in interrupts)
+    passed = under_2s_total >= (turns // 2) and all(
+        x["interrupted"] and x["agent_stopped"] and x["tts_stopped"] for x in interrupts
+    )
     return {
         "passed": passed,
         "warm_voice": warm_info,

@@ -51,6 +51,8 @@ class VoiceTurnMetrics:
     total_s: float
     audio_bytes: int
     interrupted: bool = False
+    agent_stopped: bool = False
+    tts_stopped: bool = False
 
 
 def warm_jarvis_voice(tts_base_url: str = "http://127.0.0.1:8463/v1", timeout_s: float = 30.0) -> dict[str, Any]:
@@ -205,6 +207,9 @@ def run_spoken_turn(
     llm_first_s = (first_token_at - t_llm0) if first_token_at else (t_end - t_llm0)
     tts_first_s = (first_audio_at - t_llm0) if first_audio_at else (t_end - t_llm0)
     start_speaking_s = (first_audio_at - t_turn0) if first_audio_at else (t_end - t_turn0)
+    agent_stopped = bool(result.get("interrupted"))
+    tts_stopped = bool(cancel_ev.is_set() and first_audio_at is not None and audio_bytes_total <= 16384)
+    interrupted_ok = bool(interrupt_after_first_audio and agent_stopped and tts_stopped)
 
     return VoiceTurnMetrics(
         transcript=transcript,
@@ -217,7 +222,9 @@ def run_spoken_turn(
         start_speaking_s=round(start_speaking_s, 3),
         total_s=round(t_end - t_turn0, 3),
         audio_bytes=audio_bytes_total,
-        interrupted=cancel_ev.is_set(),
+        interrupted=interrupted_ok,
+        agent_stopped=agent_stopped,
+        tts_stopped=tts_stopped,
     )
 
 

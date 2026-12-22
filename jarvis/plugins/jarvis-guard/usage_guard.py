@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import sqlite3
 from typing import Any, Mapping, Optional
 
 try:
@@ -136,61 +135,9 @@ def load_daily_usage_from_jsonl(log_path: Path, *, day: Optional[str] = None) ->
     return summary
 
 
-def load_daily_usage_from_state_db(db_path: Path, *, day: Optional[str] = None) -> DailyUsageSummary:
-    """Aggregate today's usage from Hermes's canonical ``state.db`` (``session_model_usage`` + ``sessions``)."""
-    target_day = day or utc_day_str()
-    summary = DailyUsageSummary(day=target_day, by_model={})
-    if not db_path.exists():
-        return summary
-    start_ts = datetime.strptime(target_day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
-    end_ts = start_ts + 86400.0
-    conn = sqlite3.connect(str(db_path))
-    try:
-        rows = conn.execute(
-            """
-            SELECT u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens,
-                   u.cache_write_tokens, u.api_calls, u.estimated_cost_usd
-            FROM session_model_usage u
-            JOIN sessions s ON s.id = u.session_id
-            WHERE u.updated_at >= ? AND u.updated_at < ?
-            """,
-            (start_ts, end_ts),
-        ).fetchall()
-    except sqlite3.Error:
-        rows = []
-    finally:
-        conn.close()
-
-    for model, inp, out, cr, cw, calls, cost in rows:
-        m = str(model or "unknown")
-        inp_i, out_i, cr_i, cw_i, calls_i = int(inp or 0), int(out or 0), int(cr or 0), int(cw or 0), int(calls or 0)
-        usd = float(cost) if cost else estimate_equiv_usd(
-            m, input_tokens=inp_i, cache_read_tokens=cr_i, cache_write_tokens=cw_i, output_tokens=out_i
-        )
-        summary.calls += calls_i
-        summary.input_tokens += inp_i
-        summary.cache_read_tokens += cr_i
-        summary.cache_write_tokens += cw_i
-        summary.output_tokens += out_i
-        summary.equiv_usd += usd
-        bucket = summary.by_model.setdefault(
-            m,
-            {"calls": 0, "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "equiv_usd": 0.0},
-        )
-        bucket["calls"] += calls_i
-        bucket["input_tokens"] += inp_i
-        bucket["cache_read_tokens"] += cr_i
-        bucket["cache_write_tokens"] += cw_i
-        bucket["output_tokens"] += out_i
-        bucket["equiv_usd"] = round(bucket["equiv_usd"] + usd, 6)
-    return summary
-
-
-def combined_daily_usage(db_path: Path, log_path: Path, *, day: Optional[str] = None) -> DailyUsageSummary:
-    """Return the higher-fidelity daily totals between ``usage.jsonl`` and ``state.db``."""
-    from_log = load_daily_usage_from_jsonl(log_path, day=day)
-    from_db = load_daily_usage_from_state_db(db_path, day=day)
-    return from_log if from_log.calls >= from_db.calls else from_db
+def daily_usage(log_path: Path, *, day: Optional[str] = None) -> DailyUsageSummary:
+    """Return today's per-call usage aggregated from ``usage.jsonl``."""
+    return load_daily_usage_from_jsonl(log_path, day=day)
 
 
 def check_budget_and_route(

@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import sqlite3
 import sys
 from typing import Any
 
@@ -16,34 +14,34 @@ PLUGIN_DIR = HERE / "plugins" / "jarvis-guard"
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
-from usage_guard import combined_daily_usage, utc_day_str  # noqa: E402
+from usage_guard import daily_usage, utc_day_str  # noqa: E402
+
+
+def _count_sessions_today(log_path: Path, target_day: str) -> int:
+    if not log_path.exists():
+        return 0
+    seen: set[str] = set()
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("day_utc") != target_day:
+            continue
+        sid = str(row.get("session_id") or "").strip()
+        if sid:
+            seen.add(sid)
+    return len(seen)
 
 
 def build_daily_report(hermes_home: Path, *, day: str | None = None) -> dict[str, Any]:
     target_day = day or utc_day_str()
-    db_path = hermes_home / "state.db"
     log_path = hermes_home / "plugin-data" / "jarvis-guard" / "usage.jsonl"
-    summary = combined_daily_usage(db_path, log_path, day=target_day)
-
-    sessions_today = 0
-    user_turns_today = 0
-    if db_path.exists():
-        start_ts = datetime.strptime(target_day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
-        end_ts = start_ts + 86400.0
-        conn = sqlite3.connect(str(db_path))
-        try:
-            sessions_today = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND started_at < ?",
-                (start_ts, end_ts),
-            ).fetchone()[0]
-            user_turns_today = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE role = 'user' AND timestamp >= ? AND timestamp < ?",
-                (start_ts, end_ts),
-            ).fetchone()[0]
-        except sqlite3.Error:
-            pass
-        finally:
-            conn.close()
+    summary = daily_usage(log_path, day=target_day)
+    sessions_today = _count_sessions_today(log_path, target_day)
 
     total_prompt = summary.input_tokens + summary.cache_read_tokens + summary.cache_write_tokens
     cache_reuse_pct = (
@@ -52,7 +50,6 @@ def build_daily_report(hermes_home: Path, *, day: str | None = None) -> dict[str
 
     out = summary.to_dict()
     out["sessions_today"] = sessions_today
-    out["user_turns_today"] = user_turns_today
     out["cache_reuse_pct"] = cache_reuse_pct
     out["billed_extra_usd"] = 0.0
     return out
@@ -61,7 +58,7 @@ def build_daily_report(hermes_home: Path, *, day: str | None = None) -> dict[str
 def format_report_text(rep: dict[str, Any]) -> str:
     lines = [
         f"JARVIS Daily Usage Report ({rep['day_utc']} UTC)",
-        f"- Sessions today: {rep['sessions_today']}, User turns: {rep['user_turns_today']}, API calls: {rep['calls']}",
+        f"- Sessions today: {rep['sessions_today']}, API calls: {rep['calls']}",
         f"- Tokens: input={rep['input_tokens']:,}, cache_read={rep['cache_read_tokens']:,}, "
         f"cache_write={rep['cache_write_tokens']:,}, output={rep['output_tokens']:,} "
         f"(cache_reuse={rep['cache_reuse_pct']}%)",

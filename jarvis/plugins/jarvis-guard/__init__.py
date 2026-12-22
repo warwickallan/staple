@@ -23,7 +23,7 @@ from .policy import check_tool_allowed
 from .usage_guard import (
     append_usage_event,
     check_budget_and_route,
-    combined_daily_usage,
+    daily_usage,
     estimate_equiv_usd,
     utc_day_str,
 )
@@ -47,10 +47,6 @@ def _hermes_home() -> Path:
         return Path(get_hermes_home())
     except Exception:
         return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
-
-
-def _state_db_path() -> Path:
-    return _hermes_home() / "state.db"
 
 
 def _usage_log_path() -> Path:
@@ -220,7 +216,7 @@ def register(ctx) -> None:
             _LAST_BRAIN_BY_SESSION[session_id] = (provider, active_model)
 
         daily_calls, daily_usd, warn_frac, allow_live_switch = _limits()
-        summary = combined_daily_usage(_state_db_path(), _usage_log_path())
+        summary = daily_usage(_usage_log_path())
         allowed, budget_msg = check_budget_and_route(
             provider=provider,
             model=active_model,
@@ -326,7 +322,7 @@ def register(ctx) -> None:
 
     def tool_usage_today(args: dict, **_: Any) -> str:
         daily_calls, daily_usd, _, _ = _limits()
-        summary = combined_daily_usage(_state_db_path(), _usage_log_path())
+        summary = daily_usage(_usage_log_path())
         payload = summary.to_dict()
         payload["daily_call_limit"] = daily_calls
         payload["daily_equiv_usd_limit"] = daily_usd
@@ -335,7 +331,7 @@ def register(ctx) -> None:
 
     def tool_status(args: dict, **_: Any) -> str:
         provider, active_model = _current_provider_and_model(ctx, "", "")
-        summary = combined_daily_usage(_state_db_path(), _usage_log_path())
+        summary = daily_usage(_usage_log_path())
         return json.dumps(
             {
                 "active_brain": brain_label_for(provider, active_model),
