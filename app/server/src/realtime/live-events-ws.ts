@@ -16,6 +16,7 @@ import { recentSubtaskParents } from "./recent-subtask-parents.js";
 import { taskToastEligible } from "./task-toast-eligibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { trackIdleWork } from "../services/task-admission.js";
+import { canReadDecisionUpdate } from "../services/private-task-entries.js";
 import { createLiveRunEventRedactor } from "../services/live-run-event-redaction.js";
 
 interface WsSocket {
@@ -371,6 +372,9 @@ export function setupLiveEventsWebSocketServer(
           else await skills.assertSource(event.companyId, payload.entityId);
         } catch { return null; }
       }
+      // GH-360: a decision from a task this person may not read. What agents receive is unchanged.
+      if (payload.entityType === "decision" && typeof payload.entityId === "string" && context!.actor.type === "board"
+        && !(await canReadDecisionUpdate(db, context!.actor, event.companyId, payload.entityId, payload.details))) return null;
       if (payload.entityType === "project" && typeof payload.entityId === "string") {
         const [project] = await db.select({ id: projects.id }).from(projects)
           .where(and(eq(projects.id, payload.entityId), eq(projects.companyId, event.companyId))).limit(1);
