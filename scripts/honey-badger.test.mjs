@@ -32,7 +32,7 @@ async function startRunner(dir, installed, usual = '', layers = '') {
   fs.mkdirSync(path.join(dir, 'jobs'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'runner.key'), `HB_RUNNER_KEY=${KEY}\n`);
   const stub = path.join(dir, 'aider.py'), calls = path.join(dir, 'aider-calls.txt');
-  fs.writeFileSync(stub, `import sys,json,urllib.request\nurllib.request.urlopen("${ollama.url}/api/chat",json.dumps({"model":sys.argv[2].split("/",1)[1]}).encode())\nopen(${JSON.stringify(calls)},"a").write(" ".join(sys.argv[1:4])+(" "+" ".join(open(sys.argv[sys.argv.index("--model-settings-file")+1]).read().split()) if "--model-settings-file" in sys.argv else "")+"\\n")\nopen("sum.mjs","w",newline="\\n").write("export const sum = (a, b) => a + b;\\n")\n`);
+  fs.writeFileSync(stub, `import sys,json,urllib.request\nurllib.request.urlopen("${ollama.url}/api/chat",json.dumps({"model":sys.argv[2].split("/",1)[1]}).encode())\nopen(${JSON.stringify(calls)},"a").write(" ".join(sys.argv[1:4])+(" "+" ".join(open(sys.argv[sys.argv.index("--model-settings-file")+1]).read().split()) if "--model-settings-file" in sys.argv else "")+"\\n")\ngoal=sys.argv[sys.argv.index("--message")+1]\nif "nothing" in goal: sys.exit()\nopen("sum.mjs","w",newline="\\n").write("export const sum = (a, b) => a + b;\\n")\nif "token limit" in goal: print("Model ollama_chat/x has hit a token limit!")\nif "crash" in goal: sys.exit(3)\n`);
   setCard(20e9, 3);
   const aider = path.join(dir, process.platform === 'win32' ? 'aider.cmd' : 'aider');
   fs.writeFileSync(aider, process.platform === 'win32' ? `@echo off\r\n"${PY}" "${stub}" %*\r\n` : `#!/bin/sh\nexec ${PY} "${stub}" "$@"\n`, { mode: 0o755 });
@@ -322,6 +322,74 @@ test('a model that fits beside nothing else is left to Ollama; beside something 
   assert.deepEqual(asked(y), ['34', '34']);
 });
 
+// ---- What the receipt says (GH-366) --------------------------------------------------------------------------------
+// The records of nine real runs from the #350 comparison, put back through the real run_job. Only what the tool and the
+// tests did is replayed; run_job decides how each one ended.
+const REPLAY = `import json, os, subprocess, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import hb_runner as hb
+home = tempfile.mkdtemp(dir=sys.argv[3]); hb.JOBS = home
+repo = os.path.join(home, "repo"); os.mkdir(repo)
+def git(*a): subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-C", repo, *a], check=True, capture_output=True)
+git("init", "-q", "-b", "hb-base"); open(os.path.join(repo, "a.mjs"), "w").write("one"); git("add", "-A"); git("commit", "-qm", "x")
+bundle = os.path.join(home, "b"); git("bundle", "create", bundle, "hb-base")
+hb.graphics_card = lambda: None; hb.loaded_models = lambda: {}; hb.free_card = lambda m: True
+hb.check_box = lambda fresh=False: {"ok": True}; hb.hermes_setup = lambda: {}
+for r in json.load(open(sys.argv[2])):
+    def edit(work):
+        if r["files"]: open(os.path.join(work, "a.mjs"), "w").write("two")
+    def aider(job, work, log, *a):
+        open(log, "w").close(); edit(work); return r["tool_exit"]
+    def hermes(job, setup, work, d, rec, *a):
+        edit(work); rec["tool_exit"], rec["too_long"] = r["tool_exit"], r["too_long"]; return "failed"
+    def tests(name): return (0, r["tests_before"]) if "before" in name else (r["accept_exit"], r["tests_after"])
+    hb.run_aider, hb.run_hermes = aider, hermes
+    hb._run_accept = lambda accept, work, name, d: tests(name)
+    hb.accept_in_box = lambda job, work, name, *a: tests(name)
+    job = "hb-RUN-%d" % r["run"]; hb._jobs[job] = {}
+    hb.run_job(job, {"tool": r["tool"], "source": "file:" + __import__("urllib.request").request.pathname2url(bundle), "scope": ["a.mjs"], "accept": "x"})
+    print(json.dumps([r["run"], hb._jobs[job]["state"], open(os.path.join(home, job, "receipt.md"), encoding="utf-8").read()]))
+`;
+test('the real runs that stopped early, changed nothing or broke their tests say so; the good ones still pass', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-replay-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
+  const out = execFileSync(PY, ['-B', '-c', REPLAY, RUNNER, path.join(import.meta.dirname, 'fixtures', 'honey-badger-runs.json'), dir], { encoding: 'utf8', env: { ...process.env, HB_HOME: dir } });
+  const said = Object.fromEntries(out.trim().split(/\r?\n/).map((l) => JSON.parse(l)).map(([run, state, receipt]) => [run, [state, /^reason: (.*)$/m.exec(receipt)?.[1] ?? null, /^state: (.*)$/m.exec(receipt)[1]]]));
+  const full = ['failed', "Hermes stopped early: the job was too long for the model's room; nothing was changed", 'failed'];
+  const broke = ['failed', '1 of 1 tests failed afterwards', 'failed'], good = ['done', null, 'done'];
+  // 294 was refused one long request, carried on and finished, so it hasn't stopped early
+  assert.deepEqual(said, { 285: broke, 286: full, 290: good, 291: full, 292: broke, 294: good, 297: broke, 298: full, 299: full });
+});
+
+test('a job that changed nothing has failed and its card says so, unless the card allows it', async (t) => {
+  const x = await setUp(t, { cards: [['ONE-1', { ...FIRST, goal: 'nothing' }], ['ONE-2', { ...FIRST, goal: 'nothing', accept: 'node --test ok.test.mjs', expect_change: 'no' }], ['STA-3', { ...STAPLE, goal: 'nothing', accept: 'node --test ok.test.mjs', expect_change: 'no' }],
+    ['ONE-4', { ...FIRST, expect_change: 'maybe' }], ['ONE-5', { ...FIRST, goal: 'nothing', accept: 'node --test ok.test.mjs' }]],
+  edit: (s, { repo }) => { fs.writeFileSync(path.join(repo, 'ok.test.mjs'), "import t from 'node:test';t('ok', () => {});\n"); git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'ok'); } });
+  const next = async () => { assert.equal((await x.tick()).phase, 'started'); const r = await x.finish(); return [r.ok, r.branch, x.said.at(-1)[1]]; };
+  let [ok, branch, text] = await next();
+  assert.deepEqual([ok, branch], [false, null]);
+  assert.match(text, /runner: failed\)\nNo branch: the job failed: nothing was changed; 1 of 1 tests failed afterwards\n/);
+  [ok, branch, text] = await next();
+  assert.deepEqual([ok, branch], [true, null]);
+  assert.match(text, /runner: done\)\nNo branch: nothing was changed, which the ticket allows\.[^]*Accept gate: PASS/);
+  assert.deepEqual(x.moved.at(-1), ['ONE-2', { status: 'in_review', assigneeAgentId: 'a-rae' }]);
+  [ok, branch, text] = await next();
+  assert.match(text, /nothing to check\. Close it if that is right\./);
+  [ok, branch, text] = await next();
+  assert.match(text, /runner: failed\)\nNo branch: the job failed: nothing was changed\n[^]*Accept gate: FAIL/, 'its tests passed, as they did before it');
+  assert.match(x.said.find(([card]) => card === 'ONE-4')[1], /expect_change \(yes or no\)/);
+});
+
+test('aider giving up fails the job even when the tests pass, and the card names what it had changed', async (t) => {
+  const x = await setUp(t, { cards: [['ONE-1', { ...FIRST, goal: 'token limit' }], ['ONE-2', { ...FIRST, goal: 'crash' }]] });
+  for (const why of [/Aider stopped early: the job was too long for the model's room\n/, /Aider stopped early: it ended with exit code 3\n/]) {
+    await x.tick();
+    const r = await x.finish();
+    assert.deepEqual([r.ok, r.branch], [false, null]);
+    assert.match(x.said.at(-1)[1], why); assert.match(x.said.at(-1)[1], /Changed: sum\.mjs\./);
+  }
+});
+
 // ---- Hermes's sealed box (GH-350, point 3) -----------------------------------------------------------------------
 // The real box in a real Linux: this one, or Windows's Ubuntu. Only Hermes and Ollama are stand-ins.
 const LINUX = process.platform === 'linux' ? ['env'] : ['wsl.exe', '-d', 'Ubuntu-24.04', '--cd', '/', '--exec'];
@@ -350,6 +418,7 @@ def refused(n):
     except urllib.error.HTTPError as e: return e.code == 400 and "maximum context length is" in e.read().decode()
 # Ollama's stand-in counts 2.85 characters a token, as a real job had: 101,745 characters was about 35,700 tokens
 assert [refused(n) for n in (30000, 60000, 75000, 101745, 400000, 50000)] == [False, False, False, True, True, False]
+if "stop" in goal: sys.exit(2)
 if "fill" in goal: ask(conf["model"]["default"], "FILL")
 if "sleep" in goal:
     subprocess.Popen(["sleep", "98765"], start_new_session=True); print("asleep", flush=True); time.sleep(600)
@@ -429,6 +498,14 @@ test('a Hermes job runs in the box; its in-scope files, new ones too, reach the 
   assert.deepEqual(receipt.ollama, { context: 65536, memory: 9, graphics_memory: 8 });
   assert.equal(leftovers(), '');
   assert.deepEqual(x.runner.preloads, [['gpt-oss:20b', { num_gpu: 28 }]], 'the model is loaded with the layers there is room for before Hermes asks');
+});
+
+test('a Hermes job that stops early fails, and its card says why', { skip: NO_BOX, timeout: 120_000 }, async (t) => {
+  const h = await setUpHermes(t);
+  const x = await setUp(t, { hermes: h.hermes, cards: [['STA-5', { ...STAPLE, goal: 'stop', scope: 'sum.mjs', tool: 'hermes', model: 'gpt-oss:20b' }]] });
+  await x.tick();
+  assert.equal((await x.finish()).ok, false);
+  assert.match(x.said.at(-1)[1], /No branch: the job failed: Hermes stopped early: the job was too long for the model's room; nothing was changed; 1 of 1 tests failed afterwards/);
 });
 
 test("a Hermes job that filled the model's room fails, whatever Hermes says", { skip: NO_BOX, timeout: 120_000 }, async (t) => {

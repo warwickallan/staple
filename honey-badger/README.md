@@ -5,7 +5,7 @@ Gives one small coding job at a time to a local model, and keeps the result only
 ## How a job runs
 1. Give a card to Honey Badger with status `todo`. `hb-dispatch.mjs` takes the oldest one from every board in `settings.json`: one queue, one job at a time.
 2. `hb-pack.mjs` bundles the code at `base` with no history. The runner (`runner/hb_runner.py`, on the computer with the graphics card) runs the tool on a fresh copy, puts back anything changed outside `scope`, and runs the tests.
-3. `hb-apply.mjs` puts the patch on a local branch, `hb/<card>`. Nothing is pushed or merged. The receipt goes on the card.
+3. `hb-apply.mjs` puts the patch on a local branch, `hb/<card>`. Nothing is pushed or merged. The receipt goes on the card. A job that stopped early, changed nothing or failed its tests has failed, and the receipt says why, whatever the tool says.
 
 ## The ticket
 `key: value` lines at the top of the card:
@@ -19,6 +19,7 @@ Gives one small coding job at a time to a local model, and keeps the result only
 | `reviewer` | on a board with `reviewers` |
 | `issue`, `owner` | on Staple's board: the GitHub issue, and the agent who gets the branch back. `gap` too, if the issue already has merged PRs |
 | `model`, `tool`, `where` | optional. Leave them out for the usual ones |
+| `expect_change` | optional. `no` if the job may rightly change nothing. Otherwise a job that changes nothing has failed |
 
 `choices.json` is the short list of models and tools; computers are named in `settings.json`. A choice must be on the list and there now, or the card says why and no job starts. `hermes` is refused on a computer where its box isn't set up or fails its check.
 
