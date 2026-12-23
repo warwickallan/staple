@@ -47,7 +47,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23g-card"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23h-card"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -221,17 +221,19 @@ def graphics_card():
 
 
 def card_busy(model):
-    """Why this job must wait for the graphics card (GH-350, point 5), or None. Whatever is loaded now isn't Honey Badger's,
-    because each job unloads its own model: starting anyway would push another service's model off the card, or slow both. No figures in
-    the reason: the card is told once for each different reason, and figures change every time."""
+    """Why this job must wait for the graphics card (GH-350, point 5), or None. It waits only for what ends: work on the card, or
+    a model Ollama would have to push off. What stays on the card for good, such as a voice, doesn't hold a job up: Ollama then
+    keeps part of the model in ordinary memory, which is slower, and the receipt says how much. No figures in the reason: the
+    card is told once for each different reason, and figures change every time."""
     with _lock:
         if any(j["state"] in ("queued", "running") for j in _jobs.values()):
             return None                                        # a job of ours has it, and this one queues behind
     loaded, card = loaded_models(), graphics_card()
     if loaded and model in loaded:
         return f"another service is using {model}"
+    others = f"Ollama has {', '.join(sorted(loaded))} loaded for another service, and starting would push it off the card" if loaded else None
     if card is None:
-        return f"another service has {', '.join(loaded)} loaded" if loaded else None
+        return others
     free, used = card
     if used >= 50:
         return "the graphics card is in use"
@@ -239,8 +241,10 @@ def card_busy(model):
         size = next(m["size"] for m in ask_ollama("/api/tags")["models"] if m["name"] == model)
     except Exception:
         return None
-    if free < size * 1.1:                                      # its files, and about a tenth more for the room it works in
-        return f"the graphics card hasn't room for {model}"
+    if free < size * 1.1 and others:                           # its files, and about a tenth more for the room it works in
+        return others
+    if free < size * 0.5:
+        return f"less than half of {model} would fit on the graphics card, so it would be too slow"
     return None
 
 

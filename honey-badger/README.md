@@ -31,7 +31,7 @@ Gives one small coding job at a time to a local model, and keeps the result only
 - **Install the runner first.** An older runner still takes plain tickets from this dispatcher, and any choice is refused.
 
 ## The graphics card
-Nothing stays loaded: when a job ends, however it ends, the runner unloads its model and the receipt says `card_freed`. A job doesn't start while the card is busy, lacks room for the model, or another service is using that model. It stays on its card, which says why once, and starts at the first check after the card is free.
+Nothing stays loaded: when a job ends, however it ends, the runner unloads its model and the receipt says `card_freed`. A job waits only for what ends: work on the card, another service using the same model, or a model Ollama would have to push off to make room. Its card says which, once, and it starts at the first check after. It doesn't wait for something that stays on the card for good, such as JARVIS's voice: if the whole model won't fit beside it, Ollama keeps the rest in ordinary memory. That is slower, and the receipt shows the split (`memory` against `graphics_memory`). Under half on the card is too slow to be worth starting, so that waits too.
 
 ## Hermes's box
 Hermes skips its own approval prompts when it runs one job, so `runner/hermes_box.py` is the protection. Each job gets a throwaway box in Hermes's Linux:

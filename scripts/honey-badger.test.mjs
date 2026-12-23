@@ -263,8 +263,9 @@ test('a job unloads its model when it ends, and says what the model took', async
 
 test('a job waits while something else needs the graphics card, says so once, and starts when it is free', async (t) => {
   const x = await setUp(t, { cards: [['ONE-1', FIRST]] });
-  const waits = [[() => x.runner.setCard(20e9, 90), /the graphics card is in use/], [() => x.runner.setCard(5e9, 3), /hasn't room for qwen3-coder:30b/],
-    [() => { x.runner.setCard(20e9, 3); x.runner.loaded.add('qwen3-coder:30b'); }, /another service is using qwen3-coder:30b/]];
+  const waits = [[() => x.runner.setCard(20e9, 90), /the graphics card is in use/], [() => x.runner.setCard(4.9e9, 3), /less than half of qwen3-coder:30b would fit/],
+    [() => { x.runner.setCard(9e9, 3); x.runner.loaded.add('small-model'); }, /Ollama has small-model loaded for another service/],
+    [() => { x.runner.setCard(20e9, 3); x.runner.loaded.clear(); x.runner.loaded.add('qwen3-coder:30b'); }, /another service is using qwen3-coder:30b/]];
   for (const [make, why] of waits) {
     make();
     assert.match((await x.tick()).reason, why);
@@ -278,6 +279,13 @@ test('a job waits while something else needs the graphics card, says so once, an
   assert.equal((await x.tick()).phase, 'started');
   assert.equal((await x.finish()).ok, true);
   assert.deepEqual([...x.runner.loaded], ['small-model']);
+});
+
+test("a job doesn't wait for something that stays on the card for good, such as a voice", async (t) => {
+  const x = await setUp(t, { cards: [['ONE-1', FIRST]] });
+  x.runner.setCard(8.5e9, 2);   // the model needs 11, nothing in Ollama is loaded, and the card is quiet
+  assert.equal((await x.tick()).phase, 'started');
+  assert.equal((await x.finish()).ok, true);
 });
 
 // ---- Hermes's sealed box (GH-350, point 3) -----------------------------------------------------------------------
