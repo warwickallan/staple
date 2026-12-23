@@ -518,6 +518,10 @@
     refusal: "",
     dbSessionId: "",
     liveSessionId: "",
+    executionGeneration: null,
+    sessionRevision: null,
+    pendingSubmission: null,
+    pendingCompressReqId: null,
     lastEventSeq: 0,
     everConnected: false,
     reconnectDelayMs: 800,
@@ -603,6 +607,27 @@
       });
       ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     });
+  }
+
+  function newClientId() {
+    try {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    } catch {}
+    return `jarvis-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function adoptSessionMeta(obj, { replace = false } = {}) {
+    if (!obj || typeof obj !== "object") return;
+    if (typeof obj.execution_generation === "number" && Number.isFinite(obj.execution_generation)) {
+      app.executionGeneration = replace || app.executionGeneration === null
+        ? obj.execution_generation
+        : Math.max(app.executionGeneration, obj.execution_generation);
+    }
+    if (typeof obj.revision === "number" && Number.isFinite(obj.revision)) {
+      app.sessionRevision = replace || app.sessionRevision === null
+        ? obj.revision
+        : Math.max(app.sessionRevision, obj.revision);
+    }
   }
 
   function cleanSourceTitle(raw, dateStr) {
@@ -695,6 +720,9 @@
     }
     if (evtType === "session.reset") {
       if (payload && payload.session_id) app.liveSessionId = String(payload.session_id);
+      app.executionGeneration = null;
+      app.sessionRevision = null;
+      adoptSessionMeta(payload, { replace: true });
       app.messages = [{ role: "note", text: "Started a fresh thread" }];
       app.voiceState = "idle";
       render();
@@ -859,6 +887,8 @@
           if (app.ws === sock) {
             app.ws = null;
             app.liveSessionId = "";
+            app.executionGeneration = null;
+            app.sessionRevision = null;
             if (app.voiceState === "thinking") {
               app.voiceState = "idle";
               render();
@@ -884,8 +914,12 @@
               if (typeof msg.params.seq === "number" && msg.params.seq > app.lastEventSeq) {
                 app.lastEventSeq = msg.params.seq;
               }
+              adoptSessionMeta(msg.params);
+              adoptSessionMeta(msg.params.payload);
               handleWsEvent(msg.params.type, msg.params.payload || {});
             } else if (msg.type) {
+              adoptSessionMeta(msg);
+              adoptSessionMeta(msg.payload);
               handleWsEvent(msg.type, msg.payload || msg);
             }
           } catch {}
@@ -902,22 +936,26 @@
       // Attach or create the JARVIS live gateway session without letting dbSessionId overwrite it.
       // A page that has just loaded already has the thread, so only a reconnect asks for what it missed.
       const attachParams = wasReconnect ? { profile: "jarvis", after_seq: app.lastEventSeq } : { profile: "jarvis" };
+      const createParams = { ...attachParams, source: "gui", request_id: newClientId() };
       if (app.dbSessionId) {
         try {
           const res = await rpcCall(ws, "session.resume", { ...attachParams, session_id: app.dbSessionId });
           if (res && res.session_id) app.liveSessionId = res.session_id;
           if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+          adoptSessionMeta(res, { replace: true });
           if (res && typeof res.seq === "number" && !wasReconnect && res.seq > app.lastEventSeq) app.lastEventSeq = res.seq;
         } catch {
-          const created = await rpcCall(ws, "session.create", attachParams);
+          const created = await rpcCall(ws, "session.create", createParams);
           app.liveSessionId = (created && created.session_id) || "";
           if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+          adoptSessionMeta(created, { replace: true });
           if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
         }
       } else {
-        const created = await rpcCall(ws, "session.create", attachParams);
+        const created = await rpcCall(ws, "session.create", createParams);
         app.liveSessionId = (created && created.session_id) || "";
         if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+        adoptSessionMeta(created, { replace: true });
         if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
       }
       if (wasReconnect) syncAfterReconnect();
@@ -1041,7 +1079,11 @@
     stopSpeechHere();
     if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) {
       try {
-        await rpcCall(app.ws, "session.interrupt", { session_id: app.liveSessionId });
+        const interruptParams = { session_id: app.liveSessionId, hold_queue: true };
+        if (typeof app.executionGeneration === "number") {
+          interruptParams.execution_generation = app.executionGeneration;
+        }
+        await rpcCall(app.ws, "session.interrupt", interruptParams);
       } catch {}
     }
     app.voiceState = "interrupted";
@@ -1049,9 +1091,22 @@
     render();
   }
 
-  async function sendChatText(raw) {
-    const text = raw.trim();
+  async function sendChatText(raw, opts = {}) {
+    const text = String(raw || "").trim();
     if (!text) return;
+    let submissionId = typeof opts.submissionId === "string" && opts.submissionId.trim()
+      ? opts.submissionId.trim()
+      : "";
+    if (!submissionId) {
+      if (app.pendingSubmission && app.pendingSubmission.text === text) {
+        submissionId = app.pendingSubmission.submissionId;
+      } else {
+        submissionId = newClientId();
+        app.pendingSubmission = { text, submissionId, shown: false };
+      }
+    } else {
+      app.pendingSubmission = { text, submissionId, shown: false };
+    }
     app.refusal = "";
     try {
       const sw = await apiJson("/jarvis-api/check-switch", {
@@ -1060,6 +1115,7 @@
         body: JSON.stringify({ text, current: app.brain }),
       });
       if (sw.data.switch_requested && !sw.data.allowed) {
+        app.pendingSubmission = null;
         app.refusal = sw.data.message;
         app.messages.push({ role: "user", text });
         app.messages.push({ role: "assistant", text: sw.data.message, sources: [] });
@@ -1068,12 +1124,26 @@
         return;
       }
 
-      app.messages.push({ role: "user", text });
+      const last = app.messages[app.messages.length - 1];
+      const alreadyShown = last && last.role === "user" && last.text === text && app.pendingSubmission && app.pendingSubmission.shown;
+      if (!alreadyShown) {
+        app.messages.push({ role: "user", text });
+        if (app.pendingSubmission) app.pendingSubmission.shown = true;
+      }
       app.voiceState = "thinking";
       render();
 
       const ws = await ensureWs();
-      await rpcCall(ws, "prompt.submit", { session_id: app.liveSessionId, text });
+      if (!app.liveSessionId) throw new Error("No active JARVIS session");
+      const submitRes = await rpcCall(ws, "prompt.submit", {
+        session_id: app.liveSessionId,
+        text,
+        submission_id: submissionId,
+      });
+      adoptSessionMeta(submitRes);
+      if (app.pendingSubmission && app.pendingSubmission.submissionId === submissionId) {
+        app.pendingSubmission = null;
+      }
     } catch (err) {
       app.refusal = `Could not send message: ${err.message || err}`;
       app.voiceState = "idle";
@@ -1359,7 +1429,30 @@
         render();
         try {
           const ws = await ensureWs();
-          await rpcCall(ws, "session.compress", { session_id: app.liveSessionId });
+          if (!app.liveSessionId) throw new Error("No active JARVIS session");
+          const reqId = (app.pendingCompressReqId ||= newClientId());
+          const params = {
+            session_id: app.liveSessionId,
+            profile: "jarvis",
+            request_id: reqId,
+            expected_revision: typeof app.sessionRevision === "number" ? app.sessionRevision : 0,
+            operation: "compress",
+            payload: {},
+          };
+          if (typeof app.executionGeneration === "number") {
+            params.expected_generation = app.executionGeneration;
+          }
+          const mRes = await rpcCall(ws, "session.mutate", params);
+          app.pendingCompressReqId = null;
+          adoptSessionMeta(mRes, { replace: true });
+          if (app.dbSessionId) {
+            try {
+              const rRes = await rpcCall(ws, "session.resume", { profile: "jarvis", session_id: app.dbSessionId });
+              if (rRes && rRes.session_id) app.liveSessionId = rRes.session_id;
+              if (rRes && rRes.stored_session_id) app.dbSessionId = rRes.stored_session_id;
+              adoptSessionMeta(rRes, { replace: true });
+            } catch {}
+          }
           loadInitialState({ refreshUsageOnly: true });
         } catch (err) {
           app.refusal = `Could not shorten chat: ${err.message || err}`;
@@ -1370,9 +1463,19 @@
         app.drawer = null;
         try {
           const ws = await ensureWs();
-          const res = await rpcCall(ws, "session.create", { profile: "jarvis", force_new: true });
+          app.executionGeneration = null;
+          app.sessionRevision = null;
+          app.pendingSubmission = null;
+          app.pendingCompressReqId = null;
+          const res = await rpcCall(ws, "session.create", {
+            profile: "jarvis",
+            source: "gui",
+            request_id: newClientId(),
+            force_new: true,
+          });
           if (res && res.session_id) app.liveSessionId = res.session_id;
           if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+          adoptSessionMeta(res, { replace: true });
           app.messages = [{ role: "note", text: "Started a fresh thread" }];
         } catch (err) {
           app.refusal = `Could not start fresh thread: ${err.message || err}`;
