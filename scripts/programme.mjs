@@ -109,7 +109,8 @@ export const issueOf = (pr, repo = REPO) => issueRef(pr, repo)?.number ?? null;
 
 const TRUSTED = new Set(['warwickallan', ...['marley-wa', 'mack-wa', 'keel-wa', 'carbon-wa', 'gravity-wa', 'veritas-wa', 'pax-wa', 'gpt-staple'].map(a => `${a}[bot]`)]);
 // Provider is the company that made the model (STA-111). A verdict must name the checker's model, matched here.
-const MODELS = [['claude', /claude|opus|sonnet|haiku|fable/i], ['gemini', /gemini/i], ['gpt', /\bgpt|codex/i], ['grok', /grok/i], ['meta', /\bmuse|llama/i], ['kimi', /\bkimi/i]];
+// Honey Badger's local models count by their maker too (GH-350): Gemma is Google's, gpt-oss is OpenAI's.
+const MODELS = [['qwen', /\bqwen/i], ['claude', /claude|opus|sonnet|haiku|fable/i], ['gemini', /gemini|gemma/i], ['gpt', /\bgpt|codex/i], ['grok', /grok/i], ['meta', /\bmuse|llama/i], ['kimi', /\bkimi/i]];
 const LEVELS = ['low', 'normal', 'high'];
 // The provider of each agent, by name (Warwick, 19 Dec 2026: Veritas is Claude's QA agent, Gravity is Gemini's).
 const NAMES = { marley: 'claude', mack: 'claude', keel: 'claude', pax: 'claude', silas: 'claude', carbon: 'gemini', gravity: 'gemini', veritas: 'claude', elon: 'grok', kimbal: 'grok', gpt: 'gpt', booboo: 'gpt', beauty: 'gpt', rook: 'gpt', crumpet: 'meta' };

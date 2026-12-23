@@ -1,15 +1,14 @@
 // Honey Badger (FUS-76) step 3: fetch a finished job's patch + receipt from the runner and apply it to a NEW
 // LOCAL branch hb/<job> in the real repo, via a temporary worktree (the owner's checkout is never touched). No push, no merge.
-//   node hb-apply.mjs --job hb-FUS-77-a1b2
+//   node hb-apply.mjs --job hb-FUS-77-a1b2 [--where <computer>]
 // Refuses: unknown job, a runner receipt that isn't done, any changed file outside scope or inside out_of_scope, or a patch
 // that doesn't apply cleanly to the base commit. Prints ONE JSON line (the receipt for the issue; no file contents).
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { REPOS, HB, JOB_RE, readKey, settings } from './hb-common.mjs';
+import { REPOS, HB, JOB_RE, computer, readKey } from './hb-common.mjs';
 
-const RUNNER = settings.runner.url;
 const arg = (k) => { const i = process.argv.indexOf('--' + k); return i > 0 ? process.argv[i + 1] : undefined; };
 const out = (o, code = 0) => { console.log(JSON.stringify(o)); process.exit(code); };
 const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', maxBuffer: 64e6, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -23,9 +22,11 @@ const metaFile = path.join(HB, 'jobs', `${job}.json`);
 if (!fs.existsSync(metaFile)) out({ ok: false, error: `no packed job ${job}` }, 2);
 const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
 const src = REPOS[meta.repo].path;
-const key = readKey(settings.runner.keyFile);
+const at = computer(arg('where'));
+if (!at) out({ ok: false, error: 'the computer this job ran on is not in settings.json' }, 2);
+const key = readKey(at.keyFile);
 
-const r = await fetch(`${RUNNER}/result/${job}`, { headers: { 'X-Runner-Key': key }, signal: AbortSignal.timeout(30000) });
+const r = await fetch(`${at.url}/result/${job}`, { headers: { 'X-Runner-Key': key }, signal: AbortSignal.timeout(30000) });
 if (!r.ok) out({ ok: false, error: `runner result http ${r.status}` }, 1);
 const { receipt, patch } = await r.json();
 // a failed job must never produce a blank receipt: carry the failing step, exit code, and (setup steps only) a short error.
@@ -35,7 +36,7 @@ if (!receipt || receipt.state !== 'done') {
   const setup = !receipt?.step || SETUP.includes(receipt.step) || receipt.duration_s === 0;
   out({ ok: false, error: `job ${receipt?.state || 'missing'} at step ${receipt?.step || (receipt?.duration_s === 0 ? 'fetch/setup' : '?')}`
       + ` (exit ${receipt?.exit_code ?? '?'})${setup && receipt?.error ? `: ${String(receipt.error).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`,
-    failed_step: receipt?.step || null, exit_code: receipt?.exit_code ?? null, model: receipt?.model, duration_s: receipt?.duration_s,
+    failed_step: receipt?.step || null, exit_code: receipt?.exit_code ?? null, model: receipt?.model, tool: receipt?.tool, duration_s: receipt?.duration_s,
     tests_before: receipt?.tests_before, tests_after: receipt?.tests_after, files_changed: receipt?.diffstat?.files_changed,
     insertions: receipt?.diffstat?.insertions, deletions: receipt?.diffstat?.deletions,
     job, repo: meta.repo, base: meta.base, base_commit: meta.base_commit.slice(0, 10) }, 1);
@@ -47,11 +48,11 @@ const outside = changed.filter((f) => !inScope(f));
 // a board others read. Numbers and paths only; the reviewer runs the accept command on the branch.
 const pick = (o, ks) => Object.fromEntries(ks.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
 const base = { ok: false, job, repo: meta.repo, base: meta.base, base_commit: meta.base_commit.slice(0, 10), changed,
-  ...pick(receipt, ['accept_exit', 'tests_before', 'tests_after', 'files_changed', 'insertions', 'deletions', 'completed', 'refusals', 'boundary', 'model', 'duration_s']) };
+  ...pick(receipt, ['accept_exit', 'tests_before', 'tests_after', 'files_changed', 'insertions', 'deletions', 'completed', 'refusals', 'boundary', 'model', 'tool', 'duration_s']) };
 if (!changed.length) out({ ...base, error: 'empty patch' }, 1);
 if (outside.length) out({ ...base, error: 'edits outside scope; not applied', outside }, 1);
 
-const branch = `hb/${job.replace(/^hb-/, '').replace(/-[a-z0-9]{4}$/, '')}`;   // hb-FUS-77-a1b2 → hb/FUS-77
+const branch = `hb/${job.match(JOB_RE)[1]}`;   // hb-FUS-77-a1b2 → hb/FUS-77
 try { git(src, 'rev-parse', '--verify', `refs/heads/${branch}`); out({ ...base, error: `branch ${branch} already exists; not overwritten` }, 1); } catch {}
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-apply-'));
 const wt = path.join(tmp, 'wt'), pf = path.join(tmp, 'job.patch');

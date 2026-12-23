@@ -35,13 +35,17 @@ JOBS = os.path.join(HB, "jobs")
 KEY_FILE = os.path.join(HB, "runner.key")
 STOP_FILE = os.path.join(HB, "STOP")
 LOCK_FILE = os.path.join(HB, "runner.lock")
-MODEL = "qwen3-coder:30b"
+MODEL = "qwen3-coder:30b"   # what a job that names no model gets, as before
+TOOL = "aider"              # and no tool
+# The short list a job may choose from: the same file the dispatcher reads.
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "choices.json"), encoding="utf-8") as _f:
+    CHOICES = json.load(_f)
 TASK_NAME = os.environ.get("HB_TASK_NAME", "Beast-HoneyBadger-Runner")
 OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-11-11a-killabort"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23a-choices"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -168,6 +172,34 @@ def gate():
     return {"gaming": gaming(), "ollama_up": ollama_up(),
             "remote_block": (bool(st.get("remote_block")) if st is not None else None),
             "source": "guard" if st is not None else "tasklist"}
+
+
+def installed_models():
+    """The models Ollama has here, or None when it can't say."""
+    try:
+        with urllib.request.urlopen(f"{OLLAMA}/api/tags", timeout=5) as r:
+            return [m["name"] for m in json.load(r)["models"]]
+    except Exception:
+        return None
+
+
+def ready_tools():
+    """Which tools can run a job here. Hermes stays off until its sealed setup is built and checked (GH-350, point 3)."""
+    return {"aider": bool(shutil.which(AIDER)), "hermes": False}
+
+
+def choice_problem(job):
+    """Why the model or tool this job names can't be used, or None. A job that names neither is never held up here."""
+    model, tool = job.get("model"), job.get("tool")
+    if tool is not None and tool not in CHOICES["tools"]:
+        return "tool is not on the list"
+    if model is not None and model not in CHOICES["models"]:
+        return "model is not on the list"
+    if tool is not None and not ready_tools().get(tool):
+        return f"{tool} is not ready here"
+    if model is not None and model not in (installed_models() or []):
+        return f"{model} is not installed here"
+    return None
 
 
 def git(cwd, *a, timeout=120):
@@ -302,7 +334,8 @@ def run_job(job_id, job):
     log = os.path.join(d, "aider.log")
     sent_before = {s: (os.path.getmtime(s) if os.path.exists(s) else None) for s in SENTINELS}
     t0 = time.time()
-    rec = {"ticket": job_id, "model": MODEL, "base": _get(job, "base", default="hb-base"), "version": VERSION,
+    model, tool = _get(job, "model", default=MODEL), _get(job, "tool", default=TOOL)
+    rec = {"ticket": job_id, "model": model, "tool": tool, "base": _get(job, "base", default="hb-base"), "version": VERSION,
            "diffstat": None, "files": [], "out_of_scope": [], "tests_before": None, "tests_after": None}
     state = "failed"
     # Claim the slot straight away: a bare POST /kill has to know which job is running from the first
@@ -358,7 +391,7 @@ def run_job(job_id, job):
         editable = sorted(set(editable))
         # run aider, scoped + scrubbed, no auto-commit
         rec["step"] = "aider"
-        cmd = [AIDER, "--model", f"ollama_chat/{MODEL}", "--no-auto-commits", "--yes-always",
+        cmd = [AIDER, "--model", f"ollama_chat/{model}", "--no-auto-commits", "--yes-always",
                "--no-check-update", "--no-show-model-warnings", "--map-tokens", "0", "--message", goal] + editable
         _abort_point(job_id)                  # do not start a model run that has already been aborted
         with open(log, "w", encoding="utf-8", errors="replace") as lf:
@@ -448,7 +481,7 @@ def run_job(job_id, job):
     ta = rec.get("tests_after") or {}
     open(os.path.join(d, "receipt.md"), "w", encoding="utf-8").write(
         f"# Honey Badger receipt — {job_id}\n\nstate: {state}\nstep: {rec.get('step')}\nversion: {VERSION}\n"
-        f"base: {rec.get('base')}\nmodel: {MODEL}\n"
+        f"base: {rec.get('base')}\nmodel: {model}\ntool: {tool}\n"
         f"files changed: {ds.get('files_changed', 0)} (+{ds.get('insertions', 0)}/-{ds.get('deletions', 0)})\n"
         f"changed paths: {', '.join(rec.get('files') or []) or 'none'}\n"
         f"tests_before: pass {tb.get('pass')} fail {tb.get('fail')} run {tb.get('run')}\n"
@@ -489,6 +522,8 @@ class H(BaseHTTPRequestHandler):
                                     "running": next((j for j, v in _jobs.items() if v["state"] == "running"), None)})
         if not self._auth():
             return self._send(401, {"error": "bad key"})
+        if self.path == "/choices":
+            return self._send(200, {"tools": ready_tools(), "models": installed_models()})
         if self.path.startswith("/status/"):
             j = self.path.split("/", 2)[2]
             return self._send(200, {"job": j, "state": _jobs.get(j, {}).get("state", "unknown")})
@@ -547,6 +582,9 @@ class H(BaseHTTPRequestHandler):
             g = gate()
             if g["gaming"] or not g["ollama_up"]:
                 return self._send(200, {"state": "deferred", "reason": "gaming" if g["gaming"] else "ollama_down"})
+            problem = choice_problem(body)
+            if problem:
+                return self._send(400, {"error": problem})
             job_id = _get(body, "ticket", "job", default=f"hb-{int(time.time())}")
             with _lock:
                 if job_id in _jobs and _jobs[job_id]["state"] in ("queued", "running"):

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HB } from './hb-common.mjs';
 const f = path.join(HB, 'state.json'), id = process.argv[2];
-if (!/^FUS-\d+$/.test(id || '')) { console.log('usage: release-hold.mjs FUS-n'); process.exit(2); }
+if (!/^[A-Z]{2,6}-\d+$/.test(id || '')) { console.log('usage: release-hold.mjs <card>'); process.exit(2); }
 const s = JSON.parse(fs.readFileSync(f, 'utf8'));
 for (const k of ['hold', 'briefed']) {
   if (Array.isArray(s[k])) s[k] = s[k].filter((x) => x !== id);

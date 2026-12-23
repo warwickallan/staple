@@ -156,6 +156,33 @@ class KeyAndGuard(unittest.TestCase):
         self.assertIsNone(hb.guard_state())
 
 
+class Choices(unittest.TestCase):
+    def setUp(self):
+        self._m, self._t = hb.installed_models, hb.ready_tools
+        hb.installed_models = lambda: ["qwen3-coder:30b", "gpt-oss:20b", "not-listed:1b"]
+        hb.ready_tools = lambda: {"aider": True, "hermes": False}
+
+    def tearDown(self):
+        hb.installed_models, hb.ready_tools = self._m, self._t
+
+    def test_a_job_that_names_none_is_never_held_up(self):
+        hb.installed_models = lambda: None
+        hb.ready_tools = lambda: {}
+        self.assertIsNone(hb.choice_problem({"goal": "x"}))
+
+    def test_listed_and_there(self):
+        self.assertIsNone(hb.choice_problem({"model": "gpt-oss:20b", "tool": "aider"}))
+
+    def test_refusals(self):
+        self.assertIn("not on the list", hb.choice_problem({"model": "not-listed:1b"}))      # installed, not listed
+        self.assertIn("not installed", hb.choice_problem({"model": "qwen3:14b"}))            # listed, not installed
+        self.assertIn("not on the list", hb.choice_problem({"tool": "bash"}))
+        self.assertIn("not ready", hb.choice_problem({"tool": "hermes"}))
+        self.assertIn("not on the list", hb.choice_problem({"model": ""}))
+        hb.installed_models = lambda: None
+        self.assertIn("not installed", hb.choice_problem({"model": "gpt-oss:20b"}))          # can't tell: no
+
+
 class Misc(unittest.TestCase):
     def test_get_aliases(self):
         self.assertEqual(hb._get({"bundle_url": "u"}, "source", "bundle_url"), "u")
