@@ -145,3 +145,6 @@ server/src/__tests__/decisions-service.test.ts
 server/src/__tests__/approval-requester-attribution-routes.test.ts
 # GH-337: the live installer reads the real CLI's start-up checks, and the clean-up keep-list covers what they read.
 cli/src/__tests__/live-start-check.test.ts
+# Renumbered with the v2026.1221.0 upgrade (#32).
+packages/db/src/migration-deadlock-retry.test.ts
+server/src/__tests__/secrets-connection-oauth-binding.test.ts

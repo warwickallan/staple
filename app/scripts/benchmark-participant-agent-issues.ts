@@ -543,7 +543,7 @@ try {
     await applyPendingMigrations(database.connectionString);
     const rerunMs = Number((performance.now() - rerunStart).toFixed(2));
     report.migrationTimings = {
-      migration: "0524_tired_morbius.sql",
+      migration: "0537_tired_morbius.sql",
       firstRunMs,
       rerunMs,
     };

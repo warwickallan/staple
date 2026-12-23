@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 
 // Labels company secrets referenced as connection OAuth tokens. A release
 // that predates the label can still write unlabelled tokens while a deploy
-// overlaps, so this runs at every boot as well as in migration 0526.
+// overlaps, so this runs at every boot as well as in migration 0539 (0526 upstream).
 export async function tagConnectionOAuthTokenSecrets(db: Pick<Db, "execute">): Promise<number> {
   const result = await db.execute(sql`
     WITH token_refs AS (

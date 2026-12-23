@@ -77,9 +77,9 @@ describeEmbeddedPostgres("applyPendingMigrations deadlock recovery", () => {
     cleanups.push(db.cleanup);
     const connectionString = db.connectionString;
 
-    // Reproduce PAPERCLIP-CLOUD-BACKEND-A9: 0529 takes ACCESS EXCLUSIVE on
+    // Reproduce PAPERCLIP-CLOUD-BACKEND-A9: 0542 (0529 upstream) takes ACCESS EXCLUSIVE on
     // companies, then needs SHARE ROW EXCLUSIVE on agents for a foreign key.
-    const migrationFile = "0529_far_apocalypse.sql";
+    const migrationFile = "0542_far_apocalypse.sql";
     const content = await fs.promises.readFile(new URL(`./migrations/${migrationFile}`, import.meta.url), "utf8");
     const hash = createHash("sha256").update(content).digest("hex");
     const admin = postgres(connectionString, { max: 1, onnotice: () => {} });
