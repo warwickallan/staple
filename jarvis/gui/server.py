@@ -116,22 +116,34 @@ def unwrap_brain_tool_text(raw_result: Any) -> str:
 
 def _dedupe_brain_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    seen: set[tuple[str, str, str]] = set()
+    by_key: dict[tuple[str, str, str], dict[str, str]] = {}
     for src in sources:
         if not isinstance(src, dict):
             continue
         title = str(src.get("title") or "").strip()
         date = str(src.get("date") or "").strip()
         url = str(src.get("url") or "").strip()
+        passage = str(src.get("passage") or "").strip()
         if not title and not url:
             continue
-        key = (url.lower(), title.lower() if not url else "", date if not url else "")
-        if url:
-            key = (url.lower(), "", "")
-        if key in seen:
+        key = (url.lower(), "", "") if url else (url.lower(), title.lower(), date)
+        if key in by_key:
+            existing = by_key[key]
+            if passage:
+                cur_p = existing.get("passage") or ""
+                existing_parts = [p.strip() for p in cur_p.split("\n\n") if p.strip()]
+                if passage not in existing_parts:
+                    combined = "\n\n".join([*existing_parts, passage])
+                    existing["passage"] = combined[:1200] + ("…" if len(combined) > 1200 else "")
             continue
-        seen.add(key)
-        out.append({"title": title or url, "date": date, "url": url})
+        entry = {
+            "title": title or url,
+            "date": date,
+            "url": url,
+            "passage": passage[:1200] + ("…" if len(passage) > 1200 else ""),
+        }
+        by_key[key] = entry
+        out.append(entry)
     return out
 
 
@@ -185,9 +197,11 @@ def extract_brain_tool_sources(tool_name: str | None, raw_result: Any, *, is_err
             if has_url or has_about or len(body) >= 2:
                 cite_line = first
         if not cite_line:
+            passage = "\n".join(body).strip()
             if src_ident and src_ident != "source":
-                parsed.append({"title": src_ident, "date": "", "url": ""})
+                parsed.append({"title": src_ident, "date": "", "url": "", "passage": passage})
             continue
+        passage = "\n".join(body[1:]).strip()
         url = ""
         head = cite_line
         um = _RE.search(r"(?:https?|file)://\S+$", cite_line) or _URL_RE.search(cite_line)   # the Brain's link ends its line, brackets and all
@@ -208,7 +222,7 @@ def extract_brain_tool_sources(tool_name: str | None, raw_result: Any, *, is_err
                 title = head[:am.start()].strip()
         if not title and src_ident and src_ident != "source":
             title = src_ident
-        parsed.append({"title": title or url or "Source", "date": date_str, "url": url})
+        parsed.append({"title": title or url or "Source", "date": date_str, "url": url, "passage": passage})
     return brain, _dedupe_brain_sources(parsed)
 
 
@@ -235,6 +249,75 @@ def _read_guard_limits(hermes_home: Path) -> tuple[int, float]:
     except Exception:
         pass
     return calls_limit, usd_limit
+
+
+def _read_compaction_target(hermes_home: Path) -> int:
+    cfg_path = hermes_home / "config.yaml"
+    if not cfg_path.exists():
+        return 40000
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        comp = raw.get("compression") or {}
+        if isinstance(comp, dict) and comp.get("threshold_tokens"):
+            return int(comp["threshold_tokens"])
+    except Exception:
+        pass
+    return 40000
+
+
+def _read_brain_connections(hermes_home: Path) -> list[dict[str, Any]]:
+    cfg_path = hermes_home / "config.yaml"
+    if not cfg_path.exists():
+        return []
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return []
+    mcp = raw.get("mcp_servers")
+    if not isinstance(mcp, dict):
+        return []
+    labels = {
+        "staple_brain": "Staple's Brain",
+        "warwick_brain": "Warwick's Brain",
+        "mabel_brain": "MABEL's Brain",
+    }
+    brains: list[dict[str, Any]] = []
+    for key in ("staple_brain", "warwick_brain", "mabel_brain"):
+        entry = mcp.get(key)
+        if isinstance(entry, dict) and entry.get("enabled", True) is not False:
+            brains.append({"key": key, "label": labels[key], "read_only": True})
+    return brains
+
+
+def _session_usage_from_jsonl(hermes_home: Path, session_id: str) -> tuple[int | None, int | None]:
+    """Return (latest_context_tokens, session_total_tokens) from usage.jsonl for *session_id*."""
+    sid = (session_id or "").strip()
+    log_path = hermes_home / "plugin-data" / "jarvis-guard" / "usage.jsonl"
+    if not sid or not log_path.exists():
+        return None, None
+    last_ctx: int | None = None
+    total = 0
+    seen = False
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if str(row.get("session_id") or "").strip() != sid:
+            continue
+        seen = True
+        inp = int(row.get("input_tokens") or 0)
+        cr = int(row.get("cache_read_tokens") or 0)
+        cw = int(row.get("cache_write_tokens") or 0)
+        out = int(row.get("output_tokens") or 0)
+        call_total = max(0, inp + cr + cw + out)
+        total += call_total
+        if call_total > 0:
+            last_ctx = call_total
+    return last_ctx, (total if seen and total > 0 else None)
 
 
 def _load_env_map(hermes_home: Path) -> dict[str, str]:
@@ -420,19 +503,40 @@ def _infer_brain_from_text(txt: str, default_model: str = "") -> str:
     return "Gemini" if "gemini" in (default_model or "").lower() else "Claude"
 
 
-def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
+def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: str = "") -> dict[str, Any]:
     """Read the latest active JARVIS thread from Hermes's existing state.db (read-only)."""
     db = hermes_home / "state.db"
     if not db.exists():
-        return {"session_id": "", "messages": [], "last_shortened": "Not shortened yet", "chat_tokens": None, "db_error": ""}
+        return {"session_id": "", "messages": [], "last_shortened": "Not shortened yet", "chat_tokens": None, "thread_tokens": None, "db_error": ""}
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
-        row = conn.execute(
-            "SELECT id, model, title FROM sessions ORDER BY started_at DESC LIMIT 1"
-        ).fetchone()
+        sess_cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        parent_col = "parent_session_id" if "parent_session_id" in sess_cols else "NULL AS parent_session_id"
+        started_col = "started_at" if "started_at" in sess_cols else "NULL AS started_at"
+        tok_cols = [c for c in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens") if c in sess_cols]
+        tok_expr = " + ".join(f"COALESCE({c}, 0)" for c in tok_cols) if tok_cols else "0"
+        row = None
+        if active_session_id:
+            row = conn.execute(
+                f"SELECT id, model, title, {parent_col}, {started_col}, ({tok_expr}) FROM sessions WHERE id = ? LIMIT 1",
+                (active_session_id,),
+            ).fetchone()
+        if row is None:
+            row = conn.execute(
+                f"SELECT s.id, s.model, s.title, {parent_col.replace('parent_session_id', 's.parent_session_id') if 'parent_session_id' in sess_cols else 'NULL'}, "
+                f"{started_col.replace('started_at', 's.started_at') if 'started_at' in sess_cols else 'NULL'}, "
+                f"({ ' + '.join(f'COALESCE(s.{c}, 0)' for c in tok_cols) if tok_cols else '0' }) "
+                "FROM sessions s "
+                "WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant') AND COALESCE(m.active, 1) = 1 AND COALESCE(m.compacted, 0) = 0) "
+                "ORDER BY s.started_at DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            row = conn.execute(
+                f"SELECT id, model, title, {parent_col}, {started_col}, ({tok_expr}) FROM sessions ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
         if not row:
-            return {"session_id": "", "messages": [], "last_shortened": "Not shortened yet", "chat_tokens": None, "db_error": ""}
-        sid, model, title = row
+            return {"session_id": "", "messages": [], "last_shortened": "Not shortened yet", "chat_tokens": None, "thread_tokens": None, "db_error": ""}
+        sid, model, title, parent_sid, started_at, sess_tok_sum = row
         msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
         tool_col = "tool_name" if "tool_name" in msg_cols else "NULL AS tool_name"
         fetch_limit = max(int(limit) * 6, 120)
@@ -490,14 +594,20 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
             items.append(item)
         if len(items) > limit:
             items = items[-limit:]
-        last_short = _format_utc_ts(comp_row[0] if comp_row else None)
-        chat_tokens = int(tok_row[0]) if (tok_row and tok_row[1] and tok_row[0] is not None) else None
+        shortened_ts = comp_row[0] if (comp_row and comp_row[0] is not None) else (started_at if parent_sid else None)
+        last_short = _format_utc_ts(shortened_ts)
+        jsonl_ctx, jsonl_total = _session_usage_from_jsonl(hermes_home, str(sid or ""))
+        db_msg_tokens = int(tok_row[0]) if (tok_row and tok_row[1] and tok_row[0] is not None) else None
+        chat_tokens = db_msg_tokens if db_msg_tokens is not None else jsonl_ctx
+        db_sess_tokens = int(sess_tok_sum) if (sess_tok_sum is not None and int(sess_tok_sum) > 0) else None
+        thread_tokens = db_sess_tokens if db_sess_tokens is not None else (jsonl_total if jsonl_total is not None else db_msg_tokens)
         return {
             "session_id": str(sid or ""),
             "model": str(model or "claude-sonnet-5-5"),
             "title": str(title or ""),
             "last_shortened": last_short,
             "chat_tokens": chat_tokens,
+            "thread_tokens": thread_tokens,
             "db_error": "",
             "messages": items,
         }
@@ -507,6 +617,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
             "messages": [],
             "last_shortened": "unknown",
             "chat_tokens": None,
+            "thread_tokens": None,
             "db_error": f"Could not read JARVIS chat history (state.db): {exc}",
         }
     finally:
@@ -847,7 +958,7 @@ class _SharedScreenHub:
                     await self.replay_since(client_ws, after_seq_raw)
                 return
 
-        if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress", "session.mutate"):
+        if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress", "session.mutate", "session.stats", "session.account_usage"):
             params["session_id"] = self.live_session_id
 
         if method == "session.interrupt":
@@ -1032,11 +1143,12 @@ def create_app(
                 services[name] = await asyncio.to_thread(_probe, url)
             except Exception as exc:
                 services[name] = {"ok": False, "error": type(exc).__name__}
+        brains = _read_brain_connections(home)
         return JSONResponse({
             "ok": True,
             "private_network_only": True,
-            "brain_connected": False,
-            "brain_note": "Brain is unwired until #321 Brain PR is accepted.",
+            "brain_connected": bool(brains),
+            "brains": brains,
             "services": services,
         })
 
@@ -1045,7 +1157,9 @@ def create_app(
         await require_api_auth(req)
         rep = build_daily_report(home)
         dials_state = load_character_state(dials_path)
-        thread = _read_shared_thread(home)
+        thread = _read_shared_thread(home, active_session_id=hub.stored_session_id)
+        brains = _read_brain_connections(home)
+        compaction_target = _read_compaction_target(home)
         daily_call_limit, daily_usd_limit = _read_guard_limits(home)
         calls_today = int(rep["calls"])
         equiv_today = float(rep["pay_per_use_equiv_usd"])
@@ -1067,7 +1181,8 @@ def create_app(
             ],
             "dials": dials_state["dials"],
             "honesty": "fixed",
-            "brain_connected": False,
+            "brain_connected": bool(brains),
+            "brains": brains,
             "usage": {
                 "day_utc": rep["day_utc"],
                 "calls": calls_today,
@@ -1084,8 +1199,9 @@ def create_app(
                 "cache_reuse_pct": rep["cache_reuse_pct"],
                 "equiv_usd": equiv_today,
                 "billed_extra_usd": 0.0,
-                "compaction_target": 40000,
+                "compaction_target": compaction_target,
                 "chat_tokens": thread.get("chat_tokens"),
+                "thread_tokens": thread.get("thread_tokens"),
                 "last_shortened": thread.get("last_shortened") or "unknown",
                 "claude_allowance_left": "unknown",
                 "gemini_reset_time": "unknown",
@@ -1172,10 +1288,14 @@ def create_app(
     @app.get("/jarvis-api/brain")
     async def brain_status(req: Request) -> JSONResponse:
         await require_api_auth(req)
+        brains = _read_brain_connections(home)
         return JSONResponse({
-            "connected": False,
+            "connected": bool(brains),
+            "brains": brains,
             "local_index": False,
-            "reason": "Brain stays unwired until #321 Brain PR is accepted; no local copy or index kept.",
+            "local_copy": False,
+            "read_only": True,
+            "reason": "Reads directly from configured Brain MCP tools; no local copy or index kept.",
         })
 
     @app.post("/jarvis-api/voice/stt")

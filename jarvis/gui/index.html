@@ -511,6 +511,8 @@
     voice: "Jarvis Voice 1 (local)",
     dials: { humour: 40, bluntness: 65, speak_up: 30 },
     usage: null,
+    liveStats: null,
+    accountUsage: null,
     board: null,
     selectedCard: null,
     selectedBrainSource: null,
@@ -780,6 +782,11 @@
       loadInitialState({ refreshUsageOnly: true });
       return;
     }
+    if (evtType === "session.usage" && payload && typeof payload === "object") {
+      app.liveStats = { ...(app.liveStats || {}), ...payload };
+      if (app.drawer === "usage") renderDrawer();
+      return;
+    }
     if (evtType === "turn.error" || evtType === "error") {
       app.refusal = (payload && (payload.message || payload.error)) || "Turn failed";
       app.voiceState = "idle";
@@ -934,6 +941,7 @@
         if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
       }
       if (wasReconnect) syncAfterReconnect();
+      refreshLiveUsage(ws).catch(() => {});
       return ws;
     })();
 
@@ -942,6 +950,38 @@
     } finally {
       app.wsReadyPromise = null;
     }
+  }
+
+  async function refreshLiveUsage(ws) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !app.liveSessionId) return;
+    try {
+      const st = await rpcCall(ws, "session.stats", { session_id: app.liveSessionId });
+      if (st && typeof st === "object") app.liveStats = st;
+    } catch {}
+    try {
+      const au = await rpcCall(ws, "session.account_usage", { session_id: app.liveSessionId });
+      if (au && typeof au === "object") app.accountUsage = au;
+    } catch {}
+    if (app.drawer === "usage") renderDrawer();
+  }
+
+  function parseAccountAllowance(accountUsage, u) {
+    let claudeLeft = (u && u.claude_allowance_left) || "unknown";
+    let geminiReset = (u && u.gemini_reset_time) || "unknown";
+    const lines = (accountUsage && Array.isArray(accountUsage.lines)) ? accountUsage.lines.map((l) => String(l || "").trim()) : [];
+    const joined = lines.join("\n").toLowerCase();
+    const isGoogle = joined.includes("google") || joined.includes("monthly allowance");
+    const isClaude = joined.includes("claude") || joined.includes("current session") || joined.includes("current week") || joined.includes("sonnet week");
+    const pctLine = lines.find((l) => /%\s*remaining/i.test(l));
+    if (isClaude && pctLine) {
+      claudeLeft = pctLine.replace(/^[^:]+:\s*/, "");
+    }
+    const resetLine = lines.find((l) => /resets?\s+/i.test(l));
+    if (isGoogle) {
+      if (pctLine) geminiReset = pctLine.replace(/^[^:]+:\s*/, "");
+      else if (resetLine) geminiReset = resetLine;
+    }
+    return { claudeLeft: claudeLeft || "unknown", geminiReset: geminiReset || "unknown" };
   }
 
   function stopAudioNodes() {
@@ -1357,6 +1397,7 @@
           <div class="panel-box" id="brainSourceDetail">
             <h3>${esc(bSrc.brain || "Brain")} — ${esc(bSrc.title || "Source")}</h3>
             <div style="font-size:12px;color:var(--ink-soft);">Date: ${esc(bSrc.date || "unknown")}</div>
+            <blockquote class="passage-quote" id="brainSourcePassage">${esc(bSrc.passage || "No passage returned by the Brain.")}</blockquote>
             ${safeHref ? `<div style="font-size:13px;word-break:break-all;margin:6px 0;"><a class="action-btn primary" id="openBrainSourceLink" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;text-decoration:none;">Open source ↗</a><div style="margin-top:6px;font-size:12px;color:var(--ink-soft);">${esc(safeHref)}</div></div>` : ""}
             ${hpPath ? `<div style="font-size:12.5px;word-break:break-all;margin:6px 0;color:var(--ink-soft);">On the HP: <span id="openBrainSourceFile">${esc(hpPath)}</span></div>` : ""}
             ${!safeHref && !hpPath ? `<div id="noBrainSourceLink" style="font-size:12.5px;margin:6px 0;color:var(--ink-soft);">No link returned by the Brain.</div>` : ""}
@@ -1389,11 +1430,33 @@
     } else if (app.drawer === "usage") {
       $("drawerTitle").textContent = "Usage";
       const u = app.usage || {
-        calls: 0, daily_call_limit: 200, limit_reached: false, reset_label: "00:00 UTC",
-        input_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
-        equiv_usd: 0, compaction_target: 40000, last_shortened: "unknown",
+        calls: null, daily_call_limit: 200, limit_reached: false, reset_label: "unknown",
+        input_tokens: null, cache_read_tokens: null, cache_write_tokens: null, output_tokens: null,
+        equiv_usd: null, compaction_target: 40000, chat_tokens: null, thread_tokens: null, last_shortened: "unknown",
         claude_allowance_left: "unknown", gemini_reset_time: "unknown", paid_fallback: "Off (stops at limit)"
       };
+      const st = app.liveStats || {};
+      const targetTok = (typeof st.context_length === "number" && st.context_length > 0)
+        ? st.context_length
+        : (typeof u.compaction_target === "number" && u.compaction_target > 0 ? u.compaction_target : null);
+      const liveCtx = (typeof st.context_tokens === "number" && st.context_tokens > 0) ? st.context_tokens : null;
+      const curCtx = liveCtx !== null ? liveCtx : (typeof u.chat_tokens === "number" ? u.chat_tokens : null);
+      const stTokSum = (typeof st.input_tokens === "number" || typeof st.output_tokens === "number")
+        ? ((Number(st.input_tokens) || 0) + (Number(st.cache_read_tokens) || 0) + (Number(st.cache_write_tokens) || 0) + (Number(st.output_tokens) || 0))
+        : 0;
+      const convTok = stTokSum > 0 ? stTokSum : (typeof u.thread_tokens === "number" ? u.thread_tokens : curCtx);
+      const fullnessText = (curCtx !== null && targetTok !== null)
+        ? `${curCtx.toLocaleString()} / ${targetTok.toLocaleString()} (${Math.round(curCtx / targetTok * 100)}%)`
+        : (curCtx !== null ? curCtx.toLocaleString() : "unknown");
+      const convTokText = convTok !== null ? convTok.toLocaleString() : "unknown";
+      const targetText = targetTok !== null ? targetTok.toLocaleString() : "unknown";
+      const { claudeLeft, geminiReset } = parseAccountAllowance(app.accountUsage, u);
+      const callsText = (typeof u.calls === "number") ? `${u.calls} / ${u.daily_call_limit || 200}` : "unknown";
+      const tokOrUnknown = (v) => (typeof v === "number") ? v.toLocaleString() : "unknown";
+      const cacheText = (typeof u.cache_read_tokens === "number" && typeof u.cache_write_tokens === "number")
+        ? `${u.cache_read_tokens.toLocaleString()} / ${u.cache_write_tokens.toLocaleString()}`
+        : "unknown";
+      const equivText = (typeof u.equiv_usd === "number") ? `~$${u.equiv_usd.toFixed(4)}` : "unknown";
       body.innerHTML = `
         ${u.limit_reached ? `
           <div class="refusal-note">
@@ -1403,9 +1466,10 @@
         <div class="panel-box">
           <h3>How full this chat is</h3>
           <div class="kv-grid">
-            <span class="kv-k">Current fullness</span><span class="kv-v ${typeof u.chat_tokens === "number" ? "" : "kv-unknown"}">${typeof u.chat_tokens === "number" ? `${u.chat_tokens.toLocaleString()} / ${Number(u.compaction_target || 40000).toLocaleString()} (${Math.round(u.chat_tokens / (u.compaction_target || 40000) * 100)}%)` : "unknown"}</span>
-            <span class="kv-k">Shortening target</span><span class="kv-v">${Number(u.compaction_target || 40000).toLocaleString()}</span>
-            <span class="kv-k">Last shortened</span><span class="kv-v ${u.last_shortened === "unknown" ? "kv-unknown" : ""}">${esc(u.last_shortened)}</span>
+            <span class="kv-k">Current fullness</span><span class="kv-v ${curCtx === null ? "kv-unknown" : ""}">${esc(fullnessText)}</span>
+            <span class="kv-k">Tokens in this chat</span><span class="kv-v ${convTok === null ? "kv-unknown" : ""}">${esc(convTokText)}</span>
+            <span class="kv-k">Shortening target</span><span class="kv-v ${targetTok === null ? "kv-unknown" : ""}">${esc(targetText)}</span>
+            <span class="kv-k">Last shortened</span><span class="kv-v ${!u.last_shortened || u.last_shortened === "unknown" ? "kv-unknown" : ""}">${esc(u.last_shortened || "unknown")}</span>
           </div>
           <div style="display:flex;gap:8px;margin-top:4px;">
             <button class="action-btn primary" id="btnShortenChat" type="button" style="flex:1;">Shorten the chat</button>
@@ -1415,16 +1479,16 @@
         <div class="panel-box">
           <h3>Today's allowance</h3>
           <div class="kv-grid">
-            <span class="kv-k">Calls today</span><span class="kv-v" style="${u.limit_reached ? "color:var(--stop)" : ""}">${u.calls} / ${u.daily_call_limit || 200}</span>
-            <span class="kv-k">Daily limit resets</span><span class="kv-v">${esc(u.reset_label || "00:00 UTC")}</span>
-            <span class="kv-k">Words sent (tokens)</span><span class="kv-v">${Number(u.input_tokens).toLocaleString()}</span>
-            <span class="kv-k">Reused / saved</span><span class="kv-v">${Number(u.cache_read_tokens).toLocaleString()} / ${Number(u.cache_write_tokens).toLocaleString()}</span>
-            <span class="kv-k">Words back</span><span class="kv-v">${Number(u.output_tokens).toLocaleString()}</span>
+            <span class="kv-k">Calls today</span><span class="kv-v ${typeof u.calls !== "number" ? "kv-unknown" : ""}" style="${u.limit_reached ? "color:var(--stop)" : ""}">${esc(callsText)}</span>
+            <span class="kv-k">Daily limit resets</span><span class="kv-v ${!u.reset_label || u.reset_label === "unknown" ? "kv-unknown" : ""}">${esc(u.reset_label || "unknown")}</span>
+            <span class="kv-k">Words sent (tokens)</span><span class="kv-v ${typeof u.input_tokens !== "number" ? "kv-unknown" : ""}">${esc(tokOrUnknown(u.input_tokens))}</span>
+            <span class="kv-k">Reused / saved</span><span class="kv-v ${cacheText === "unknown" ? "kv-unknown" : ""}">${esc(cacheText)}</span>
+            <span class="kv-k">Words back</span><span class="kv-v ${typeof u.output_tokens !== "number" ? "kv-unknown" : ""}">${esc(tokOrUnknown(u.output_tokens))}</span>
             <span class="kv-k">Plan status</span><span class="kv-v">Subscription ($0.00 extra)</span>
-            <span class="kv-k">If billed per use</span><span class="kv-v">~$${Number(u.equiv_usd || 0).toFixed(4)}</span>
-            <span class="kv-k">Claude left today</span><span class="kv-v kv-unknown">${esc(u.claude_allowance_left)}</span>
-            <span class="kv-k">Gemini reset time</span><span class="kv-v kv-unknown">${esc(u.gemini_reset_time)}</span>
-            <span class="kv-k">Paid fallback</span><span class="kv-v">${esc(u.paid_fallback)}</span>
+            <span class="kv-k">If billed per use</span><span class="kv-v ${equivText === "unknown" ? "kv-unknown" : ""}">${esc(equivText)}</span>
+            <span class="kv-k">Claude left today</span><span class="kv-v ${claudeLeft === "unknown" ? "kv-unknown" : ""}">${esc(claudeLeft)}</span>
+            <span class="kv-k">Gemini reset time</span><span class="kv-v ${geminiReset === "unknown" ? "kv-unknown" : ""}">${esc(geminiReset)}</span>
+            <span class="kv-k">Paid fallback</span><span class="kv-v">${esc(u.paid_fallback || "Off (stops at limit)")}</span>
           </div>
         </div>
       `;
@@ -1474,6 +1538,7 @@
           app.sessionRevision = null;
           app.pendingSubmission = null;
           app.pendingCompressReqId = null;
+          app.liveStats = null;
           const res = await rpcCall(ws, "session.create", {
             profile: "jarvis",
             source: "gui",
@@ -1714,7 +1779,13 @@
 
   $("btnOpenBrain").onclick = () => { app.drawer = app.drawer === "brain" ? null : "brain"; render(); };
   $("btnOpenSources").onclick = openSourcesDrawer;
-  $("btnOpenUsage").onclick = () => { app.drawer = app.drawer === "usage" ? null : "usage"; render(); };
+  $("btnOpenUsage").onclick = () => {
+    app.drawer = app.drawer === "usage" ? null : "usage";
+    render();
+    if (app.drawer === "usage" && app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) {
+      refreshLiveUsage(app.ws).catch(() => {});
+    }
+  };
   $("btnCloseDrawer").onclick = () => { app.drawer = null; render(); };
   $("drawerBackdrop").onclick = () => { app.drawer = null; render(); };
 

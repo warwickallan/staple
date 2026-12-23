@@ -1324,9 +1324,9 @@ print(json.dumps({
 `);
   assert.equal(py.b_name, "Warwick's Brain");
   assert.deepEqual(py.b_srcs, [
-    { title: 'Two-stroke carb tuning', date: '2026-12-20', url: 'https://example.com/v1' },
-    { title: 'Workshop bench note', date: '2026-12-19', url: '' },
-    { title: 'STA-143: JARVIS, context and running cost', date: '2026-12-21', url: 'file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md' },
+    { title: 'Two-stroke carb tuning', date: '2026-12-20', url: 'https://example.com/v1', passage: 'first passage\n\nsecond chunk from same video (must dedupe)' },
+    { title: 'Workshop bench note', date: '2026-12-19', url: '', passage: 'linkless saved note passage' },
+    { title: 'STA-143: JARVIS, context and running cost', date: '2026-12-21', url: 'file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md', passage: 'local report passage' },
   ]);
   assert.deepEqual(py.non_brain, ['', []]);
   assert.deepEqual(py.err, ['', []]);
@@ -1395,14 +1395,17 @@ print(json.dumps({
   assert.equal(brainPills.every((p) => p.dataset.msgIdx === '1'), true); // prose-only message (idx 3) has zero Brain pills
   brainPills[0].onclick();
   assert.equal($('drawerBody').innerHTML.includes("Warwick&#39;s Brain — Two-stroke carb tuning"), true);
+  assert.equal($('drawerBody').innerHTML.includes('id="brainSourcePassage">first passage'), true);
   assert.equal($('drawerBody').innerHTML.includes('<a class="action-btn primary" id="openBrainSourceLink" href="https://example.com/v1"'), true);
 
   brainPills[1].onclick();
   assert.equal($('drawerBody').innerHTML.includes('Workshop bench note'), true);
+  assert.equal($('drawerBody').innerHTML.includes('id="brainSourcePassage">linkless saved note passage'), true);
   assert.equal($('drawerBody').innerHTML.includes('No link returned by the Brain.'), true);
   assert.equal($('drawerBody').innerHTML.includes('<a '), false);
 
   brainPills[2].onclick();
+  assert.equal($('drawerBody').innerHTML.includes('id="brainSourcePassage">local report passage'), true);
   assert.equal($('drawerBody').innerHTML.includes('On the HP: <span id="openBrainSourceFile">C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md</span>'), true);
   assert.equal($('drawerBody').innerHTML.includes('<a '), false);
 });
@@ -2389,4 +2392,163 @@ asyncio.run(main())
 
   await runWidthSuite(1200);   // desktop
   await runWidthSuite(390);    // phone
+});
+
+test('jarvis gui: #341 points 3 & 4 — Brain status/passages, board card open, usage fullness/tokens/allowance/last-shortened and unknown fallback', { skip: SCREEN_SKIP }, async () => {
+  const { readFileSync } = await import('node:fs');
+
+  // 1. Server check: Brain config status (no local index/copy), compaction_target from config, skips empty ws_orphan_reap session, reads usage.jsonl & parent_session_id last_shortened
+  const py = runPythonTest(`
+import json, sqlite3, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    (td / "config.yaml").write_text(
+        "webapp:\\n  public_url: https://beast.example.ts.net:8452\\n"
+        "compression:\\n  threshold_tokens: 45000\\n"
+        "mcp_servers:\\n"
+        "  staple_brain:\\n    command: node\\n"
+        "  warwick_brain:\\n    command: node\\n",
+        encoding="utf-8",
+    )
+    pdata = td / "plugin-data" / "jarvis-guard"
+    pdata.mkdir(parents=True)
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    (pdata / "usage.jsonl").write_text(
+        json.dumps({"day_utc": today, "session_id": "s-real", "model": "claude-sonnet-5-5", "input_tokens": 120, "cache_read_tokens": 11000, "cache_write_tokens": 500, "output_tokens": 80}) + "\\n" +
+        json.dumps({"day_utc": today, "session_id": "s-real", "model": "claude-sonnet-5-5", "input_tokens": 40, "cache_read_tokens": 13500, "cache_write_tokens": 200, "output_tokens": 60}) + "\\n",
+        encoding="utf-8",
+    )
+    conn = sqlite3.connect(td / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL, parent_session_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('s-real', 'claude-sonnet-5-5', 'Real', 1700000100.0, 's-parent', 160, 140, 24500, 700)")
+    conn.execute("INSERT INTO sessions VALUES ('s-empty-orphan', 'claude-sonnet-5-5', '', 1700000500.0, NULL, 0, 0, 0, 0)")
+    conn.execute("INSERT INTO messages VALUES (1, 's-real', 'user', 'Check STA-174', NULL, 1700000110.0, NULL, 1, 0, NULL)")
+    conn.execute("INSERT INTO messages VALUES (2, 's-real', 'assistant', 'Claude: STA-174 is open.', NULL, 1700000120.0, NULL, 1, 0, NULL)")
+    conn.commit(); conn.close()
+
+    app = create_app(
+        hermes_home=td,
+        board_caller=lambda tool, args: {"card": args.get("card"), "title": "JARVIS GUI", "status": "in_progress", "owner": "Stark", "description": "Real board description"} if tool == "read_card" else [],
+        auth_checker=lambda r: True,
+    )
+    c = TestClient(app)
+    h = c.get("/jarvis-api/health").json()
+    b = c.get("/jarvis-api/brain").json()
+    st = c.get("/jarvis-api/state").json()
+    card = c.get("/jarvis-api/card/STA-174").json()
+    print(json.dumps({"health": h, "brain": b, "state": st, "card": card}))
+`);
+  assert.equal(py.health.brain_connected, true);
+  assert.equal(py.health.brains.length, 2);
+  assert.equal(py.brain.connected, true);
+  assert.equal(py.brain.local_index, false);
+  assert.equal(py.brain.local_copy, false);
+  assert.equal(py.brain.read_only, true);
+  assert.equal(py.state.thread.session_id, 's-real');
+  assert.equal(py.state.usage.compaction_target, 45000);
+  assert.equal(py.state.usage.chat_tokens, 13800);
+  assert.equal(py.state.usage.thread_tokens, 25500);
+  assert.notEqual(py.state.usage.last_shortened, 'Not shortened yet');
+  assert.notEqual(py.state.usage.last_shortened, 'unknown');
+  assert.equal(py.card.card.title, 'JARVIS GUI');
+
+  // 2. Client UI check at desktop & phone widths: board card opens, live session.stats + session.account_usage update drawer, missing values show "unknown"
+  const html = readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+
+  const checkUi = async (innerWidth, withLiveUsage) => {
+    const els = {}, cardBtns = [], socks = [];
+    let drawerHtml = '';
+    const mk = (id) => {
+      const o = {
+        id, value: '', textContent: '', innerHTML: '', className: '',
+        classList: { add() {}, remove() {}, toggle() {} }, dataset: {}, style: {},
+        scrollTop: 0, scrollHeight: 0, onclick: null,
+        setAttribute() {}, getAttribute: () => null, focus() {}, click() {},
+        addEventListener(ev, fn) { if (ev === 'click') o.onclick = fn; },
+        appendChild(ch) {
+          if (id === 'threadWrap' && ch && String(ch.innerHTML || '').includes('data-card-id="STA-174"')) {
+            const btn = mk('cardBtn');
+            btn.dataset = { cardId: 'STA-174' };
+            cardBtns.push(btn);
+          }
+        },
+        querySelectorAll: (sel) => (id === 'threadWrap' && sel === '[data-card-id]' ? cardBtns : []),
+        querySelector: () => null,
+      };
+      if (id === 'drawerBody') {
+        Object.defineProperty(o, 'innerHTML', { get: () => drawerHtml, set(v) { drawerHtml = String(v); } });
+      }
+      return o;
+    };
+    const $ = (id) => (els[id] ??= mk(id));
+    const fetch = async (u) => ({
+      ok: true, status: 200,
+      json: async () => {
+        if (String(u).includes('/jarvis-api/card/STA-174')) return py.card;
+        if (String(u).includes('/jarvis-api/state')) {
+          return withLiveUsage ? py.state : ({
+            active_brain: 'Claude', active_model: 'claude-sonnet-5-5', voice: 'Jarvis',
+            dials: { humour: 40, bluntness: 65, speak_up: 30 },
+            usage: null,
+            thread: { session_id: 's-real', messages: py.state.thread.messages },
+          });
+        }
+        return { ticket: 't' };
+      },
+    });
+    class WebSocket {
+      static OPEN = 1; readyState = 1;
+      constructor() { socks.push(this); setTimeout(() => this.onopen(), 5); }
+      send(raw) {
+        const m = JSON.parse(raw);
+        setTimeout(() => {
+          if (m.method === 'session.stats') {
+            if (withLiveUsage) this.onmessage({ data: JSON.stringify({ id: m.id, result: { context_tokens: 18500, context_length: 45000, input_tokens: 300, cache_read_tokens: 25000, cache_write_tokens: 800, output_tokens: 400 } }) });
+            else this.onmessage({ data: JSON.stringify({ id: m.id, error: { code: -32601, message: 'unknown' } }) });
+          } else if (m.method === 'session.account_usage') {
+            if (withLiveUsage) this.onmessage({ data: JSON.stringify({ id: m.id, result: { lines: ['Claude Code', 'Current session: 88% remaining (12% used) • resets 18:00 UTC'] } }) });
+            else this.onmessage({ data: JSON.stringify({ id: m.id, error: { code: -32601, message: 'unknown' } }) });
+          } else {
+            this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1' } }) });
+          }
+        }, 5);
+      }
+      close() {}
+    }
+    const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => mk('d'), createElementNS: () => mk('s'), body: mk('body') };
+    new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, { addEventListener() {}, innerWidth }, fetch, WebSocket, { protocol: 'http:', host: '127.0.0.1:8465' });
+    const tick = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+    await tick(80);
+
+    // Board card click opens card title & passage
+    assert.equal(cardBtns.length >= 1, true);
+    cardBtns[0].onclick();
+    await tick(40);
+    assert.equal(drawerHtml.includes('STA-174 — JARVIS GUI'), true);
+    assert.equal(drawerHtml.includes('Real board description'), true);
+
+    // Usage drawer shows live fullness, conversation tokens, allowance, last shortened, or "unknown"
+    $('btnOpenUsage').onclick();
+    await tick(60);
+    if (withLiveUsage) {
+      assert.equal(drawerHtml.includes('18,500 / 45,000 (41%)'), true);
+      assert.equal(drawerHtml.includes('26,500'), true);
+      assert.equal(drawerHtml.includes('88% remaining (12% used)'), true);
+      assert.equal(drawerHtml.includes('unknown'), true); // Gemini reset time still unknown
+    } else {
+      assert.equal((drawerHtml.match(/unknown/g) || []).length >= 8, true);
+    }
+  };
+
+  await checkUi(1200, true);
+  await checkUi(390, true);
+  await checkUi(1200, false);
 });
