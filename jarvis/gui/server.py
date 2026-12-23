@@ -1380,6 +1380,7 @@ def create_app(
                 "state": hub.compress_state,
                 "message": hub.compress_message,
                 "started_at": hub.compress_started_at,
+                "seq": hub.event_seq,   # a page that loads now has seen everything up to here
             },
             "usage": {
                 "day_utc": rep["day_utc"],

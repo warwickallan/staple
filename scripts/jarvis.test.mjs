@@ -2998,6 +2998,7 @@ print(json.dumps(asyncio.run(run())))
     };
     let shortenedDone = false;
     let mutateSent = 0;
+    const attaches = [];
     const socks = [];
     const fetch = async (url) => {
       if (url.startsWith('/jarvis-api/state')) {
@@ -3048,6 +3049,7 @@ print(json.dumps(asyncio.run(run())))
             }
           }, 5);
         } else {
+          if (msg.method === 'session.resume') attaches.push(msg.params);
           setTimeout(() => this.onmessage({ data: JSON.stringify({ id: msg.id, result: { session_id: 'live-1' } }) }), 2);
         }
       }
@@ -3060,7 +3062,7 @@ print(json.dumps(asyncio.run(run())))
     wrappedFn(doc, { addEventListener() {}, innerWidth: 390 }, fetch, WebSocket, { protocol: 'http:', host: '127.0.0.1:8465' }, fastSetTimeout);
     const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
     await tick(30);
-    return { $, els, notes, getDrawer: () => drawerHtml, getMutateSent: () => mutateSent, setDone: (v) => { shortenedDone = v; }, socks, tick };
+    return { $, els, notes, getDrawer: () => drawerHtml, getMutateSent: () => mutateSent, attaches, setDone: (v) => { shortenedDone = v; }, socks, tick };
   };
 
   // Slow summary (>20s on old code): button disabled, working text shown, 2nd tap blocked, resolves cleanly without reload
@@ -3094,7 +3096,8 @@ print(json.dumps(asyncio.run(run())))
   assert.equal(allTextDrop.includes('Could not shorten chat'), false);
 
   // Reload mid-shorten -> starts in working state with button disabled, then finishes cleanly on session.shorten event
-  const pReload = await runPage({ initialShorten: { in_flight: true, state: 'working', message: 'Shortening chat…' } });
+  const pReload = await runPage({ initialShorten: { in_flight: true, state: 'working', message: 'Shortening chat…', seq: 7 } });
+  assert.equal(pReload.attaches[0].after_seq, 7);   // the page already has everything before that, so nothing is shown twice
   pReload.$('btnOpenUsage').onclick();
   await pReload.tick(10);
   assert.equal(pReload.$('btnShortenChat').disabled, true);
@@ -3106,4 +3109,16 @@ print(json.dumps(asyncio.run(run())))
   await pReload.tick(10);
   assert.equal(pReload.$('btnShortenChat').disabled, false);
   assert.equal(pReload.getDrawer().includes('2026-12-23 20:30 UTC'), true);
+
+  // A real failure, then a second try that works: the first try's failure doesn't stay on the screen
+  const pRetry = await runPage({ mutateOutcome: 'error' });
+  pRetry.$('btnOpenUsage').onclick();
+  await pRetry.tick(10);
+  await pRetry.$('btnShortenChat').onclick();
+  assert.equal(pRetry.notes.some((n) => n.cls === 'refusal-note'), true);
+  const before = pRetry.notes.length;
+  pRetry.setDone(true);
+  pRetry.socks.at(-1).onmessage({ data: JSON.stringify({ method: 'event', params: { seq: 3, type: 'session.shorten', payload: { state: 'done', last_shortened: '2026-12-23 20:31 UTC' } } }) });
+  await pRetry.tick(30);
+  assert.equal(pRetry.notes.slice(before).some((n) => n.cls === 'refusal-note'), false);
 });

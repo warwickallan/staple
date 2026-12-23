@@ -610,6 +610,8 @@
       app.dials = data.dials || app.dials;
       app.usage = data.usage || null;
       if (data.shorten && typeof data.shorten === "object") {
+        // A page that has just loaded only needs what happens after this, not the whole chat again.
+        if (!app.everConnected && typeof data.shorten.seq === "number") app.lastEventSeq = data.shorten.seq;
         if (data.shorten.in_flight) {
           app.shortenStatus = {
             in_flight: true,
@@ -663,6 +665,7 @@
 
   function applyShortenOutcome(payload, { skipReload = false } = {}) {
     const st = String((payload && payload.state) || "done");
+    if (st !== "error" && app.refusal.startsWith("Could not shorten chat:")) app.refusal = "";   // that was an earlier try
     const key = `${st}:${(payload && payload.last_shortened) || ""}:${(payload && payload.message) || ""}`;
     if (st !== "working" && app.shortenHandledKey === key && (!app.shortenStatus || !app.shortenStatus.in_flight)) {
       return;
@@ -1656,9 +1659,7 @@
       `;
       $("btnShortenChat").onclick = async () => {
         if (app.shortenStatus && app.shortenStatus.in_flight) return;
-        app.shortenHandledKey = "";
-        app.shortenStatus = { in_flight: true, state: "working", message: "Shortening chat…" };
-        render();
+        applyShortenOutcome({ state: "working" });
         try {
           const ws = await ensureWs();
           if (!app.liveSessionId) throw new Error("No active JARVIS session");
