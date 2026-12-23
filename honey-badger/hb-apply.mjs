@@ -34,7 +34,10 @@ const { receipt, patch } = await r.json();
 if (!receipt || receipt.state !== 'done') {
   const SETUP = ['fetch', 'bundle', 'worktree', 'env', 'baseline_setup'];
   const setup = !receipt?.step || SETUP.includes(receipt.step) || receipt.duration_s === 0;
-  out({ ok: false, error: `job ${receipt?.state || 'missing'} at step ${receipt?.step || (receipt?.duration_s === 0 ? 'fetch/setup' : '?')}`
+  // `reason` is the runner's own words and numbers (GH-366), so it may be posted; a runner from before it gives none.
+  const why = receipt?.reason;
+  out({ ok: false, ...(why ? { accept_gate: 'FAIL', changed: receipt.files } : {}),
+    error: why ? `the job failed: ${why}${setup && receipt.error ? ` (${String(receipt.error).replace(/\s+/g, ' ').slice(0, 160)})` : ''}` : `job ${receipt?.state || 'missing'} at step ${receipt?.step || (receipt?.duration_s === 0 ? 'fetch/setup' : '?')}`
       + ` (exit ${receipt?.exit_code ?? '?'})${setup && receipt?.error ? `: ${String(receipt.error).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`,
     failed_step: receipt?.step || null, exit_code: receipt?.exit_code ?? null, model: receipt?.model, tool: receipt?.tool, duration_s: receipt?.duration_s,
     tests_before: receipt?.tests_before, tests_after: receipt?.tests_after, files_changed: receipt?.diffstat?.files_changed,
@@ -49,7 +52,13 @@ const outside = changed.filter((f) => !inScope(f));
 const pick = (o, ks) => Object.fromEntries(ks.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
 const base = { ok: false, job, repo: meta.repo, base: meta.base, base_commit: meta.base_commit.slice(0, 10), changed,
   ...pick(receipt, ['accept_exit', 'tests_before', 'tests_after', 'files_changed', 'insertions', 'deletions', 'completed', 'refusals', 'boundary', 'model', 'tool', 'duration_s']) };
-if (!changed.length) out({ ...base, error: 'empty patch' }, 1);
+// ACCEPT GATE (FUS-77 false pass, 2026-10-03): an exit code alone never passes. cmd.exe kept the quotes on a glob, node ran 0
+// tests and exited 0. PASS needs counts from the runner with tests run > 0 and fail == 0.
+const ta = receipt.tests_after;
+const accept_gate = !ta || typeof ta.pass !== 'number' ? 'NO TEST EVIDENCE (runner gave no counts; exit code alone is not a pass)'
+  : ta.pass + (ta.fail || 0) === 0 ? 'FAIL (0 tests ran)' : ta.fail > 0 ? `FAIL (${ta.fail} failing)` : receipt.accept_exit !== 0 ? `FAIL (accept exit ${receipt.accept_exit})` : 'PASS';
+base.accept_gate = accept_gate;
+if (!changed.length) out(receipt.expect_change === false ? { ...base, ok: true, branch: null } : { ...base, error: 'nothing was changed' }, receipt.expect_change === false ? 0 : 1);
 if (outside.length) out({ ...base, error: 'edits outside scope; not applied', outside }, 1);
 
 const branch = `hb/${job.match(JOB_RE)[1]}`;   // hb-FUS-77-a1b2 → hb/FUS-77
@@ -59,12 +68,6 @@ const wt = path.join(tmp, 'wt'), pf = path.join(tmp, 'job.patch');
 fs.writeFileSync(pf, patch);
 // result is decided inside, printed after cleanup (process.exit would skip a finally and leave the temp worktree behind)
 let result, code = 0;
-// ACCEPT GATE (FUS-77 false pass, 2026-10-03): an exit code alone never passes. cmd.exe kept the quotes on a glob, node ran 0
-// tests and exited 0. PASS needs counts from the runner with tests run > 0 and fail == 0.
-const ta = receipt.tests_after;
-const accept_gate = !ta || typeof ta.pass !== 'number' ? 'NO TEST EVIDENCE (runner gave no counts; exit code alone is not a pass)'
-  : ta.pass + (ta.fail || 0) === 0 ? 'FAIL (0 tests ran)' : ta.fail > 0 ? `FAIL (${ta.fail} failing)` : receipt.accept_exit !== 0 ? `FAIL (accept exit ${receipt.accept_exit})` : 'PASS';
-base.accept_gate = accept_gate;
 const tests = ta ? `tests ${ta.pass} pass / ${ta.fail} fail, gate ${accept_gate.split(' ')[0]}` : `gate ${accept_gate.split(' ')[0]}`;
 try {
   git(src, 'worktree', 'add', '-q', '-b', branch, wt, meta.base_commit);
