@@ -45,7 +45,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23d-hermes-box"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23e-hermes-box"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -318,6 +318,7 @@ def run_hermes(job_id, setup, work, d, rec, goal, model, scope, oos, accept):
     with open(os.path.join(d, "hermes.log"), "w", encoding="utf-8", errors="replace") as f:
         f.write(answer.get("log") or "")
     rec["tool_exit"], rec["ollama"], rec["too_long"] = answer.get("exit"), answer.get("ollama"), answer.get("too_long")
+    rec["largest_request"] = answer.get("largest")         # in characters: how near the job came to filling the room
     if answer["state"] not in ("done", "timeout") or answer.get("exit") in (125, 127):
         raise RuntimeError(f"Hermes did not run: {answer.get('problem') or 'exit ' + str(answer.get('exit'))}")
     given = (rec["ollama"] or {}).get("context")

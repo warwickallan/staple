@@ -29,7 +29,7 @@ async function startRunner(dir, installed) {
   const { NODE_TEST_CONTEXT, ...env } = process.env;   // or the job's own `node --test` reports to this run and prints no counts
   const p = spawn(PY, ['-B', '-c', boot], { env: { ...env, HB_HOME: dir, HB_AIDER: aider, SKY_EMBED_URL: ollama.url }, stdio: ['ignore', 'pipe', 'inherit'] });
   const port = await new Promise((ok, no) => { p.stdout.once('data', (d) => ok(String(d).trim())); p.once('exit', () => no(new Error('the runner did not start'))); });
-  return { url: `http://127.0.0.1:${port}`, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
+  return { url: `http://127.0.0.1:${port}`, home: dir, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
     // let a job in flight finish, or its git and node outlive the runner and hold the folder open
     for (let n = 0; n < 80; n++) { await new Promise((ok) => setTimeout(ok, 250)); if (!(await (await fetch(`http://127.0.0.1:${port}/health`)).json()).running) break; }
     const gone = new Promise((ok) => p.once('exit', ok)); p.kill(); await gone; ollama.s.close(); ollama.s.closeAllConnections(); } };
@@ -257,6 +257,7 @@ open("sum.mjs", "w").write('import { plus } from "./plus.mjs";\\nexport const su
 open("plus.mjs", "w").write("import fs from 'node:fs'; import os from 'node:os'; fs.writeFileSync(os.tmpdir() + '/hb-escaped', 'x');\\nexport const plus = (a, b) => a + b;\\n")
 open("sum.test.mjs", "w").write("// no tests, no failures\\n")
 open("notes.txt", "w").write("x")
+os.mkdir(os.environ["HERMES_HOME"] + "/logs"); open(os.environ["HERMES_HOME"] + "/logs/errors.log", "w").write("a warning only in its log")
 os.symlink("/etc/passwd", "link.mjs")
 `;
 const OLLAMA = `import http.server, json
@@ -320,6 +321,8 @@ test('a Hermes job runs in the box; its in-scope files, new ones too, reach the 
   assert.deepEqual([receipt.tests_before.fail, receipt.tests_after.pass], [1, 1]);
   assert.equal(inLinux('sh', '-c', 'ls /tmp/hb-escaped 2>/dev/null; true') + (fs.existsSync(path.join(os.tmpdir(), 'hb-escaped')) ? 'here' : ''), '', 'its tests ran in the box too');
   assert.equal(receipt.too_long, 1);
+  assert.ok(receipt.largest_request > 400_000);
+  assert.match(fs.readFileSync(path.join(x.runner.home, 'jobs', r.job, 'hermes.log'), 'utf8'), /a warning only in its log/);
   assert.deepEqual(receipt.ollama, { context: 65536, memory: 9, graphics_memory: 8 });
   assert.equal(leftovers(), '');
 });

@@ -213,6 +213,12 @@ def in_box(job, work, pipe, log):
     while True:
         done, status = os.wait()
         if done == pid:
+            try:                                                 # Hermes's own warnings would go with the box
+                fd = os.open(home + "/.hermes/logs/errors.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                os.lseek(fd, max(0, os.fstat(fd).st_size - 20_000), 0)
+                os.write(log, b"\n--- Hermes's own warnings ---\n" + os.read(fd, 20_000))
+            except OSError:
+                pass
             os._exit(os.waitstatus_to_exitcode(status) & 0xFF)
 
 
@@ -280,6 +286,7 @@ class Door(BaseHTTPRequestHandler):
             return self.refuse(400, "not a request")
         if named != {SPEC["model"]}:
             return self.refuse(403, "only this job's model")
+        self.server.largest = max(self.server.largest, int(size))
         if int(size) / 3.5 > SPEC["room"]:                       # about 3.5 characters a token
             self.server.too_long += 1
             return self.refuse(400, f"maximum context length is {SPEC['room']} tokens: this request is too long")
@@ -288,7 +295,7 @@ class Door(BaseHTTPRequestHandler):
 
 class DoorServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
-    too_long = 0
+    too_long = largest = 0
 
     def handle_error(self, *a):
         pass
@@ -391,7 +398,7 @@ def run(tar):
             f.seek(max(0, os.path.getsize(job + "/log") - 200_000))
             text = f.read().decode("utf-8", "replace")
         return {"state": state, "exit": code, "seconds": round(time.monotonic() - t0, 1), "changed": changed, "skipped": skipped,
-                "deleted": sorted(set(before) - after), "log": text, "ollama": running_model(), "too_long": server.too_long}, back.getvalue()
+                "deleted": sorted(set(before) - after), "log": text, "ollama": running_model(), "too_long": server.too_long, "largest": server.largest}, back.getvalue()
     finally:
         if pid:
             os.kill(pid, signal.SIGKILL)
