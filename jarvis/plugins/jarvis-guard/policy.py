@@ -8,6 +8,7 @@ ALLOWED_TOOLS: frozenset[str] = frozenset({
     "mcp__staple__read_card",
     "mcp__staple__waiting_approvals",
     "mcp__staple_brain__ask",
+    "mcp__warwick_brain__ask",
     "memory",
     "todo",
     "clarify",
@@ -27,7 +28,7 @@ def check_tool_allowed(tool_name: str, args: dict | None = None) -> Tuple[bool, 
     name = (tool_name or "").strip()
     if name not in ALLOWED_TOOLS:
         return False, f"{DENIED_REASON} (blocked tool: {name or 'unknown'})"
-    if name == "mcp__staple_brain__ask" and args is not None:
+    if name in ("mcp__staple_brain__ask", "mcp__warwick_brain__ask") and args is not None:
         if not isinstance(args, dict) or set(args.keys()) != {"question"}:
             return False, "mcp__staple_brain__ask accepts only the 'question' argument."
         q = args.get("question")
