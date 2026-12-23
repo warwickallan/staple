@@ -1754,3 +1754,324 @@ print(json.dumps({
   assert.equal(res.ts_same_origin_ok, true);
   assert.equal(res.other_host_ok, false);
 });
+
+test('jarvis gui: screen client + server pass every Hermes canonical RPC contract (submission_id, retry idempotence, execution_generation, session.mutate compress)', { skip: SCREEN_SKIP }, async () => {
+  const { execFileSync } = await import('node:child_process');
+  const runContractCheck = async (REPO_ROOT) => {
+    const assert = (await import('node:assert/strict')).default;
+    const { spawn } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { webcrypto } = await import('node:crypto');
+    const py = spawn('python3', ['-c', `
+import asyncio, json, sys, tempfile, threading, uvicorn
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+PUBLIC_ORIGIN = "https://beast.example.ts.net:8452"
+# Strict mirror of AuthorityConnection + CANONICAL_METHODS in gateway/session_controls.py & tui_gateway/contracts/
+ALLOWED_KEYS = {
+    "session.create": {"profile","request_id","source","cwd","row_cwd","project_id","model","provider","base_url","api_key","toolsets","reasoning","max_turns","ignore_rules","yolo","safe_mode","ignore_user_config","skills","checkpoints","accept_hooks","pass_session_id","editor","title","hidden","follow_profile_config","service_tier","cwd_explicit","run_budget","verbose","client_env","client","cols"},
+    "session.resume": {"session_id","profile","title","latest","workspace","source","editor","api_key","defer_history","omit_messages","cols","display_projection"},
+    "prompt.submit": {"session_id","text","submission_id","input_id","queued","attachments","finite","unattended","hermes_launched","surface","voice_context","interrupted","voice_turn","voice_aside","display_kind","title_preview","reply_to","turn_author","api_text","goal_resume","model_override","clarify_batch","profile"},
+    "session.interrupt": {"session_id","execution_generation","hold_queue","profile"},
+    "session.mutate": {"session_id","request_id","expected_revision","expected_generation","operation","payload","profile"},
+}
+
+state = {"calls": [], "executed_prompts": [], "seen_submissions": {}, "gen": 4, "rev": 2, "fail_next_submit": True, "lose_next_ack": False, "hold_reply": False}
+
+class StrictHermesHTTP(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _h(self):
+        if self.path.startswith("/api/sessions"):
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b"[]"); return
+        if self.headers.get("origin") != PUBLIC_ORIGIN:
+            self.send_response(403); self.end_headers(); self.wfile.write(b"403 wrong origin"); return
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(b'{"ticket":"strict-ticket"}' if "socket-ticket" in self.path else b'{"ok":true}')
+    def do_POST(self): self._h()
+    def do_GET(self): self._h()
+
+http_srv = ThreadingHTTPServer(("127.0.0.1", 0), StrictHermesHTTP)
+threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+http_port = http_srv.server_address[1]
+
+async def main():
+    async def hermes_ws(ws):
+        async for raw in ws:
+            msg = json.loads(raw)
+            mid, method, params = msg.get("id"), msg.get("method"), dict(msg.get("params") or {})
+            state["calls"].append({"method": method, "params": params})
+            if method not in ALLOWED_KEYS:
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown method: {method}"}}))
+                continue
+            unknown = sorted(set(params) - ALLOWED_KEYS[method])
+            if unknown:
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params", "data": {"unknown": unknown}}}))
+                continue
+            if method in ("session.create", "session.resume"):
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+                    "session_id": "live-contract-1", "stored_session_id": "db-contract-1",
+                    "execution_generation": state["gen"], "revision": state["rev"],
+                }}))
+            elif method == "prompt.submit":
+                sub_id = params.get("submission_id") or params.get("input_id")
+                if not isinstance(sub_id, str) or not sub_id.strip():
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params", "data": {"fields": ["submission_id"]}}}))
+                    continue
+                if state["fail_next_submit"]:
+                    state["fail_next_submit"] = False
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "simulated transient send failure"}}))
+                    continue
+                if sub_id in state["seen_submissions"]:   # a repeat is accepted, but never answered twice
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"admission_id": sub_id, "status": "duplicate", "session_id": "live-contract-1", "execution_generation": state["gen"]}}))
+                    continue
+                state["seen_submissions"][sub_id] = params.get("text")
+                state["executed_prompts"].append({"text": params.get("text"), "submission_id": sub_id})
+                state["gen"] += 1
+                if state["lose_next_ack"]:
+                    state["lose_next_ack"] = False
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "reply lost"}}))
+                else: await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+                    "admission_id": sub_id, "status": "admitted", "session_id": "live-contract-1", "execution_generation": state["gen"],
+                }}))
+                await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.start", "session_id": "live-contract-1", "execution_generation": state["gen"], "payload": {}}}))
+                if not state["hold_reply"]:
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.complete", "session_id": "live-contract-1", "execution_generation": state["gen"], "payload": {"text": f"Claude: Got {params.get('text')}", "revision": state["rev"]}}}))
+            elif method == "session.interrupt":
+                if not isinstance(params.get("execution_generation"), int) or isinstance(params.get("execution_generation"), bool):
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params", "data": {"fields": ["execution_generation"]}}}))
+                    continue
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"interrupted": True, "execution_generation": params["execution_generation"]}}))
+            elif method == "session.mutate":
+                if params.get("operation") != "compress" or not isinstance(params.get("request_id"), str) or not isinstance(params.get("expected_revision"), int) or not isinstance(params.get("expected_generation"), int):
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params"}}))
+                    continue
+                if params["expected_revision"] != state["rev"]:
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4009, "message": "revision conflict"}}))
+                    continue
+                state["rev"] += 1
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"status": "committed", "revision": state["rev"], "execution_generation": state["gen"]}}))
+
+    ws_srv = await websockets.serve(hermes_ws, "127.0.0.1", 0, origins=[PUBLIC_ORIGIN])
+    ws_port = ws_srv.sockets[0].getsockname()[1]
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        (td / "config.yaml").write_text(f"webapp:\\n  public_url: {PUBLIC_ORIGIN}\\n", encoding="utf-8")
+        app = create_app(
+            hermes_home=td,
+            webapp_url=f"http://127.0.0.1:{http_port}",
+            ws_upstream_url=f"ws://127.0.0.1:{ws_port}",
+            auth_checker=lambda r: True,
+        )
+        @app.get("/_test_calls")
+        async def _tc():
+            return state
+        @app.post("/_test_hold/{flag}")
+        async def _th(flag: int):
+            state["hold_reply"] = bool(flag)
+            return {"ok": True}
+        @app.post("/_test_lose_ack")
+        async def _tl():
+            state["lose_next_ack"] = True
+            return {"ok": True}
+        @app.post("/_test_shutdown")
+        async def _ts():
+            uv.should_exit = True
+            return {"ok": True}
+        cfg = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+        uv = uvicorn.Server(cfg)
+        task = asyncio.create_task(uv.serve())
+        while not uv.started:
+            await asyncio.sleep(0.02)
+        gui_port = uv.servers[0].sockets[0].getsockname()[1]
+        print(f"READY:{gui_port}", flush=True)
+        await task
+        http_srv.shutdown()
+        ws_srv.close()
+
+asyncio.run(main())
+`], { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+
+  try {
+    const guiPort = await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for test GUI server: ' + buf)), 15000);
+      py.stdout.on('data', (c) => {
+        buf += c.toString();
+        const m = buf.match(/READY:(\d+)/);
+        if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+      });
+      py.stderr.on('data', (c) => { buf += c.toString(); });
+      py.on('exit', (code) => { clearTimeout(timer); reject(new Error('GUI server exited ' + code + ': ' + buf)); });
+    });
+
+    const base = `http://127.0.0.1:${guiPort}`;
+    const html = readFileSync('jarvis/gui/index.html', 'utf8');
+    const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+    const els = {};
+    let drawerHtml = '';
+    const threadItems = [];
+    const makeEl = (id) => {
+      const obj = {
+        id,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        className: '',
+        classList: { add() {}, remove() {}, toggle() {} },
+        dataset: {},
+        style: {},
+        scrollTop: 0,
+        scrollHeight: 0,
+        onclick: null,
+        setAttribute() {},
+        getAttribute: () => null,
+        focus() {},
+        click() {},
+        addEventListener(ev, fn) { if (ev === 'click') obj.onclick = fn; },
+        appendChild(ch) {
+          if (id === 'threadWrap' && ch) threadItems.push({ cls: String(ch.className || ''), html: String(ch.innerHTML || ch.textContent || '') });
+        },
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      };
+      if (id === 'threadWrap') {
+        let twHtml = '';
+        Object.defineProperty(obj, 'innerHTML', {
+          get() { return twHtml; },
+          set(v) { twHtml = String(v); if (!v) threadItems.length = 0; },
+        });
+      }
+      if (id === 'drawerBody') {
+        Object.defineProperty(obj, 'innerHTML', {
+          get() { return drawerHtml; },
+          set(v) { drawerHtml = String(v); },
+        });
+      }
+      return obj;
+    };
+    const $ = (id) => (els[id] ??= makeEl(id));
+    const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => makeEl('dyn'), createElementNS: () => makeEl('svg'), body: makeEl('body') };
+    const window = { addEventListener() {}, innerWidth: 1200 };
+    const screenFetch = (url, opts = {}) => fetch(url.startsWith('http') ? url : `${base}${url}`, {
+      ...opts,
+      headers: { Connection: 'close', Origin: base, ...(opts.headers || {}) },
+    });
+    const openSocks = new Set();
+    const openTimers = new Set();
+    const testSetTimeout = (fn, ms, ...a) => {
+      const id = setTimeout(() => { openTimers.delete(id); fn(...a); }, ms);
+      openTimers.add(id);
+      return id;
+    };
+    const testClearTimeout = (id) => { openTimers.delete(id); clearTimeout(id); };
+    class ScreenWS extends globalThis.WebSocket {
+      constructor(url, protos) {
+        super(url, protos);
+        openSocks.add(this);
+        this.addEventListener('close', () => openSocks.delete(this));
+      }
+    }
+    try {
+      new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'crypto', 'setTimeout', 'clearTimeout', script)(
+        document, window, screenFetch, ScreenWS, { protocol: 'http:', host: `127.0.0.1:${guiPort}`, pathname: '/', search: '' }, webcrypto, testSetTimeout, testClearTimeout
+      );
+
+      // Wait for the thing itself, not for a set time: a slow machine must not fail this.
+      const until = async (what, fn) => {
+        for (const end = Date.now() + 15000; Date.now() < end;) { if (await fn()) return; await new Promise((r) => setTimeout(r, 20)); }
+        assert.fail(`timed out waiting for ${what}: ${JSON.stringify(threadItems)}`);
+      };
+      const state = () => fetch(`${base}/_test_calls`, { headers: { Connection: 'close' } }).then((r) => r.json());
+      const post = (path) => fetch(`${base}${path}`, { method: 'POST', headers: { Connection: 'close' } });
+      const say = (text) => { $('typeInput').value = text; $('typeForm').onsubmit({ preventDefault() {} }); };
+      const refusals = () => threadItems.filter((x) => x.cls === 'refusal-note');
+      const answers = () => threadItems.filter((x) => x.cls.includes('msg-jarvis')).length;
+      const answered = (text) => threadItems.filter((x) => x.html.includes(`Got ${text}`)).length;
+      const usage = async (btn) => { $(btn).onclick = null; $('btnOpenUsage').onclick(); await until(btn, () => $(btn).onclick); await $(btn).onclick(); };
+      await until('the screen to join JARVIS', async () => (await state()).calls.some((c) => c.method === 'session.create'));
+
+      // 1. Send typed message -> first attempt hits simulated transient failure, retry reuses SAME submission_id
+      say('First real message');
+      await until('the failure to show', () => refusals().some((x) => /simulated transient send failure/.test(x.html)));
+      say('First real message');
+      await until('the first answer', () => answered('First real message') === 1);
+      assert.deepEqual(refusals(), []);
+
+      // 2. Send same text AGAIN as a second distinct message (with reply held) -> MUST get a NEW submission_id, then Stop while thinking -> MUST send execution_generation & hold_queue
+      await post('/_test_hold/1');
+      say('First real message');
+      await until('the second answer to start', () => answers() === 2);
+      await $('btnTalkStop').onclick();
+      await post('/_test_hold/0');
+
+      // 3. Open Usage drawer -> Shorten chat -> MUST send session.mutate (operation: compress), NOT session.compress
+      await usage('btnShortenChat');
+
+      // 4. Start fresh -> MUST send session.create without force_new leaking upstream
+      await usage('btnStartFresh');
+      assert.deepEqual(refusals(), []);
+
+      // 5. A send that looked failed but was answered: the same words later are a NEW message, so they get their own answer
+      await post('/_test_lose_ack');
+      say('And now?');
+      await until('the answer whose send looked failed', () => answered('And now?') === 1);
+      say('And now?');
+      await until('an answer to the same words again', () => answered('And now?') === 2);
+
+      // 6. Another open page starts fresh, so this page no longer knows the revision: Shorten chat MUST still send the right one
+      const other = new ScreenWS(`ws://127.0.0.1:${guiPort}/api/ws?profile=jarvis`);
+      await new Promise((r) => { other.onopen = r; });
+      other.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session.create', params: { profile: 'jarvis', force_new: true } }));
+      await until('the fresh thread', () => threadItems.some((x) => /Started a fresh thread/.test(x.html)) && answers() === 0);
+      await usage('btnShortenChat');
+      assert.deepEqual(refusals(), []);
+
+      const callsRes = await state();
+      const methods = callsRes.calls.map((c) => c.method);
+      const submits = callsRes.calls.filter((c) => c.method === 'prompt.submit');
+      const interrupts = callsRes.calls.filter((c) => c.method === 'session.interrupt');
+      const mutates = callsRes.calls.filter((c) => c.method === 'session.mutate');
+
+      assert.equal(methods.includes('session.compress'), false);
+      assert.equal(submits.length, 5);
+      assert.equal(Boolean(submits[0].params.submission_id), true);
+      assert.equal(submits[0].params.submission_id, submits[1].params.submission_id);   // retry reused same id
+      assert.notEqual(submits[1].params.submission_id, submits[2].params.submission_id); // next message got fresh id
+      assert.notEqual(submits[3].params.submission_id, submits[4].params.submission_id); // answered, so not a retry
+      assert.equal(callsRes.executed_prompts.length, 4);
+      assert.equal(interrupts.length, 1);
+      assert.equal(interrupts[0].params.execution_generation, 6);
+      assert.equal(interrupts[0].params.hold_queue, true);
+      assert.equal(mutates.length, 2);
+      assert.equal(mutates[0].params.operation, 'compress');
+      assert.equal(mutates[0].params.expected_revision, 2);
+      assert.equal(mutates[1].params.expected_revision, 3);
+      assert.equal(mutates[0].params.expected_generation, 6);
+      assert.equal(Boolean(mutates[0].params.request_id), true);
+    } finally {
+      for (const id of openTimers) clearTimeout(id);
+      openTimers.clear();
+      const wsCloses = [...openSocks].map((s) => (s.readyState === 3 ? Promise.resolve() : new Promise((r) => {
+        s.addEventListener('close', r, { once: true });
+        try { s.close(); } catch { r(); }
+      })));
+      await Promise.race([Promise.all(wsCloses), new Promise((r) => setTimeout(r, 300))]);
+    }
+  } finally {
+    const closed = new Promise((r) => py.once('close', r));
+    py.kill('SIGKILL');
+    py.stdout?.destroy();
+    py.stderr?.destroy();
+    await closed;
+  }
+  };
+  execFileSync(
+    process.execPath,
+    ['--input-type=module', '-e', `(${runContractCheck.toString()})(${JSON.stringify(REPO_ROOT)}).then(() => process.exit(0), (e) => { console.error(e); process.exit(1); })`],
+    { cwd: REPO_ROOT, stdio: 'inherit', timeout: 90000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }
+  );
+});

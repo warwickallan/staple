@@ -404,6 +404,8 @@ class _SharedScreenHub:
         self.session_lock = asyncio.Lock()
         self.live_session_id: str = ""
         self.stored_session_id: str = ""
+        self.execution_generation: int | None = None
+        self.revision: int | None = None
         self.pending_rpc: dict[int, tuple[WebSocket, Any]] = {}
         self.submit_rpc_uids: set[int] = set()
         self.pending_futures: dict[int, asyncio.Future] = {}
@@ -413,6 +415,16 @@ class _SharedScreenHub:
         self.inflight_user_text: str = ""
         self.event_seq: int = 0
         self.recent_events: list[dict[str, Any]] = []
+
+    def _adopt_meta(self, obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        gen = obj.get("execution_generation")
+        if isinstance(gen, int) and not isinstance(gen, bool):
+            self.execution_generation = gen if self.execution_generation is None else max(self.execution_generation, gen)
+        rev = obj.get("revision")
+        if isinstance(rev, int) and not isinstance(rev, bool):
+            self.revision = rev if self.revision is None else max(self.revision, rev)
 
     def _record_event(self, evt_type: str, session_id: str, payload: dict[str, Any]) -> int:
         self.event_seq += 1
@@ -474,10 +486,12 @@ class _SharedScreenHub:
                         self.inflight_user_text = ""
                     msg["id"] = orig_id
                     res = msg.get("result")
-                    if isinstance(res, dict) and res.get("session_id"):
-                        self.live_session_id = str(res["session_id"])
-                        if res.get("stored_session_id"):
-                            self.stored_session_id = str(res["stored_session_id"])
+                    if isinstance(res, dict):
+                        self._adopt_meta(res)
+                        if res.get("session_id"):
+                            self.live_session_id = str(res["session_id"])
+                            if res.get("stored_session_id"):
+                                self.stored_session_id = str(res["stored_session_id"])
                     if target_ws in self.clients:
                         try:
                             await target_ws.send_text(json.dumps(msg))
@@ -489,6 +503,8 @@ class _SharedScreenHub:
                     params = msg["params"]
                     evt_type = str(params.get("type") or "")
                     payload = dict(params.get("payload") or {})
+                    self._adopt_meta(params)
+                    self._adopt_meta(payload)
                     sid = str(params.get("session_id") or self.live_session_id)
                     if evt_type in ("message.start", "message.delta"):
                         self.turn_in_flight = True
@@ -522,6 +538,8 @@ class _SharedScreenHub:
             if dropped:
                 self.upstream = None
                 self.live_session_id = ""   # it died with the connection; the next resume gets a new one
+                self.execution_generation = None
+                self.revision = None
                 self.turn_in_flight = False
                 self.inflight_user_text = ""
             for _, fut in list(self.pending_futures.items()):
@@ -608,21 +626,31 @@ class _SharedScreenHub:
             after_seq_raw = params.pop("after_seq", None)
             async with self.session_lock:
                 if self.live_session_id and not force_new:
+                    shared_res: dict[str, Any] = {
+                        "session_id": self.live_session_id,
+                        "stored_session_id": self.stored_session_id,
+                        "seq": self.event_seq,
+                        "shared": True,
+                    }
+                    if self.execution_generation is not None:
+                        shared_res["execution_generation"] = self.execution_generation
+                    if self.revision is not None:
+                        shared_res["revision"] = self.revision
                     await client_ws.send_text(json.dumps({
                         "jsonrpc": "2.0",
                         "id": orig_id,
-                        "result": {
-                            "session_id": self.live_session_id,
-                            "stored_session_id": self.stored_session_id,
-                            "seq": self.event_seq,
-                            "shared": True,
-                        },
+                        "result": shared_res,
                     }))
                     if isinstance(after_seq_raw, int):
                         await self.replay_since(client_ws, after_seq_raw)
                     return
+                if force_new:
+                    self.execution_generation = None
+                    self.revision = None
                 up_resp = await self.call_upstream(method, params)
                 res = up_resp.get("result")
+                if isinstance(res, dict):
+                    self._adopt_meta(res)
                 if isinstance(res, dict) and res.get("session_id"):
                     self.live_session_id = str(res["session_id"])
                     if res.get("stored_session_id"):
@@ -643,11 +671,19 @@ class _SharedScreenHub:
                     await self.replay_since(client_ws, after_seq_raw)
                 return
 
-        if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress"):
+        if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress", "session.mutate"):
             params["session_id"] = self.live_session_id
 
         if method == "session.interrupt":   # one Stop silences every open page
+            if self.execution_generation is not None:   # every page's calls pass here, so this is never older than the page's own
+                params["execution_generation"] = self.execution_generation
             await self.broadcast_event("turn.stopped", {}, skip=client_ws)
+
+        if method == "session.mutate":
+            if self.revision is not None:
+                params["expected_revision"] = self.revision
+            if params.get("operation") == "compress" and self.execution_generation is not None:
+                params["expected_generation"] = self.execution_generation
 
         if method == "prompt.submit":
             self.last_prompt_ws = client_ws
@@ -692,6 +728,8 @@ class _SharedScreenHub:
             self.upstream = None
             self.upstream_task = None
             self.live_session_id = ""
+            self.execution_generation = None
+            self.revision = None
             self.inflight_user_text = ""
             if up is not None:
                 try:
