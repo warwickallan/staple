@@ -236,6 +236,31 @@
     overflow-wrap: anywhere;
     word-break: break-word;
   }
+  .thread-divider {
+    align-self: stretch;
+    width: 100%;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 4px 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    text-align: center;
+    font-size: 11.5px;
+    color: var(--ink-soft);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .thread-divider::before,
+  .thread-divider::after {
+    content: "";
+    flex: 1;
+    min-width: 12px;
+    height: 1px;
+    background: var(--line-strong);
+  }
   .refusal-note {
     align-self: stretch;
     background: var(--stop-soft);
@@ -839,7 +864,7 @@
         const cur = app.messages.filter((m) => m.role !== "note");
         const lastUser = (list) => (list.filter((m) => m.role === "user").pop() || {}).text;
         const answered = th.messages[th.messages.length - 1].role === "assistant" && lastUser(th.messages) === lastUser(cur);
-        if (answered || th.messages.length > cur.length) {
+        if (answered || th.messages.filter((m) => m.role !== "note").length > cur.length) {
           app.messages = th.messages;
           if (answered) app.pendingSubmission = null;
           if (answered && app.voiceState === "thinking") app.voiceState = "idle";
@@ -1288,7 +1313,8 @@
     for (const m of app.messages) {
       if (m.role === "note") {
         const n = document.createElement("div");
-        n.className = "thread-note";
+        const isShortenLine = m.kind === "shorten" || m.text === "Chat shortened here. JARVIS now works from a summary of what's above.";
+        n.className = isShortenLine ? "thread-note thread-divider" : "thread-note";
         n.textContent = m.text;
         wrap.appendChild(n);
         continue;
@@ -1543,9 +1569,13 @@
           const mRes = await rpcCall(ws, "session.mutate", params);
           app.pendingCompressReqId = null;
           adoptSessionMeta(mRes, { replace: true });
-          if (!mRes || mRes.status !== "noop") app.liveStats = null;
-          const noteText = (mRes && mRes.status === "noop") ? "Nothing to shorten yet" : "Chat shortened";
-          app.messages.push({ role: "note", text: noteText });
+          if (!mRes || mRes.status !== "noop") {
+            app.liveStats = null;
+            app.messages = app.messages.filter((x) => !(x.role === "note" && (x.kind === "shorten" || x.text === "Chat shortened here. JARVIS now works from a summary of what's above.")));
+            app.messages.push({ role: "note", kind: "shorten", text: "Chat shortened here. JARVIS now works from a summary of what's above." });
+          } else {
+            app.messages.push({ role: "note", text: "Nothing to shorten yet" });
+          }
           render();
           if (app.dbSessionId && (!mRes || mRes.status !== "noop")) {
             try {
