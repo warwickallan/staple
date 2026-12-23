@@ -48,7 +48,7 @@ import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
-import { repeatedAutomaticRunsLeftTaskUnmoved } from "./repeated-automatic-runs.js";
+import { repeatedAutomaticRunsLeftTaskUnmoved, runsMovedTask } from "./repeated-automatic-runs.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
 import { continuationAllowance } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
@@ -4343,6 +4343,11 @@ export function recoveryService(
     if (followUp && latestRun) {
       if (isOperatorCancelledRun(latestRun, latestRun.agentId)) return "skipped";
       if (!finishedRepair) return "skipped";
+      // A follow-up that moved the task is progress: no notice, and the assigned-work sweep carries it on.
+      if (await runsMovedTask(db, current, [latestRun.id])) {
+        await resolveDispositionRepairActionAsCovered(current, "follow_up_moved_task");
+        return "covered";
+      }
       const escalated = await escalateDispositionRepair({
         issue: current,
         latestRun,
