@@ -1388,3 +1388,68 @@ asyncio.run(main())
   sockets[0].onclose({ code: 1012, reason: 'Hermes restarted' });
   assert.equal(bodyEl.attrs['data-voice-state'], 'idle');
 });
+
+test('jarvis gui: a page that loads shows the thread once, and one that slept mid-answer wakes to the whole answer', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const tick = () => new Promise((r) => setTimeout(r, 40));
+  const older = [{ role: 'user', text: 'Older question' }, { role: 'assistant', text: 'Claude: Older answer.' }];
+  const openPage = async (state) => {
+    const els = {}, resumes = [], socks = [], shown = [];
+    const el = () => new Proxy({ classList: { add() {} }, dataset: {}, style: {} }, {
+      get: (o, k) => (k in o ? o[k] : k === 'querySelectorAll' ? () => [] : k === 'querySelector' ? () => null : () => {}),
+    });
+    const $ = (id) => (els[id] ??= el());
+    els.threadWrap = {
+      set innerHTML(v) { shown.length = 0; },
+      appendChild: (n) => shown.push(String(n.innerHTML || n.textContent || '')),
+      querySelectorAll: () => [],
+    };
+    class WebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { socks.push(this); setTimeout(() => this.onopen()); }
+      send(raw) {
+        const m = JSON.parse(raw);
+        if (m.method === 'session.resume') resumes.push(m.params.after_seq);
+        setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1', seq: 4 } }) }));
+      }
+    }
+    const fetch = async () => ({ ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => ({ ticket: 't', thread: { session_id: 'db-1', messages: state.messages.map((m) => ({ ...m })) } }) });
+    const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: el, createElementNS: el, body: el() };
+    let online;
+    const window = { addEventListener: (ev, fn) => { if (ev === 'online') online = fn; }, innerWidth: 1200 };
+    new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, window, fetch, WebSocket, { protocol: 'http:', host: 'x' });
+    await tick();
+    await tick();
+    const event = (type, payload = {}, seq) => socks.at(-1).onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload, seq } }) });
+    const drop = () => { const s = socks.at(-1); s.readyState = 3; s.onclose({ code: 1006, reason: 'sleep' }); };
+    const count = (txt) => shown.filter((s) => s.includes(txt)).length;
+    return { resumes, event, drop, wake: async () => { online(); await tick(); await tick(); }, count, label: () => $('presenceLabel').textContent };
+  };
+
+  const state = { messages: older };
+  const page = await openPage(state);
+  assert.deepEqual(page.resumes, [undefined]);   // a fresh page has the thread already: nothing to replay
+  assert.equal(page.count('Older question'), 1);
+
+  page.event('user.message', { text: 'New question' }, 5);
+  page.event('message.start');
+  page.event('message.delta', { text: 'Claude: The first ha' });
+  page.drop();
+  state.messages = [...older, { role: 'user', text: 'New question' }, { role: 'assistant', text: 'Claude: The first half and the rest.' }];
+  await page.wake();
+  assert.equal(page.resumes.at(-1), 5);
+  assert.deepEqual([page.count('New question'), page.count('Claude: The first ha')], [1, 1]);
+  assert.equal(page.count('Claude: The first half and the rest.'), 1);
+  assert.match(page.label(), /^Ready/);
+
+  const other = await openPage({ messages: older });
+  other.event('user.message', { text: 'Asked here' });
+  other.event('message.start');
+  other.event('message.delta', { text: 'Claude: Par' });
+  other.event('user.message', { text: 'Asked here', replay: true }, 5);   // its own question comes back
+  other.event('message.complete', { text: 'Claude: Part and whole.', speak: false, replay: true }, 6);
+  await tick();
+  assert.deepEqual([other.count('Asked here'), other.count('Claude: Par'), other.count('Claude: Part and whole.')], [1, 1, 1]);
+});

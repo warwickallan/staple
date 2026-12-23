@@ -508,7 +508,7 @@ class _SharedScreenHub:
                         "type": ev["type"],
                         "session_id": ev["session_id"],
                         "seq": ev["seq"],
-                        "payload": ev["payload"],
+                        "payload": {**ev["payload"], "replay": True},
                     },
                 }))
 

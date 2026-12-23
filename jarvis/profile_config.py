@@ -118,7 +118,7 @@ def apply_jarvis_profile_settings(
             cfg["mcp_servers"] = mcp_servers
         mcp_servers["staple_brain"] = {
             "command": "node",
-            "args": [str(Path(brain_dir) / "src" / "bin" / "ask-staple-mcp.mjs")],
+            "args": [(Path(brain_dir) / "src" / "bin" / "ask-staple-mcp.mjs").as_posix()],
             "env": {"STAPLE_BRAIN_KEY_FILE": "${STAPLE_BRAIN_KEY_FILE}"},
             "tools": {"include": ["ask"]},
         }

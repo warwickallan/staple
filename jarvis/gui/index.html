@@ -670,6 +670,10 @@
     if (evtType === "user.message") {
       const txt = String((payload && payload.text) || "").trim();
       if (txt) {
+        // Catching up: this page may already show the question it was waiting on.
+        const said = app.messages.filter((m) => m.role !== "note");
+        const waiting = said.length && said[said.length - 1].streaming ? said[said.length - 2] : said[said.length - 1];
+        if (payload.replay && waiting && waiting.role === "user" && waiting.text === txt) return;
         app.messages.push({ role: "user", text: txt });
         app.voiceState = "thinking";
         render();
@@ -783,7 +787,7 @@
     }, delay);
   }
 
-  async function syncAfterReconnect() {
+  async function syncAfterReconnect(tries = 20) {
     try {
       const { data } = await apiJson("/jarvis-api/state");
       app.brain = data.active_brain || app.brain;
@@ -793,9 +797,14 @@
       const th = data.thread || {};
       if (th.session_id) app.dbSessionId = th.session_id;
       if (Array.isArray(th.messages) && th.messages.length) {
-        const curNonNote = app.messages.filter((m) => m.role !== "note").length;
-        if (th.messages.length > curNonNote) {
+        const cur = app.messages.filter((m) => m.role !== "note");
+        const lastUser = (list) => (list.filter((m) => m.role === "user").pop() || {}).text;
+        const answered = th.messages[th.messages.length - 1].role === "assistant" && lastUser(th.messages) === lastUser(cur);
+        if (answered || th.messages.length > cur.length) {
           app.messages = th.messages;
+          if (answered && app.voiceState === "thinking") app.voiceState = "idle";
+        } else if (tries > 0 && cur.length && (cur[cur.length - 1].streaming || cur[cur.length - 1].role === "user")) {
+          setTimeout(() => syncAfterReconnect(tries - 1), 3000);   // still being answered: look again
         }
       }
       render();
@@ -883,7 +892,8 @@
         app.reconnectTimer = null;
       }
       // Attach or create the JARVIS live gateway session without letting dbSessionId overwrite it.
-      const attachParams = { profile: "jarvis", after_seq: app.lastEventSeq };
+      // A page that has just loaded already has the thread, so only a reconnect asks for what it missed.
+      const attachParams = wasReconnect ? { profile: "jarvis", after_seq: app.lastEventSeq } : { profile: "jarvis" };
       if (app.dbSessionId) {
         try {
           const res = await rpcCall(ws, "session.resume", { ...attachParams, session_id: app.dbSessionId });
