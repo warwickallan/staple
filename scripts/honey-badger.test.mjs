@@ -249,8 +249,12 @@ def ask(model, more=""): return urllib.request.urlopen(urllib.request.Request(co
 ask(conf["model"]["default"])
 state = os.environ["HERMES_INSTALL_STATE_DIR"]
 assert os.listdir(state) == [] and os.access(state, os.W_OK)
-try: ask(conf["model"]["default"], "x" * 400000); sys.exit("a request too long for the model was passed on")
-except urllib.error.HTTPError as e: assert e.code == 400 and "maximum context length is" in e.read().decode()
+def refused(n):
+    try: ask(conf["model"]["default"], "x" * n); return False
+    except urllib.error.HTTPError as e: return e.code == 400 and "maximum context length is" in e.read().decode()
+# Ollama's stand-in counts 2.85 characters a token, as a real job had: 101,745 characters was about 35,700 tokens
+assert [refused(n) for n in (30000, 60000, 75000, 101745, 400000, 50000)] == [False, False, False, True, True, False]
+if "fill" in goal: ask(conf["model"]["default"], "FILL")
 if "sleep" in goal:
     subprocess.Popen(["sleep", "98765"], start_new_session=True); print("asleep", flush=True); time.sleep(600)
 open("sum.mjs", "w").write('import { plus } from "./plus.mjs";\\nexport const sum = plus;\\n')
@@ -267,7 +271,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def say(self, o):
         b = json.dumps(o).encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self): self.say(seen if self.path == "/seen" else {"models": [{"name": "gpt-oss:20b", "context_length": 65536, "size": 9, "size_vram": 8}]})
-    def do_POST(self): seen.append([self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))).get("model")]); self.say({})
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"])); seen.append([self.path, json.loads(raw).get("model")])
+        self.say({"usage": {"prompt_tokens": int(len(raw) / 2.85), "completion_tokens": 32768 if b"FILL" in raw else 5}})
 s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); print(s.server_address[1], flush=True); s.serve_forever()`;
 
 async function setUpHermes(t) {
@@ -313,18 +319,27 @@ test('a Hermes job runs in the box; its in-scope files, new ones too, reach the 
   const r = await x.finish();
   assert.deepEqual([r.ok, r.branch], [true, 'hb/STA-5']);
   assert.equal(git(x.repo, 'diff', '--name-only', 'main', 'hb/STA-5'), 'plus.mjs\nsum.mjs');
-  assert.deepEqual(h.seen(), [['/v1/chat/completions', 'gpt-oss:20b']]);
+  assert.deepEqual(h.seen(), Array(5).fill(['/v1/chat/completions', 'gpt-oss:20b']));
   assert.match(x.said.at(-1)[1], /model gpt-oss:20b, tool hermes/);
   assert.deepEqual(x.runner.calls(), [], 'aider was not used');
   const { receipt } = await (await fetch(`${x.runner.url}/result/${r.job}`, { headers: { 'X-Runner-Key': KEY } })).json();
   assert.deepEqual(receipt.out_of_scope.sort(), ['notes.txt', 'sum.test.mjs']);
   assert.deepEqual([receipt.tests_before.fail, receipt.tests_after.pass], [1, 1]);
   assert.equal(inLinux('sh', '-c', 'ls /tmp/hb-escaped 2>/dev/null; true') + (fs.existsSync(path.join(os.tmpdir(), 'hb-escaped')) ? 'here' : ''), '', 'its tests ran in the box too');
-  assert.equal(receipt.too_long, 1);
-  assert.ok(receipt.largest_request > 400_000);
+  assert.deepEqual([receipt.too_long, receipt.uncounted], [2, 0]);
+  assert.ok(receipt.most_tokens > 26_000 && receipt.most_tokens < 32_768, String(receipt.most_tokens));
   assert.match(fs.readFileSync(path.join(x.runner.home, 'jobs', r.job, 'hermes.log'), 'utf8'), /a warning only in its log/);
   assert.deepEqual(receipt.ollama, { context: 65536, memory: 9, graphics_memory: 8 });
   assert.equal(leftovers(), '');
+});
+
+test("a Hermes job that filled the model's room fails, whatever Hermes says", { skip: NO_BOX, timeout: 120_000 }, async (t) => {
+  const h = await setUpHermes(t);
+  const x = await setUp(t, { hermes: h.hermes, cards: [['STA-5', { ...STAPLE, goal: 'fill', scope: 'sum.mjs,plus.mjs', tool: 'hermes', model: 'gpt-oss:20b' }]] });
+  await x.tick();
+  const r = await x.finish();
+  assert.deepEqual([r.ok, r.branch], [false, null]);
+  assert.match(JSON.stringify(await (await fetch(`${x.runner.url}/result/${r.job}`, { headers: { 'X-Runner-Key': KEY } })).json()), /filled the model's room/);
 });
 
 test('a Hermes job fails if Ollama gave the model less room than the setup says', { skip: NO_BOX, timeout: 120_000 }, async (t) => {

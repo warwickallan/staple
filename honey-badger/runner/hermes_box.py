@@ -14,7 +14,7 @@ there and nothing stays. Hermes skips its own approval prompts when it runs one 
 In:  one JSON line, then `tar` bytes of files. Stdin stays open while the job may run; closing it stops the job.
 Out: one JSON line, then `tar` bytes of the regular files that changed. What comes back is untrusted: the runner checks it.
 """
-import ctypes, hashlib, http.client, io, json, os, resource, select, shutil, signal, socket, socketserver, struct, sys, tarfile, tempfile, threading, time
+import ctypes, hashlib, http.client, io, json, os, re, resource, select, shutil, signal, socket, socketserver, struct, sys, tarfile, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 
@@ -175,8 +175,10 @@ def config():
     return {"model": {"default": SPEC["model"], "provider": "custom", "base_url": f"http://127.0.0.1:{PORT}/v1", "api_key": "none",
                       "context_length": SPEC["context"], "ollama_num_ctx": SPEC["context"]},
             # Hermes wants to be told of 64K; Ollama may give less (`room`) and can't be asked for more this way. So Hermes
-            # shortens its history well before the real limit, and the door refuses what would be cut off without a word.
-            "compression": {"enabled": True, "threshold_tokens": SPEC["room"] * 6 // 10},
+            # shortens its history before the real limit, and the door refuses what would be cut off without a word. By default
+            # it keeps 10,000 tokens or more of recent history: here that leaves it still over the limit, and after two such
+            # tries it stops shortening. "legacy" keeps a fifth of the threshold.
+            "compression": {"enabled": True, "threshold_tokens": SPEC["room"] * 3 // 4, "tail_mode": "legacy", "target_ratio": 0.2},
             "memory": {"memory_enabled": False, "user_profile_enabled": False, "nudge_interval": 0}, "skills": {"creation_nudge_interval": 0},
             "auxiliary": {"background_review": {"enabled": False}}, "terminal": {"backend": "local", "cwd": "/work"}}
 
@@ -256,15 +258,40 @@ class Door(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
 
-    def pass_on(self, body=None):
+    def fits(self, size):
+        """Would Ollama have to cut this request? Judged from the last one's real count: new text at 2 characters a token, which
+        is dense (code is 3 to 4), and text taken away at the last request's own rate. Some room is left for the answer."""
+        last_size, last_tokens = self.server.last
+        if not last_tokens:
+            tokens = size / 2.5
+        elif size >= last_size:
+            tokens = last_tokens + (size - last_size) / 2
+        else:
+            tokens = min(last_tokens, 1.15 * size * last_tokens / last_size)
+        return tokens <= SPEC["room"] * 15 // 16
+
+    def note(self, size, tail):
+        """Keep the reply's own count of tokens. A reply that filled the room was cut off, or pushed the start of the job out."""
+        n = [int((re.findall(rb'"(?:%s)":\s*(\d+)' % k, tail) or [0])[-1]) for k in (b"prompt_tokens|prompt_eval_count", b"completion_tokens|eval_count")]
+        if n[0]:
+            self.server.last = (size, n[0])
+            self.server.most = max(self.server.most, sum(n))
+        else:
+            self.server.uncounted += 1
+
+    def pass_on(self, body=None, size=0):
         at = urlsplit(SPEC["ollama"])
         up = http.client.HTTPConnection(at.hostname, at.port or 80, timeout=SPEC["timeout"])
         try:
             up.request(self.command, self.path, body, {"Content-Type": "application/json"} if body else {})
             r = up.getresponse()
             self.send_response(r.status); self.send_header("Content-Type", r.getheader("Content-Type") or "application/json"); self.end_headers()
+            tail = b""
             while (part := r.read1(65536)):
+                tail = (tail + part)[-8192:]
                 self.wfile.write(part); self.wfile.flush()
+            if size and r.status == 200:
+                self.note(size, tail)
         except OSError:
             pass
         finally:
@@ -286,16 +313,20 @@ class Door(BaseHTTPRequestHandler):
             return self.refuse(400, "not a request")
         if named != {SPEC["model"]}:
             return self.refuse(403, "only this job's model")
-        self.server.largest = max(self.server.largest, int(size))
-        if int(size) / 3.5 > SPEC["room"]:                       # about 3.5 characters a token
+        chat = self.path != "/api/show"
+        if chat and not self.fits(int(size)):
             self.server.too_long += 1
             return self.refuse(400, f"maximum context length is {SPEC['room']} tokens: this request is too long")
-        self.pass_on(json.dumps({**{k: v for k, v in asked.items() if k.lower() not in ("model", "name")}, "model": SPEC["model"]}).encode())
+        asked = {**{k: v for k, v in asked.items() if k.lower() not in ("model", "name")}, "model": SPEC["model"]}
+        if self.path == "/v1/chat/completions" and asked.get("stream"):
+            asked["stream_options"] = {"include_usage": True}    # or a streamed reply doesn't say how many tokens it took
+        self.pass_on(json.dumps(asked).encode(), int(size) if chat else 0)
 
 
 class DoorServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
-    too_long = largest = 0
+    too_long = most = uncounted = 0
+    last = (0, 0)                      # the last request: its size in characters, and the tokens Ollama counted in it
 
     def handle_error(self, *a):
         pass
@@ -344,9 +375,12 @@ def sweep():
                 remove(path)
 
 
+ASKED_TO_END = []
+
+
 def stopped():
-    """The runner says nothing after the job, so anything on stdin, or its end, means stop."""
-    return bool(select.select([sys.stdin.buffer.fileno()], [], [], 0.1)[0])
+    """The runner says nothing after the job, so anything on stdin, or its end, means stop. So does being asked to end."""
+    return ASKED_TO_END or bool(select.select([sys.stdin.buffer.fileno()], [], [], 0.1)[0])
 
 
 def run(tar):
@@ -398,7 +432,7 @@ def run(tar):
             f.seek(max(0, os.path.getsize(job + "/log") - 200_000))
             text = f.read().decode("utf-8", "replace")
         return {"state": state, "exit": code, "seconds": round(time.monotonic() - t0, 1), "changed": changed, "skipped": skipped,
-                "deleted": sorted(set(before) - after), "log": text, "ollama": running_model(), "too_long": server.too_long, "largest": server.largest}, back.getvalue()
+                "deleted": sorted(set(before) - after), "log": text, "ollama": running_model(), "too_long": server.too_long, "most_tokens": server.most, "uncounted": server.uncounted}, back.getvalue()
     finally:
         if pid:
             os.kill(pid, signal.SIGKILL)
@@ -516,8 +550,8 @@ def main():
     SPEC = json.loads(source.readline())
     tar = source.read(SPEC.pop("tar", 0))
     SPEC.setdefault("timeout", 1800); SPEC.setdefault("context", 65536); SPEC.setdefault("room", 32768); SPEC.setdefault("show", [])
-    for s in (signal.SIGHUP, signal.SIGTERM):
-        signal.signal(s, signal.SIG_IGN)   # Windows letting go hangs up too: stay to clear away, stdin's end says stop
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)   # Windows letting go hangs up too: stay to clear away, stdin's end says stop
+    signal.signal(signal.SIGTERM, lambda *_: ASKED_TO_END.append(1))
     sweep()
     try:
         if SPEC["mode"] == "check":

@@ -45,7 +45,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23e-hermes-box"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23f-hermes-box"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -99,10 +99,18 @@ def _tree_kill(pid):
     """Kill a process and its children. node --test and aider both spawn workers that outlive the parent."""
     try:
         if os.name != "nt":
+            os.kill(pid, signal.SIGTERM)               # Hermes's box clears its folder away before it goes
+            for _ in range(50):
+                time.sleep(0.1)
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return True
             os.kill(pid, signal.SIGKILL)
             return True
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30)
         return True
+    except FileNotFoundError:
+        return os.name != "nt"                         # it has gone
     except Exception:
         return False
 
@@ -318,9 +326,11 @@ def run_hermes(job_id, setup, work, d, rec, goal, model, scope, oos, accept):
     with open(os.path.join(d, "hermes.log"), "w", encoding="utf-8", errors="replace") as f:
         f.write(answer.get("log") or "")
     rec["tool_exit"], rec["ollama"], rec["too_long"] = answer.get("exit"), answer.get("ollama"), answer.get("too_long")
-    rec["largest_request"] = answer.get("largest")         # in characters: how near the job came to filling the room
+    rec["most_tokens"], rec["uncounted"] = answer.get("most_tokens"), answer.get("uncounted")   # the fullest the room got
     if answer["state"] not in ("done", "timeout") or answer.get("exit") in (125, 127):
         raise RuntimeError(f"Hermes did not run: {answer.get('problem') or 'exit ' + str(answer.get('exit'))}")
+    if (rec["most_tokens"] or 0) >= (setup.get("room") or 32768):
+        raise RuntimeError("the job filled the model's room, so part of it was cut off: make the job smaller")
     given = (rec["ollama"] or {}).get("context")
     if given and given < (setup.get("room") or 32768):
         raise RuntimeError(f"Ollama gave the model room for {given} tokens, less than hermes.json says, so its work may have been cut short")
