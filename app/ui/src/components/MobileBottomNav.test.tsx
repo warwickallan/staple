@@ -159,14 +159,7 @@ describe("MobileBottomNav", () => {
     },
   ])("shows company Approvals at the end of the $name mobile nav and truncates it in narrow slots", ({ flags, slots }) => {
     Object.assign(navFlags, flags);
-    root = createRoot(container);
-    flushSync(() => {
-      root!.render(
-        <MemoryRouter initialEntries={["/PAP/issues"]}>
-          <MobileBottomNav visible />
-        </MemoryRouter>,
-      );
-    });
+    renderNav();
 
     const approvals = container.querySelector<HTMLAnchorElement>('a[href="/PAP/approvals"]');
     expect(approvals).not.toBeNull();
