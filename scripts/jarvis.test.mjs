@@ -1212,12 +1212,14 @@ from gui.server import extract_brain_sources
 
 sample = """Claude: From Staple's Brain:
 - [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)
-- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342"""
+- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342
+- STA-143: JARVIS, context and running cost (2026-12-21): file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md"""
 print(json.dumps(extract_brain_sources(sample)))
 `);
   assert.deepEqual(py, [
     { title: 'Voice pipeline decision', date: '2026-12-22', url: 'https://github.com/FusionOSv2/brain/pull/45' },
     { title: 'Board STA-188 architecture note', date: '2026-12-21', url: 'https://github.com/warwickallan/staple/issues/342' },
+    { title: 'STA-143: JARVIS, context and running cost', date: '2026-12-21', url: 'file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md' },
   ]);
 
   const fs = await import('node:fs');

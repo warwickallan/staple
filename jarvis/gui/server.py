@@ -43,8 +43,8 @@ from voice_client import summarize_for_speech  # noqa: E402
 
 CARD_ID_RE = __import__("re").compile(r"\b([A-Z]{2,6}-\d+)\b")
 _RE = __import__("re")
-_MD_LINK_RE = _RE.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
-_URL_RE = _RE.compile(r"https?://[^\s)\]>\"']+")
+_MD_LINK_RE = _RE.compile(r"\[([^\]]+)\]\(((?:https?|file)://[^\s)]+)\)")
+_URL_RE = _RE.compile(r"(?:https?|file)://[^\s)\]>\"']+")
 _DATE_RE = _RE.compile(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b")
 
 
