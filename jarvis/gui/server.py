@@ -544,6 +544,40 @@ def _unwrap_compressed_summary_text(txt: str, compressed_summary: Any) -> str:
     return cur
 
 
+def _shorten_record_path(hermes_home: Path) -> Path:
+    return hermes_home / "plugin-data" / "jarvis-screen" / "last-shortened.json"
+
+
+def _remember_shortened(hermes_home: Path, active_session_id: str, at: float) -> None:
+    """Hermes stores no time for a shortening, so the screen keeps the one it saw finish, with the summary it made."""
+    thread = _read_shared_thread(hermes_home, active_session_id=active_session_id)
+    if not thread["session_id"]:
+        return
+    path = _shorten_record_path(hermes_home)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"session_id": thread["session_id"], "summary_id": thread["summary_id"], "at": at}), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass   # the page then says the time isn't known
+
+
+def _last_shortened_label(hermes_home: Path, session_id: str, summary_id: int | None, not_before: Any, carried_on_at: Any) -> str:
+    """The time the chat was shortened if anyone recorded it, else that it isn't known. A message's own time is never it."""
+    if summary_id is None:
+        return _format_utc_ts(carried_on_at)
+    try:
+        rec = json.loads(_shorten_record_path(hermes_home).read_text(encoding="utf-8"))
+        if rec["session_id"] == session_id and rec["summary_id"] == summary_id:   # a later summary means Hermes has shortened it again since
+            return _format_utc_ts(float(rec["at"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if not_before is None:
+        return _format_utc_ts(carried_on_at) if carried_on_at else "unknown"
+    return f"Time not known, after {_format_utc_ts(not_before)}"
+
+
 _SHORTEN_DIVIDER_TEXT = "Chat shortened here. JARVIS now works from a summary of what's above."
 
 
@@ -560,11 +594,13 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
         tok_cols = [c for c in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens") if c in sess_cols]
         tok_expr = " + ".join(f"COALESCE({c}, 0)" for c in tok_cols) if tok_cols else "0"
         row = None
+        found_active = False
         if active_session_id:
             row = conn.execute(
                 f"SELECT id, model, title, {parent_col}, {started_col}, ({tok_expr}) FROM sessions WHERE id = ? LIMIT 1",
                 (active_session_id,),
             ).fetchone()
+            found_active = row is not None
             seen_ids = {active_session_id}
             while row is not None and "parent_session_id" in sess_cols:   # shortening can carry the chat on in a new session: follow it
                 child = conn.execute(
@@ -606,14 +642,13 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
         ).fetchall()
         msgs.reverse()
         comp_cond = (
-            "COALESCE(compacted, 0) = 1 OR "
             "(typeof(_compressed_summary) IN ('integer', 'real') AND _compressed_summary != 0) OR "
             "(typeof(_compressed_summary) = 'text' AND length(trim(_compressed_summary)) > 0 AND lower(trim(_compressed_summary)) NOT IN ('0', 'false', 'no'))"
         ) if "_compressed_summary" in msg_cols else "COALESCE(compacted, 0) = 1"
-        comp_row = conn.execute(
-            f"SELECT MAX(timestamp) FROM messages WHERE session_id = ? AND ({comp_cond})",
-            (sid,),
-        ).fetchone()
+        # Row ids are the order rows were written; times aren't, as shortening copies the kept messages in again with their old ones.
+        # So everything written before the newest summary was said before that shortening.
+        summary_id = conn.execute(f"SELECT MAX(id) FROM messages WHERE session_id = ? AND ({comp_cond})", (sid,)).fetchone()[0]
+        not_before = conn.execute("SELECT MAX(timestamp) FROM messages WHERE session_id = ? AND id < ?", (sid, summary_id)).fetchone()[0] if summary_id is not None else None
         tok_row = conn.execute(
             "SELECT SUM(token_count), COUNT(token_count) FROM messages "
             "WHERE session_id = ? AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0",
@@ -693,18 +728,20 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
             items = items[-limit:]
             if items and items[0].get("kind") == "shorten":
                 items = items[1:]
-        shortened_ts = comp_row[0] if (comp_row and comp_row[0] is not None) else (started_at if parent_sid else None)
-        last_short = _format_utc_ts(shortened_ts)
+        last_short = _last_shortened_label(hermes_home, str(sid or ""), summary_id, not_before, started_at if parent_sid else None)
         jsonl_ctx, jsonl_total = _session_usage_from_jsonl(hermes_home, str(sid or ""), shortened_at)
         db_msg_tokens = int(tok_row[0]) if (tok_row and tok_row[1] and tok_row[0] is not None) else None
         chat_tokens = db_msg_tokens if db_msg_tokens is not None else jsonl_ctx
         db_sess_tokens = int(sess_tok_sum) if (sess_tok_sum is not None and int(sess_tok_sum) > 0) else None
-        thread_tokens = db_sess_tokens if db_sess_tokens is not None else (jsonl_total if jsonl_total is not None else db_msg_tokens)
+        thread_tokens = db_sess_tokens if db_sess_tokens is not None else jsonl_total   # the live messages' size is another measure
+        if active_session_id and not found_active:   # a fresh chat not saved yet: these figures would be the old chat's
+            last_short, thread_tokens = "unknown", None
         return {
             "session_id": str(sid or ""),
             "model": str(model or "claude-sonnet-5-5"),
             "title": str(title or ""),
             "last_shortened": last_short,
+            "summary_id": summary_id,
             "chat_tokens": chat_tokens,
             "thread_tokens": thread_tokens,
             "db_error": "",
@@ -758,6 +795,7 @@ class _SharedScreenHub:
         self.interrupt_rpc_uids: set[int] = set()
         self.mutate_rpc_uids: set[int] = set()
         self.shortened_at: float = 0.0
+        self.on_shortened: Callable[[str, float], None] | None = None
         self.compress_in_flight: bool = False
         self.compress_state: str = "idle"
         self.compress_message: str = ""
@@ -883,6 +921,8 @@ class _SharedScreenHub:
                             )
                         else:
                             self.shortened_at = datetime.now(timezone.utc).timestamp()
+                            if self.on_shortened is not None:
+                                self.on_shortened(self.stored_session_id, self.shortened_at)
                             self.compress_state = "done"
                             self.compress_message = _SHORTEN_DIVIDER_TEXT
                             await self.broadcast_event(
@@ -1257,6 +1297,7 @@ def create_app(
     dials_path = home / "plugin-data" / "jarvis-guard" / "dials.json"
     upstream_ws_base = (ws_upstream_url or _http_to_ws_url(webapp_url)).rstrip("/")
     hub = _SharedScreenHub(upstream_ws_base, webapp_url)
+    hub.on_shortened = lambda stored_id, at: _remember_shortened(home, stored_id, at)
 
     def call_board(tool_name: str, args: dict[str, Any] | None = None) -> Any:
         if board_caller is not None:
