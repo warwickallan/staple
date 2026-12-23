@@ -1,0 +1,19 @@
+{
+  "home": "<folder for state.json and jobs/; leave out to use this one>",
+  "boards": [
+    { "prefix": "ABC", "api": "http://127.0.0.1:3100/api", "company": "<company id>", "agent": "<Honey Badger's agent id>", "keyFile": "<path to its key file>",
+      "reviewers": ["<agent>", "<agent>"], "receptionist": { "url": "http://127.0.0.1:5678/webhook/<name>", "keyFile": "<path>" } },
+    { "prefix": "STA", "api": "http://127.0.0.1:3100/api", "company": "<company id>", "agent": "<Honey Badger's agent id>", "keyFile": "<path to its key file>",
+      "programme": "<path to a Staple checkout on main>" }
+  ],
+  "computer": "main",
+  "computers": {
+    "main": { "url": "http://127.0.0.1:8128", "keyFile": "<path to its runner's key file>" },
+    "second": { "url": "http://127.0.0.1:8129", "keyFile": "<path to its runner's key file>" }
+  },
+  "share": { "dir": "<folder the runners can fetch from>", "url": "http://127.0.0.1:8448/<that folder>" },
+  "repos": {
+    "my-repo": { "path": "<local clone>", "exempt": ["lib/credential-store.mjs"] },
+    "staple": { "path": "<local clone>", "publicRef": "origin/main" }
+  }
+}

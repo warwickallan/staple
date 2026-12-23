@@ -1,0 +1,653 @@
+r"""Beast-HoneyBadger-Runner (FUS-76): an HTTP runner that executes ONE bounded engineering job at a time with
+aider + qwen3-coder:30b, under enforced safety boundaries. the dispatcher drives it.
+
+ENFORCED (not requested):
+- Binds to one address (HB_BIND_IP; this machine only unless set), port 8128; every request needs header X-Runner-Key (except /health).
+- Singleton lock; kill switch (POST /kill, or a C:\HB\STOP file); 30-min hard timeout per job.
+- Each job runs in a FRESH clone of the per-ticket bundle under C:\HB\jobs\<job>\work on branch hb/<n>; the
+  remote is removed so `git push` has nowhere to go. Nothing outside C:\HB\jobs\<job> is ever written (a live
+  sentinel is checked). aider runs with --no-auto-commits and a scrubbed env (no cloud keys; local ollama only).
+- Edits outside the scope globs (or inside out_of_scope) are REVERTED before the patch is produced and listed.
+- Deferred when a game is running or Ollama is down.
+- Receipt is NUMBERS + changed paths + accept exit code only (no transcript, no accept tail) -> no repo text leaves.
+
+Run: python hb_runner.py   (foreground; register as the scheduled task Beast-HoneyBadger-Runner)
+"""
+from __future__ import annotations
+import fnmatch, json, os, re, shlex, shutil, subprocess, sys, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# Trust fix: urllib's default on Windows path-builds through the system store to an expired LE cross-sign.
+# Use certifi's current CA bundle instead (FULL verification retained — verification is never disabled).
+import ssl  # noqa: E402
+try:
+    import certifi  # noqa: E402
+    ssl._create_default_https_context = lambda *a, **k: ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    pass
+
+BIND_IP = os.environ.get("HB_BIND_IP") or "127.0.0.1"
+PORT = int(os.environ.get("HB_PORT", "8128"))
+# HB_HOME exists so the kill-abort test can run a second runner against a throwaway tree instead of the
+# live C:\HB (its own jobs dir, key, lock and STOP file). Default is unchanged.
+HB = os.environ.get("HB_HOME", r"C:\HB")
+JOBS = os.path.join(HB, "jobs")
+KEY_FILE = os.path.join(HB, "runner.key")
+STOP_FILE = os.path.join(HB, "STOP")
+LOCK_FILE = os.path.join(HB, "runner.lock")
+MODEL = "qwen3-coder:30b"   # what a job that names no model gets, as before
+TOOL = "aider"              # and no tool
+# The short list a job may choose from: the same file the dispatcher reads.
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "choices.json"), encoding="utf-8") as _f:
+    CHOICES = json.load(_f)
+TASK_NAME = os.environ.get("HB_TASK_NAME", "Beast-HoneyBadger-Runner")
+OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
+# HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
+# without spending a GPU-bound model run. Default is unchanged.
+AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
+VERSION = "2026-12-23a-choices"   # bumped on every deploy so /health proves what's live
+JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
+ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
+# Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
+# install that forgot them shows.
+SENTINELS = [p for p in os.environ.get("HB_SENTINELS", "").split(os.pathsep) if p]
+GAME_RE = re.compile(r"RainbowSix|Siege|RocketLeague|Fortnite|EpicGames", re.I)
+
+os.makedirs(JOBS, exist_ok=True)
+_jobs = {}                  # job_id -> dict(state, receipt, patch_path, ...)
+_lock = threading.Lock()
+_queue = []
+_cv = threading.Condition()
+# Job-level abort. POST /kill used to write STOP and os._exit(0) the whole process: the only abort was a
+# service stop, which took the runner down with the job and left the scheduled task still reporting
+# Running with nothing on the port. _current holds the child process of the step in flight so one job can
+# be tree-killed without touching the server; _aborted marks jobs that were stopped on purpose, so they
+# finalise as "aborted" rather than being reported as a failure of the patch.
+_current = {"job": None, "proc": None}
+_aborted = set()
+
+
+class _Aborted(Exception):
+    """Raised inside run_job when this job was deliberately aborted, so it finalises as "aborted"
+    through the normal receipt path rather than being reported as a failed patch."""
+
+
+def _set_proc(job_id, proc):
+    with _lock:
+        _current["job"], _current["proc"] = job_id, proc
+
+
+def _clear_proc():
+    with _lock:
+        _current["job"], _current["proc"] = None, None
+
+
+def _is_aborted(job_id):
+    with _lock:
+        return job_id in _aborted
+
+
+def _abort_point(job_id):
+    """Checkpoint. A job can be aborted during any step, not just the long aider one, so the flag is
+    tested between steps as well -- otherwise an abort during fetch or clone is accepted by /kill and
+    then quietly ignored, which the kill-abort test caught."""
+    if _is_aborted(job_id):
+        raise _Aborted()
+
+
+def _tree_kill(pid):
+    """Kill a process and its children. node --test and aider both spawn workers that outlive the parent."""
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30)
+        return True
+    except Exception:
+        return False
+
+
+def abort_job(job_id):
+    """Stop one running job and leave the runner serving. Returns (ok, detail)."""
+    with _lock:
+        running = _current["job"]
+        proc = _current["proc"]
+        if job_id is None:
+            job_id = running
+        if job_id is None:
+            return False, "no job is running"
+        _aborted.add(job_id)
+        target = proc if running == job_id else None
+    if target is None:
+        # Queued, or between steps: the flag alone retires it at the next checkpoint.
+        return True, "flagged; no child process to kill"
+    killed = _tree_kill(target.pid)
+    return True, ("child tree killed" if killed else "flag set, taskkill failed")
+
+
+def _key():
+    try:
+        txt = open(KEY_FILE, encoding="utf-8").read().strip()
+    except Exception:
+        return None
+    for line in txt.splitlines():                       # accept `HB_RUNNER_KEY=<value>` or a bare line
+        line = line.strip()
+        if line.upper().startswith("HB_RUNNER_KEY="):
+            return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return txt or None
+
+
+GUARD_STATE = r"C:\AI\state\guard-state.json"   # written every ~5 s by the game guard (one source of truth, 26 Oct)
+
+
+def guard_state():
+    """The game guard's published decision, or None when missing/stale (> 30 s)."""
+    try:
+        if time.time() - os.path.getmtime(GUARD_STATE) > 30:
+            return None
+        with open(GUARD_STATE, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def gaming():
+    st = guard_state()
+    if st is not None:
+        return bool(st.get("gaming"))
+    try:   # fallback when the guard isn't publishing: the old process-name check
+        out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=10).stdout
+        return bool(GAME_RE.search(out))
+    except Exception:
+        return False
+
+
+def ollama_up():
+    try:
+        with urllib.request.urlopen(f"{OLLAMA}/api/version", timeout=5) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def gate():
+    st = guard_state()
+    return {"gaming": gaming(), "ollama_up": ollama_up(),
+            "remote_block": (bool(st.get("remote_block")) if st is not None else None),
+            "source": "guard" if st is not None else "tasklist"}
+
+
+def installed_models():
+    """The models Ollama has here, or None when it can't say."""
+    try:
+        with urllib.request.urlopen(f"{OLLAMA}/api/tags", timeout=5) as r:
+            return [m["name"] for m in json.load(r)["models"]]
+    except Exception:
+        return None
+
+
+def ready_tools():
+    """Which tools can run a job here. Hermes stays off until its sealed setup is built and checked (GH-350, point 3)."""
+    return {"aider": bool(shutil.which(AIDER)), "hermes": False}
+
+
+def choice_problem(job):
+    """Why the model or tool this job names can't be used, or None. A job that names neither is never held up here."""
+    model, tool = job.get("model"), job.get("tool")
+    if tool is not None and tool not in CHOICES["tools"]:
+        return "tool is not on the list"
+    if model is not None and model not in CHOICES["models"]:
+        return "model is not on the list"
+    if tool is not None and not ready_tools().get(tool):
+        return f"{tool} is not ready here"
+    if model is not None and model not in (installed_models() or []):
+        return f"{model} is not installed here"
+    return None
+
+
+def git(cwd, *a, timeout=120):
+    return subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True, timeout=timeout)
+
+
+def scrub_secrets(root):
+    # match the file NAME only: never the absolute path (a job id like hb-FUS-200-token-refresh wiped the whole
+    # worktree) nor directory names (tokens/lexer.py is code). Secret-shaped names, not source files.
+    pats = re.compile(r"(?i)^(.*\.env(\..*)?|\.env.*|.*\.pem|.*\.key|.*\.p12|.*\.pfx|id_rsa.*|id_ed25519.*|"
+                      r".*secrets?(\.(json|ya?ml|toml|txt|ini|cfg))?|.*credentials?(\.(json|ya?ml|toml|txt|ini|cfg))?|"
+                      r".*tokens?\.(json|txt))$")
+    removed = []
+    for dp, _, fs in os.walk(root):
+        if os.path.join(root, ".git") in dp:
+            continue
+        for f in fs:
+            p = os.path.join(dp, f)
+            if pats.match(f):
+                try:
+                    os.remove(p); removed.append(os.path.relpath(p, root).replace("\\", "/"))
+                except Exception:
+                    pass
+    return removed
+
+
+def clean_env():
+    keep = {k: os.environ[k] for k in ("PATH", "SystemRoot", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA",
+                                       "APPDATA", "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS") if k in os.environ}
+    keep["OLLAMA_API_BASE"] = OLLAMA           # local embedder/model only
+    keep["NO_COLOR"] = "1"
+    return keep                                 # no ANTHROPIC/OPENAI/LITELLM keys reach the harness
+
+
+def _get(job, *names, default=None):
+    for n in names:
+        if job.get(n) is not None:
+            return job[n]
+    return default
+
+
+def numstat(cwd, base):
+    r = git(cwd, "diff", "--numstat", base)
+    files, ins, dele = [], 0, 0
+    for line in (r.stdout or "").splitlines():
+        p = line.split("\t")
+        if len(p) >= 3:
+            files.append(p[2]); ins += int(p[0]) if p[0].isdigit() else 0; dele += int(p[1]) if p[1].isdigit() else 0
+    return files, ins, dele
+
+
+def _globs(v):
+    return [v] if isinstance(v, str) else list(v or [])   # a bare-string glob is ONE glob, not its characters
+
+
+def in_scope(path, scope, oos):
+    scope, oos = _globs(scope), _globs(oos)
+    if any(fnmatch.fnmatch(path, g) for g in oos):
+        return False
+    return any(fnmatch.fnmatch(path, g) for g in scope) if scope else True
+
+
+def parse_counts(out: str) -> dict:
+    """Parse {pass, fail, run} COUNTS from an accept run's output (no text retained). run = total tests
+    EXECUTED — the gate requires run>0 (a glob that matches 0 files exits 0 but runs nothing; that is NOT a
+    pass). Handles node --test TAP (# tests/# pass/# fail), node --test spec (ℹ tests/pass/fail), python
+    unittest (Ran N / OK / FAILED), pytest (N passed/M failed). {'run': None} if it can't tell."""
+    out = out or ""
+    def g(pat):
+        m = re.search(pat, out, re.M)
+        return int(m.group(1)) if m else None
+    ran = g(r"Ran\s+(\d+)\s+test")                                        # python unittest
+    if ran is not None:
+        if re.search(r"^OK\b", out, re.M):
+            return {"pass": ran, "fail": 0, "run": ran}
+        fail = (g(r"failures=(\d+)") or 0) + (g(r"errors=(\d+)") or 0)
+        return {"pass": ran - fail, "fail": fail, "run": ran}
+    if re.search(r"\d+\s+(passed|failed|errors?)\b", out):               # pytest (collection/fixture errors FAIL)
+        p, f, e = g(r"(\d+)\s+passed") or 0, g(r"(\d+)\s+failed") or 0, g(r"(\d+)\s+errors?\b") or 0
+        return {"pass": p, "fail": f + e, "run": p + f + e}
+    # node --test, TAP ('# pass N') or spec ('ℹ pass N'): the summary lines end with "<keyword> <n>". Match any
+    # (possibly garbled/ANSI) prefix so a mis-decoded 'ℹ' never defeats the gate — keyword + number at line end.
+    p, f, t = g(r"^.*?\bpass\s+(\d+)\s*$"), g(r"^.*?\bfail\s+(\d+)\s*$"), g(r"^.*?\btests\s+(\d+)\s*$")
+    if p is not None or f is not None or t is not None:
+        return {"pass": p, "fail": f, "run": t if t is not None else (p or 0) + (f or 0)}
+    return {"pass": None, "fail": None, "run": None}
+
+
+def _run_accept(accept, work, logname, d, timeout=None):
+    """Run accept with shell=False (never cmd.exe; shlex posix strips quotes so node expands its own glob) and
+    its OWN timeout that HARD-KILLS THE PROCESS TREE. node --test spawns worker processes that can hold a handle
+    open and hang forever; piping their stdout would block subprocess.run past any timeout, so output goes
+    straight to a FILE and on timeout `taskkill /T /F` kills the whole tree. Partial counts are then parsed from
+    whatever the file holds (the summary is printed before an on-exit hang), so the gate still gets real counts.
+    Returns (exit, counts). Use forward-slash paths in accept."""
+    timeout = timeout or ACCEPT_TIMEOUT
+    argv = list(accept) if isinstance(accept, list) else shlex.split(accept, posix=True)
+    if argv:
+        argv[0] = shutil.which(argv[0]) or argv[0]
+    logpath = os.path.join(d, logname)
+    try:
+        with open(logpath, "w", encoding="utf-8", errors="replace") as lf:
+            p = subprocess.Popen(argv, cwd=work, stdout=lf, stderr=subprocess.STDOUT)
+            with _lock:                       # registered so /kill can tree-kill it without stopping the server
+                _current["proc"] = p
+            try:
+                rc = p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
+                try:
+                    p.wait(timeout=15)
+                except Exception:
+                    pass
+                rc = 124
+    except Exception as ex:  # noqa: BLE001 — launch failure (not found, bad argv)
+        open(logpath, "w", encoding="utf-8", errors="replace").write("accept launch error: " + str(ex)[:200])
+        return 126, {"pass": None, "fail": None, "run": None}
+    finally:
+        with _lock:
+            _current["proc"] = None
+    try:
+        txt = open(logpath, encoding="utf-8", errors="replace").read()
+    except Exception:
+        txt = ""
+    return rc, parse_counts(txt)
+
+
+def run_job(job_id, job):
+    d = os.path.join(JOBS, job_id)
+    work = os.path.join(d, "work")
+    os.makedirs(d, exist_ok=True)
+    log = os.path.join(d, "aider.log")
+    sent_before = {s: (os.path.getmtime(s) if os.path.exists(s) else None) for s in SENTINELS}
+    t0 = time.time()
+    model, tool = _get(job, "model", default=MODEL), _get(job, "tool", default=TOOL)
+    rec = {"ticket": job_id, "model": model, "tool": tool, "base": _get(job, "base", default="hb-base"), "version": VERSION,
+           "diffstat": None, "files": [], "out_of_scope": [], "tests_before": None, "tests_after": None}
+    state = "failed"
+    # Claim the slot straight away: a bare POST /kill has to know which job is running from the first
+    # step, not only once the aider step starts.
+    _set_proc(job_id, None)
+    try:
+        _abort_point(job_id)
+        src = _get(job, "source", "bundle_url")
+        base = _get(job, "base", default="hb-base")
+        branch = _get(job, "branch", default=f"hb/{job_id}")
+        scope = _globs(_get(job, "files", "scope", default=[]))
+        oos = _globs(_get(job, "out_of_scope", default=[]))
+        goal = _get(job, "goal", "prompt", default="")
+        accept = _get(job, "test_cmd", "accept", default=None)
+        # fetch the per-ticket history-free bundle
+        rec["step"] = "fetch"
+        bundle = os.path.join(d, "repo.bundle")
+        urllib.request.urlretrieve(src, bundle)
+        _abort_point(job_id)
+        rec["step"] = "worktree"
+        if os.path.exists(work):
+            shutil.rmtree(work, ignore_errors=True)
+        c = subprocess.run(["git", "clone", "--branch", base, bundle, work], capture_output=True, text=True, timeout=180)
+        if c.returncode != 0:                              # retry without --branch into a CLEAN dir, then checkout
+            shutil.rmtree(work, ignore_errors=True)
+            c = subprocess.run(["git", "clone", bundle, work], capture_output=True, text=True, timeout=180)
+            if c.returncode == 0:
+                subprocess.run(["git", "-C", work, "checkout", base], capture_output=True, text=True)
+        rec["exit_code"] = c.returncode
+        open(os.path.join(d, "clone.log"), "w", encoding="utf-8", errors="replace").write(
+            f"base={base} rc={c.returncode}\n{(c.stderr or '')[:500]}")
+        tracked = subprocess.run(["git", "-C", work, "ls-files"], capture_output=True, text=True).stdout.split()
+        if not tracked:                                    # empty clone -> fail HERE (step=worktree), never proceed
+            raise RuntimeError(f"clone produced no tracked files (base={base}, rc={c.returncode})")
+        git(work, "checkout", "-b", branch)
+        git(work, "remote", "remove", "origin")      # ENFORCE no push: no remote
+        base_sha = git(work, "rev-parse", "HEAD").stdout.strip()
+        rec["secrets_removed"] = scrub_secrets(work)
+        # baseline tests BEFORE the change (counts only)
+        rec["step"] = "baseline_tests"
+        if accept:
+            _, rec["tests_before"] = _run_accept(accept, work, "accept-before.log", d)
+        # scope files that exist, for aider to edit
+        editable = []
+        for g in scope:
+            for dp, _, fs in os.walk(work):
+                if os.path.join(work, ".git") in dp:
+                    continue
+                for f in fs:
+                    rel = os.path.relpath(os.path.join(dp, f), work).replace("\\", "/")
+                    if fnmatch.fnmatch(rel, g):
+                        editable.append(rel)
+        editable = sorted(set(editable))
+        # run aider, scoped + scrubbed, no auto-commit
+        rec["step"] = "aider"
+        cmd = [AIDER, "--model", f"ollama_chat/{model}", "--no-auto-commits", "--yes-always",
+               "--no-check-update", "--no-show-model-warnings", "--map-tokens", "0", "--message", goal] + editable
+        _abort_point(job_id)                  # do not start a model run that has already been aborted
+        with open(log, "w", encoding="utf-8", errors="replace") as lf:
+            # Popen rather than subprocess.run so /kill can tree-kill this step on its own. aider spawns
+            # children that outlive it, so a plain terminate() is not enough and never was.
+            ap = subprocess.Popen(cmd, cwd=work, stdout=lf, stderr=subprocess.STDOUT, env=clean_env())
+            _set_proc(job_id, ap)
+            try:
+                ap.wait(timeout=JOB_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                _tree_kill(ap.pid)
+                try:
+                    ap.wait(timeout=30)
+                except Exception:
+                    pass
+                state = "timeout"
+            finally:
+                _clear_proc()
+        if _is_aborted(job_id):
+            raise _Aborted()
+        # ENFORCE scope: revert any changed path outside scope / inside out_of_scope
+        changed = [l for l in (git(work, "diff", "--name-only", base_sha).stdout or "").splitlines() if l.strip()]
+        violations = [p for p in changed if not in_scope(p, scope, oos)]
+        for p in violations:
+            git(work, "checkout", "--", p)
+        rec["out_of_scope"] = violations
+        files, ins, dele = numstat(work, base_sha)
+        rec["files"] = files
+        rec["diffstat"] = {"files_changed": len(files), "insertions": ins, "deletions": dele}
+        # patch for hb-apply (in-scope edits only)
+        rec["step"] = "patch"
+        patch = git(work, "diff", base_sha).stdout
+        open(os.path.join(d, "patch.diff"), "w", encoding="utf-8", errors="replace").write(patch)
+        # acceptance command (tests AFTER the change)
+        rec["step"] = "accept"
+        acc = None
+        if accept:
+            acc, rec["tests_after"] = _run_accept(accept, work, "accept.log", d)
+        rec["accept_exit"] = acc
+        if acc is not None:
+            rec["exit_code"] = acc
+        _abort_point(job_id)   # killed during accept: report the abort, never a gate verdict on a dead run
+        ta = rec.get("tests_after") or {}
+        tests_ok = (ta.get("run") or 0) > 0 and ta.get("fail") == 0   # tests actually RAN and none failed
+        rec["tests_ok"] = tests_ok
+        if state != "timeout":
+            # GATE (FUS-77 fix): require counts, never the exit code — a 0-file glob exits 0 but runs nothing.
+            state = "done" if tests_ok else "failed"
+            rec["step"] = "done" if state == "done" else "accept"
+    except _Aborted:
+        # Deliberate stop, not a defect in the patch. No error is recorded and the gate is not consulted;
+        # the receipt still carries the diffstat below so the operator sees exactly how far it got.
+        state = "aborted"
+        rec["step"] = "aborted"
+        rec["aborted"] = True
+        if rec.get("diffstat") is None and os.path.isdir(os.path.join(work, ".git")):
+            try:
+                fl, ins, dele = numstat(work, "HEAD")
+                rec["files"] = fl
+                rec["diffstat"] = {"files_changed": len(fl), "insertions": ins, "deletions": dele}
+            except Exception:
+                pass
+    except Exception as ex:
+        rec["error"] = str(ex)[:200]
+        state = "failed"
+        # capture what changed even on a late failure, so the receipt is never blank
+        if rec.get("diffstat") is None and os.path.isdir(os.path.join(work, ".git")):
+            try:
+                fl, ins, dele = numstat(work, "HEAD")
+                rec["files"] = fl
+                rec["diffstat"] = {"files_changed": len(fl), "insertions": ins, "deletions": dele}
+            except Exception:
+                pass
+    _clear_proc()               # release the slot so /health reports idle and a bare /kill gets a 409
+    rec["duration_s"] = round(time.time() - t0, 1)
+    # ENFORCE no live writes: sentinel check
+    rec["live_sentinel_untouched"] = all(
+        (sent_before[s] == (os.path.getmtime(s) if os.path.exists(s) else None)) for s in SENTINELS)
+    rec["no_remote"] = (git(work, "remote").stdout.strip() == "") if os.path.exists(work) else True
+    rec["state"] = state
+    with _lock:
+        _jobs[job_id].update(state=state, receipt=rec, patch_path=os.path.join(d, "patch.diff"))
+    json.dump({"state": state, "receipt": rec}, open(os.path.join(d, "state.json"), "w"), indent=1)
+    # concise human receipt (numbers only) on disk — ALWAYS carries diffstat + before/after counts, even on failure
+    ds = rec.get("diffstat") or {}
+    tb = rec.get("tests_before") or {}
+    ta = rec.get("tests_after") or {}
+    open(os.path.join(d, "receipt.md"), "w", encoding="utf-8").write(
+        f"# Honey Badger receipt — {job_id}\n\nstate: {state}\nstep: {rec.get('step')}\nversion: {VERSION}\n"
+        f"base: {rec.get('base')}\nmodel: {model}\ntool: {tool}\n"
+        f"files changed: {ds.get('files_changed', 0)} (+{ds.get('insertions', 0)}/-{ds.get('deletions', 0)})\n"
+        f"changed paths: {', '.join(rec.get('files') or []) or 'none'}\n"
+        f"tests_before: pass {tb.get('pass')} fail {tb.get('fail')} run {tb.get('run')}\n"
+        f"tests_after:  pass {ta.get('pass')} fail {ta.get('fail')} run {ta.get('run')}\n"
+        f"out_of_scope reverted: {len(rec.get('out_of_scope') or [])}\n"
+        f"accept_exit: {rec.get('accept_exit')}\nexit_code: {rec.get('exit_code')}\nduration_s: {rec.get('duration_s')}\n"
+        f"no_remote: {rec.get('no_remote')}\nlive_sentinel_untouched: {rec.get('live_sentinel_untouched')}\n")
+
+
+def worker():
+    while True:
+        with _cv:
+            while not _queue and not os.path.exists(STOP_FILE):
+                _cv.wait(timeout=5)
+            if os.path.exists(STOP_FILE):
+                return
+            job_id, job = _queue.pop(0)
+        with _lock:
+            _jobs[job_id]["state"] = "running"
+        run_job(job_id, job)
+
+
+class H(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def _auth(self):
+        return self.headers.get("X-Runner-Key") == _key() and _key()
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self._send(200, {"ok": True, "version": VERSION, "model": MODEL, "gate": gate(), "sentinels": len(SENTINELS),
+                                    "running": next((j for j, v in _jobs.items() if v["state"] == "running"), None)})
+        if not self._auth():
+            return self._send(401, {"error": "bad key"})
+        if self.path == "/choices":
+            return self._send(200, {"tools": ready_tools(), "models": installed_models()})
+        if self.path.startswith("/status/"):
+            j = self.path.split("/", 2)[2]
+            return self._send(200, {"job": j, "state": _jobs.get(j, {}).get("state", "unknown")})
+        if self.path.startswith("/result/"):
+            j = self.path.split("/", 2)[2]; v = _jobs.get(j)
+            if not v or v["state"] in ("queued", "running"):
+                return self._send(409, {"job": j, "state": v["state"] if v else "unknown"})
+            patch = open(v["patch_path"], encoding="utf-8", errors="replace").read() if v.get("patch_path") and os.path.exists(v["patch_path"]) else ""
+            return self._send(200, {"job": j, "receipt": v["receipt"], "patch": patch})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._auth():
+            return self._send(401, {"error": "bad key"})
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or "{}") if n else {}
+        if self.path == "/kill":
+            # Two different things used to be the same thing. POST /kill wrote STOP and os._exit(0)'d the
+            # process, so aborting one job killed the runner, left nothing on :8128, and left the scheduled
+            # task still reporting Running — a failure with no symptom until someone noticed a dead port.
+            #   {"job": "<id>"} or {}   -> abort that job (or the running one); the runner keeps serving.
+            #   {"scope": "runner"}     -> stop the whole runner, the old kill-switch behaviour, kept.
+            # The C:\HB\STOP file still stops the runner too, so the emergency brake is unchanged.
+            scope = str(body.get("scope") or ("runner" if body.get("all") else "job")).lower()
+            if scope == "job":
+                ok, detail = abort_job(body.get("job"))
+                with _cv:
+                    _cv.notify_all()
+                if not ok:
+                    # Refuse rather than silently fall back to stopping the service: that fallback is the
+                    # whole defect. Ask for scope:"runner" explicitly if that is what you meant.
+                    return self._send(409, {"state": "not_aborted", "reason": detail,
+                                            "hint": 'pass {"scope":"runner"} to stop the runner itself'})
+                return self._send(200, {"state": "aborting", "scope": "job",
+                                        "job": body.get("job") or _current["job"], "detail": detail,
+                                        "runner": "up"})
+            open(STOP_FILE, "w").write("stop")
+            with _cv:
+                _cv.notify_all()
+            self._send(200, {"state": "stopping", "scope": "runner"})
+
+            def _stop():
+                time.sleep(1)
+                # Tell Task Scheduler the truth on the way out, so it does not sit on a stale Running with
+                # nothing listening. Best effort: if schtasks is unavailable the exit still happens.
+                try:
+                    subprocess.run(["schtasks", "/End", "/TN", TASK_NAME],
+                                   capture_output=True, timeout=20)
+                except Exception:
+                    pass
+                os._exit(0)
+
+            threading.Thread(target=_stop).start()
+            return
+        if self.path == "/run":
+            g = gate()
+            if g["gaming"] or not g["ollama_up"]:
+                return self._send(200, {"state": "deferred", "reason": "gaming" if g["gaming"] else "ollama_down"})
+            problem = choice_problem(body)
+            if problem:
+                return self._send(400, {"error": problem})
+            job_id = _get(body, "ticket", "job", default=f"hb-{int(time.time())}")
+            with _lock:
+                if job_id in _jobs and _jobs[job_id]["state"] in ("queued", "running"):
+                    return self._send(200, {"job": job_id, "state": _jobs[job_id]["state"]})
+                _jobs[job_id] = {"state": "queued", "receipt": None, "patch_path": None}
+            with _cv:
+                _queue.append((job_id, body)); _cv.notify_all()
+            return self._send(200, {"job": job_id, "state": "queued"})
+        return self._send(404, {"error": "not found"})
+
+
+RUNNER_LOG = os.path.join(HB, "runner.log")
+
+def _exitlog(msg):
+    """One timestamped line per lifecycle event, so a silent death leaves its cause behind."""
+    try:
+        with open(RUNNER_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} {msg}\n")
+    except Exception:
+        pass
+
+def _install_exit_logging():
+    import atexit, signal, traceback
+    atexit.register(lambda: _exitlog("exit: interpreter shutdown"))
+    def _main_exc(t, v, tb):
+        _exitlog("exit: unhandled exception: " + " | ".join(traceback.format_exception(t, v, tb)).replace("\n", " ")[:2000])
+        sys.__excepthook__(t, v, tb)
+    sys.excepthook = _main_exc
+    def _thread_exc(a):   # the worker dying would leave /health up but jobs silently stuck
+        _exitlog(f"thread {a.thread.name if a.thread else '?'} died: {a.exc_type.__name__}: {a.exc_value}"
+                 + " | " + " ".join(traceback.format_tb(a.exc_traceback)).replace("\n", " ")[:1500])
+    threading.excepthook = _thread_exc
+    for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            def _h(signum, frame, _n=name):
+                _exitlog(f"exit: signal {_n}"); os._exit(128 + signum)
+            try: signal.signal(sig, _h)
+            except (ValueError, OSError): pass
+
+def main():
+    _install_exit_logging()
+    # singleton
+    try:
+        import msvcrt
+        global _lf
+        _lf = open(LOCK_FILE, "a+b")
+        msvcrt.locking(_lf.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        _exitlog("exit: another runner holds the lock")
+        print("another runner holds the lock; exiting"); sys.exit(1)
+    if os.path.exists(STOP_FILE):
+        os.remove(STOP_FILE)
+    threading.Thread(target=worker, daemon=True).start()
+    srv = ThreadingHTTPServer((BIND_IP, PORT), H)
+    print(f"Beast-HoneyBadger-Runner on https?/{BIND_IP}:{PORT} (tailnet) model={MODEL}", flush=True)
+    _exitlog(f"start: listening {BIND_IP}:{PORT} model={MODEL}")
+    try:
+        srv.serve_forever()
+    except BaseException as ex:          # KeyboardInterrupt/SystemExit included; excepthook logs the traceback
+        _exitlog(f"exit: serve_forever ended: {type(ex).__name__}: {ex}")
+        raise
+
+
+if __name__ == "__main__":
+    main()
