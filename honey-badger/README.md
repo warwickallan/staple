@@ -26,9 +26,12 @@ Gives one small coding job at a time to a local model, and keeps the result only
 
 ## Setting up
 - **Dispatcher:** copy `settings.example.json` to `settings.json` (git-ignored) and fill it in, or point `HB_SETTINGS` at one. `home` is where `state.json` and `jobs/` live. Mark a repo `publicRef` only if anyone can read it.
-- **Runner:** keep `choices.json` in the folder above `runner/`. Set `HB_BIND_IP` (it listens only to its own machine otherwise) and `HB_SENTINELS`, the live files a job must never change. `/health` says how many it watches: 0 means that check does nothing. `run-runner.ps1` starts it and restarts it.
+- **Runner:** keep `choices.json` in the folder above `runner/`. Set `HB_BIND_IP` (it listens only to its own machine otherwise) and `HB_SENTINELS`, the live files a job must never change. `/health` says how many it watches: 0 means that check does nothing. `HB_TOOL` is the tool a job gets when it names none: `aider` unless you set it, and either can always be asked for by name. `run-runner.ps1` starts it and restarts it.
 - **Hermes:** copy `runner/hermes.example.json` to `hermes.json` in the runner's folder (`HB_HOME`) and fill it in. `python hb_runner.py --check-box` tries every limit and says which held. Nothing is installed in Hermes's Linux, which needs Python 3.12. `room` is how many tokens Ollama really gives the model (`ollama ps`); a request that wouldn't fit is refused rather than cut off, and a job that fills it anyway fails. The receipt has `too_long` (refused requests) and `most_tokens` (the fullest it got). Trust the tests, not Hermes's own summary: it has said "all fixed" with half the work undone.
 - **Install the runner first.** An older runner still takes plain tickets from this dispatcher, and any choice is refused.
+
+## The graphics card
+Nothing stays loaded: when a job ends, however it ends, the runner unloads its model and the receipt says `card_freed`. A job doesn't start while the card is busy, lacks room for the model, or another service is using that model. It stays on its card, which says why once, and starts at the first check after the card is free.
 
 ## Hermes's box
 Hermes skips its own approval prompts when it runs one job, so `runner/hermes_box.py` is the protection. Each job gets a throwaway box in Hermes's Linux:

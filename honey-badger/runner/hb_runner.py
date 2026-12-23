@@ -36,16 +36,18 @@ KEY_FILE = os.path.join(HB, "runner.key")
 STOP_FILE = os.path.join(HB, "STOP")
 LOCK_FILE = os.path.join(HB, "runner.lock")
 MODEL = "qwen3-coder:30b"   # what a job that names no model gets, as before
-TOOL = "aider"              # and no tool
+TOOL = os.environ.get("HB_TOOL") or "aider"   # and no tool: a setting, so changing the usual tool needs no new code
 # The short list a job may choose from: the same file the dispatcher reads.
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "choices.json"), encoding="utf-8") as _f:
     CHOICES = json.load(_f)
+if TOOL not in CHOICES["tools"]:
+    raise SystemExit(f"HB_TOOL is {TOOL}, which is not in choices.json")
 TASK_NAME = os.environ.get("HB_TASK_NAME", "Beast-HoneyBadger-Runner")
 OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23f-hermes-box"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23g-card"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -192,6 +194,68 @@ def installed_models():
             return [m["name"] for m in json.load(r)["models"]]
     except Exception:
         return None
+
+
+def ask_ollama(path, body=None, timeout=10):
+    req = urllib.request.Request(OLLAMA + path, None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def loaded_models():
+    """What Ollama has loaded now, by name. None when it can't say."""
+    try:
+        return {m["name"]: m for m in ask_ollama("/api/ps")["models"]}
+    except Exception:
+        return None
+
+
+def graphics_card():
+    """(bytes free, percent in use) of the graphics card, or None where nvidia-smi can't say."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free,utilization.gpu", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
+        free, used = out.strip().splitlines()[0].split(",")
+        return int(free) * 1048576, int(used)
+    except Exception:
+        return None
+
+
+def card_busy(model):
+    """Why this job must wait for the graphics card (GH-350, point 5), or None. Whatever is loaded now isn't Honey Badger's,
+    because each job unloads its own model: starting anyway would push another service's model off the card, or slow both. No figures in
+    the reason: the card is told once for each different reason, and figures change every time."""
+    with _lock:
+        if any(j["state"] in ("queued", "running") for j in _jobs.values()):
+            return None                                        # a job of ours has it, and this one queues behind
+    loaded, card = loaded_models(), graphics_card()
+    if loaded and model in loaded:
+        return f"another service is using {model}"
+    if card is None:
+        return f"another service has {', '.join(loaded)} loaded" if loaded else None
+    free, used = card
+    if used >= 50:
+        return "the graphics card is in use"
+    try:
+        size = next(m["size"] for m in ask_ollama("/api/tags")["models"] if m["name"] == model)
+    except Exception:
+        return None
+    if free < size * 1.1:                                      # its files, and about a tenth more for the room it works in
+        return f"the graphics card hasn't room for {model}"
+    return None
+
+
+def free_card(model):
+    """Unload this job's model, and wait until Ollama says it has gone."""
+    try:
+        ask_ollama("/api/generate", {"model": model, "keep_alive": 0}, 60)
+    except Exception:
+        pass
+    for _ in range(60):
+        loaded = loaded_models()
+        if loaded is not None and model not in loaded:
+            return True
+        time.sleep(0.5)
+    return False
 
 
 # Hermes runs only inside its sealed box (hermes_box.py, GH-350 point 3). <HB_HOME>/hermes.json says how to reach Hermes's
@@ -540,7 +604,7 @@ def run_job(job_id, job):
     model, tool = _get(job, "model", default=MODEL), _get(job, "tool", default=TOOL)
     rec = {"ticket": job_id, "model": model, "tool": tool, "base": _get(job, "base", default="hb-base"), "version": VERSION,
            "diffstat": None, "files": [], "out_of_scope": [], "tests_before": None, "tests_after": None}
-    state = "failed"
+    state, used_model = "failed", None
     # Claim the slot straight away: a bare POST /kill has to know which job is running from the first
     # step, not only once the aider step starts.
     _set_proc(job_id, None)
@@ -600,6 +664,7 @@ def run_job(job_id, job):
                     if fnmatch.fnmatch(rel, g):
                         editable.append(rel)
         editable = sorted(set(editable))
+        used_model = time.time()
         if tool == "hermes":
             rec["step"] = "hermes"
             state = run_hermes(job_id, hermes_setup(), work, d, rec, goal, model, scope, oos, accept)
@@ -607,6 +672,7 @@ def run_job(job_id, job):
         else:
             rec["step"] = "aider"
             state = run_aider(job_id, work, log, goal, model, editable) or state
+        rec["tool_s"] = round(time.time() - used_model, 1)
         if _is_aborted(job_id):
             raise _Aborted()
         add_new_files(work, scope, oos)
@@ -665,6 +731,11 @@ def run_job(job_id, job):
                 rec["diffstat"] = {"files_changed": len(fl), "insertions": ins, "deletions": dele}
             except Exception:
                 pass
+    if used_model:              # however the job ended
+        now = (loaded_models() or {}).get(model)
+        if now and not rec.get("ollama"):
+            rec["ollama"] = {"context": now.get("context_length"), "memory": now.get("size"), "graphics_memory": now.get("size_vram")}
+        rec["card_freed"] = free_card(model)
     _clear_proc()               # release the slot so /health reports idle and a bare /kill gets a 409
     rec["duration_s"] = round(time.time() - t0, 1)
     # ENFORCE no live writes: sentinel check
@@ -718,7 +789,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self._send(200, {"ok": True, "version": VERSION, "model": MODEL, "gate": gate(), "sentinels": len(SENTINELS),
+            return self._send(200, {"ok": True, "version": VERSION, "model": MODEL, "tool": TOOL, "gate": gate(), "sentinels": len(SENTINELS),
                                     "running": next((j for j, v in _jobs.items() if v["state"] == "running"), None)})
         if not self._auth():
             return self._send(401, {"error": "bad key"})
@@ -785,6 +856,9 @@ class H(BaseHTTPRequestHandler):
             problem = choice_problem(body)
             if problem:
                 return self._send(400, {"error": problem})
+            busy = card_busy(_get(body, "model", default=MODEL))
+            if busy:
+                return self._send(200, {"state": "deferred", "reason": busy + "; it starts when the card is free"})
             job_id = _get(body, "ticket", "job", default=f"hb-{int(time.time())}")
             with _lock:
                 if job_id in _jobs and _jobs[job_id]["state"] in ("queued", "running"):
