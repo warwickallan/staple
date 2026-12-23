@@ -162,3 +162,8 @@ ui/src/context/CompanyContext.storage.test.tsx
 
 # A stalled task that waits for a person says so on its page, with a Retry (#379).
 ui/src/pages/IssueDetail.stalledNotice.test.tsx
+# The task page and chat thread that #379 changes.
+ui/src/components/TaskChatThread.test.tsx
+ui/src/components/task-chat/status-relevance.test.ts
+ui/src/pages/IssueDetail.agentChatPanel.test.tsx
+ui/src/pages/IssueDetail.mobile.test.tsx
