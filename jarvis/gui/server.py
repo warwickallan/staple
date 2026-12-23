@@ -544,6 +544,9 @@ def _unwrap_compressed_summary_text(txt: str, compressed_summary: Any) -> str:
     return cur
 
 
+_SHORTEN_DIVIDER_TEXT = "Chat shortened here. JARVIS now works from a summary of what's above."
+
+
 def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id: str = "", shortened_at: float | None = None) -> dict[str, Any]:
     """Read the latest active JARVIS thread from Hermes's existing state.db (read-only)."""
     db = hermes_home / "state.db"
@@ -578,7 +581,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 f"{started_col.replace('started_at', 's.started_at') if 'started_at' in sess_cols else 'NULL'}, "
                 f"({ ' + '.join(f'COALESCE(s.{c}, 0)' for c in tok_cols) if tok_cols else '0' }) "
                 "FROM sessions s "
-                "WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant') AND COALESCE(m.active, 1) = 1 AND COALESCE(m.compacted, 0) = 0) "
+                "WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant') AND (COALESCE(m.active, 1) = 1 OR COALESCE(m.compacted, 0) = 1)) "
                 "ORDER BY s.started_at DESC LIMIT 1"
             ).fetchone()
         if row is None:
@@ -591,10 +594,13 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
         msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
         tool_col = "tool_name" if "tool_name" in msg_cols else "NULL AS tool_name"
         comp_col = "_compressed_summary" if "_compressed_summary" in msg_cols else "0 AS _compressed_summary"
-        fetch_limit = max(int(limit) * 6, 120)
+        active_col = "COALESCE(active, 1)" if "active" in msg_cols else "1"
+        compacted_col = "COALESCE(compacted, 0)" if "compacted" in msg_cols else "0"
+        uid_col = "message_uid" if "message_uid" in msg_cols else "NULL AS message_uid"
+        fetch_limit = max(int(limit) * 12, 400)
         msgs = conn.execute(
-            f"SELECT role, content, timestamp, {tool_col}, {comp_col} FROM messages WHERE session_id = ? "
-            "AND role IN ('user', 'assistant', 'tool') AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0 "
+            f"SELECT role, content, timestamp, {tool_col}, {comp_col}, {active_col}, {compacted_col}, {uid_col} FROM messages WHERE session_id = ? "
+            "AND role IN ('user', 'assistant', 'tool') AND (COALESCE(active, 1) = 1 OR COALESCE(compacted, 0) = 1) "
             "ORDER BY id DESC LIMIT ?",
             (sid, fetch_limit),
         ).fetchall()
@@ -613,28 +619,59 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
             "WHERE session_id = ? AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0",
             (sid,),
         ).fetchone()
-        items = []
+        live_uids: set[str] = set()
+        live_fallback_keys: set[tuple[str, str, Any]] = set()
+        for role, content, ts, _tool_name, compressed_summary, act, cmp, uid in msgs:
+            if role not in ("user", "assistant"):
+                continue
+            if int(act or 0) == 1 and int(cmp or 0) == 0:
+                unwrapped = _unwrap_compressed_summary_text(str(content or "").strip(), compressed_summary)
+                if not unwrapped:
+                    continue
+                uid_str = str(uid or "").strip()
+                if uid_str:
+                    live_uids.add(uid_str)
+                else:
+                    live_fallback_keys.add((role, unwrapped, ts))
+        archived_items: list[dict[str, Any]] = []
+        live_items: list[dict[str, Any]] = []
+        seen_msg_keys: set[tuple[Any, ...]] = set()
+        seen_tool_keys: set[tuple[Any, ...]] = set()
         pending_brain_sources: list[dict[str, str]] = []
         pending_brain_names: list[str] = []
         turn_answer: dict[str, Any] | None = None   # as on the live screen, a turn's sources go with its last words
-        for role, content, ts, tool_name, compressed_summary in msgs:
-            txt = str(content or "").strip()
+        for role, content, ts, tool_name, compressed_summary, act, cmp, uid in msgs:
+            raw_txt = str(content or "").strip()
+            uid_str = str(uid or "").strip()
             if role == "tool":
+                t_key: tuple[Any, ...] = ("uid", uid_str) if uid_str else ("tool", str(tool_name or ""), raw_txt, ts)
+                if t_key in seen_tool_keys:
+                    continue
+                seen_tool_keys.add(t_key)
                 if is_brain_tool_name(tool_name):
-                    b_name, b_srcs = extract_brain_tool_sources(tool_name, txt)
+                    b_name, b_srcs = extract_brain_tool_sources(tool_name, raw_txt)
                     if b_name:
                         pending_brain_names.append(b_name)
                     if b_srcs:
                         pending_brain_sources.extend(b_srcs)
                 continue
-            txt = _unwrap_compressed_summary_text(txt, compressed_summary)
+            txt = _unwrap_compressed_summary_text(raw_txt, compressed_summary)
             if not txt:
                 continue
+            m_key: tuple[Any, ...] = ("uid", uid_str) if uid_str else ("msg", role, txt, ts)
+            if m_key in seen_msg_keys:
+                if role == "assistant":
+                    pending_brain_sources = []
+                    pending_brain_names = []
+                continue
+            seen_msg_keys.add(m_key)
+            in_live = (uid_str in live_uids) if uid_str else ((role, txt, ts) in live_fallback_keys or (int(act or 0) == 1 and int(cmp or 0) == 0))
+            target_list = live_items if in_live else archived_items
             if role == "user":
                 pending_brain_sources = []
                 pending_brain_names = []
                 turn_answer = None
-                items.append({"role": role, "text": txt, "ts": ts, "sources": [], "brain_sources": []})
+                target_list.append({"role": role, "text": txt, "ts": ts, "sources": [], "brain_sources": []})
                 continue
             sources = list(dict.fromkeys(CARD_ID_RE.findall(txt))) if role == "assistant" else []
             brain_sources = _dedupe_brain_sources(pending_brain_sources) if role == "assistant" else []
@@ -648,9 +685,12 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
             if role == "assistant":
                 item["brain"] = _infer_brain_from_text(txt, str(model or ""))
                 turn_answer = item
-            items.append(item)
+            target_list.append(item)
+        items = archived_items + ([{"role": "note", "kind": "shorten", "text": _SHORTEN_DIVIDER_TEXT}] if archived_items else []) + live_items
         if len(items) > limit:
             items = items[-limit:]
+            if items and items[0].get("kind") == "shorten":
+                items = items[1:]
         shortened_ts = comp_row[0] if (comp_row and comp_row[0] is not None) else (started_at if parent_sid else None)
         last_short = _format_utc_ts(shortened_ts)
         jsonl_ctx, jsonl_total = _session_usage_from_jsonl(hermes_home, str(sid or ""), shortened_at)

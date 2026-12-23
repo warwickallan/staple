@@ -2712,8 +2712,10 @@ print(json.dumps({
     "thread_overflow_x_hidden": bool(thread_wrap_css and "overflow-x: hidden" in thread_wrap_css.group(1)),
 }))
 `);
-  assert.deepEqual(res.roles, ['user', 'assistant', 'user']);
+  assert.deepEqual(res.roles, ['user', 'note', 'user', 'assistant', 'user']);
   assert.deepEqual(res.texts, [
+    'Old compacted ask',
+    "Chat shortened here. JARVIS now works from a summary of what's above.",
     'Keep talking about the lighthouse. What does --- END OF CONTEXT SUMMARY --- mean?',   // the same words in a real message cut nothing
     'Claude: Continuing on the lighthouse.',
     '[CONTEXT COMPACTION — REFERENCE ONLY] Please explain what --- END OF CONTEXT SUMMARY --- means.',
@@ -2723,4 +2725,128 @@ print(json.dumps({
   assert.equal(res.msg_min_width_0, true);
   assert.equal(res.panel_wraps, true);   // a passage's long link must not push the Sources panel sideways
   assert.equal(res.thread_overflow_x_hidden, true);
+});
+
+test('jarvis gui: #378 keeps earlier messages above one thin line across one and two shortenings without duplicates', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, re, sqlite3, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+LINE = "Chat shortened here. JARVIS now works from a summary of what's above."
+handoff = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.\\n\\n"
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+)
+
+def make_db(td):
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    c = sqlite3.connect(td / "state.db")
+    c.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL, parent_session_id TEXT)")
+    c.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, "
+        "tool_name TEXT, timestamp REAL, token_count INTEGER, _compressed_summary INTEGER NOT NULL DEFAULT 0, "
+        "active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0, message_uid TEXT)"
+    )
+    c.execute("INSERT INTO sessions VALUES ('s1', 'claude-sonnet-5-5', 'Shorten test', 1700000000.0, NULL)")
+    return c
+
+def ins(c, role, content, ts, *, tok=100, cs=0, act=1, cmp=0, uid=None, tool=None):
+    c.execute(
+        "INSERT INTO messages (session_id, role, content, tool_name, timestamp, token_count, _compressed_summary, active, compacted, message_uid) "
+        "VALUES ('s1', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (role, content, tool, ts, tok, cs, act, cmp, uid),
+    )
+
+# 1. One shortening: rows 1-4 archived (compacted=1), rows 5-6 re-inserted as active tail + summary + new rows 7-8
+with tempfile.TemporaryDirectory() as d1:
+    td1 = Path(d1)
+    c = make_db(td1)
+    ins(c, "user", "First ask", 1700000010.0, tok=500, act=0, cmp=1, uid="u1")
+    ins(c, "assistant", "Claude: First reply.", 1700000011.0, tok=500, act=0, cmp=1, uid="a1")
+    ins(c, "user", "Second ask", 1700000020.0, tok=500, act=0, cmp=1, uid="u2")
+    ins(c, "assistant", "Claude: Second reply.", 1700000021.0, tok=500, act=0, cmp=1, uid="a2")
+    ins(c, "user", "Third ask", 1700000030.0, tok=200, act=0, cmp=1, uid="u3")
+    ins(c, "assistant", "Claude: Third reply.", 1700000031.0, tok=200, act=0, cmp=1, uid="a3")
+    # Re-inserted active window: summary + copies of u3/a3 + new turn u4/a4
+    ins(c, "assistant", handoff, 1700000025.0, tok=300, cs=1, act=1, cmp=0, uid="sum1")
+    ins(c, "user", "Third ask", 1700000030.0, tok=200, act=1, cmp=0, uid="u3")
+    ins(c, "assistant", "Claude: Third reply.", 1700000031.0, tok=200, act=1, cmp=0, uid="a3")
+    ins(c, "user", "Fourth ask", 1700000040.0, tok=150, act=1, cmp=0, uid="u4")
+    ins(c, "assistant", "Claude: Fourth reply.", 1700000041.0, tok=150, act=1, cmp=0, uid="a4")
+    c.commit(); c.close()
+    st1 = TestClient(create_app(hermes_home=td1, auth_checker=lambda r: True)).get("/jarvis-api/state").json()
+
+# 2. Second shortening on the same chat: u3/a3/u4/a4 archived too, a4 kept in active tail with u5/a5 -> ONE line moved after a4!
+with tempfile.TemporaryDirectory() as d2:
+    td2 = Path(d2)
+    c = make_db(td2)
+    # Round 0
+    ins(c, "user", "First ask", 1700000010.0, tok=500, act=0, cmp=1, uid="u1")
+    ins(c, "assistant", "Claude: First reply.", 1700000011.0, tok=500, act=0, cmp=1, uid="a1")
+    ins(c, "user", "Second ask", 1700000020.0, tok=500, act=0, cmp=1, uid="u2")
+    ins(c, "assistant", "Claude: Second reply.", 1700000021.0, tok=500, act=0, cmp=1, uid="a2")
+    ins(c, "user", "Third ask", 1700000030.0, tok=200, act=0, cmp=1, uid="u3")
+    ins(c, "assistant", "Claude: Third reply.", 1700000031.0, tok=200, act=0, cmp=1, uid="a3")
+    # Round 1 (now archived too)
+    ins(c, "assistant", handoff, 1700000025.0, tok=300, cs=1, act=0, cmp=1, uid="sum1")
+    ins(c, "user", "Third ask", 1700000030.0, tok=200, act=0, cmp=1, uid="u3")
+    ins(c, "assistant", "Claude: Third reply.", 1700000031.0, tok=200, act=0, cmp=1, uid="a3")
+    ins(c, "user", "Fourth ask", 1700000040.0, tok=150, act=0, cmp=1, uid="u4")
+    ins(c, "assistant", "Claude: Fourth reply.", 1700000041.0, tok=150, act=0, cmp=1, uid="a4")
+    # Round 2 (current active window: merged summary carrying u4, plus a4, u5, a5)
+    ins(c, "user", handoff + "\\n\\nFourth ask", 1700000040.0, tok=350, cs=1, act=1, cmp=0, uid="u4")
+    ins(c, "assistant", "Claude: Fourth reply.", 1700000041.0, tok=150, act=1, cmp=0, uid="a4")
+    ins(c, "user", "Fifth ask", 1700000050.0, tok=120, act=1, cmp=0, uid="u5")
+    ins(c, "assistant", "Claude: Fifth reply.", 1700000051.0, tok=120, act=1, cmp=0, uid="a5")
+    c.commit(); c.close()
+    st2 = TestClient(create_app(hermes_home=td2, auth_checker=lambda r: True)).get("/jarvis-api/state").json()
+
+html = Path("jarvis/gui/index.html").read_text(encoding="utf-8")
+div_css = re.search(r"\\.thread-divider\\s*\\{([^}]*)\\}", html)
+
+print(json.dumps({
+    "one_msgs": [(m["role"], m["text"]) for m in st1["thread"]["messages"]],
+    "one_chat_tokens": st1["usage"]["chat_tokens"],
+    "one_last_short": st1["usage"]["last_shortened"],
+    "two_msgs": [(m["role"], m["text"]) for m in st2["thread"]["messages"]],
+    "two_chat_tokens": st2["usage"]["chat_tokens"],
+    "two_last_short": st2["usage"]["last_shortened"],
+    "has_divider_css": bool(div_css and "overflow-wrap" in div_css.group(1)),
+}))
+`);
+  const LINE = "Chat shortened here. JARVIS now works from a summary of what's above.";
+  assert.deepEqual(res.one_msgs, [
+    ['user', 'First ask'],
+    ['assistant', 'Claude: First reply.'],
+    ['user', 'Second ask'],
+    ['assistant', 'Claude: Second reply.'],
+    ['note', LINE],
+    ['user', 'Third ask'],
+    ['assistant', 'Claude: Third reply.'],
+    ['user', 'Fourth ask'],
+    ['assistant', 'Claude: Fourth reply.'],
+  ]);
+  assert.equal(res.one_chat_tokens, 1000);
+  assert.equal(res.one_last_short.endsWith('UTC'), true);
+
+  // Second shortening moves the single line after Third reply (Fourth ask+reply stay live with Fifth)
+  assert.deepEqual(res.two_msgs, [
+    ['user', 'First ask'],
+    ['assistant', 'Claude: First reply.'],
+    ['user', 'Second ask'],
+    ['assistant', 'Claude: Second reply.'],
+    ['user', 'Third ask'],
+    ['assistant', 'Claude: Third reply.'],
+    ['note', LINE],
+    ['user', 'Fourth ask'],
+    ['assistant', 'Claude: Fourth reply.'],
+    ['user', 'Fifth ask'],
+    ['assistant', 'Claude: Fifth reply.'],
+  ]);
+  assert.equal(res.two_chat_tokens, 740);
+  assert.equal(res.two_last_short.endsWith('UTC'), true);
+  assert.equal(res.has_divider_css, true);
 });
