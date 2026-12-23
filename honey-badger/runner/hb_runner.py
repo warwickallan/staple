@@ -47,7 +47,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23h-card"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23i-card"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -241,7 +241,7 @@ def card_busy(model):
         size = next(m["size"] for m in ask_ollama("/api/tags")["models"] if m["name"] == model)
     except Exception:
         return None
-    if free < size * 1.1 and others:                           # its files, and about a tenth more for the room it works in
+    if free < size * 1.2 and others:                           # its files, and the room it works in (measured: 18.6 GB of files takes 21.7)
         return others
     if free < size * 0.5:
         return f"less than half of {model} would fit on the graphics card, so it would be too slow"
