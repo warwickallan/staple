@@ -35,6 +35,7 @@ import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
+import { personStartedRunSince } from "./repeated-automatic-runs.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
@@ -509,10 +510,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         openChildren: childCounts.get(issue.id) ?? 0,
         reviewPending: executionState.status === "pending" || Boolean(executionState.reviewRequest),
         activeRecoveryAction: action ? { id: action.id, cause: action.cause, ownerType: action.ownerType,
-          // A status change or a newer run since the notice means someone has answered it.
+          // A status change, or a run a person started, since the notice is the answer to it.
           awaitingPerson: action.ownerType === "board" && action.wakePolicy?.reason === "automatic_follow_up_limit"
-            && action.evidence?.latestRunId === latest?.id
-            && Number(action.evidence?.sourceStatusVersion ?? issue.statusVersion) === issue.statusVersion,
+            && Number(action.evidence?.sourceStatusVersion ?? issue.statusVersion) === issue.statusVersion
+            && !await personStartedRunSince(database, issue, action.evidence?.latestRunId),
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
           continuedBySweep: !writerRefusedIssueIds.has(issue.id) && strandedHoldContinuesAutomatically(action,
             strandedRuns.get(String(action.evidence?.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,

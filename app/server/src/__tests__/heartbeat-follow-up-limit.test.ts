@@ -227,6 +227,14 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
       contextSnapshot: { issueId: f.issueId, taskId: f.issueId, ...contextSnapshot }, ...values }).returning();
     return run!;
   }
+  async function startedBy(f: Fixture, actor: "user" | "agent" | "system", context: Record<string, unknown>,
+    values: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      reason: String(context.wakeReason), payload: { issueId: f.issueId }, status: "completed", requestedByActorType: actor }).returning();
+    const run = await endedRun(f, 30, context, { wakeupRequestId: wake!.id, ...values });
+    await db.update(agentWakeupRequests).set({ runId: run.id }).where(eq(agentWakeupRequests.id, wake!.id));
+    return run;
+  }
   const sweepRun = (f: Fixture, minutes: number, values: Partial<typeof heartbeatRuns.$inferInsert> = {}) =>
     endedRun(f, minutes, { wakeReason: "issue_continuation_needed", source: SWEEP }, values);
   async function saveDocument(f: Fixture, runId: string, key: string) {
@@ -286,7 +294,7 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
   it.each([
     ["the task's status changes", async (f: Fixture) => { await db.update(issues)
       .set({ statusVersion: sql`${issues.statusVersion} + 1` }).where(eq(issues.id, f.issueId)); }],
-    ["a run a person's comment started has ended", async (f: Fixture) => { await endedRun(f, 30, { wakeReason: "issue_commented" }); }],
+    ["a run a person's comment started has ended", async (f: Fixture) => { await startedBy(f, "user", { wakeReason: "issue_commented" }); }],
     ["a later run is cut off", async (f: Fixture) => { await endedRun(f, 30, { wakeReason: "issue_commented" },
       { status: "interrupted", errorCode: "server_shutdown_interrupted" }); }],
   ] as Array<[string, (f: Fixture) => Promise<void>]>)("starts no automatic run while a notice waits for a person, until %s", async (_name, act) => {
@@ -377,6 +385,27 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     const [notice] = (await db.select().from(issueComments)).filter(comment => comment.authorType === "system");
     expect(notice!.body).toBe("The agent finished its follow-up run without saying whether this task is done, so Paperclip has stopped starting it. "
       + "Mark the task done if it is, or comment to tell the agent what to do.");
+    expect(await check(f)).toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "board_confirmation" } });
+    expect(await sweepWakes()).toHaveLength(0);
+  });
+
+  it.each([
+    ["an automatic run", "system", { wakeReason: "issue_continuation_needed", source: SWEEP }, {}],
+    ["a timer run", "system", { wakeReason: "heartbeat_timer" }, { invocationSource: "timer" }],
+    ["another agent's comment", "agent", { wakeReason: "issue_commented" }, {}],
+  ] as const)("leaves the notice standing after %s", async (_name, actor, context, values) => {
+    const f = await fixture();
+    const repairId = await endedFollowUp(f);
+    expect(await f.recovery.reconcileLegacyContinuation(repairId)).toBe("escalated");
+    const newer = await startedBy(f, actor, context, values);
+    const stands = async () => {
+      await f.recovery.reconcileActiveRecoveryActions({ companyId: f.companyId });
+      expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active")).toMatchObject([{ ownerType: "board" }]);
+    };
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, newer.id));
+    await stands();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: ago(29) }).where(eq(heartbeatRuns.id, newer.id));
+    await stands();
     expect(await check(f)).toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "board_confirmation" } });
     expect(await sweepWakes()).toHaveLength(0);
   });

@@ -1,5 +1,5 @@
-import { and, desc, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
-import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issueWorkProducts, type Db } from "@paperclipai/db";
+import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { activityLog, agentWakeupRequests, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issueWorkProducts, type Db } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { isAutomaticFollowUp } from "../../automatic-follow-up.js";
 
@@ -10,6 +10,20 @@ function statusChanged() {
   const details = activityLog.details;
   return sql`coalesce(${details}->>'toStatus', ${details}->>'status')
     <> coalesce(${details}#>>'{_previous,status}', ${details}->>'previousStatus', ${details}->>'fromStatus')`;
+}
+
+/** Whether a person has started a run on this task (a comment, Retry or a new assignment) since the run a notice is about.
+ * Automatic, timer and other agents' runs aren't an answer: they would clear the notice and let the runs go round again. */
+export async function personStartedRunSince(db: Db, issue: { id: string; companyId: string }, noticeRunId: unknown): Promise<boolean> {
+  if (typeof noticeRunId !== "string") return false;
+  const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, heartbeatRuns.companyId),
+      or(eq(agentWakeupRequests.runId, heartbeatRuns.id), eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))))
+    .where(and(eq(heartbeatRuns.companyId, issue.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
+      eq(agentWakeupRequests.requestedByActorType, "user"),
+      sql`${heartbeatRuns.createdAt} > (select notice_run.created_at from heartbeat_runs notice_run
+        where notice_run.id::text = ${noticeRunId} and notice_run.company_id = ${issue.companyId})`)).limit(1);
+  return rows.length > 0;
 }
 
 /** Whether any of these runs itself saved a document or work product, or changed the task's status. */

@@ -48,7 +48,7 @@ import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
-import { repeatedAutomaticRunsLeftTaskUnmoved, runsMovedTask } from "./repeated-automatic-runs.js";
+import { personStartedRunSince, repeatedAutomaticRunsLeftTaskUnmoved, runsMovedTask } from "./repeated-automatic-runs.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
 import { continuationAllowance } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
@@ -3950,7 +3950,10 @@ export function recoveryService(
         await Promise.all([
           readDispositionRepairDurableWaitingState(db, { issue }),
           healthyOpenChildIssues(issue),
-          sourceHasNewPathOutsideRecoveryAction(action),
+          // The spent follow-up's notice is a person's to answer, so only a run they started clears it.
+          parseObject(action.wakePolicy).reason === "automatic_follow_up_limit"
+            && !await personStartedRunSince(db, issue, parseObject(action.evidence).latestRunId)
+            ? false : sourceHasNewPathOutsideRecoveryAction(action),
         ]);
       const durablePathRestored =
         action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
