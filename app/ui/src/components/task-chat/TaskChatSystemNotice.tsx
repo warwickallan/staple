@@ -1,6 +1,6 @@
 import { useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "@/components/WorkspaceBaseRefRecovery";
 import { WorkspaceBaseRefRecoveryNotice } from "@/components/WorkspaceBaseRefRecoveryNotice";
-import { DispositionRecoveryNotice, useDispositionRecoverySnapshot } from "@/components/DispositionRecoveryNotice";
+import { DispositionRecoveryNotice, useDispositionRecoverySnapshot, useNoticeWaitsForPerson } from "@/components/DispositionRecoveryNotice";
 import { useId, useState } from "react";
 import { useProviderLimitMessage } from "@/hooks/useProviderLimitMessage";
 import {
@@ -63,7 +63,10 @@ export function TaskChatSystemNotice({
   const branchRecovery = useWorkspaceBaseRefRecovery(item.metadata);
   const workspaceRetry = useWorkspaceRetry(item.metadata);
   const streamlined = useStreamlinedTaskChatPresentation();
-  const [open, setOpen] = useState(Boolean(item.presentation?.detailsDefaultOpen));
+  // The task waits for a person to answer this notice: its words show without a click, with the Retry they mention.
+  const waitsForPerson = useNoticeWaitsForPerson(item.metadata) && Boolean(onTryAgainNoLiveExecutionPath) && !isNoLiveExecutionPathNotice(item);
+  const [toggled, setToggled] = useState<boolean | null>(null);
+  const open = toggled ?? (waitsForPerson || Boolean(item.presentation?.detailsDefaultOpen));
   const detailsId = useId();
   const body = useProviderLimitMessage(item.text);
   const { title, tone, detail } = humanizeSystemNotice({
@@ -82,7 +85,10 @@ export function TaskChatSystemNotice({
   const relative = item.createdAtIso ? timeAgo(item.createdAtIso) : undefined;
   const showTryAgain =
     Boolean(onTryAgainNoLiveExecutionPath) &&
-    isNoLiveExecutionPathNotice(item);
+    (waitsForPerson || isNoLiveExecutionPathNotice(item));
+  const tryAgainLabel = waitsForPerson
+    ? (tryAgainNoLiveExecutionPathPending ? "Retrying…" : "Retry")
+    : (tryAgainNoLiveExecutionPathPending ? "Trying again..." : "Try again");
   const handleTryAgain = () => {
     void Promise.resolve()
       .then(() => onTryAgainNoLiveExecutionPath?.())
@@ -108,7 +114,7 @@ export function TaskChatSystemNotice({
       <div className="flex max-w-(--pct-85) items-center gap-1.5">
         <button
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => setToggled(!open)}
           aria-expanded={open}
           aria-controls={detailsId}
           className={cn(
@@ -135,7 +141,7 @@ export function TaskChatSystemNotice({
             disabled={tryAgainNoLiveExecutionPathPending}
             data-testid="task-chat-no-live-path-try-again"
           >
-            {tryAgainNoLiveExecutionPathPending ? "Trying again..." : "Try again"}
+            {tryAgainLabel}
           </Button>
         ) : null}
       </div>
@@ -171,7 +177,7 @@ export function TaskChatSystemNotice({
                 disabled={tryAgainNoLiveExecutionPathPending}
                 data-testid="task-chat-no-live-path-try-again"
               >
-                {tryAgainNoLiveExecutionPathPending ? "Trying again..." : "Try again"}
+                {tryAgainLabel}
               </Button>
             </div>
           ) : null}
