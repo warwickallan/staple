@@ -522,6 +522,7 @@
     sessionRevision: null,
     pendingSubmission: null,
     pendingCompressReqId: null,
+    stopAsked: false,   // Stop pressed, Hermes hasn't answered yet
     lastEventSeq: 0,
     everConnected: false,
     reconnectDelayMs: 800,
@@ -700,7 +701,7 @@
     }
     if (evtType === "message.delta") {
       const delta = (payload && (payload.text || payload.delta)) || "";
-      if (!delta) return;
+      if (!delta || app.stoppedTurn) return;   // words still on their way when Stop landed: message.complete brings the kept text
       let last = app.messages[app.messages.length - 1];
       if (!last || last.role !== "assistant" || !last.streaming) {
         last = { role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] };
@@ -713,7 +714,7 @@
       return;
     }
     if (evtType === "message.interim") {
-      if (payload && !payload.already_streamed && payload.text) {
+      if (payload && !payload.already_streamed && payload.text && !app.stoppedTurn) {
         let last = app.messages[app.messages.length - 1];
         if (!last || last.role !== "assistant" || !last.streaming) {
           last = { role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] };
@@ -728,7 +729,12 @@
       const finalText = String((payload && payload.text) || "").trim();
       const modelStr = String((payload && payload.model) || "").toLowerCase();
       const stopped = Boolean(app.stoppedTurn || (payload && (payload.status === "interrupted" || payload.interrupted)));
+      const quiet = stopped || app.stopAsked;   // Stop was pressed, so don't read it out even if Hermes hasn't answered yet
+      app.stopAsked = false;
       let last = app.messages[app.messages.length - 1];
+      // The stopped answer is already shown above its "Stopped" note: finish that bubble, don't add another.
+      const kept = stopped && !(last && last.streaming) ? app.messages.slice(app.messages.map((m) => m.role).lastIndexOf("user") + 1).filter((m) => m.role === "assistant" && m.stopped).pop() : null;
+      if (kept && finalText) last = kept;
       if (!finalText) {
         if (last && last.role === "assistant" && last.streaming) {
           if (!String(last.text || "").trim()) {
@@ -741,7 +747,7 @@
         } else {
           last = null;
         }
-      } else if (!last || last.role !== "assistant" || !last.streaming) {
+      } else if (!kept && (!last || last.role !== "assistant" || !last.streaming)) {
         last = { role: "assistant", text: finalText, brain: app.brain, streaming: false, stopped, sources: [] };
         app.messages.push(last);
       } else {
@@ -771,7 +777,7 @@
       // Only the device that asked speaks the answer (server sets payload.speak=false on others).
       const shouldSpeak = !payload || payload.speak !== false;
       app.stoppedTurn = false;
-      if (last && last.text && !stopped && shouldSpeak) {
+      if (last && last.text && !quiet && shouldSpeak) {
         speakReply(last.text, { msgRef: last, full: false });
       } else {
         app.voiceState = stopped ? "interrupted" : "idle";
@@ -781,6 +787,7 @@
       return;
     }
     if (evtType === "turn.error" || evtType === "error") {
+      app.stopAsked = false;
       app.refusal = (payload && (payload.message || payload.error)) || "Turn failed";
       app.voiceState = "idle";
       render();
@@ -1057,13 +1064,14 @@
       app.audioAbort.abort();
       app.audioAbort = null;
     }
-    if (!app.ws || app.ws.readyState !== WebSocket.OPEN || !app.liveSessionId) {
+    if (prevState === "thinking" && (!app.ws || app.ws.readyState !== WebSocket.OPEN || !app.liveSessionId)) {
       app.stoppedTurn = false;
-      app.voiceState = prevState === "thinking" ? "thinking" : "idle";
+      app.voiceState = "thinking";
       app.refusal = "Could not stop: not connected to JARVIS.";
       render();
       return;
     }
+    app.stopAsked = prevState === "thinking";
     try {
       const interruptParams = { session_id: app.liveSessionId, hold_queue: true };
       if (typeof app.executionGeneration === "number") {
@@ -1071,12 +1079,18 @@
       }
       await rpcCall(app.ws, "session.interrupt", interruptParams);
     } catch (err) {
-      app.stoppedTurn = false;
-      app.voiceState = prevState === "thinking" ? "thinking" : "idle";
-      app.refusal = `Could not stop: ${(err && err.message) || err}`;
-      render();
-      return;
+      const running = app.stopAsked;   // false once the answer has ended
+      app.stopAsked = false;
+      // If only the voice was going, or an earlier Stop got there first, it has stopped whatever Hermes says.
+      if (prevState === "thinking" && app.voiceState !== "interrupted") {
+        app.stoppedTurn = false;
+        app.voiceState = running ? "thinking" : "idle";
+        app.refusal = `Could not stop: ${(err && err.message) || err}`;
+        render();
+        return;
+      }
     }
+    app.stopAsked = false;
     if (prevState === "thinking") app.stoppedTurn = true;
     finalizeStoppedMessages();
     app.voiceState = "interrupted";
