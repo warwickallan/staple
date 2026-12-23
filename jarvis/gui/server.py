@@ -758,6 +758,11 @@ class _SharedScreenHub:
         self.interrupt_rpc_uids: set[int] = set()
         self.mutate_rpc_uids: set[int] = set()
         self.shortened_at: float = 0.0
+        self.compress_in_flight: bool = False
+        self.compress_state: str = "idle"
+        self.compress_message: str = ""
+        self.compress_started_at: float = 0.0
+        self.compress_rpc_uid: int | None = None
         self.pending_futures: dict[int, asyncio.Future] = {}
         self.next_uid: int = 1
         self.last_prompt_ws: WebSocket | None = None
@@ -830,39 +835,78 @@ class _SharedScreenHub:
                     if not fut.done():
                         fut.set_result(msg)
                     continue
-                if uid is not None and uid in self.pending_rpc:
-                    target_ws, orig_id = self.pending_rpc.pop(uid)
-                    was_submit = uid in self.submit_rpc_uids
+                has_pending = uid is not None and uid in self.pending_rpc
+                is_submit = uid is not None and uid in self.submit_rpc_uids
+                is_interrupt = uid is not None and uid in self.interrupt_rpc_uids
+                is_mutate = uid is not None and uid in self.mutate_rpc_uids
+                if has_pending or is_submit or is_interrupt or is_mutate:
+                    target_ws, orig_id = self.pending_rpc.pop(uid, (None, None))
                     self.submit_rpc_uids.discard(uid)
-                    was_interrupt = uid in self.interrupt_rpc_uids
                     self.interrupt_rpc_uids.discard(uid)
-                    if was_submit and msg.get("error"):
+                    self.mutate_rpc_uids.discard(uid)
+                    if is_submit and msg.get("error"):
                         self.turn_in_flight = False
                         self.inflight_user_text = ""
-                    if was_interrupt and not msg.get("error"):
+                    if is_interrupt and not msg.get("error"):
                         self.turn_stopped = True
                         self.turn_in_flight = False
                         self.turn_brain_sources = []
                         self.turn_brain_names = []
-                    msg["id"] = orig_id
                     res = msg.get("result")
-                    if uid in self.mutate_rpc_uids:
-                        self.mutate_rpc_uids.discard(uid)
-                        if isinstance(res, dict) and res.get("status") != "noop":
-                            self.shortened_at = datetime.now(timezone.utc).timestamp()
                     if isinstance(res, dict):
                         self._adopt_meta(res)
                         if res.get("session_id"):
                             self.live_session_id = str(res["session_id"])
                             if res.get("stored_session_id"):
                                 self.stored_session_id = str(res["stored_session_id"])
-                    if target_ws in self.clients:
+                    is_compress_reply = (uid == self.compress_rpc_uid) or (is_mutate and self.compress_in_flight and self.compress_rpc_uid is None)
+                    if is_mutate and is_compress_reply:
+                        self.compress_in_flight = False
+                        self.compress_rpc_uid = None
+                        if msg.get("error"):
+                            err_obj = msg.get("error")
+                            err_txt = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj or "Could not shorten chat")
+                            self.compress_state = "error"
+                            self.compress_message = err_txt
+                            await self.broadcast_event(
+                                "session.shorten",
+                                {"state": "error", "message": err_txt, "error": err_txt},
+                                record=True,
+                            )
+                        elif isinstance(res, dict) and res.get("status") == "noop":
+                            self.compress_state = "noop"
+                            self.compress_message = "Nothing to shorten yet"
+                            await self.broadcast_event(
+                                "session.shorten",
+                                {"state": "noop", "message": self.compress_message},
+                                record=True,
+                            )
+                        else:
+                            self.shortened_at = datetime.now(timezone.utc).timestamp()
+                            self.compress_state = "done"
+                            self.compress_message = _SHORTEN_DIVIDER_TEXT
+                            await self.broadcast_event(
+                                "session.shorten",
+                                {
+                                    "state": "done",
+                                    "message": _SHORTEN_DIVIDER_TEXT,
+                                    "last_shortened": _format_utc_ts(self.shortened_at),
+                                    "result": res if isinstance(res, dict) else {},
+                                },
+                                record=True,
+                            )
+                    elif is_mutate and isinstance(res, dict) and res.get("status") != "noop":
+                        self.shortened_at = datetime.now(timezone.utc).timestamp()
+                    if has_pending and target_ws in self.clients:
+                        msg["id"] = orig_id
                         try:
                             await target_ws.send_text(json.dumps(msg))
                         except Exception:
                             pass
-                    if was_interrupt and not msg.get("error"):
+                    if is_interrupt and not msg.get("error"):
                         await self.broadcast_event("turn.stopped", {}, skip=target_ws)
+                    if is_mutate and not has_pending and not self.clients and not self.turn_in_flight:
+                        asyncio.create_task(self.close_if_idle())
                     continue
 
                 if msg.get("method") == "event" and isinstance(msg.get("params"), dict):
@@ -924,6 +968,7 @@ class _SharedScreenHub:
         finally:
             dropped = self.upstream is upstream
             drop_clients = list(self.clients) if dropped else []
+            was_compressing = self.compress_in_flight
             if dropped:
                 self.upstream = None
                 self.live_session_id = ""   # it died with the connection; the next resume gets a new one
@@ -933,6 +978,11 @@ class _SharedScreenHub:
                 self.inflight_user_text = ""
                 self.turn_brain_sources = []
                 self.turn_brain_names = []
+                if was_compressing:
+                    self.compress_in_flight = False
+                    self.compress_rpc_uid = None
+                    self.compress_state = "unknown"
+                    self.compress_message = "JARVIS doesn't know yet whether shortening finished because the connection dropped."
             for _, fut in list(self.pending_futures.items()):
                 if not fut.done():
                     fut.set_exception(RuntimeError("Upstream WebSocket closed"))
@@ -951,6 +1001,12 @@ class _SharedScreenHub:
             self.submit_rpc_uids.clear()
             self.interrupt_rpc_uids.clear()
             self.mutate_rpc_uids.clear()
+            if dropped and was_compressing:
+                await self.broadcast_event(
+                    "session.shorten",
+                    {"state": "unknown", "message": self.compress_message},
+                    record=True,
+                )
             if dropped:   # each page reconnects and resumes the thread on its next message
                 for ws in drop_clients:
                     try:
@@ -1072,9 +1128,18 @@ class _SharedScreenHub:
                 params["execution_generation"] = self.execution_generation
 
         if method == "session.mutate":
+            is_compress = params.get("operation") == "compress"
+            if is_compress and self.compress_in_flight:
+                if orig_id is not None:
+                    await client_ws.send_text(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": orig_id,
+                        "result": {"status": "working", "already_working": True},
+                    }))
+                return
             if self.revision is not None:
                 params["expected_revision"] = self.revision
-            if params.get("operation") == "compress" and self.execution_generation is not None:
+            if is_compress and self.execution_generation is not None:
                 params["expected_generation"] = self.execution_generation
 
         if method == "prompt.submit":
@@ -1110,6 +1175,18 @@ class _SharedScreenHub:
             self.interrupt_rpc_uids.add(uid)
         elif method == "session.mutate":
             self.mutate_rpc_uids.add(uid)
+            if params.get("operation") == "compress":
+                self.compress_in_flight = True
+                self.compress_rpc_uid = uid
+                self.compress_state = "working"
+                self.compress_message = "Shortening chat…"
+                self.compress_started_at = datetime.now(timezone.utc).timestamp()
+                await self.broadcast_event(
+                    "session.shorten",
+                    {"state": "working", "message": self.compress_message},
+                    skip=client_ws,
+                    record=False,
+                )
         try:
             await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
         except Exception:
@@ -1119,11 +1196,18 @@ class _SharedScreenHub:
                 self.inflight_user_text = ""
             elif method == "session.interrupt":
                 self.interrupt_rpc_uids.discard(uid)
+            elif method == "session.mutate":
+                self.mutate_rpc_uids.discard(uid)
+                if uid == self.compress_rpc_uid:
+                    self.compress_in_flight = False
+                    self.compress_rpc_uid = None
+                    self.compress_state = "unknown"
+                    self.compress_message = "JARVIS doesn't know yet whether shortening finished."
             raise
 
     async def close_if_idle(self) -> None:
         async with self.connect_lock:
-            if self.clients or self.turn_in_flight:
+            if self.clients or self.turn_in_flight or self.compress_in_flight:
                 return
             up = self.upstream
             task = self.upstream_task
@@ -1150,7 +1234,7 @@ class _SharedScreenHub:
         for uid, (target_ws, _) in list(self.pending_rpc.items()):
             if target_ws is ws:
                 self.pending_rpc.pop(uid, None)
-        if not self.clients and not self.turn_in_flight:
+        if not self.clients and not self.turn_in_flight and not self.compress_in_flight:
             await self.close_if_idle()
 
 
@@ -1291,6 +1375,12 @@ def create_app(
             "honesty": "fixed",
             "brain_connected": bool(brains),
             "brains": brains,
+            "shorten": {
+                "in_flight": hub.compress_in_flight,
+                "state": hub.compress_state,
+                "message": hub.compress_message,
+                "started_at": hub.compress_started_at,
+            },
             "usage": {
                 "day_utc": rep["day_utc"],
                 "calls": calls_today,
