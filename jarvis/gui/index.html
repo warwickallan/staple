@@ -1599,10 +1599,8 @@
         : (typeof st.context_length === "number" && st.context_length > 0 ? st.context_length : null);
       const liveCtx = (typeof st.context_tokens === "number" && st.context_tokens > 0) ? st.context_tokens : null;
       const curCtx = liveCtx !== null ? liveCtx : (typeof u.chat_tokens === "number" ? u.chat_tokens : null);
-      const stTokSum = (typeof st.input_tokens === "number" || typeof st.output_tokens === "number")
-        ? ((Number(st.input_tokens) || 0) + (Number(st.cache_read_tokens) || 0) + (Number(st.cache_write_tokens) || 0) + (Number(st.output_tokens) || 0))
-        : 0;
-      const convTok = stTokSum > 0 ? stTokSum : (typeof u.thread_tokens === "number" ? u.thread_tokens : curCtx);
+      // The saved total for the whole chat. Hermes's running counter starts again whenever it rebuilds the chat, so it isn't this.
+      const convTok = typeof u.thread_tokens === "number" ? u.thread_tokens : null;
       const fullnessText = (curCtx !== null && targetTok !== null)
         ? `${curCtx.toLocaleString()} / ${targetTok.toLocaleString()} (${Math.round(curCtx / targetTok * 100)}%)`
         : (curCtx !== null ? curCtx.toLocaleString() : "unknown");
@@ -1631,9 +1629,9 @@
           <h3>How full this chat is</h3>
           <div class="kv-grid">
             <span class="kv-k">Current fullness</span><span class="kv-v ${curCtx === null ? "kv-unknown" : ""}">${esc(fullnessText)}</span>
-            <span class="kv-k">Tokens in this chat</span><span class="kv-v ${convTok === null ? "kv-unknown" : ""}">${esc(convTokText)}</span>
+            <span class="kv-k">Tokens used (every turn added up)</span><span class="kv-v ${convTok === null ? "kv-unknown" : ""}">${esc(convTokText)}</span>
             <span class="kv-k">Shortening target</span><span class="kv-v ${targetTok === null ? "kv-unknown" : ""}">${esc(targetText)}</span>
-            <span class="kv-k">Last shortened</span><span class="kv-v ${!u.last_shortened || u.last_shortened === "unknown" ? "kv-unknown" : ""}">${esc(u.last_shortened || "unknown")}</span>
+            <span class="kv-k">Last shortened</span><span class="kv-v ${!u.last_shortened || /^(unknown|Time not known)/.test(u.last_shortened) ? "kv-unknown" : ""}">${esc(u.last_shortened || "unknown")}</span>
           </div>
           <div style="display:flex;gap:8px;margin-top:4px;">
             <button class="action-btn primary" id="btnShortenChat" type="button" ${shortenWorking ? "disabled" : ""} style="flex:1;">${shortenWorking ? "Shortening chat…" : "Shorten the chat"}</button>
@@ -1721,6 +1719,7 @@
           if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
           adoptSessionMeta(res, { replace: true });
           app.messages = [{ role: "note", text: "Started a fresh thread" }];
+          if (app.usage) Object.assign(app.usage, { thread_tokens: null, last_shortened: "unknown" });   // those were the old chat's
         } catch (err) {
           app.refusal = `Could not start fresh thread: ${err.message || err}`;
         }

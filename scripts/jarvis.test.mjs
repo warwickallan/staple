@@ -2576,7 +2576,7 @@ with tempfile.TemporaryDirectory() as d:
     await tick(60);
     if (withLiveUsage) {
       assert.equal(drawerHtml.includes('18,500 / 45,000 (41%)'), true);
-      assert.equal(drawerHtml.includes('26,500'), true);
+      assert.equal(drawerHtml.includes('25,500'), true);   // the saved total, not Hermes's running counter (26,500)
       assert.equal(drawerHtml.includes('88% remaining (12% used)'), true);
       assert.equal(drawerHtml.includes('Current week: 4% remaining'), true);   // the week is never hidden behind the session
       assert.equal(drawerHtml.includes('unknown'), true); // Gemini reset time still unknown
@@ -3121,4 +3121,149 @@ print(json.dumps(asyncio.run(run())))
   pRetry.socks.at(-1).onmessage({ data: JSON.stringify({ method: 'event', params: { seq: 3, type: 'session.shorten', payload: { state: 'done', last_shortened: '2026-12-23 20:31 UTC' } } }) });
   await pRetry.tick(30);
   assert.equal(pRetry.notes.slice(before).some((n) => n.cls === 'refusal-note'), false);
+});
+
+test('jarvis gui: #388 "Last shortened" is when it happened or says it is not known, and the token figure is the same after a reload', { skip: SCREEN_SKIP }, async () => {
+  // Rows shaped like the installed chat's: shortening copies the kept messages in again with their OLD times, and stores no time of its own.
+  const py = runPythonTest(`
+import asyncio, json, sqlite3, sys, tempfile, time
+from datetime import datetime, timezone
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+import gui.server as srv
+
+NOTE = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted.\\n\\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+fmt = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+hubs = []
+class Hub(srv._SharedScreenHub):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k); hubs.append(self)
+srv._SharedScreenHub = Hub
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    c = sqlite3.connect(td / "state.db")
+    c.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL, parent_session_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER)")
+    c.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, _compressed_summary INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0, message_uid TEXT)")
+    now = time.time()
+    c.execute("INSERT INTO sessions VALUES ('s1', 'claude-sonnet-5-5', 'T', ?, NULL, 76, 8404, 194629, 92861)", (now - 9000,))
+    def add(role, text, ts, uid, cs=0):
+        c.execute("INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, message_uid) VALUES ('s1', ?, ?, ?, ?, ?)", (role, text, ts, cs, uid))
+    def shorten_rows(ask, ask_ts, uid, reply, reply_ts, ruid):
+        c.execute("UPDATE messages SET active = 0, compacted = 1")
+        add("user", NOTE + "\\n\\n" + ask, ask_ts, uid, 1)
+        add("assistant", reply, reply_ts, ruid)
+        c.commit()
+    add("user", "First", now - 7300, "u1"); add("assistant", "Claude: One.", now - 7290, "a1")
+    add("user", "Second", now - 3700, "u2"); add("assistant", "Claude: Two.", now - 3600, "a2")
+    c.commit()
+    make = lambda: TestClient(srv.create_app(hermes_home=td, auth_checker=lambda r: True))
+    usage = lambda cl: cl.get("/jarvis-api/state").json()["usage"]
+    out = {"never": usage(make())["last_shortened"]}
+
+    # A tap an hour after the last message
+    page = make(); hub = hubs[-1]
+    class Hermes:
+        close_code = None
+        def __init__(self): self.q = asyncio.Queue()
+        def __aiter__(self): return self
+        async def __anext__(self): return json.dumps(await self.q.get())
+        async def send(self, t):
+            shorten_rows("Second", now - 3700, "u2", "Claude: Two.", now - 3600, "a2")
+            await self.q.put({"jsonrpc": "2.0", "id": json.loads(t)["id"], "result": {"status": "committed"}})
+    class Page:
+        async def send_text(self, t): pass
+    async def tap():
+        up = Hermes(); hub.upstream = up; hub.live_session_id = "live"; hub.stored_session_id = "s1"
+        task = asyncio.create_task(hub._read_upstream_loop(up))
+        await hub.handle_client_text(Page(), json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.mutate", "params": {"operation": "compress"}}))
+        for _ in range(200):
+            if hub.compress_state == "done": break
+            await asyncio.sleep(0.01)
+        task.cancel()
+    asyncio.run(tap())
+    out["tap_expected"] = fmt(hub.shortened_at)
+    out["tap"] = usage(page)["last_shortened"]
+    out["restarted"] = usage(make())["last_shortened"]          # the screen's own restart doesn't lose it
+
+    # Hermes then shortens by itself: nobody recorded when, so the tap's time must not stand in for it
+    add("user", "Third", now - 60, "u3"); add("assistant", "Claude: Three.", now - 50, "a3")
+    shorten_rows("Third", now - 60, "u3", "Claude: Three.", now - 50, "a3")
+    out["auto"] = usage(page)["last_shortened"]
+    out["auto_after"] = fmt(now - 50)
+
+    out["tokens"] = usage(page)["thread_tokens"]
+    # No saved total: the size of the live messages is a different measure, so it isn't shown in its place
+    c.execute("UPDATE sessions SET input_tokens = 0, output_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0")
+    c.execute("UPDATE messages SET token_count = 50"); c.commit()
+    out["tokens_unsaved"] = usage(page)["thread_tokens"]
+    # A fresh chat Hermes hasn't saved yet doesn't get the old chat's figures
+    c.execute("UPDATE sessions SET input_tokens = 500"); c.commit()
+    hub.stored_session_id = "not-saved-yet"
+    u = usage(page); out["fresh"] = [u["thread_tokens"], u["last_shortened"]]
+    c.close()
+print(json.dumps(out))
+`);
+  assert.equal(py.never, 'Not shortened yet');
+  assert.equal(py.tap, py.tap_expected);
+  assert.equal(py.restarted, py.tap_expected);
+  assert.equal(py.auto, `Time not known, after ${py.auto_after}`);
+  assert.equal(py.tokens, 295970);
+  assert.equal(py.tokens_unsaved, null);
+  assert.deepEqual(py.fresh, [null, 'unknown']);
+
+  // The page: Hermes's running counter (59,691 since it last rebuilt the chat) never replaces the saved total
+  const { readFileSync } = await import('node:fs');
+  const script = readFileSync(resolve(REPO_ROOT, 'jarvis/gui/index.html'), 'utf8').match(/<script>([\s\S]*)<\/script>/)[1];
+  const openPage = async ({ threadTokens, counter }) => {
+    const els = {}, socks = [];
+    let saved = threadTokens;
+    const mk = (id) => ({
+      id, value: '', textContent: '', innerHTML: '', className: '', dataset: {}, style: {}, scrollTop: 0, scrollHeight: 0,
+      classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, getAttribute: () => null, focus() {}, click() {},
+      addEventListener() {}, appendChild() {}, querySelectorAll: () => [], querySelector: () => null,
+    });
+    const $ = (id) => (els[id] ??= mk(id));
+    const fetch = async (u) => ({
+      ok: true, status: 200,
+      json: async () => (String(u).includes('/jarvis-api/state')
+        ? { active_brain: 'Claude', dials: {}, thread: { session_id: 's1', messages: [{ role: 'user', text: 'Hi' }] }, usage: { compaction_target: 40000, chat_tokens: 21015, thread_tokens: saved, last_shortened: 'Not shortened yet' } }
+        : { ticket: 't' }),
+    });
+    class WebSocket {
+      static OPEN = 1; readyState = 1;
+      constructor() { socks.push(this); setTimeout(() => this.onopen(), 2); }
+      send(raw) {
+        const m = JSON.parse(raw);
+        const result = m.method === 'session.stats' ? { context_tokens: 21015, ...counter }
+          : m.method === 'session.create' ? { session_id: 'live-2', stored_session_id: 's2' } : { session_id: 'live-1' };
+        if (m.method === 'session.create' && m.params.force_new) saved = null;
+        setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, result }) }), 2);
+      }
+      close() {}
+    }
+    const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => mk('d'), createElementNS: () => mk('s'), body: mk('body') };
+    new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, { addEventListener() {}, innerWidth: 390 }, fetch, WebSocket, { protocol: 'http:', host: '127.0.0.1:8465' });
+    const tick = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+    await tick();
+    $('btnOpenUsage').onclick();
+    await tick();
+    const row = () => $('drawerBody').innerHTML.match(/<span class="kv-k">(Tokens [^<]*)<\/span><span class="kv-v[^"]*">([^<]*)</).slice(1);
+    return { $, row, tick };
+  };
+  const running = await openPage({ threadTokens: 295970, counter: { input_tokens: 12, output_tokens: 3005, cache_read_tokens: 43675, cache_write_tokens: 12999 } });
+  const reloaded = await openPage({ threadTokens: 295970, counter: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 } });
+  assert.equal(running.row()[1], '295,970');
+  assert.deepEqual(reloaded.row(), running.row());
+  assert.match(running.row()[0], /every turn/);   // the label says what is counted
+  const unsaved = await openPage({ threadTokens: null, counter: { input_tokens: 12, output_tokens: 3005 } });
+  assert.equal(unsaved.row()[1], 'unknown');
+  // Start fresh: the old chat's total goes at once
+  await running.$('btnStartFresh').onclick();
+  running.$('btnOpenUsage').onclick();
+  assert.equal(running.row()[1], 'unknown');
+  await running.tick();
+  assert.equal(running.row()[1], 'unknown');
 });
