@@ -962,3 +962,210 @@ test('jarvis gui: Stop during an answer is not followed by that answer being rea
   await desktop.event('message.complete', { text: 'Claude: The next answer.' });
   assert.deepEqual(desktop.spoken, ['Claude: The next answer.']);
 });
+
+test('jarvis gui: accepts >1MiB Hermes WS frames (max_size=None), refuses .. paths, non-blocking slow board, speaker-only TTS, and reconnect catch-up', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sys, tempfile, threading, time
+from pathlib import Path
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+huge_text = "A" * (1_500_000)
+
+async def _upstream(ws):
+    async for msg in ws:
+        data = json.loads(msg)
+        m = data.get("method")
+        if m in ("session.create", "session.resume"):
+            await ws.send(json.dumps({
+                "jsonrpc": "2.0", "id": data["id"],
+                "result": {"session_id": "live-1", "stored_session_id": "db-1", "history": huge_text},
+            }))
+        elif m == "prompt.submit":
+            txt = (data.get("params") or {}).get("text", "")
+            await ws.send(json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": {"accepted": True}}))
+            await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.complete", "session_id": "live-1",
+                "payload": {"text": f"Claude: {txt}"}
+            }}))
+
+port_holder = {}
+ready_ev = threading.Event()
+def run_ws_srv():
+    async def runner():
+        srv = await websockets.serve(_upstream, "127.0.0.1", 0, max_size=None)
+        port_holder["port"] = srv.sockets[0].getsockname()[1]
+        ready_ev.set()
+        await asyncio.Future()
+    asyncio.run(runner())
+
+threading.Thread(target=run_ws_srv, daemon=True).start()
+ready_ev.wait(timeout=5)
+ws_base = f"ws://127.0.0.1:{port_holder['port']}"
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    def slow_board(tool, args):
+        time.sleep(0.55)
+        return []
+
+    app = create_app(
+        hermes_home=td,
+        ws_upstream_url=ws_base,
+        board_caller=slow_board,
+        auth_checker=lambda req: True,
+    )
+    client = TestClient(app)
+
+    # 3. Path traversal '..' refused (raw un-normalized ASGI path, single-encoded, double-encoded, backslash)
+    async def _raw_dotdot_status(raw_p: str) -> int:
+        statuses = []
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http", "path": raw_p, "raw_path": raw_p.encode("latin-1"), "query_string": b"", "headers": [(b"host", b"testserver")]}
+        async def _recv(): return {"type": "http.request", "body": b"", "more_body": False}
+        async def _send(msg):
+            if msg["type"] == "http.response.start":
+                statuses.append(msg["status"])
+        await app(scope, _recv, _send)
+        return statuses[0]
+
+    dotdot_codes = {
+        "raw": asyncio.run(_raw_dotdot_status("/api/../secret")),
+        "enc1": client.get("/api/%2e%2e/secret").status_code,
+        "enc2": client.get("/assets/%252e%252e/secret").status_code,
+        "slash_mix": client.get("/auth/a/..%2fsecret").status_code,
+        "backslash": client.get("/api/..%5csecret").status_code,
+    }
+    ws_dotdot = None
+    try:
+        with client.websocket_connect("/api/%2e%2e/ws"):
+            pass
+    except Exception:
+        ws_dotdot = True
+
+    # 2. Slow board call does NOT block WS chat or other routes
+    board_res_holder = {}
+    t_board = threading.Thread(target=lambda: board_res_holder.setdefault("status", client.get("/jarvis-api/board").status_code))
+    t_board.start()
+    time.sleep(0.05)
+    t_chat0 = time.monotonic()
+
+    # 1 & 4. >1MiB frame succeeds, and only asking device gets speak=True
+    with client.websocket_connect("/api/ws?profile=jarvis") as desktop:
+        with client.websocket_connect("/api/ws?profile=jarvis") as phone:
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {"profile": "jarvis"}}))
+            d_init = json.loads(desktop.receive_text())
+            chat_while_board_s = round(time.monotonic() - t_chat0, 3)
+
+            phone.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {"profile": "jarvis"}}))
+            p_init = json.loads(phone.receive_text())
+            phone_seq_before_sleep = p_init["result"]["seq"]
+
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": {"session_id": "live-1", "text": "hello"}}))
+            desktop.receive_text()
+            d_comp = json.loads(desktop.receive_text())
+            p_user = json.loads(phone.receive_text())
+            p_comp = json.loads(phone.receive_text())
+
+        # 5. Phone disconnects (sleeps); Desktop sends another turn; Phone reconnects and catches up
+        desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "prompt.submit", "params": {"session_id": "live-1", "text": "while sleeping"}}))
+        desktop.receive_text()
+        desktop.receive_text()
+        last_seq_seen_by_phone = p_comp["params"]["seq"]
+
+        with client.websocket_connect("/api/ws?profile=jarvis") as phone_woken:
+            phone_woken.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.resume", "params": {"session_id": "db-1", "after_seq": last_seq_seen_by_phone}}))
+            woken_ack = json.loads(phone_woken.receive_text())
+            missed_user = json.loads(phone_woken.receive_text())
+            missed_comp = json.loads(phone_woken.receive_text())
+
+    t_board.join(timeout=5)
+
+print(json.dumps({
+    "dotdot_codes": dotdot_codes,
+    "ws_dotdot": ws_dotdot,
+    "huge_history_len": len(d_init["result"]["history"]),
+    "chat_while_board_s": chat_while_board_s,
+    "board_status": board_res_holder.get("status"),
+    "d_speak": d_comp["params"]["payload"].get("speak"),
+    "p_speak": p_comp["params"]["payload"].get("speak"),
+    "p_user_text": p_user["params"]["payload"]["text"],
+    "missed_types": [missed_user["params"]["type"], missed_comp["params"]["type"]],
+    "missed_texts": [missed_user["params"]["payload"]["text"], missed_comp["params"]["payload"]["text"]],
+    "missed_speak": missed_comp["params"]["payload"].get("speak"),
+}))
+`);
+  assert.deepEqual(res.dotdot_codes, { raw: 400, enc1: 400, enc2: 400, slash_mix: 400, backslash: 400 });
+  assert.equal(res.ws_dotdot, true);
+  assert.equal(res.huge_history_len, 1500000);
+  assert.equal(res.chat_while_board_s < 0.35, true, `chat waited ${res.chat_while_board_s}s on slow board`);
+  assert.equal(res.board_status, 200);
+  assert.equal(res.d_speak, true);
+  assert.equal(res.p_speak, false);
+  assert.equal(res.p_user_text, 'hello');
+  assert.deepEqual(res.missed_types, ['user.message', 'message.complete']);
+  assert.deepEqual(res.missed_texts, ['while sleeping', 'Claude: while sleeping']);
+  assert.equal(res.missed_speak, false);
+});
+
+test('jarvis gui: browser page skips TTS when speak=false and reconnects on drop/visibilitychange with after_seq', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const tick = () => new Promise((r) => setTimeout(r, 25));
+
+  const els = {}, spoken = [], resumeCalls = [];
+  const docListeners = {};
+  const el = () => new Proxy({ classList: { add() {} }, dataset: {}, style: {} }, {
+    get: (o, k) => (k in o ? o[k] : k === 'querySelectorAll' ? () => [] : k === 'querySelector' ? () => null : () => {}),
+  });
+  const $ = (id) => (els[id] ??= el());
+
+  const sockets = [];
+  class WebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() {
+      sockets.push(this);
+      setTimeout(() => this.onopen && this.onopen(), 5);
+    }
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (m.method === 'session.create' || m.method === 'session.resume') {
+        resumeCalls.push({ method: m.method, after_seq: m.params?.after_seq });
+      }
+      setTimeout(() => {
+        this.onmessage && this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1', seq: 1 } }) });
+      }, 5);
+    }
+  }
+  const fetch = async (url, opts) => {
+    if (url.endsWith('/voice/tts')) spoken.push(JSON.parse(opts.body).text);
+    return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => ({ ticket: 't', thread: { session_id: 'db-1', messages: [] } }) };
+  };
+  const document = {
+    visibilityState: 'visible',
+    addEventListener: (ev, fn) => { (docListeners[ev] ??= []).push(fn); },
+    getElementById: $, createElement: el, createElementNS: el, body: el(),
+  };
+  const window = { addEventListener() {}, innerWidth: 1200 };
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, window, fetch, WebSocket, { protocol: 'http:', host: 'x' });
+  await tick();
+  await tick();
+  assert.equal(sockets.length, 1);
+
+  // Non-asking page receives message.complete with speak=false -> does NOT call TTS
+  sockets[0].onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.complete', seq: 2, payload: { text: 'Claude: For display only.', speak: false } } }) });
+  await tick();
+  assert.deepEqual(spoken, []);
+
+  // Drop socket (phone sleep) -> visibilitychange triggers immediate reconnect passing after_seq: 2
+  sockets[0].readyState = 3;
+  sockets[0].onclose({ code: 1006, reason: 'sleep' });
+  for (const fn of (docListeners.visibilitychange || [])) fn();
+  await tick();
+  await tick();
+  assert.equal(sockets.length >= 2, true);
+  assert.equal(resumeCalls.at(-1).after_seq, 2);
+});

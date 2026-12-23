@@ -20,7 +20,7 @@ import time
 from typing import Any, Awaitable, Callable
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -126,6 +126,22 @@ def is_same_screen_origin(headers: Any, host_header: str, scheme: str) -> bool:
     if not host or p.netloc.lower() != host:
         return False
     return p.scheme == expected_http_scheme
+
+
+def has_dotdot_path(raw_path: str) -> bool:
+    """Detect '..' path segments across raw, single-encoded, or double-encoded URL paths."""
+    cur = raw_path or ""
+    for _ in range(4):
+        norm = cur.replace("\\", "/")
+        for seg in norm.split("/"):
+            if seg == ".." or ".." in seg:
+                return True
+        decoded = unquote(cur)
+        if decoded == cur:
+            break
+        cur = decoded
+    norm = cur.replace("\\", "/")
+    return any(seg == ".." or ".." in seg for seg in norm.split("/"))
 
 
 def mcp_board_call(board_url: str, token: str, tool_name: str, arguments: dict[str, Any] | None = None) -> Any:
@@ -279,6 +295,25 @@ class _SharedScreenHub:
         self.pending_rpc: dict[int, tuple[WebSocket, Any]] = {}
         self.pending_futures: dict[int, asyncio.Future] = {}
         self.next_uid: int = 1
+        self.last_prompt_ws: WebSocket | None = None
+        self.event_seq: int = 0
+        self.recent_events: list[dict[str, Any]] = []
+
+    def _record_event(self, evt_type: str, session_id: str, payload: dict[str, Any]) -> int:
+        self.event_seq += 1
+        seq = self.event_seq
+        replay_payload = dict(payload)
+        if evt_type == "message.complete":
+            replay_payload["speak"] = False
+        self.recent_events.append({
+            "seq": seq,
+            "type": evt_type,
+            "session_id": session_id,
+            "payload": replay_payload,
+        })
+        if len(self.recent_events) > 100:
+            self.recent_events = self.recent_events[-100:]
+        return seq
 
     async def ensure_upstream(self, target: str, fwd_headers: dict[str, str], offered: list[str]) -> str | None:
         async with self.connect_lock:
@@ -288,6 +323,7 @@ class _SharedScreenHub:
                 target,
                 additional_headers=fwd_headers,
                 subprotocols=[websockets.Subprotocol(p) for p in offered] if offered else None,
+                max_size=None,
             )
             self.upstream_task = asyncio.create_task(self._read_upstream_loop(self.upstream))
             return getattr(self.upstream, "subprotocol", None)
@@ -325,6 +361,27 @@ class _SharedScreenHub:
                     if target_ws in self.clients:
                         try:
                             await target_ws.send_text(json.dumps(msg))
+                        except Exception:
+                            pass
+                    continue
+
+                if msg.get("method") == "event" and isinstance(msg.get("params"), dict):
+                    params = msg["params"]
+                    evt_type = str(params.get("type") or "")
+                    payload = dict(params.get("payload") or {})
+                    sid = str(params.get("session_id") or self.live_session_id)
+                    seq = None
+                    if evt_type in ("message.complete", "turn.error", "session.reset"):
+                        seq = self._record_event(evt_type, sid, payload)
+                    for ws in list(self.clients):
+                        per_payload = dict(payload)
+                        if evt_type == "message.complete":
+                            per_payload["speak"] = (ws is self.last_prompt_ws) if self.last_prompt_ws is not None else True
+                        out_params = {**params, "payload": per_payload}
+                        if seq is not None:
+                            out_params["seq"] = seq
+                        try:
+                            await ws.send_text(json.dumps({"jsonrpc": "2.0", "method": "event", "params": out_params}))
                         except Exception:
                             pass
                     continue
@@ -368,13 +425,30 @@ class _SharedScreenHub:
             except Exception:
                 pass
 
-    async def broadcast_event(self, evt_type: str, payload: dict[str, Any], *, skip: WebSocket | None = None) -> None:
+    async def broadcast_event(self, evt_type: str, payload: dict[str, Any], *, skip: WebSocket | None = None, record: bool = False) -> None:
+        params: dict[str, Any] = {"type": evt_type, "session_id": self.live_session_id, "payload": payload}
+        if record:
+            params["seq"] = self._record_event(evt_type, self.live_session_id, payload)
         frame = json.dumps({
             "jsonrpc": "2.0",
             "method": "event",
-            "params": {"type": evt_type, "session_id": self.live_session_id, "payload": payload},
+            "params": params,
         })
         await self.broadcast_raw(frame, skip=skip)
+
+    async def replay_since(self, client_ws: WebSocket, after_seq: int) -> None:
+        for ev in list(self.recent_events):
+            if ev["seq"] > after_seq:
+                await client_ws.send_text(json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "type": ev["type"],
+                        "session_id": ev["session_id"],
+                        "seq": ev["seq"],
+                        "payload": ev["payload"],
+                    },
+                }))
 
     async def call_upstream(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if self.upstream is None or getattr(self.upstream, "close_code", None) is not None:
@@ -400,6 +474,7 @@ class _SharedScreenHub:
 
         if method in ("session.create", "session.resume"):
             force_new = bool(params.pop("force_new", False))
+            after_seq_raw = params.pop("after_seq", None)
             async with self.session_lock:
                 if self.live_session_id and not force_new:
                     await client_ws.send_text(json.dumps({
@@ -408,9 +483,12 @@ class _SharedScreenHub:
                         "result": {
                             "session_id": self.live_session_id,
                             "stored_session_id": self.stored_session_id,
+                            "seq": self.event_seq,
                             "shared": True,
                         },
                     }))
+                    if isinstance(after_seq_raw, int):
+                        await self.replay_since(client_ws, after_seq_raw)
                     return
                 up_resp = await self.call_upstream(method, params)
                 res = up_resp.get("result")
@@ -420,6 +498,7 @@ class _SharedScreenHub:
                         self.stored_session_id = str(res["stored_session_id"])
                     elif method == "session.resume" and params.get("session_id"):
                         self.stored_session_id = str(params["session_id"])
+                    res["seq"] = self.event_seq
                 up_resp["id"] = orig_id
                 await client_ws.send_text(json.dumps(up_resp))
                 if force_new and isinstance(res, dict) and res.get("session_id"):
@@ -427,7 +506,10 @@ class _SharedScreenHub:
                         "session.reset",
                         {"session_id": self.live_session_id},
                         skip=client_ws,
+                        record=True,
                     )
+                elif isinstance(after_seq_raw, int):
+                    await self.replay_since(client_ws, after_seq_raw)
                 return
 
         if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress"):
@@ -437,10 +519,12 @@ class _SharedScreenHub:
             await self.broadcast_event("turn.stopped", {}, skip=client_ws)
 
         if method == "prompt.submit":
+            self.last_prompt_ws = client_ws
             await self.broadcast_event(
                 "user.message",
                 {"text": str(params.get("text") or ""), "session_id": self.live_session_id},
                 skip=client_ws,
+                record=True,
             )
 
         if self.upstream is None or getattr(self.upstream, "close_code", None) is not None:
@@ -539,6 +623,13 @@ def create_app(
 
     app = FastAPI(title="JARVIS GUI", docs_url=None, redoc_url=None)
 
+    @app.middleware("http")
+    async def reject_dotdot_middleware(req: Request, call_next) -> Response:
+        raw_path = (req.scope.get("raw_path") or b"").decode("latin-1")
+        if has_dotdot_path(raw_path) or has_dotdot_path(req.url.path):
+            return JSONResponse({"detail": "Invalid path"}, status_code=400)
+        return await call_next(req)
+
     @app.get("/", response_model=None)
     async def serve_index(req: Request) -> Response:
         if not await is_authenticated(req):
@@ -547,21 +638,25 @@ def create_app(
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @app.get("/jarvis-api/health")
-    def health() -> JSONResponse:
+    async def health() -> JSONResponse:
         services: dict[str, Any] = {}
         try:
-            call_board("waiting_approvals", {})
+            await asyncio.to_thread(call_board, "waiting_approvals", {})
             services["jarvis_board"] = {"ok": True, "status": 200}
         except Exception as exc:
             services["jarvis_board"] = {"ok": False, "error": type(exc).__name__}
+
+        def _probe(url: str) -> dict[str, Any]:
+            with urllib.request.urlopen(url, timeout=2) as r:
+                return {"ok": r.status < 400, "status": r.status}
+
         for name, url in (
             ("jarvis_voice", voice_url.replace("/v1", "/health")),
             ("jarvis_ears", ears_url.replace("/v1", "/health")),
             ("hermes_webapp", f"{webapp_url}/api/health"),
         ):
             try:
-                with urllib.request.urlopen(url, timeout=2) as r:
-                    services[name] = {"ok": r.status < 400, "status": r.status}
+                services[name] = await asyncio.to_thread(_probe, url)
             except Exception as exc:
                 services[name] = {"ok": False, "error": type(exc).__name__}
         return JSONResponse({
@@ -664,9 +759,11 @@ def create_app(
     async def board_summary(req: Request) -> JSONResponse:
         await require_api_auth(req)
         try:
-            waiting = call_board("waiting_approvals", {})
-            in_prog = call_board("list_cards", {"status": "in_progress"})
-            in_rev = call_board("list_cards", {"status": "in_review"})
+            waiting, in_prog, in_rev = await asyncio.gather(
+                asyncio.to_thread(call_board, "waiting_approvals", {}),
+                asyncio.to_thread(call_board, "list_cards", {"status": "in_progress"}),
+                asyncio.to_thread(call_board, "list_cards", {"status": "in_review"}),
+            )
             return JSONResponse({
                 "ok": True,
                 "read_only": True,
@@ -684,7 +781,7 @@ def create_app(
         if not CARD_ID_RE.fullmatch(clean):
             raise HTTPException(400, "Invalid card ID")
         try:
-            card = call_board("read_card", {"card": clean})
+            card = await asyncio.to_thread(call_board, "read_card", {"card": clean})
             return JSONResponse({"ok": True, "read_only": True, "card": card})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
@@ -767,6 +864,10 @@ def create_app(
     @app.websocket("/api/ws")
     async def proxy_hermes_ws(ws: WebSocket) -> None:
         """Shared bidirectional WebSocket hub to Hermes Webapp's /api/ws."""
+        raw_path = (ws.scope.get("raw_path") or b"").decode("latin-1")
+        if has_dotdot_path(raw_path) or has_dotdot_path(ws.url.path):
+            await ws.close(code=1008, reason="Invalid path")
+            return
         if not is_same_screen_origin(ws.headers, ws.headers.get("host", ""), ws.url.scheme):
             await ws.close(code=4403, reason="Cross-origin WebSocket refused")
             return

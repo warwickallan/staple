@@ -517,6 +517,10 @@
     refusal: "",
     dbSessionId: "",
     liveSessionId: "",
+    lastEventSeq: 0,
+    everConnected: false,
+    reconnectDelayMs: 800,
+    reconnectTimer: null,
     ws: null,
     wsReadyPromise: null,
     rpcNextId: 1,
@@ -685,9 +689,11 @@
       }
       render();
       // A stopped answer still ends with message.complete: that must not be read out.
+      // Only the device that asked speaks the answer (server sets payload.speak=false on others).
       const stopped = app.stoppedTurn || (payload && payload.status === "interrupted");
+      const shouldSpeak = !payload || payload.speak !== false;
       app.stoppedTurn = false;
-      if (last.text && !stopped) {
+      if (last.text && !stopped && shouldSpeak) {
         speakReply(last.text, { msgRef: last, full: false });
       } else {
         app.voiceState = "idle";
@@ -703,10 +709,40 @@
     }
   }
 
+  function scheduleReconnect() {
+    if (app.reconnectTimer) return;
+    const delay = app.reconnectDelayMs;
+    app.reconnectDelayMs = Math.min(8000, Math.round(app.reconnectDelayMs * 1.6));
+    app.reconnectTimer = setTimeout(() => {
+      app.reconnectTimer = null;
+      ensureWs().catch(() => scheduleReconnect());
+    }, delay);
+  }
+
+  async function syncAfterReconnect() {
+    try {
+      const { data } = await apiJson("/jarvis-api/state");
+      app.brain = data.active_brain || app.brain;
+      app.model = data.active_model || app.model;
+      app.dials = data.dials || app.dials;
+      app.usage = data.usage || app.usage;
+      const th = data.thread || {};
+      if (th.session_id) app.dbSessionId = th.session_id;
+      if (Array.isArray(th.messages) && th.messages.length) {
+        const curNonNote = app.messages.filter((m) => m.role !== "note").length;
+        if (th.messages.length > curNonNote) {
+          app.messages = th.messages;
+        }
+      }
+      render();
+    } catch {}
+  }
+
   async function ensureWs() {
     if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) return app.ws;
     if (app.wsReadyPromise) return app.wsReadyPromise;
 
+    const wasReconnect = app.everConnected;
     app.wsReadyPromise = (async () => {
       const tRes = await fetch("/api/webapp/socket-ticket?socket=gateway&profile=jarvis", { method: "POST" });
       if (tRes.status === 401) {
@@ -742,6 +778,7 @@
           if (app.ws === sock) {
             app.ws = null;
             app.liveSessionId = "";
+            if (app.everConnected) scheduleReconnect();
           }
           if (!settled) {
             settled = true;
@@ -759,6 +796,9 @@
               return;
             }
             if (msg.method === "event" && msg.params) {
+              if (typeof msg.params.seq === "number" && msg.params.seq > app.lastEventSeq) {
+                app.lastEventSeq = msg.params.seq;
+              }
               handleWsEvent(msg.params.type, msg.params.payload || {});
             } else if (msg.type) {
               handleWsEvent(msg.type, msg.payload || msg);
@@ -768,22 +808,33 @@
       });
 
       app.ws = ws;
+      app.everConnected = true;
+      app.reconnectDelayMs = 800;
+      if (app.reconnectTimer) {
+        clearTimeout(app.reconnectTimer);
+        app.reconnectTimer = null;
+      }
       // Attach or create the JARVIS live gateway session without letting dbSessionId overwrite it.
+      const attachParams = { profile: "jarvis", after_seq: app.lastEventSeq };
       if (app.dbSessionId) {
         try {
-          const res = await rpcCall(ws, "session.resume", { session_id: app.dbSessionId, profile: "jarvis" });
+          const res = await rpcCall(ws, "session.resume", { ...attachParams, session_id: app.dbSessionId });
           if (res && res.session_id) app.liveSessionId = res.session_id;
           if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+          if (res && typeof res.seq === "number" && !wasReconnect && res.seq > app.lastEventSeq) app.lastEventSeq = res.seq;
         } catch {
-          const created = await rpcCall(ws, "session.create", { profile: "jarvis" });
+          const created = await rpcCall(ws, "session.create", attachParams);
           app.liveSessionId = (created && created.session_id) || "";
           if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+          if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
         }
       } else {
-        const created = await rpcCall(ws, "session.create", { profile: "jarvis" });
+        const created = await rpcCall(ws, "session.create", attachParams);
         app.liveSessionId = (created && created.session_id) || "";
         if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+        if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
       }
+      if (wasReconnect) syncAfterReconnect();
       return ws;
     })();
 
@@ -1402,6 +1453,18 @@
     }
   };
   window.addEventListener("resize", () => { if (mapOpen) renderMapOverlay(); });
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && app.everConnected && (!app.ws || app.ws.readyState !== WebSocket.OPEN)) {
+        ensureWs().catch(() => scheduleReconnect());
+      }
+    });
+  }
+  window.addEventListener("online", () => {
+    if (app.everConnected && (!app.ws || app.ws.readyState !== WebSocket.OPEN)) {
+      ensureWs().catch(() => scheduleReconnect());
+    }
+  });
 
   $("btnOpenBrain").onclick = () => { app.drawer = app.drawer === "brain" ? null : "brain"; render(); };
   $("btnOpenSources").onclick = openSourcesDrawer;
