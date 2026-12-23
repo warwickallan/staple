@@ -411,6 +411,8 @@ type SuccessfulRunHandoffRecoveryEvidence = {
   maxHandoffAttempts: number;
 };
 
+const FOLLOW_UP_SPENT_NEXT_ACTION = "Mark the task done if it is, or comment to tell the agent what to do.";
+
 function compactRecoveryPresentation(title: string): IssueCommentPresentation {
   const normalizedTitle = title.trim();
   return {
@@ -4060,7 +4062,8 @@ export function recoveryService(
     terminalReason: string;
     legacyEpisode?: LegacyDispositionEpisode;
   }) {
-    if (input.terminalReason === "automatic_follow_up_limit") {
+    const followUpSpent = input.terminalReason === "automatic_follow_up_limit";
+    if (followUpSpent) {
       const active = await recoveryActionsSvc.getActiveForIssue(input.issue.companyId, input.issue.id);
       if (active?.kind === "deliberate_wait_without_target" && active.ownerType === "board" &&
         active.previousOwnerAgentId === input.issue.assigneeAgentId) {
@@ -4094,8 +4097,8 @@ export function recoveryService(
           sourceMaxAttempts: input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS,
           routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
         },
-        nextAction:
-          "The agent stopped without saying what happens next with this task. Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
+        nextAction: followUpSpent ? FOLLOW_UP_SPENT_NEXT_ACTION
+          : "The agent stopped without saying what happens next with this task. Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
         wakePolicy: {
           type: "board_escalation",
           reason: input.terminalReason,
@@ -4122,10 +4125,10 @@ export function recoveryService(
 
     await issuesSvc.addComment(
       input.issue.id,
-      [
-        input.terminalReason === "automatic_follow_up_limit"
-          ? "The automatic follow-up ended without a durable task disposition. No further automatic run will be queued."
-          : "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
+      // The task isn't Blocked here, so its Retry button is off: a comment is what starts the agent again.
+      followUpSpent ? "The agent finished its follow-up run without saying whether this task is done, so Paperclip has stopped starting it. "
+        + FOLLOW_UP_SPENT_NEXT_ACTION : [
+        "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,

@@ -16,6 +16,9 @@ export type DispositionRecoveryContextValue = {
   onRetry: (actionId: string) => Promise<void>;
 };
 
+/** This notice leaves the task's status alone, so Retry, which needs a Blocked task, isn't offered: a comment restarts the agent. */
+const FOLLOW_UP_SPENT = "automatic_follow_up_limit";
+
 const RecoveryContext = createContext<DispositionRecoveryContextValue | null>(null);
 export function DispositionRecoveryProvider({ value, children }: { value: DispositionRecoveryContextValue; children: ReactNode }) {
   return <RecoveryContext.Provider value={value}>{children}</RecoveryContext.Provider>;
@@ -56,7 +59,11 @@ export function dispositionRetryUnavailableReason(snapshot: DispositionRecoveryS
   return null;
 }
 
-function descriptionFor(snapshot: DispositionRecoverySnapshot) {
+function descriptionFor(snapshot: DispositionRecoverySnapshot, historical: boolean) {
+  if (snapshot.reason === FOLLOW_UP_SPENT) {
+    return `The agent finished its follow-up run without saying whether this task is done, so Paperclip ${historical
+      ? "stopped starting it." : "has stopped starting it. Mark the task done if it is, or comment to tell the agent what to do."}`;
+  }
   const start = "The agent stopped without recording an outcome or a next step.";
   if (snapshot.reason === "owner_budget_blocked") return `${start} Automatic recovery stopped because a spending or pause limit prevents the agent from running.`;
   if (snapshot.reason === "owner_not_invokable") return `${start} Automatic recovery stopped because the assigned agent is unavailable.`;
@@ -84,6 +91,7 @@ export function DispositionRecoveryNotice({ snapshot, createdAt, defaultExpanded
   const unavailableId = useId();
   const unavailableReason = dispositionRetryUnavailableReason(snapshot, context);
   const historical = Boolean(context && context.issue.activeRecoveryAction?.id !== snapshot.actionId);
+  const offersRetry = !historical && !(snapshot.reason === FOLLOW_UP_SPENT && context?.issue.status !== "blocked");
   const agentName = (snapshot.assigneeAgentId && context?.agentMap?.get(snapshot.assigneeAgentId)?.name) || "the assigned agent";
   const HeadingIcon = requested || historical ? Check : TriangleAlert;
 
@@ -112,17 +120,17 @@ export function DispositionRecoveryNotice({ snapshot, createdAt, defaultExpanded
             {requested ? "Retry requested" : historical ? "Agent needed attention" : "Agent needs attention"}
           </h2>
           <p className="text-sm leading-relaxed text-muted-foreground">
-            {requested ? `The task was returned to To do for ${agentName}.` : descriptionFor(snapshot)}
+            {requested ? `The task was returned to To do for ${agentName}.` : descriptionFor(snapshot, historical)}
           </p>
         </div>
-        {unavailableReason && !requested ? (
+        {unavailableReason && !requested && (offersRetry || historical) ? (
           <p id={unavailableId} className="text-xs leading-relaxed text-muted-foreground">
             {!historical && <span className="font-medium text-foreground">Retry unavailable. </span>}{unavailableReason}
           </p>
         ) : null}
         {error ? <p role="alert" className="text-sm text-destructive">Couldn’t confirm the retry. {error}</p> : null}
         <div className="flex flex-wrap items-center gap-2">
-          {!requested && !historical ? (
+          {!requested && offersRetry ? (
             <Button size="xs" variant="outline" disabled={pending || Boolean(unavailableReason)} aria-describedby={unavailableReason ? unavailableId : undefined} onClick={() => void retry()}>
               {pending ? <Loader2 aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" /> : <RotateCcw aria-hidden="true" className="size-3" />}
               {pending ? "Requesting retry…" : "Retry agent"}

@@ -286,6 +286,7 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
   it.each([
     ["the task's status changes", async (f: Fixture) => { await db.update(issues)
       .set({ statusVersion: sql`${issues.statusVersion} + 1` }).where(eq(issues.id, f.issueId)); }],
+    ["a run a person's comment started has ended", async (f: Fixture) => { await endedRun(f, 30, { wakeReason: "issue_commented" }); }],
     ["a later run is cut off", async (f: Fixture) => { await endedRun(f, 30, { wakeReason: "issue_commented" },
       { status: "interrupted", errorCode: "server_shutdown_interrupted" }); }],
   ] as Array<[string, (f: Fixture) => Promise<void>]>)("starts no automatic run while a notice waits for a person, until %s", async (_name, act) => {
@@ -373,6 +374,9 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId,
       authorType: "agent", createdByRunId: repairId, body: "I changed some files.", createdAt: ago(50) });
     expect(await f.recovery.reconcileLegacyContinuation(repairId)).toBe("escalated");
+    const [notice] = (await db.select().from(issueComments)).filter(comment => comment.authorType === "system");
+    expect(notice!.body).toBe("The agent finished its follow-up run without saying whether this task is done, so Paperclip has stopped starting it. "
+      + "Mark the task done if it is, or comment to tell the agent what to do.");
     expect(await check(f)).toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "board_confirmation" } });
     expect(await sweepWakes()).toHaveLength(0);
   });

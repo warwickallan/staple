@@ -509,8 +509,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         openChildren: childCounts.get(issue.id) ?? 0,
         reviewPending: executionState.status === "pending" || Boolean(executionState.reviewRequest),
         activeRecoveryAction: action ? { id: action.id, cause: action.cause, ownerType: action.ownerType,
-          // A status change since the notice is a person's or the agent's answer to it.
+          // A status change or a newer run since the notice means someone has answered it.
           awaitingPerson: action.ownerType === "board" && action.wakePolicy?.reason === "automatic_follow_up_limit"
+            && action.evidence?.latestRunId === latest?.id
             && Number(action.evidence?.sourceStatusVersion ?? issue.statusVersion) === issue.statusVersion,
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
           continuedBySweep: !writerRefusedIssueIds.has(issue.id) && strandedHoldContinuesAutomatically(action,
