@@ -1711,10 +1711,16 @@ print(json.dumps({"bullets": [s["title"] for s in bullets], "link": link, "quote
   assert.deepEqual(res.stopped, [[]]);                               // a stopped answer's sources don't show under the next one
 });
 
-test('jarvis gui: the Sources panel names the Brain from the Brain tool result, and never guesses', async () => {
+test('jarvis gui: the Sources panel names the Brain the server returned, and index.html keeps no duplicate Brain-tool parser', async () => {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-  const headingFor = async (toolCalls, answerText) => {
+  // Point 4 (#369): one copy of the Brain-source reader on server.py only
+  assert.equal(script.includes('SOURCE / CHUNK TRACE'), false);
+  assert.equal(script.includes('untrusted_tool_result'), false);
+  assert.equal(script.includes('extractBrainToolSources'), false);
+  assert.equal(script.includes('tool.complete'), false);
+
+  const headingFor = async (brainSourceName, answerText) => {
     const els = {}, pill = { dataset: { msgIdx: '1', brainIdx: '0' } }, socks = [];
     const el = () => new Proxy({ classList: { add() {} }, dataset: {}, style: {} }, {
       get: (o, k) => (k in o ? o[k] : k === 'querySelectorAll' ? (sel) => (sel === '[data-brain-idx]' ? [pill] : []) : k === 'querySelector' ? () => null : () => {}),
@@ -1734,21 +1740,20 @@ test('jarvis gui: the Sources panel names the Brain from the Brain tool result, 
     new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, { addEventListener() {}, innerWidth: 1200 }, fetch, WebSocket, { protocol: 'http:', host: 'x' });
     await new Promise((r) => setTimeout(r, 40));
     const sock = socks.at(-1);
-    for (const [toolName, brainHeader] of toolCalls) {
-      sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'tool.complete', payload: {
-        tool_id: 't1', name: toolName, is_error: false,
-        result: JSON.stringify({ result: `Q: q\n\n${brainHeader}\n\nSOURCE / CHUNK TRACE\n  • s1 / s1:1\n    Example Source (2026-12-22): https://example.com/${toolName}` }),
-      } } }) });
-    }
-    sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.complete', payload: { text: answerText, speak: false } } }) });
+    sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.complete', payload: {
+      text: answerText,
+      speak: false,
+      brain_source_name: brainSourceName,
+      brain_sources: [{ title: 'Example Source', date: '2026-12-22', url: 'https://example.com/a' }],
+    } } }) });
     await new Promise((r) => setTimeout(r, 30));
     pill.onclick();
     assert.doesNotMatch($('drawerBody').innerHTML, /unconnected|unwired/);
     return $('drawerBody').innerHTML.match(/<h3>(.*?) — /)[1].replace('&#39;', "'");
   };
-  assert.equal(await headingFor([['mcp__warwick_brain__ask', "From Warwick's Brain"]], 'Claude: Plain answer with no links.'), "Warwick's Brain");
-  assert.equal(await headingFor([['mcp__staple_brain__ask', "From Staple's Brain"]], 'Claude: Plain answer with no links.'), "Staple's Brain");
-  assert.equal(await headingFor([['mcp__warwick_brain__ask', "From Warwick's Brain"], ['mcp__staple_brain__ask', "From Staple's Brain"]], 'Claude: Combined answer.'), 'Brain');
+  assert.equal(await headingFor("Warwick's Brain", 'Claude: Plain answer with no links.'), "Warwick's Brain");
+  assert.equal(await headingFor("Staple's Brain", 'Claude: Plain answer with no links.'), "Staple's Brain");
+  assert.equal(await headingFor('Brain', 'Claude: Combined answer.'), 'Brain');
 });
 
 test('jarvis gui: sends Hermes webapp.public_url origin on REST and WS, fails at startup if missing, and refuses cross-origin at screen first', { skip: SCREEN_SKIP }, () => {
@@ -2220,4 +2225,168 @@ asyncio.run(main())
     ['--input-type=module', '-e', `(${runContractCheck.toString()})(${JSON.stringify(REPO_ROOT)}).then(() => process.exit(0), (e) => { console.error(e); process.exit(1); })`],
     { cwd: REPO_ROOT, stdio: 'inherit', timeout: 90000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }
   );
+});
+
+test('jarvis gui: Shorten chat noop, Stop leaves no empty bubble or keeps partial, and Stop broadcasts or shows refusal across desktop & phone width', { skip: SCREEN_SKIP }, async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { readFileSync } = await import('node:fs');
+
+  // 1. Server test: turn.stopped is broadcast ONLY after Hermes accepts session.interrupt, and NOT on refusal
+  const srv = runPythonTest(`
+import asyncio, json, sys
+sys.path.insert(0, "jarvis")
+from gui.server import _SharedScreenHub
+
+class CapWs:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+class FakeUp:
+    close_code = None
+    def __init__(self):
+        self.q = asyncio.Queue()
+        self.refuse = True
+    def __aiter__(self): return self
+    async def __anext__(self): return json.dumps(await self.q.get())
+    async def send(self, raw):
+        m = json.loads(raw)
+        if m["method"] == "session.interrupt" and self.refuse:
+            await self.q.put({"jsonrpc": "2.0", "id": m["id"], "error": {"code": 4001, "message": "stale_generation"}})
+        else:
+            await self.q.put({"jsonrpc": "2.0", "id": m["id"], "result": {"interrupted": True}})
+
+async def main():
+    hub = _SharedScreenHub("ws://x", "http://x")
+    d, p, up = CapWs(), CapWs(), FakeUp()
+    hub.clients.update([d, p]); hub.upstream = up; hub.live_session_id = "s1"; hub.execution_generation = 4
+    task = asyncio.create_task(hub._read_upstream_loop(up))
+    async def settle():
+        while not up.q.empty() or hub.pending_rpc: await asyncio.sleep(0.01)
+        await asyncio.sleep(0.01)
+    await hub.handle_client_text(d, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.interrupt", "params": {}}))
+    await settle()
+    after_refusal = {"d_errs": [m.get("error", {}).get("message") for m in d.sent if "error" in m], "p_events": [m.get("params", {}).get("type") for m in p.sent], "turn_stopped": hub.turn_stopped}
+    up.refuse = False
+    await hub.handle_client_text(d, json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session.interrupt", "params": {}}))
+    await settle()
+    after_accept = {"p_events": [m.get("params", {}).get("type") for m in p.sent], "turn_stopped": hub.turn_stopped}
+    task.cancel()
+    print(json.dumps({"after_refusal": after_refusal, "after_accept": after_accept}))
+
+asyncio.run(main())
+`);
+  assert.deepEqual(srv.after_refusal, { d_errs: ['stale_generation'], p_events: [], turn_stopped: false });
+  assert.deepEqual(srv.after_accept, { p_events: ['turn.stopped'], turn_stopped: true });
+
+  // 2. Client UI tests across BOTH desktop (1200px) and phone (390px) widths
+  const html = readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+
+  const runWidthSuite = async (innerWidth) => {
+    const els = {}, items = [], socks = [];
+    let mutateMode = 'noop', refuseInterrupt = false, drawerHtml = '';
+    const mk = (id) => {
+      const o = {
+        id, value: '', textContent: '', innerHTML: '', className: '',
+        classList: { add() {}, remove() {}, toggle() {} }, dataset: {}, style: {},
+        scrollTop: 0, scrollHeight: 0, onclick: null,
+        setAttribute() {}, getAttribute: () => null, focus() {}, click() {},
+        addEventListener(ev, fn) { if (ev === 'click') o.onclick = fn; },
+        appendChild(ch) {
+          if (id === 'threadWrap' && ch) items.push({ cls: String(ch.className || ''), html: String(ch.innerHTML || ''), text: String(ch.textContent || '') });
+        },
+        querySelectorAll: () => [], querySelector: () => null,
+      };
+      if (id === 'threadWrap') {
+        let h = '';
+        Object.defineProperty(o, 'innerHTML', { get: () => h, set(v) { h = String(v); if (!v) items.length = 0; } });
+      }
+      if (id === 'drawerBody') {
+        Object.defineProperty(o, 'innerHTML', { get: () => drawerHtml, set(v) { drawerHtml = String(v); } });
+      }
+      return o;
+    };
+    const $ = (id) => (els[id] ??= mk(id));
+    const fetch = async (u) => ({
+      ok: true, status: 200,
+      json: async () => String(u).includes('/state') ? ({
+        active_brain: 'Claude', active_model: 'claude-sonnet-5-5', voice: 'Jarvis Voice 1 (local)',
+        dials: { humour: 40, bluntness: 65, speak_up: 30 },
+        usage: { calls: 1, daily_call_limit: 200, limit_reached: false, reset_label: '00:00 UTC' },
+        thread: { session_id: 's1', messages: [] },
+      }) : ({ ticket: 't' }),
+    });
+    class WebSocket {
+      static OPEN = 1; readyState = 1;
+      constructor() { socks.push(this); setTimeout(() => this.onopen && this.onopen(), 5); }
+      send(raw) {
+        const m = JSON.parse(raw);
+        setTimeout(() => {
+          if (m.method === 'session.create' || m.method === 'session.resume') {
+            this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1', execution_generation: 2, revision: 1 } }) });
+          } else if (m.method === 'session.mutate') {
+            this.onmessage({ data: JSON.stringify({ id: m.id, result: { status: mutateMode, revision: mutateMode === 'noop' ? 1 : 2, execution_generation: 2 } }) });
+          } else if (m.method === 'session.interrupt') {
+            if (refuseInterrupt) this.onmessage({ data: JSON.stringify({ id: m.id, error: { code: 4001, message: 'stale_generation' } }) });
+            else this.onmessage({ data: JSON.stringify({ id: m.id, result: { interrupted: true } }) });
+          } else {
+            this.onmessage({ data: JSON.stringify({ id: m.id, result: { accepted: true } }) });
+          }
+        }, 5);
+      }
+      close() {}
+    }
+    const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => mk('d'), createElementNS: () => mk('s'), body: mk('body') };
+    new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, { addEventListener() {}, innerWidth }, fetch, WebSocket, { protocol: 'http:', host: '127.0.0.1:8465' });
+    const tick = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+    await tick(80);
+    const ws = socks.at(-1);
+
+    // Point 1: Shorten chat with nothing to shorten says "Nothing to shorten yet"
+    $('btnOpenUsage').onclick();
+    await tick(20);
+    await $('btnShortenChat').onclick();
+    await tick(40);
+    assert.equal(items.some((x) => x.cls === 'thread-note' && x.text === 'Nothing to shorten yet'), true);
+
+    // Point 2a: Stop after message.start (no delta yet) + empty interrupted message.complete -> NO empty assistant bubble
+    ws.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.start', payload: {} } }) });
+    await tick(20);
+    await $('btnTalkStop').onclick();
+    await tick(30);
+    ws.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.complete', payload: { text: '', status: 'interrupted', speak: false } } }) });
+    await tick(30);
+    assert.equal(items.some((x) => x.cls.includes('msg-jarvis')), false);
+    assert.equal(items.some((x) => x.cls === 'thread-note' && x.text === 'Stopped'), true);
+
+    // Point 2b: Stop after partial delta -> partial text stays, marked as Stopped
+    ws.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.start', payload: {} } }) });
+    ws.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.delta', payload: { text: 'Claude: Partial reply' } } }) });
+    await tick(20);
+    await $('btnTalkStop').onclick();
+    await tick(30);
+    const jarvisBubbles = items.filter((x) => x.cls.includes('msg-jarvis'));
+    assert.equal(jarvisBubbles.length, 1);
+    assert.equal(jarvisBubbles[0].html.includes('Claude: Partial reply'), true);
+    assert.equal(jarvisBubbles[0].html.includes('Stopped'), true);
+
+    // Point 3a: turn.stopped from another screen removes empty streaming bubble & shows "Stopped"
+    ws.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.start', payload: {} } }) });
+    ws.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'turn.stopped', payload: {} } }) });
+    await tick(30);
+    assert.equal(items.filter((x) => x.cls.includes('msg-jarvis')).length, 1);
+    assert.equal(items.filter((x) => x.cls === 'thread-note' && x.text === 'Stopped').length >= 2, true);
+
+    // Point 3b: Refused Stop shows refusal instead of claiming "Stopped"
+    const stoppedNotesBefore = items.filter((x) => x.cls === 'thread-note' && x.text === 'Stopped').length;
+    refuseInterrupt = true;
+    ws.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.start', payload: {} } }) });
+    await tick(20);
+    await $('btnTalkStop').onclick();
+    await tick(30);
+    assert.equal(items.some((x) => x.cls === 'refusal-note' && x.html.includes('Could not stop:') && x.html.includes('stale_generation')), true);
+    assert.equal(items.filter((x) => x.cls === 'thread-note' && x.text === 'Stopped').length, stoppedNotesBefore);
+  };
+
+  await runWidthSuite(1200);   // desktop
+  await runWidthSuite(390);    // phone
 });
