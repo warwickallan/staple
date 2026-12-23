@@ -4,11 +4,10 @@ import type { Agent, Issue, IssueCommentMetadata, IssueRecoveryAction } from "@p
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { timeAgo } from "@/lib/timeAgo";
-import { isNoticeForAction, personRecoveryAction } from "@/lib/person-recovery";
 
 export type DispositionRecoverySnapshot = NonNullable<IssueCommentMetadata["recovery"]>;
 export type DispositionRecoveryContextValue = {
-  issue: Pick<Issue, "status" | "assigneeAgentId" | "executionRunId" | "checkoutRunId" | "executionState" | "blockedBy" | "interruption"> & {
+  issue: Pick<Issue, "status" | "assigneeAgentId" | "executionRunId" | "checkoutRunId" | "executionState" | "blockedBy"> & {
     activeRecoveryAction?: Pick<IssueRecoveryAction, "id" | "status" | "kind" | "ownerType" | "returnOwnerAgentId" | "wakePolicy"> & { evidence?: IssueRecoveryAction["evidence"] } | null;
   };
   agentMap?: ReadonlyMap<string, Pick<Agent, "name" | "status">>;
@@ -34,12 +33,6 @@ export function readDispositionRecoverySnapshot(metadata: IssueCommentMetadata |
   if (!metadata.sections.some(section => section.rows.some(row => row.type === "key_value" && row.value === action.id))) return null;
   if (typeof evidence.terminalReason !== "string" || typeof evidence.sourceAttemptCount !== "number" || !Number.isInteger(evidence.sourceAttemptCount) || evidence.sourceAttemptCount < 0 || typeof evidence.sourceMaxAttempts !== "number" || !Number.isInteger(evidence.sourceMaxAttempts) || evidence.sourceMaxAttempts <= 0) return null;
   return { kind: "disposition_repair_escalated", actionId: action.id, attemptCount: evidence.sourceAttemptCount, maxAttempts: evidence.sourceMaxAttempts, reason: evidence.terminalReason, assigneeAgentId: action.returnOwnerAgentId };
-}
-
-/** Whether this is the notice a person has to answer now. */
-export function useNoticeWaitsForPerson(metadata: IssueCommentMetadata | null | undefined) {
-  const issue = useContext(RecoveryContext)?.issue;
-  return isNoticeForAction(metadata, personRecoveryAction(issue?.status, issue?.activeRecoveryAction, issue?.interruption));
 }
 
 export function useDispositionRecoverySnapshot(metadata: IssueCommentMetadata | null | undefined) {

@@ -262,7 +262,7 @@ function installMockFetch() {
     if (/^\/api\/issues\/[^/]+\/runs$/.test(pathname)) return json(testState.runs);
     if (/^\/api\/issues\/[^/]+$/.test(pathname)) return json(testState.issue);
     if (/^\/api\/issues\/[^/]+\/recent-comments$/.test(pathname)) {
-      return json({ comments: [], hasMore: false, latestCommentId: null });
+      return json({ comments: testState.comments, hasMore: false, latestCommentId: null });
     }
     if (/^\/api\/issues\/[^/]+\/queued-comments$/.test(pathname)) {
       return json({ queues: [], items: [], revision: "rev-1" });
@@ -295,6 +295,8 @@ function installMockFetch() {
 
 const RUN_ID = "33333333-3333-4333-8333-333333333333";
 const ACTION_ID = "55555555-5555-4555-8555-555555555555";
+/** Every page must show this one, so a missing notice was left out and not just never loaded. */
+const EARLIER = "Please finish the shelf list.";
 const WORDS = "The agent keeps finishing its runs without saying whether this task is done";
 
 /** The task as the server stores and returns it: the notice comes from the server's own builder. */
@@ -314,6 +316,10 @@ function storeStalledTask(options: {
   // What hid it: the server files this notice as its own to handle, whoever owns the action.
   expect(notice.metadata.recoveryResponsibility).toBe("system");
   testState.comments = [{
+    id: "77777777-7777-4777-8777-777777777777", companyId: COMPANY_ID, issueId: BASE_ISSUE.id,
+    authorType: "user", authorAgentId: null, authorUserId: "user-1", body: EARLIER, presentation: null, metadata: null,
+    createdAt: "2026-08-01T10:00:30.000Z", updatedAt: "2026-08-01T10:00:30.000Z",
+  }, {
     id: "66666666-6666-4666-8666-666666666666", companyId: COMPANY_ID, issueId: BASE_ISSUE.id,
     authorType: "system", authorAgentId: null, authorUserId: null, ...notice,
     createdAt: "2026-08-01T10:05:00.000Z", updatedAt: "2026-08-01T10:05:00.000Z",
@@ -412,6 +418,7 @@ describe("a stalled task's page (GH-379)", () => {
     });
     await flush();
     expect(container.textContent).toContain("Stalled task");
+    expect(container.textContent).toContain(EARLIER);
   }
 
   const retryButtons = () => [...container.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Retry");

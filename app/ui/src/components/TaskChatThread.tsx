@@ -68,7 +68,6 @@ import {
   taskChatStatusRelevance,
   withoutHistoricalRunStatus,
 } from "@/components/task-chat/status-relevance";
-import { isNoticeForAction, isSystemHandledNotice, personRecoveryAction } from "@/lib/person-recovery";
 import { selectBudgetedTranscriptRuns } from "@/components/task-chat/transcript-reveal-budget";
 import {
   assembleThreadItems,
@@ -921,14 +920,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [comments, attachments, workProducts],
   );
   const runFileCards = useMemo(() => runFileCardAttachments(workProducts), [workProducts]);
-  const waitingForPerson = personRecoveryAction(issueStatus, props.recoveryAction, props.interruption);
   const projectedComments = useMemo(
     () =>
       comments.flatMap((comment) => {
         if (imageReceipts.has(comment.id)) return [];
-        if (isSystemHandledNotice(comment, waitingForPerson)) return [];
-        // Its run ended cleanly, which makes other notices history. This one still waits for an answer.
-        if (!isNoticeForAction(comment.metadata, waitingForPerson) && statusRelevance.isHistoricalNotice(comment)) return [];
+        if (comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system") return [];
+        if (statusRelevance.isHistoricalNotice(comment)) return [];
         if (isRedundantAiRecoveryNotice(comment, interactions)) return [];
         if (comment.body !== LEGACY_WITHHELD_RUN_COMMENT || !comment.runId)
           return [comment];
@@ -942,7 +939,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const summary = acceptedSemanticResultSummary(resultJson);
         return [summary ? { ...comment, body: summary } : comment];
       }),
-    [comments, interactions, linkedRunMetaById, statusRelevance, imageReceipts, waitingForPerson],
+    [comments, interactions, linkedRunMetaById, statusRelevance, imageReceipts],
   );
 
   const commentItems = useMemo(
