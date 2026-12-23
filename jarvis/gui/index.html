@@ -864,7 +864,7 @@
         const cur = app.messages.filter((m) => m.role !== "note");
         const lastUser = (list) => (list.filter((m) => m.role === "user").pop() || {}).text;
         const answered = th.messages[th.messages.length - 1].role === "assistant" && lastUser(th.messages) === lastUser(cur);
-        if (answered || th.messages.length > cur.length) {
+        if (answered || th.messages.filter((m) => m.role !== "note").length > cur.length) {
           app.messages = th.messages;
           if (answered) app.pendingSubmission = null;
           if (answered && app.voiceState === "thinking") app.voiceState = "idle";

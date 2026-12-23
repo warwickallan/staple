@@ -2772,6 +2772,7 @@ with tempfile.TemporaryDirectory() as d1:
     ins(c, "assistant", "Claude: Third reply.", 1700000031.0, tok=200, act=0, cmp=1, uid="a3")
     # Re-inserted active window: summary + copies of u3/a3 + new turn u4/a4
     ins(c, "assistant", handoff, 1700000025.0, tok=300, cs=1, act=1, cmp=0, uid="sum1")
+    ins(c, "user", "First ask", 1700000010.0, tok=0, act=1, cmp=0, uid="u1")   # an opening message kept live stays at the top
     ins(c, "user", "Third ask", 1700000030.0, tok=200, act=1, cmp=0, uid="u3")
     ins(c, "assistant", "Claude: Third reply.", 1700000031.0, tok=200, act=1, cmp=0, uid="a3")
     ins(c, "user", "Fourth ask", 1700000040.0, tok=150, act=1, cmp=0, uid="u4")

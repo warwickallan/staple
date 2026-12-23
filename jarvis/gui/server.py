@@ -633,8 +633,8 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                     live_uids.add(uid_str)
                 else:
                     live_fallback_keys.add((role, unwrapped, ts))
-        archived_items: list[dict[str, Any]] = []
-        live_items: list[dict[str, Any]] = []
+        items: list[dict[str, Any]] = []   # in the order they were said; Hermes may keep the opening ones live too
+        line_at = 0   # just after the last message JARVIS only has a summary of
         seen_msg_keys: set[tuple[Any, ...]] = set()
         seen_tool_keys: set[tuple[Any, ...]] = set()
         pending_brain_sources: list[dict[str, str]] = []
@@ -666,12 +666,13 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 continue
             seen_msg_keys.add(m_key)
             in_live = (uid_str in live_uids) if uid_str else ((role, txt, ts) in live_fallback_keys or (int(act or 0) == 1 and int(cmp or 0) == 0))
-            target_list = live_items if in_live else archived_items
+            if not in_live:
+                line_at = len(items) + 1
             if role == "user":
                 pending_brain_sources = []
                 pending_brain_names = []
                 turn_answer = None
-                target_list.append({"role": role, "text": txt, "ts": ts, "sources": [], "brain_sources": []})
+                items.append({"role": role, "text": txt, "ts": ts, "sources": [], "brain_sources": []})
                 continue
             sources = list(dict.fromkeys(CARD_ID_RE.findall(txt))) if role == "assistant" else []
             brain_sources = _dedupe_brain_sources(pending_brain_sources) if role == "assistant" else []
@@ -685,8 +686,9 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
             if role == "assistant":
                 item["brain"] = _infer_brain_from_text(txt, str(model or ""))
                 turn_answer = item
-            target_list.append(item)
-        items = archived_items + ([{"role": "note", "kind": "shorten", "text": _SHORTEN_DIVIDER_TEXT}] if archived_items else []) + live_items
+            items.append(item)
+        if line_at:
+            items.insert(line_at, {"role": "note", "kind": "shorten", "text": _SHORTEN_DIVIDER_TEXT})
         if len(items) > limit:
             items = items[-limit:]
             if items and items[0].get("kind") == "shorten":
