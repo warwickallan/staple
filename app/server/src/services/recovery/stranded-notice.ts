@@ -137,6 +137,16 @@ export function buildNoRunningExecutionNoticeSeed(input: {
   };
 }
 
+export function buildRepeatedAutomaticRunsNoticeSeed(): StrandedRecoveryNoticeSeed {
+  const nextAction = "Mark the task done if it is, comment to tell the agent what to do, or press Retry to let it continue from the saved work.";
+  return {
+    title: "Agent needs attention",
+    body: "The agent keeps finishing its runs without saying whether this task is done, so Paperclip has stopped starting it. " + nextAction,
+    nextAction,
+    tone: "danger",
+  };
+}
+
 export function buildImmediateExecutionPathRecoveryNoticeSeed(input: {
   status: "todo" | "in_progress";
   workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput;

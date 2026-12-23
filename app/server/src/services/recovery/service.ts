@@ -48,6 +48,7 @@ import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
+import { repeatedAutomaticRunsLeftTaskUnmoved } from "./repeated-automatic-runs.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
 import { continuationAllowance } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
@@ -211,6 +212,7 @@ import {
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
+  buildRepeatedAutomaticRunsNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -4087,6 +4089,7 @@ export function recoveryService(
           latestRunStatus: input.latestRun?.status ?? null,
           latestRunErrorCode: input.latestRun?.errorCode ?? null,
           terminalReason: input.terminalReason,
+          sourceStatusVersion: input.issue.statusVersion,
           sourceAttemptCount: input.attemptCount,
           sourceMaxAttempts: input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS,
           routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
@@ -7530,6 +7533,21 @@ export function recoveryService(
     settleLostRunProcess: deps.settleLostRunProcess,
     startSavedWorkRecovery: deps.startSavedWorkRecovery,
     cancelStalledQueuedRun: deps.cancelStalledQueuedRun,
+    stopRepeatedAutomaticRuns: async ({ companyId, issueId }) => {
+      // Read before the count: the escalation refuses if the task changed after this read.
+      const [issue] = await db.select(recoveryIssueFields).from(issues).where(and(
+        eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
+      if (!issue || (issue.status !== "todo" && issue.status !== "in_progress")) return "changed";
+      if (!await repeatedAutomaticRunsLeftTaskUnmoved(db, issue)) return "not_repeated";
+      const escalated = await escalateStrandedAssignedIssue({
+        issue,
+        previousStatus: issue.status,
+        latestRun: await getLatestIssueRun(companyId, issueId),
+        recoveryCause: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+        notice: buildRepeatedAutomaticRunsNoticeSeed(),
+      });
+      return escalated ? "stopped" : "changed";
+    },
   });
 
   return {

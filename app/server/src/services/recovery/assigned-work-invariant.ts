@@ -173,7 +173,9 @@ export type AssignedWorkFacts = {
   openChildren: number;
   reviewPending: boolean;
   activeRecoveryAction: { cause: string; ownerType: string; resumeAt: Date | null;
-    continuedBySweep?: boolean; id?: string } | null;
+    continuedBySweep?: boolean; id?: string;
+    /** The automatic follow-up is spent and a notice asks a person what happens next. */
+    awaitingPerson?: boolean } | null;
   /** A saved-work recovery the recovery queue still owes this task: the
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
@@ -340,6 +342,8 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
   if (action) {
     const mapped = WAITING_RECOVERY_CAUSES[action.cause];
     if (mapped) return mapped;
+    // A later run that was cut off or failed is still continued.
+    if (action.awaitingPerson && facts.latestRun?.status === "succeeded") return "board_confirmation";
     if (PROVIDER_LIMIT_CAUSES.has(action.cause) && action.resumeAt && action.resumeAt.getTime() > now.getTime()) {
       return "provider_limit";
     }
