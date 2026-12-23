@@ -43,65 +43,173 @@ from voice_client import summarize_for_speech  # noqa: E402
 
 CARD_ID_RE = __import__("re").compile(r"\b([A-Z]{2,6}-\d+)\b")
 _RE = __import__("re")
-_MD_LINK_RE = _RE.compile(r"\[([^\]]+)\]\(((?:https?|file)://[^\s)]+)\)")
 _URL_RE = _RE.compile(r"(?:https?|file)://[^\s)\]>\"']+")
 _DATE_RE = _RE.compile(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b")
+_BRAIN_TOOL_RE = _RE.compile(r"^mcp__[a-z0-9_]*brain__ask$")
 
 
-def _clean_source_title(raw: str, date_str: str) -> str:
-    s = (raw or "").strip()
-    if date_str:
-        s = s.replace(date_str, "")
-    s = _RE.sub(r"^(?:source|link|its link is)\s*[:—-]?\s*", "", s, flags=_RE.IGNORECASE)
-    s = _RE.sub(r"\s*(?:its link is|link\s*:)\s*$", "", s, flags=_RE.IGNORECASE)
-    s = s.strip(" :-—|·(),.\"'")
-    if len(s) > 72:
-        q_m = _RE.search(r'"([^"]{6,72})"', raw or "")
-        if q_m:
-            return q_m.group(1).strip()
-        s = s[:72].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+def is_brain_tool_name(name: str | None) -> bool:
+    """True only for read-only Brain ask tools (Staple's, Warwick's, MABEL's)."""
+    return bool(_BRAIN_TOOL_RE.match(str(name or "").strip().lower()))
+
+
+def brain_name_for_tool(tool_name: str | None = None, text: str = "") -> str:
+    t = str(tool_name or "").strip().lower()
+    if "warwick_brain" in t:
+        return "Warwick's Brain"
+    if "staple_brain" in t:
+        return "Staple's Brain"
+    if "mabel_brain" in t:
+        return "MABEL's Brain"
+    # No Brain in the tool's name: only the Brain's own heading line counts, never a passage that mentions a Brain.
+    head = next((ln.strip() for ln in (text or "").splitlines() if ln.startswith("From ")), "")
+    return head[5:] if head[5:] in ("Warwick's Brain", "Staple's Brain", "MABEL's Brain") else "Brain"
+
+
+def combine_brain_names(names: list[str]) -> str:
+    distinct = list(dict.fromkeys(n for n in names if n and n != "Brain"))
+    if len(distinct) == 1:
+        return distinct[0]
+    return "Brain"
+
+
+def unwrap_brain_tool_text(raw_result: Any) -> str:
+    """Extract the Brain tool's own text payload from tool.complete or state.db tool content."""
+    if isinstance(raw_result, dict):
+        if raw_result.get("isError") or raw_result.get("is_error") or raw_result.get("error"):
+            return ""
+        val = raw_result.get("result")
+        if isinstance(val, str):
+            return unwrap_brain_tool_text(val)
+        txt = raw_result.get("text")
+        return txt.strip() if isinstance(txt, str) else ""
+    if not isinstance(raw_result, str):
+        return ""
+    s = raw_result.strip()
+    if not s:
+        return ""
+    if "<untrusted_tool_result" in s:
+        s = _RE.sub(r"^<untrusted_tool_result[^>]*>\s*", "", s)
+        s = _RE.sub(r"\s*</untrusted_tool_result>\s*$", "", s).strip()
+        brace = s.find("{")
+        if brace != -1:
+            s = s[brace:].strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            if obj.get("isError") or obj.get("is_error") or obj.get("error"):
+                return ""
+            val = obj.get("result")
+            if isinstance(val, str):
+                s = val.strip()
+            elif isinstance(obj.get("text"), str):
+                s = obj["text"].strip()
+            else:
+                return ""
+    if s.startswith("No answer:"):
+        return ""
     return s
 
 
-def extract_brain_sources(text: str) -> list[dict[str, str]]:
-    """Extract {title, date, url} sources from 'From Staple's Brain' answers."""
+def _dedupe_brain_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        title = str(src.get("title") or "").strip()
+        date = str(src.get("date") or "").strip()
+        url = str(src.get("url") or "").strip()
+        if not title and not url:
+            continue
+        key = (url.lower(), title.lower() if not url else "", date if not url else "")
+        if url:
+            key = (url.lower(), "", "")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"title": title or url, "date": date, "url": url})
+    return out
+
+
+def extract_brain_tool_sources(tool_name: str | None, raw_result: Any, *, is_error: bool = False) -> tuple[str, list[dict[str, str]]]:
+    """Parse sources returned by a Brain MCP tool's SOURCE / CHUNK TRACE (never from assistant prose)."""
+    if is_error or (tool_name is not None and not is_brain_tool_name(tool_name)):
+        return "", []
+    text = unwrap_brain_tool_text(raw_result)
     if not text:
-        return []
-    sources: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
-    lines = [ln.strip() for ln in text.splitlines()]
-    for i, line in enumerate(lines):
-        if not line:
+        return "", []
+    brain = brain_name_for_tool(tool_name, text)
+    lines = text.splitlines()
+    start_idx = None
+    for i, ln in enumerate(lines):
+        if ln.strip() == "SOURCE / CHUNK TRACE":
+            start_idx = i + 1
+            break
+    if start_idx is None:
+        return brain, []
+
+    chunks: list[tuple[str, list[str]]] = []
+    cur_bullet: str | None = None
+    cur_body: list[str] = []
+    for i, ln in enumerate(lines[start_idx:], start_idx + 1):
+        stripped = ln.strip()
+        if not stripped:
             continue
-        date_m = _DATE_RE.search(line)
-        date_str = date_m.group(1) if date_m else ""
-        md_matches = list(_MD_LINK_RE.finditer(line))
-        if md_matches:
-            for m in md_matches:
-                title = m.group(1).strip()
-                url = m.group(2).rstrip(".,;:")
-                if url in seen_urls:
-                    continue
-                seen_urls.add(url)
-                sources.append({"title": title or url, "date": date_str, "url": url})
+        if stripped.startswith(("UNCERTAINTY:", "ADVISORY:", "BEFORE YOU ANSWER:")):
+            break
+        if stripped == "(no supporting source passage returned)":
             continue
-        for um in _URL_RE.finditer(line):
-            url = um.group(0).rstrip(".,;:")
-            if url in seen_urls:
-                continue
-            seen_urls.add(url)
-            prefix = line[:um.start()].lstrip("-*•0123456789. ").strip()
-            eff_date = date_str
-            title = _clean_source_title(prefix, eff_date)
-            if not title and i > 0:
-                prev = lines[i - 1]
-                if prev and not _URL_RE.search(prev):
-                    pm = _DATE_RE.search(prev)
-                    if pm and not eff_date:
-                        eff_date = pm.group(1)
-                    title = _clean_source_title(prev, eff_date)
-            sources.append({"title": title or url, "date": eff_date, "url": url})
-    return sources
+        # As the Brain writes a source: its id, or an indented line under it. A bullet inside a passage has neither.
+        if ln.startswith("  • ") and (" / " in ln or "".join(lines[i:i + 1]).startswith("    ")):
+            if cur_bullet is not None:
+                chunks.append((cur_bullet, cur_body))
+            cur_bullet = stripped[2:].strip()
+            cur_body = []
+        elif cur_bullet is not None:
+            cur_body.append(stripped)
+    if cur_bullet is not None:
+        chunks.append((cur_bullet, cur_body))
+
+    parsed: list[dict[str, str]] = []
+    for bullet, body in chunks:
+        src_ident = bullet.split(" / ", 1)[0].strip()
+        cite_line = ""
+        if body:
+            first = body[0]
+            has_url = bool(_URL_RE.search(first))
+            has_about = bool(_RE.search(r"\((?:\d{4}-\d{2}-\d{2}|[^)]*(?:saved |version ))[^)]*\)\s*(?::\s*(?:https?|file)://|\Z)", first))
+            if has_url or has_about or len(body) >= 2:
+                cite_line = first
+        if not cite_line:
+            if src_ident and src_ident != "source":
+                parsed.append({"title": src_ident, "date": "", "url": ""})
+            continue
+        url = ""
+        head = cite_line
+        um = _RE.search(r"(?:https?|file)://\S+$", cite_line) or _URL_RE.search(cite_line)   # the Brain's link ends its line, brackets and all
+        if um:
+            url = um.group(0) if um.end() == len(cite_line) else um.group(0).rstrip(".,;:")
+            head = cite_line[:um.start()].rstrip(" :").strip()
+        date_str = ""
+        title = head
+        am = _RE.search(r"\s*\(([^()]+)\)\s*$", head)
+        if am:
+            about = am.group(1).strip()
+            dm = _DATE_RE.search(about)
+            if dm:
+                date_str = dm.group(1)
+            elif about.startswith(("saved ", "version ")):
+                date_str = about
+            if date_str or about.startswith(("saved ", "version ")):
+                title = head[:am.start()].strip()
+        if not title and src_ident and src_ident != "source":
+            title = src_ident
+        parsed.append({"title": title or url or "Source", "date": date_str, "url": url})
+    return brain, _dedupe_brain_sources(parsed)
 
 
 def compute_daily_reset_info(now: datetime | None = None) -> tuple[str, str]:
@@ -325,11 +433,14 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
         if not row:
             return {"session_id": "", "messages": [], "last_shortened": "Not shortened yet", "chat_tokens": None, "db_error": ""}
         sid, model, title = row
+        msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        tool_col = "tool_name" if "tool_name" in msg_cols else "NULL AS tool_name"
+        fetch_limit = max(int(limit) * 6, 120)
         msgs = conn.execute(
-            "SELECT role, content, timestamp FROM messages WHERE session_id = ? "
-            "AND role IN ('user', 'assistant') AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0 "
+            f"SELECT role, content, timestamp, {tool_col} FROM messages WHERE session_id = ? "
+            "AND role IN ('user', 'assistant', 'tool') AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0 "
             "ORDER BY id DESC LIMIT ?",
-            (sid, limit),
+            (sid, fetch_limit),
         ).fetchall()
         msgs.reverse()
         comp_row = conn.execute(
@@ -343,16 +454,42 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
             (sid,),
         ).fetchone()
         items = []
-        for role, content, ts in msgs:
+        pending_brain_sources: list[dict[str, str]] = []
+        pending_brain_names: list[str] = []
+        turn_answer: dict[str, Any] | None = None   # as on the live screen, a turn's sources go with its last words
+        for role, content, ts, tool_name in msgs:
             txt = str(content or "").strip()
+            if role == "tool":
+                if is_brain_tool_name(tool_name):
+                    b_name, b_srcs = extract_brain_tool_sources(tool_name, txt)
+                    if b_name:
+                        pending_brain_names.append(b_name)
+                    if b_srcs:
+                        pending_brain_sources.extend(b_srcs)
+                continue
             if not txt:
                 continue
+            if role == "user":
+                pending_brain_sources = []
+                pending_brain_names = []
+                turn_answer = None
+                items.append({"role": role, "text": txt, "ts": ts, "sources": [], "brain_sources": []})
+                continue
             sources = list(dict.fromkeys(CARD_ID_RE.findall(txt))) if role == "assistant" else []
-            brain_sources = extract_brain_sources(txt) if role == "assistant" else []
+            brain_sources = _dedupe_brain_sources(pending_brain_sources) if role == "assistant" else []
+            brain_source_name = combine_brain_names(pending_brain_names) if (role == "assistant" and brain_sources) else ""
+            if turn_answer is not None:
+                turn_answer["brain_sources"] = []
+                turn_answer.pop("brain_source_name", None)
             item: dict[str, Any] = {"role": role, "text": txt, "ts": ts, "sources": sources, "brain_sources": brain_sources}
+            if brain_source_name:
+                item["brain_source_name"] = brain_source_name
             if role == "assistant":
                 item["brain"] = _infer_brain_from_text(txt, str(model or ""))
+                turn_answer = item
             items.append(item)
+        if len(items) > limit:
+            items = items[-limit:]
         last_short = _format_utc_ts(comp_row[0] if comp_row else None)
         chat_tokens = int(tok_row[0]) if (tok_row and tok_row[1] and tok_row[0] is not None) else None
         return {
@@ -413,6 +550,9 @@ class _SharedScreenHub:
         self.last_prompt_ws: WebSocket | None = None
         self.turn_in_flight: bool = False
         self.inflight_user_text: str = ""
+        self.turn_brain_sources: list[dict[str, str]] = []
+        self.turn_brain_names: list[str] = []
+        self.turn_stopped: bool = False
         self.event_seq: int = 0
         self.recent_events: list[dict[str, Any]] = []
 
@@ -506,11 +646,34 @@ class _SharedScreenHub:
                     self._adopt_meta(params)
                     self._adopt_meta(payload)
                     sid = str(params.get("session_id") or self.live_session_id)
+                    if evt_type == "tool.complete":
+                        t_name = str(payload.get("name") or payload.get("tool_name") or "")
+                        if is_brain_tool_name(t_name):
+                            b_name, b_srcs = extract_brain_tool_sources(
+                                t_name,
+                                payload.get("result") if payload.get("result") is not None else payload.get("result_text"),
+                                is_error=bool(payload.get("is_error")),
+                            )
+                            if b_name:
+                                self.turn_brain_names.append(b_name)
+                            if b_srcs:
+                                self.turn_brain_sources.extend(b_srcs)
                     if evt_type in ("message.start", "message.delta"):
                         self.turn_in_flight = True
                     elif evt_type in ("message.complete", "turn.error", "session.reset"):
                         self.turn_in_flight = False
+                        self.turn_stopped = False
                         self.inflight_user_text = ""
+                    if evt_type == "message.complete":
+                        attached_srcs = _dedupe_brain_sources(self.turn_brain_sources)
+                        payload["brain_sources"] = attached_srcs
+                        if attached_srcs:
+                            payload["brain_source_name"] = combine_brain_names(self.turn_brain_names)
+                        self.turn_brain_sources = []
+                        self.turn_brain_names = []
+                    elif evt_type in ("turn.error", "session.reset"):
+                        self.turn_brain_sources = []
+                        self.turn_brain_names = []
                     seq = None
                     if evt_type in ("message.complete", "turn.error", "session.reset"):
                         seq = self._record_event(evt_type, sid, payload)
@@ -542,6 +705,8 @@ class _SharedScreenHub:
                 self.revision = None
                 self.turn_in_flight = False
                 self.inflight_user_text = ""
+                self.turn_brain_sources = []
+                self.turn_brain_names = []
             for _, fut in list(self.pending_futures.items()):
                 if not fut.done():
                     fut.set_exception(RuntimeError("Upstream WebSocket closed"))
@@ -677,6 +842,7 @@ class _SharedScreenHub:
         if method == "session.interrupt":   # one Stop silences every open page
             if self.execution_generation is not None:   # every page's calls pass here, so this is never older than the page's own
                 params["execution_generation"] = self.execution_generation
+            self.turn_stopped = True
             await self.broadcast_event("turn.stopped", {}, skip=client_ws)
 
         if method == "session.mutate":
@@ -686,6 +852,10 @@ class _SharedScreenHub:
                 params["expected_generation"] = self.execution_generation
 
         if method == "prompt.submit":
+            if self.turn_stopped or not self.turn_in_flight:   # a stopped answer's sources never carry over to this one
+                self.turn_brain_sources = []
+                self.turn_brain_names = []
+                self.turn_stopped = False
             self.last_prompt_ws = client_ws
             await self.broadcast_event(
                 "user.message",
@@ -731,6 +901,8 @@ class _SharedScreenHub:
             self.execution_generation = None
             self.revision = None
             self.inflight_user_text = ""
+            self.turn_brain_sources = []
+            self.turn_brain_names = []
             if up is not None:
                 try:
                     await up.close()
