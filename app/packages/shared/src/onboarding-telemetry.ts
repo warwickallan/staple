@@ -111,12 +111,14 @@ export type OnboardingOAuthStage = (typeof ONBOARDING_OAUTH_STAGES)[number];
 
 const safeSlugSchema = z.string().regex(/^[a-z0-9_-]{1,48}$/);
 const optionalCompanyIdSchema = z.string().uuid().optional();
+const optionalOccurredAtSchema = z.string().datetime({ offset: true }).optional();
 
 export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
   z
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.workspaceLoaded),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       hasCompany: z.boolean(),
       hasAgent: z.boolean(),
       willAutoOpen: z.boolean(),
@@ -128,6 +130,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.opened),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       step: z.enum(ONBOARDING_ANALYTICS_STEPS).optional(),
       source: z.enum(ONBOARDING_OPEN_SOURCES).optional(),
       isMobile: z.boolean().optional(),
@@ -139,6 +142,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.stepViewed),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       step: z.enum(ONBOARDING_ANALYTICS_STEPS),
       cloudTrialAvailable: z.boolean().optional(),
       mobileHandoffShown: z.boolean().optional(),
@@ -150,6 +154,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.stepSubmitted),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       step: z.enum(ONBOARDING_ANALYTICS_STEPS),
       via: z.enum(["button", "enter"]).optional(),
     })
@@ -158,6 +163,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.stepCompleted),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       step: z.enum(ONBOARDING_ANALYTICS_STEPS),
       outcome: z.enum(ONBOARDING_ANALYTICS_OUTCOMES).optional(),
       provider: safeSlugSchema.optional(),
@@ -169,6 +175,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.stepFailed),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       step: z.enum(ONBOARDING_ANALYTICS_STEPS),
       reason: z.enum(ONBOARDING_FAILURE_REASONS),
       provider: safeSlugSchema.optional(),
@@ -180,6 +187,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.stepNavigated),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       fromStep: z.enum(ONBOARDING_ANALYTICS_STEPS),
       toStep: z.enum(ONBOARDING_ANALYTICS_STEPS),
       direction: z.enum(["back", "jump"]),
@@ -190,6 +198,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.dismissed),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       step: z.enum(ONBOARDING_ANALYTICS_STEPS).optional(),
       connectPhase: safeSlugSchema.optional(),
       hadError: z.boolean().optional(),
@@ -200,6 +209,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.mobileHandoffAction),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       action: z.enum(ONBOARDING_MOBILE_HANDOFF_ACTIONS),
     })
     .strict(),
@@ -207,6 +217,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.trialCtaClicked),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       surface: z.enum(["onboarding_wizard"]).default("onboarding_wizard"),
     })
     .strict(),
@@ -214,6 +225,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.modelSourceSelected),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       adapterType: safeSlugSchema,
       provider: safeSlugSchema.optional(),
       credentialMode: z.enum(ONBOARDING_CREDENTIAL_MODES),
@@ -223,6 +235,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.credentialModeSwitched),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       fromMode: z.enum(ONBOARDING_CREDENTIAL_MODES),
       toMode: z.enum(ONBOARDING_CREDENTIAL_MODES),
       adapterType: safeSlugSchema.optional(),
@@ -232,6 +245,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.oauthProgress),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       stage: z.enum(ONBOARDING_OAUTH_STAGES),
       provider: safeSlugSchema.optional(),
       adapterType: safeSlugSchema.optional(),
@@ -242,6 +256,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.apiKeySubmitted),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       provider: safeSlugSchema.optional(),
       adapterType: safeSlugSchema.optional(),
       usedSavedKey: z.boolean(),
@@ -251,6 +266,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.advancedToggled),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       adapterType: safeSlugSchema.optional(),
       open: z.boolean(),
     })
@@ -259,6 +275,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.launchClicked),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       adapterType: safeSlugSchema.optional(),
       provider: safeSlugSchema.optional(),
       outcome: z.enum(ONBOARDING_ANALYTICS_OUTCOMES).optional(),
@@ -268,6 +285,7 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
     .object({
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.chatMessageSent),
       companyId: optionalCompanyIdSchema,
+      occurredAt: optionalOccurredAtSchema,
       surface: z.enum(AGENT_CHAT_SURFACES),
       chatId: z.string().uuid().optional(),
       messageId: z.string().uuid().optional(),

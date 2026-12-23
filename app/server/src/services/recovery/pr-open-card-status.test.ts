@@ -38,7 +38,7 @@ function assignedWork(status: string): AssignedWorkFacts {
     activeRuns: [],
     latestRun: { id: "run-1", status: "succeeded", errorCode: null, finishedAt: new Date(now.getTime() - 60 * 60_000),
       settlingUntil: null, operatorStopped: false },
-    pendingWakes: 0, nativeRecoveryPending: false, pendingHandoff: false, sessionGoal: null, interruption: null,
+    pendingWakes: 0, nativeRecoveryPending: false, sessionGoal: null, interruption: null,
     pendingInteractions: 0, pendingApprovals: 0, openBlockers: 0, openChildren: 0, reviewPending: false,
     activeRecoveryAction: null, agent: { status: "idle", invokable: true }, companyPaused: false, pauseHold: false,
     budgetStop: false, blockedBy: null,

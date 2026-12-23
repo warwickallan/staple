@@ -370,6 +370,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
+  adapterType?: string | null;
   issue: {
     companyId: string;
     id?: string | null;
@@ -395,6 +396,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
     selectedEnvironmentDriver,
+    adapterType: input.adapterType,
     issue: input.issue,
   });
 
@@ -408,6 +410,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
+  adapterType?: string | null;
   issue: {
     companyId: string;
     id?: string | null;
@@ -424,6 +427,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
     trustPreset: input.trustPreset,
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
+    adapterType: input.adapterType,
     issue: input.issue,
     resolveSelectedEnvironmentDriver: input.resolveSelectedEnvironmentDriver,
   });

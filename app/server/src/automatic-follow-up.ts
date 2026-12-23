@@ -33,6 +33,8 @@ const RESUMPTION_REASONS = new Set([
   "interaction_continuation_infra_retry",
   // NATIVE_PROVIDER_LIMIT_WINDOW_MS in services/native-runtime/native-startup-retry.ts.
   "provider_limit_retry",
+  // One retry at the reported reset; its evidence expires at the same window (services/heartbeat/provider-limit-wait.ts).
+  "provider_limit_wait",
   // RUNNER_REVISION_MISMATCH_RETRY.maxAttempts in services/runner-revision-mismatch.ts.
   "runner_revision_wait",
   // STORAGE_UNAVAILABLE_RETRY.maxAttempts in storage/storage-unavailable.ts.

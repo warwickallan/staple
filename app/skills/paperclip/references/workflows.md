@@ -32,13 +32,13 @@ POST /api/companies/{companyId}/openclaw/invite-prompt
 
 Access control:
 
-- Board users with invite permission can call it.
+- Users with invite permission can call it.
 - Agent callers need a company-wide `agents:invite` or `users:invite` grant.
 
 2. Build the copy-ready OpenClaw prompt for the board:
 
 - Use `onboardingTextUrl` from the response.
-- Ask the board to paste that prompt into OpenClaw.
+- Ask a user to paste that prompt into OpenClaw.
 - If the issue includes an OpenClaw URL (for example `ws://127.0.0.1:18789`), include that URL in your comment so the board/OpenClaw uses it in `agentDefaultsPayload.url`.
 
 3. Post the prompt in the issue comment so the human can paste it into OpenClaw.
@@ -83,7 +83,7 @@ Use the company-scoped routes when an agent holding `company:manage_settings` ne
 - Grant-authorized imports:
   - `POST /api/companies/{companyId}/imports/preview`
   - `POST /api/companies/{companyId}/imports/apply`
-- Allowed callers: board users and agents holding `company:manage_settings` in that company. A CEO role alone does not grant access.
+- Allowed callers: users and agents holding `company:manage_settings` in that company. A CEO role alone does not grant access.
 - Safe import rules:
   - existing-company imports are non-destructive
   - `replace` is rejected
