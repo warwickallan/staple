@@ -158,10 +158,25 @@ def relay(srv):
     threading.Thread(target=serve, daemon=True).start()
 
 
+def launcher():
+    """The program that starts Hermes. Given its install's facts.json, that is the launcher of the Python environment in use
+    now, which changes when Hermes updates: the usual one looks for it in Hermes's home, and the box's home is empty."""
+    path = SPEC["hermes"]
+    if path.endswith(".json"):
+        with open(path) as f:
+            path = json.load(f)["packages"]["venv"]["environment"] + "/bin/hermes"
+    if not os.access(path, os.X_OK):
+        raise RuntimeError("Hermes isn't where the setup says")
+    return path
+
+
 def config():
     """Hermes's whole configuration: this model, nothing remembered, nothing else to fall back on. (JSON is YAML too.)"""
     return {"model": {"default": SPEC["model"], "provider": "custom", "base_url": f"http://127.0.0.1:{PORT}/v1", "api_key": "none",
                       "context_length": SPEC["context"], "ollama_num_ctx": SPEC["context"]},
+            # Hermes wants to be told of 64K; Ollama may give less (`room`) and can't be asked for more this way. So Hermes
+            # shortens its history well before the real limit, and the door refuses what would be cut off without a word.
+            "compression": {"enabled": True, "threshold_tokens": SPEC["room"] * 6 // 10},
             "memory": {"memory_enabled": False, "user_profile_enabled": False, "nudge_interval": 0}, "skills": {"creation_nudge_interval": 0},
             "auxiliary": {"background_review": {"enabled": False}}, "terminal": {"backend": "local", "cwd": "/work"}}
 
@@ -173,10 +188,11 @@ def in_box(job, work, pipe, log):
     give_up_powers()
     inside = socket.create_server(("127.0.0.1", PORT))           # open before the job starts; answered once it has
     home = "/home/job"
-    os.makedirs(home + "/.hermes")
+    os.makedirs(home + "/.hermes"); os.makedirs(home + "/state")
     with open(home + "/.hermes/config.yaml", "w") as f:
         json.dump(config(), f)
     env = {"PATH": ":".join(SPEC.get("path", []) + ["/usr/local/bin", "/usr/bin", "/bin"]), "HOME": home, "HERMES_HOME": home + "/.hermes", "TMPDIR": "/tmp",
+           "HERMES_INSTALL_STATE_DIR": home + "/state",         # Hermes's own setting for running in a sandbox
            "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     pid = os.fork()
     if pid == 0:
@@ -264,11 +280,15 @@ class Door(BaseHTTPRequestHandler):
             return self.refuse(400, "not a request")
         if named != {SPEC["model"]}:
             return self.refuse(403, "only this job's model")
+        if int(size) / 3.5 > SPEC["room"]:                       # about 3.5 characters a token
+            self.server.too_long += 1
+            return self.refuse(400, f"maximum context length is {SPEC['room']} tokens: this request is too long")
         self.pass_on(json.dumps({**{k: v for k, v in asked.items() if k.lower() not in ("model", "name")}, "model": SPEC["model"]}).encode())
 
 
 class DoorServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    too_long = 0
 
     def handle_error(self, *a):
         pass
@@ -324,6 +344,8 @@ def stopped():
 
 def run(tar):
     """One job in one box. Returns the answer and the changed files."""
+    if SPEC["argv"][0] == "hermes":
+        SPEC["argv"][0] = launcher()
     job = tempfile.mkdtemp(prefix=f"hb-box-{os.getpid()}-")
     pid, server, answering, t0 = None, None, None, time.monotonic()
     try:
@@ -369,7 +391,7 @@ def run(tar):
             f.seek(max(0, os.path.getsize(job + "/log") - 200_000))
             text = f.read().decode("utf-8", "replace")
         return {"state": state, "exit": code, "seconds": round(time.monotonic() - t0, 1), "changed": changed, "skipped": skipped,
-                "deleted": sorted(set(before) - after), "log": text, "ollama": running_model()}, back.getvalue()
+                "deleted": sorted(set(before) - after), "log": text, "ollama": running_model(), "too_long": server.too_long}, back.getvalue()
     finally:
         if pid:
             os.kill(pid, signal.SIGKILL)
@@ -468,6 +490,7 @@ def probe_spec():
 
 def check():
     """Try every limit, twice in a row so the second can look for what the first left behind. ok only if all held."""
+    launcher()
     SPEC.update(argv=["/usr/bin/python3", "-I", "-c", PROBE, json.dumps(probe_spec())], timeout=60)
     results = []
     for _ in range(2):
@@ -485,7 +508,7 @@ def main():
     source = sys.stdin.buffer
     SPEC = json.loads(source.readline())
     tar = source.read(SPEC.pop("tar", 0))
-    SPEC.setdefault("timeout", 1800); SPEC.setdefault("context", 65536); SPEC.setdefault("show", [])
+    SPEC.setdefault("timeout", 1800); SPEC.setdefault("context", 65536); SPEC.setdefault("room", 32768); SPEC.setdefault("show", [])
     for s in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(s, signal.SIG_IGN)   # Windows letting go hangs up too: stay to clear away, stdin's end says stop
     sweep()

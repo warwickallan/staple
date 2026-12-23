@@ -45,7 +45,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23c-hermes-box"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23d-hermes-box"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -208,7 +208,7 @@ def open_box(setup, spec, tar=b""):
         script = f.read()
     p = subprocess.Popen([*setup["command"], "python3", "-I", "-c", BOX_START], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL)
-    spec = {**spec, "ollama": setup["ollama"], "show": setup.get("show") or [], "path": setup.get("path") or [], "tar": len(tar)}
+    spec = {**spec, "hermes": setup["hermes"], "room": setup.get("room") or 32768, "ollama": setup["ollama"], "show": setup.get("show") or [], "path": setup.get("path") or [], "tar": len(tar)}
 
     def feed():
         try:
@@ -305,7 +305,7 @@ def run_hermes(job_id, setup, work, d, rec, goal, model, scope, oos, accept):
     ask = (f"{goal}\n\nThe code is in /work. Change only these files: {', '.join(scope) or 'any'}."
            + (f" Never change: {', '.join(oos)}." if oos else "")
            + (f"\nThe work is done when this passes: {accept if isinstance(accept, str) else shlex.join(accept)}" if accept else ""))
-    argv = [setup["hermes"], "-z", ask, "-m", model, "--provider", "custom", "-t", "terminal,file", "--ignore-rules"]
+    argv = ["hermes", "-z", ask, "-m", model, "--provider", "custom", "-t", "terminal,file", "--ignore-rules"]
     _abort_point(job_id)
     p = open_box(setup, {"mode": "job", "model": model, "argv": argv, "timeout": JOB_TIMEOUT}, box_files(work, hidden))
     _set_proc(job_id, p)
@@ -317,9 +317,12 @@ def run_hermes(job_id, setup, work, d, rec, goal, model, scope, oos, accept):
         raise _Aborted()
     with open(os.path.join(d, "hermes.log"), "w", encoding="utf-8", errors="replace") as f:
         f.write(answer.get("log") or "")
-    rec["tool_exit"], rec["ollama"] = answer.get("exit"), answer.get("ollama")
+    rec["tool_exit"], rec["ollama"], rec["too_long"] = answer.get("exit"), answer.get("ollama"), answer.get("too_long")
     if answer["state"] not in ("done", "timeout") or answer.get("exit") in (125, 127):
         raise RuntimeError(f"Hermes did not run: {answer.get('problem') or 'exit ' + str(answer.get('exit'))}")
+    given = (rec["ollama"] or {}).get("context")
+    if given and given < (setup.get("room") or 32768):
+        raise RuntimeError(f"Ollama gave the model room for {given} tokens, less than hermes.json says, so its work may have been cut short")
     turned_down = []
     with tarfile.open(fileobj=io.BytesIO(back or bytes(10240))) as t:
         for m in t:

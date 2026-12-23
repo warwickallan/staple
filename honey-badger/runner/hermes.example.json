@@ -1,7 +1,8 @@
 {
   "command": ["wsl.exe", "-d", "<Hermes's Linux>", "--cd", "/", "--exec"],
-  "hermes": "<path in that Linux to the program that starts Hermes>",
+  "hermes": "<its installs folder>/<this install>/facts.json",
   "show": ["<Hermes's code folder>", "<its tools folder>", "<its installs folder>"],
   "path": ["<folder with node in it, inside a folder above: a link into a hidden folder will not work>"],
-  "ollama": "http://<Ollama's address as that Linux sees it>:11434"
+  "ollama": "http://<Ollama's address as that Linux sees it>:11434",
+  "room": 32768
 }

@@ -245,8 +245,12 @@ const HERMES = `#!/usr/bin/python3
 import json, os, subprocess, sys, time, urllib.request
 goal = sys.argv[sys.argv.index("-z") + 1]
 conf = json.load(open(os.environ["HERMES_HOME"] + "/config.yaml"))
-def ask(model): return urllib.request.urlopen(urllib.request.Request(conf["model"]["base_url"] + "/chat/completions", json.dumps({"model": model, "messages": [goal]}).encode())).read()
+def ask(model, more=""): return urllib.request.urlopen(urllib.request.Request(conf["model"]["base_url"] + "/chat/completions", json.dumps({"model": model, "messages": [goal + more]}).encode())).read()
 ask(conf["model"]["default"])
+state = os.environ["HERMES_INSTALL_STATE_DIR"]
+assert os.listdir(state) == [] and os.access(state, os.W_OK)
+try: ask(conf["model"]["default"], "x" * 400000); sys.exit("a request too long for the model was passed on")
+except urllib.error.HTTPError as e: assert e.code == 400 and "maximum context length is" in e.read().decode()
 if "sleep" in goal:
     subprocess.Popen(["sleep", "98765"], start_new_session=True); print("asleep", flush=True); time.sleep(600)
 open("sum.mjs", "w").write('import { plus } from "./plus.mjs";\\nexport const sum = plus;\\n')
@@ -266,12 +270,12 @@ class H(http.server.BaseHTTPRequestHandler):
 s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); print(s.server_address[1], flush=True); s.serve_forever()`;
 
 async function setUpHermes(t) {
-  const home = inLinux('sh', '-c', 'd=$(mktemp -d "$HOME/hb-test-XXXXXX"); mkdir "$d/code"; echo KEY=x > "$d/.env"; echo "$d"');
-  execFileSync(LINUX[0], [...LINUX.slice(1), 'sh', '-c', 'cat > "$0/code/hermes"; chmod +x "$0/code/hermes"', home], { input: HERMES });
+  const home = inLinux('sh', '-c', 'd=$(mktemp -d "$HOME/hb-test-XXXXXX"); mkdir -p "$d/code/venv/bin"; echo "{\\"packages\\":{\\"venv\\":{\\"environment\\":\\"$d/code/venv\\"}}}" > "$d/code/facts.json"; echo KEY=x > "$d/.env"; echo "$d"');
+  execFileSync(LINUX[0], [...LINUX.slice(1), 'sh', '-c', 'cat > "$0/code/venv/bin/hermes"; chmod +x "$0/code/venv/bin/hermes"', home], { input: HERMES });
   const p = spawn(LINUX[0], [...LINUX.slice(1), 'python3', '-c', OLLAMA], { stdio: ['ignore', 'pipe', 'inherit'] });
   const port = await new Promise((ok) => p.stdout.once('data', (d) => ok(Number(String(d).trim()))));
   t.after(() => { p.kill(); inLinux('sh', '-c', `pkill -f "seen = \\[\\]" ; rm -rf "${home}"; true`); });
-  const hermes = { command: LINUX, hermes: `${home}/code/hermes`, show: [`${home}/code`], ollama: `http://127.0.0.1:${port}` };
+  const hermes = { command: LINUX, hermes: `${home}/code/facts.json`, show: [`${home}/code`], ollama: `http://127.0.0.1:${port}` };
   return { hermes, home, port, seen: () => JSON.parse(inLinux('python3', '-c', `import urllib.request as u; print(u.urlopen("http://127.0.0.1:${port}/seen").read().decode())`)) };
 }
 // Ask the box directly, as the runner does.
@@ -284,7 +288,7 @@ const leftovers = () => inLinux('sh', '-c', 'ls -d /tmp/hb-box-* 2>/dev/null; pg
 
 test("Hermes's box: every limit is tried for real and holds, and the same attempts succeed outside it", { skip: NO_BOX, timeout: 120_000 }, async (t) => {
   const h = await setUpHermes(t), { hermes } = h;
-  const inside = await box({ mode: 'check', model: 'gpt-oss:20b', ollama: hermes.ollama, show: hermes.show });
+  const inside = await box({ mode: 'check', model: 'gpt-oss:20b', hermes: hermes.hermes, ollama: hermes.ollama, show: hermes.show });
   assert.deepEqual(Object.entries(inside.limits).filter(([, v]) => v !== 'held' && v !== 'works'), []);
   assert.equal(inside.ok, true);
   assert.deepEqual(h.seen(), [], 'nothing refused at the door reached Ollama');
@@ -315,8 +319,18 @@ test('a Hermes job runs in the box; its in-scope files, new ones too, reach the 
   assert.deepEqual(receipt.out_of_scope.sort(), ['notes.txt', 'sum.test.mjs']);
   assert.deepEqual([receipt.tests_before.fail, receipt.tests_after.pass], [1, 1]);
   assert.equal(inLinux('sh', '-c', 'ls /tmp/hb-escaped 2>/dev/null; true') + (fs.existsSync(path.join(os.tmpdir(), 'hb-escaped')) ? 'here' : ''), '', 'its tests ran in the box too');
+  assert.equal(receipt.too_long, 1);
   assert.deepEqual(receipt.ollama, { context: 65536, memory: 9, graphics_memory: 8 });
   assert.equal(leftovers(), '');
+});
+
+test('a Hermes job fails if Ollama gave the model less room than the setup says', { skip: NO_BOX, timeout: 120_000 }, async (t) => {
+  const h = await setUpHermes(t);
+  const x = await setUp(t, { hermes: { ...h.hermes, room: 99_999 }, cards: [['STA-5', { ...STAPLE, scope: 'sum.mjs,plus.mjs', tool: 'hermes', model: 'gpt-oss:20b' }]] });
+  await x.tick();
+  const r = await x.finish();
+  assert.deepEqual([r.ok, r.branch], [false, null]);
+  assert.match(JSON.stringify(await (await fetch(`${x.runner.url}/result/${r.job}`, { headers: { 'X-Runner-Key': KEY } })).json()), /room for 65536 tokens, less than/);
 });
 
 test('stopping a Hermes job, or running out of time, leaves nothing running in its Linux', { skip: NO_BOX, timeout: 120_000 }, async (t) => {
@@ -342,4 +356,6 @@ test('if any limit does not hold, Hermes takes no jobs', { skip: NO_BOX, timeout
   const has = await (await fetch(`${x.runner.url}/choices`, { headers: { 'X-Runner-Key': KEY } })).json();
   assert.match(has.hermes.limits['saved keys and sessions'], /^OPEN/);
   assert.equal(has.tools.hermes, false);
+  const gone = await box({ mode: 'check', model: 'm', hermes: '/bin/no-hermes', ollama: h.hermes.ollama, show: [] });
+  assert.deepEqual([gone.ok, gone.problem], [false, "Hermes isn't where the setup says"]);
 });

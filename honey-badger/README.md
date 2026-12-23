@@ -27,7 +27,7 @@ Gives one small coding job at a time to a local model, and keeps the result only
 ## Setting up
 - **Dispatcher:** copy `settings.example.json` to `settings.json` (git-ignored) and fill it in, or point `HB_SETTINGS` at one. `home` is where `state.json` and `jobs/` live. Mark a repo `publicRef` only if anyone can read it.
 - **Runner:** keep `choices.json` in the folder above `runner/`. Set `HB_BIND_IP` (it listens only to its own machine otherwise) and `HB_SENTINELS`, the live files a job must never change. `/health` says how many it watches: 0 means that check does nothing. `run-runner.ps1` starts it and restarts it.
-- **Hermes:** copy `runner/hermes.example.json` to `hermes.json` in the runner's folder (`HB_HOME`) and fill it in. `python hb_runner.py --check-box` tries every limit and says which held. Nothing is installed in Hermes's Linux, which needs Python 3.12.
+- **Hermes:** copy `runner/hermes.example.json` to `hermes.json` in the runner's folder (`HB_HOME`) and fill it in. `python hb_runner.py --check-box` tries every limit and says which held. Nothing is installed in Hermes's Linux, which needs Python 3.12. `room` is how many tokens Ollama really gives the model (`ollama ps`); a request that wouldn't fit is refused rather than cut off, and `too_long` on the receipt counts them.
 - **Install the runner first.** An older runner still takes plain tickets from this dispatcher, and any choice is refused.
 
 ## Hermes's box
