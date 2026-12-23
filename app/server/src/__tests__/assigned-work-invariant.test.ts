@@ -3,7 +3,7 @@ import { and, eq, sql as sqlTag } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
-  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
+  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals, issueComments,
   issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
@@ -1211,7 +1211,7 @@ describePostgres("assigned-work invariant sweep", () => {
       expect(deferredDeadlines[0]).toBeGreaterThan(Date.now());
     }, 60_000);
 
-    it("bounds repeated no-op succeeded native runs with exponential backoff and escalates to blocked at the cap", async () => {
+    it("bounds repeated no-op succeeded native runs with exponential backoff and escalates to blocked after one follow-up", async () => {
       const f = await seedCompany();
       const issueId = await f.issue({
         status: "in_progress",
@@ -1276,55 +1276,48 @@ describePostgres("assigned-work invariant sweep", () => {
       expect(duringBackoff.escalated).toBe(0);
       expect(deferred).toHaveLength(1);
 
-      // Move attempt 1 past the 60m backoff -> attempt 2 is queued
+      // Move attempt 1 past the 60m backoff. Upstream queues attempt 2 here. Staple allows one automatic
+      // follow-up, so the task goes to a person instead of waiting in progress with nothing running (GH-357).
       const attempt1OldAt = new Date(Date.now() - 65 * 60_000);
       await db.update(issues).set({ updatedAt: attempt1OldAt }).where(eq(issues.id, issueId));
       await db.update(heartbeatRuns)
         .set({ finishedAt: attempt1OldAt, updatedAt: attempt1OldAt })
         .where(eq(heartbeatRuns.id, attempt1Run.id));
 
-      const second = await recovery.reconcileStrandedAssignedIssues({
+      const spent = await recovery.reconcileStrandedAssignedIssues({
         companyId: f.companyId,
         issueId,
         skipRelatedRecovery: true,
       });
-      expect(second.continuationRequeued).toBe(1);
-      expect(second.escalated).toBe(0);
-
-      // Simulate attempt 2 also finishing as a no-op succeeded run past backoff -> escalates to blocked
-      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
-      const attempt2OldAt = new Date(Date.now() - 130 * 60_000);
-      await db.update(issues).set({ updatedAt: attempt2OldAt }).where(eq(issues.id, issueId));
-      await f.run(issueId, {
-        runtimeMode: "native",
-        status: "succeeded",
-        errorCode: null,
-        livenessState: null,
-        createdAt: new Date(Date.now() - 1_000),
-        startedAt: new Date(attempt2OldAt.getTime() - 2 * 60_000),
-        finishedAt: attempt2OldAt,
-        updatedAt: attempt2OldAt,
-        contextSnapshot: {
-          issueId,
-          taskId: issueId,
-          source: "issue.stranded_succeeded_in_progress_recovery",
-          retryReason: "issue_continuation_needed",
-          retryOfRunId: attempt1Run.id,
-          strandedSucceededAttempt: 2,
-          strandedSucceededMaxAttempts: 2,
-          strandedSucceededSourceRunId: sourceRun.id,
-        },
-      });
-
-      const exhausted = await recovery.reconcileStrandedAssignedIssues({
-        companyId: f.companyId,
-        issueId,
-        skipRelatedRecovery: true,
-      });
-      expect(exhausted.continuationRequeued).toBe(0);
-      expect(exhausted.escalated).toBe(1);
+      expect(spent.continuationRequeued).toBe(0);
+      expect(spent.escalated).toBe(1);
       const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(after?.status).toBe("blocked");
+    }, 60_000);
+
+    it("hands a productive native run that was itself a follow-up to a person, unless it has just shown progress", async () => {
+      const f = await seedCompany();
+      const at = new Date(Date.now() - 45 * 60_000);
+      const issueId = await f.issue({ status: "in_progress", checkoutRunId: null, executionRunId: null, updatedAt: at });
+      await f.run(issueId, {
+        runtimeMode: "native", status: "succeeded", errorCode: null, livenessState: "advanced",
+        startedAt: new Date(at.getTime() - 60_000), finishedAt: at, updatedAt: at,
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "transient_failure_retry", retryReason: "transient_failure" },
+      });
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+      const sweep = () => recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
+      const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status;
+
+      const [progress] = await db.insert(issueComments)
+        .values({ companyId: f.companyId, issueId, authorAgentId: f.agentId, body: "Halfway through" }).returning();
+      expect((await sweep()).escalated).toBe(0);
+      expect(await status()).toBe("in_progress");
+
+      await db.update(issueComments).set({ createdAt: at, updatedAt: at }).where(eq(issueComments.id, progress!.id));
+      expect((await sweep()).escalated).toBe(1);
+      expect(await status()).toBe("blocked");
+      expect(queue.calls).toHaveLength(0);
     }, 60_000);
 
     it("enforces the per-sweep cap oldest idle issue first", async () => {

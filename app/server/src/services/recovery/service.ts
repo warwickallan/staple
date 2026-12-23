@@ -1310,6 +1310,21 @@ export function recoveryService(
     return Boolean(run && deps.ownsPreparationRetry(run));
   }
 
+  /**
+   * Staple allows one automatic follow-up, so a second is refused. The assigned-work sweep leaves a succeeded
+   * native run to this one, so a refusal nobody acted on would leave the task in progress with no run and no notice.
+   */
+  async function escalateSpentNativeFollowUp(issue: RecoveryIssue, run: SuccessfulLatestIssueRun, outcome: StrandedRecoveryOutcome) {
+    if (!outcome.retryExhausted || run.runtimeMode !== "native") return null;
+    if (await hasActiveExecutionPath(issue.companyId, issue.id, null)) return null;
+    return escalateStrandedAssignedIssue({
+      issue,
+      previousStatus: "in_progress",
+      latestRun: run,
+      notice: buildNoRunningExecutionNoticeSeed({ status: "in_progress" }),
+    });
+  }
+
   async function hasActiveExecutionPath(
     companyId: string,
     issueId: string,
@@ -6326,6 +6341,7 @@ export function recoveryService(
           }
 
           let queued: Awaited<ReturnType<typeof enqueueStrandedIssueRecovery>> = null;
+          const followUp: StrandedRecoveryOutcome = {};
           try {
             queued = await enqueueStrandedIssueRecovery({
               issueId: issue.id,
@@ -6339,6 +6355,7 @@ export function recoveryService(
                 strandedSucceededMaxAttempts: decision.maxAttempts,
                 strandedSucceededSourceRunId: decision.episodeSourceRunId,
               },
+              outcome: followUp,
             });
           } catch (error) {
             await brakeSlot.release();
@@ -6350,7 +6367,12 @@ export function recoveryService(
             result.issueIds.push(issue.id);
           } else {
             await brakeSlot.release();
-            result.skipped += 1;
+            if (await escalateSpentNativeFollowUp(issue, successfulRun, followUp)) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              result.skipped += 1;
+            }
           }
           continue;
         }
@@ -6389,6 +6411,7 @@ export function recoveryService(
           continue;
         }
 
+        const followUp: StrandedRecoveryOutcome = {};
         const queued = await enqueueStrandedIssueRecovery({
           issueId: issue.id,
           agentId,
@@ -6396,9 +6419,18 @@ export function recoveryService(
           retryReason: "issue_continuation_needed",
           source: "issue.productive_terminal_continuation_recovery",
           retryOfRunId: successfulRun.id,
+          outcome: followUp,
         });
         if (queued) {
           result.continuationRequeued += 1;
+          result.issueIds.push(issue.id);
+        } else if (
+          followUp.retryExhausted &&
+          // An agent that has just posted progress is left alone until that window passes.
+          !(await hasRecentVisibleProgress(issue.companyId, issue.id, agentId, STRANDED_RECENT_PROGRESS_EXEMPTION_MS)) &&
+          await escalateSpentNativeFollowUp(issue, successfulRun, followUp)
+        ) {
+          result.escalated += 1;
           result.issueIds.push(issue.id);
         } else {
           result.skipped += 1;
