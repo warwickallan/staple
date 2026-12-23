@@ -361,6 +361,7 @@ ext_urls = [u for u in re.findall(r'''https?://[^\\s"'<>]+''', html) if u != "ht
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     def fake_board(tool, args):
         if tool == "waiting_approvals": return []
         if tool == "list_cards": return [{"identifier": "STA-174", "title": "JARVIS GUI"}]
@@ -494,6 +495,7 @@ from gui.server import create_app
 long_answer = "One card is waiting. Two are in review. Three are in progress. Four are in the backlog."
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     p = td / "plugin-data" / "jarvis-guard" / "usage.jsonl"
     p.parent.mkdir(parents=True, exist_ok=True)
     from datetime import datetime, timezone
@@ -595,7 +597,7 @@ port_holder = {}
 ready_ev = threading.Event()
 def run_ws_srv():
     async def runner():
-        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0)
+        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0, origins=["https://beast.example.ts.net:8452"])
         port_holder["port"] = srv.sockets[0].getsockname()[1]
         ready_ev.set()
         await asyncio.Future()
@@ -607,6 +609,7 @@ ws_base = f"ws://127.0.0.1:{port_holder['port']}"
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     # Build a state.db matching real Hermes schema (no sessions.last_compacted_at!)
     db = td / "state.db"
     conn = sqlite3.connect(db)
@@ -738,7 +741,7 @@ port_holder = {}
 ready_ev = threading.Event()
 def run_ws_srv():
     async def runner():
-        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0)
+        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0, origins=["https://beast.example.ts.net:8452"])
         port_holder["port"] = srv.sockets[0].getsockname()[1]
         ready_ev.set()
         await asyncio.Future()
@@ -750,6 +753,7 @@ ws_base = f"ws://127.0.0.1:{port_holder['port']}"
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     db = td / "state.db"
     conn = sqlite3.connect(db)
     conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
@@ -897,7 +901,7 @@ async def hermes(ws):
 
 def serve():
     async def runner():
-        srv = await websockets.serve(hermes, "127.0.0.1", 0)
+        srv = await websockets.serve(hermes, "127.0.0.1", 0, origins=["https://beast.example.ts.net:8452"])
         holder["port"] = srv.sockets[0].getsockname()[1]
         ready.set()
         await asyncio.Future()
@@ -917,6 +921,7 @@ def closed_with(ws):
         return exc.code
 
 with tempfile.TemporaryDirectory() as d:
+    (Path(d) / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     app = create_app(hermes_home=Path(d), ws_upstream_url=f"ws://127.0.0.1:{holder['port']}", auth_checker=lambda r: True)
     H, U = {"Origin": "http://testserver"}, "/api/ws?profile=jarvis"
     with TestClient(app) as client, client.websocket_connect(U, headers=H) as desktop:
@@ -1013,7 +1018,7 @@ port_holder = {}
 ready_ev = threading.Event()
 def run_ws_srv():
     async def runner():
-        srv = await websockets.serve(_upstream, "127.0.0.1", 0, max_size=None)
+        srv = await websockets.serve(_upstream, "127.0.0.1", 0, max_size=None, origins=["https://beast.example.ts.net:8452"])
         port_holder["port"] = srv.sockets[0].getsockname()[1]
         ready_ev.set()
         await asyncio.Future()
@@ -1025,6 +1030,7 @@ ws_base = f"ws://127.0.0.1:{port_holder['port']}"
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     def slow_board(tool, args):
         time.sleep(0.55)
         return []
@@ -1459,9 +1465,9 @@ async def run():
         else:
             upstream_events.append("closed:clean")
 
-    srv = await websockets.serve(upstream_handler, "127.0.0.1", 0, max_size=None)
+    srv = await websockets.serve(upstream_handler, "127.0.0.1", 0, max_size=None, origins=["https://beast.example.ts.net:8452"])
     port = srv.sockets[0].getsockname()[1]
-    app = create_app(ws_upstream_url=f"ws://127.0.0.1:{port}", auth_checker=lambda r: True)
+    app = create_app(ws_upstream_url=f"ws://127.0.0.1:{port}", hermes_public_origin="https://beast.example.ts.net:8452", auth_checker=lambda r: True)
     loop = asyncio.get_running_loop()
 
     def sync_test():
@@ -1597,4 +1603,152 @@ test('jarvis gui: the Sources panel names the Brain the answer named, and never 
   assert.equal(await headingFor(`Claude: From Staple's Brain:${link}`), "Staple's Brain");
   assert.equal(await headingFor(`Claude: Staple's Brain and Warwick's Brain both cover it:${link}`), 'Brain');
   assert.equal(await headingFor(`Claude: Here it is:${link}`), 'Brain');
+});
+
+test('jarvis gui: sends Hermes webapp.public_url origin on REST and WS, fails at startup if missing, and refuses cross-origin at screen first', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sys, tempfile, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app, is_same_screen_origin, resolve_hermes_public_origin
+
+PUBLIC_ORIGIN = "https://beast.example.ts.net:8452"
+seen_http = []
+seen_ws = []
+
+with tempfile.TemporaryDirectory() as empty_d:
+    missing_err = ""
+    try:
+        create_app(hermes_home=Path(empty_d))
+    except ValueError as exc:
+        missing_err = str(exc)
+
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    (root / "config.yaml").write_text(f"webapp:\\n  public_url: {PUBLIC_ORIGIN}\\n", encoding="utf-8")
+    prof = root / "profiles" / "jarvis"
+    prof.mkdir(parents=True)
+    resolved_from_parent = resolve_hermes_public_origin(prof)
+
+    class OriginEnforcingHermes(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def _handle(self, method):
+            orig = self.headers.get("origin")
+            seen_http.append({"method": method, "path": self.path, "origin": orig})
+            if self.path.startswith("/api/sessions"):
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+                self.wfile.write(b"[]")
+                return
+            if orig != PUBLIC_ORIGIN:
+                self.send_response(403); self.send_header("Content-Type", "application/json"); self.end_headers()
+                self.wfile.write(json.dumps({"detail": f"Wrong Origin {orig!r}; expected webapp.public_url"}).encode())
+                return
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            if self.path.startswith("/api/webapp/socket-ticket"):
+                self.wfile.write(b'{"ticket":"ok-ticket"}')
+            else:
+                self.wfile.write(b'{"ok":true}')
+        def do_POST(self): self._handle("POST")
+        def do_GET(self): self._handle("GET")
+
+    http_srv = ThreadingHTTPServer(("127.0.0.1", 0), OriginEnforcingHermes)
+    http_port = http_srv.server_address[1]
+    threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+
+    ws_holder = {}
+    ws_ready = threading.Event()
+    async def ws_handler(ws):
+        seen_ws.append(ws.request.headers.get("origin"))
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("method") in ("session.create", "session.resume"):
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"session_id": "live-361"}}))
+            elif msg.get("method") == "prompt.submit":
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"accepted": True}}))
+                await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.complete", "session_id": "live-361", "payload": {"text": "Claude: Origin verified."}}}))
+    def run_ws():
+        async def runner():
+            srv = await websockets.serve(ws_handler, "127.0.0.1", 0, origins=[PUBLIC_ORIGIN])
+            ws_holder["port"] = srv.sockets[0].getsockname()[1]
+            ws_ready.set()
+            await asyncio.Future()
+        asyncio.run(runner())
+    threading.Thread(target=run_ws, daemon=True).start()
+    ws_ready.wait(timeout=5)
+
+    app = create_app(
+        hermes_home=prof,
+        webapp_url=f"http://127.0.0.1:{http_port}",
+        ws_upstream_url=f"ws://127.0.0.1:{ws_holder['port']}",
+    )
+    client = TestClient(app)
+    hdrs = {"Origin": "http://testserver", "Authorization": "Bearer ok"}
+
+    # Screen refuses evil cross-origin BEFORE forwarding anything to Hermes
+    evil_ticket = client.post("/api/webapp/socket-ticket", headers={"Origin": "https://evil.example", "Authorization": "Bearer ok"}).status_code
+    evil_login = client.post("/auth/password-login", headers={"Origin": "https://evil.example"}).status_code
+    evil_ws_code = None
+    try:
+        with client.websocket_connect("/api/ws?profile=jarvis", headers={"Origin": "https://evil.example", "Authorization": "Bearer ok"}):
+            pass
+    except WebSocketDisconnect as exc:
+        evil_ws_code = exc.code
+    upstream_hits_from_evil = len(seen_http) + len(seen_ws)
+
+    # Valid screen requests send Hermes's webapp.public_url origin on REST + WS
+    r_login = client.post("/login", headers=hdrs).status_code
+    r_auth = client.post("/auth/password-login", headers=hdrs).status_code
+    r_ticket = client.post("/api/webapp/socket-ticket", headers=hdrs)
+    # Tailscale Serve shape: https page Origin + Sec-Fetch-Site: same-origin behind http loopback listener
+    r_ts_ticket = client.post(
+        "/api/webapp/socket-ticket",
+        headers={"Origin": "https://beast.example.ts.net:8465", "Sec-Fetch-Site": "same-origin", "Host": "127.0.0.1:8465", "Authorization": "Bearer ok"},
+    )
+    with client.websocket_connect("/api/ws?profile=jarvis", headers=hdrs) as ws:
+        ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {"profile": "jarvis"}}))
+        r_ws_create = json.loads(ws.receive_text())
+        ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": {"text": "hello"}}))
+        ws.receive_text()
+        r_ws_reply = json.loads(ws.receive_text())
+
+    http_srv.shutdown()
+
+print(json.dumps({
+    "missing_err": missing_err,
+    "resolved_from_parent": resolved_from_parent,
+    "evil_ticket": evil_ticket,
+    "evil_login": evil_login,
+    "evil_ws_code": evil_ws_code,
+    "upstream_hits_from_evil": upstream_hits_from_evil,
+    "r_login": r_login,
+    "r_auth": r_auth,
+    "r_ticket": r_ticket.status_code,
+    "r_ticket_body": r_ticket.json(),
+    "r_ts_ticket": r_ts_ticket.status_code,
+    "r_ws_reply": r_ws_reply["params"]["payload"]["text"],
+    "seen_ws_origins": seen_ws,
+    "seen_post_origins": [x["origin"] for x in seen_http if x["method"] == "POST"],
+    "ts_same_origin_ok": is_same_screen_origin({"origin": "https://beast.example.ts.net:8465", "sec-fetch-site": "same-origin"}, "127.0.0.1:8465", "http"),
+}))
+`);
+  assert.equal(res.missing_err.includes('webapp.public_url'), true);
+  assert.equal(res.resolved_from_parent, 'https://beast.example.ts.net:8452');
+  assert.equal(res.evil_ticket, 403);
+  assert.equal(res.evil_login, 403);
+  assert.equal(res.evil_ws_code, 4403);
+  assert.equal(res.upstream_hits_from_evil, 0);
+  assert.equal(res.r_login, 200);
+  assert.equal(res.r_auth, 200);
+  assert.equal(res.r_ticket, 200);
+  assert.equal(res.r_ticket_body.ticket, 'ok-ticket');
+  assert.equal(res.r_ts_ticket, 200);
+  assert.equal(res.r_ws_reply, 'Claude: Origin verified.');
+  assert.deepEqual(res.seen_ws_origins, ['https://beast.example.ts.net:8452']);
+  assert.equal(res.seen_post_origins.length, 4);
+  assert.equal(res.seen_post_origins.every((o) => o === 'https://beast.example.ts.net:8452'), true);
+  assert.equal(res.ts_same_origin_ok, true);
 });
