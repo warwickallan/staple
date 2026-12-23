@@ -837,9 +837,10 @@ print(json.dumps({
   assert.equal(res.html_splits_session_ids, true);
 });
 
-test('jarvis-guard policy: allows mcp__staple_brain__ask question-only and blocks extra args or other brain tools', () => {
+test('jarvis-guard policy: allows mcp__staple_brain__ask and mcp__warwick_brain__ask question-only and blocks extra args or other brain tools', () => {
   const res = runPythonTest(`
 import json, sys
+from pathlib import Path
 sys.path.insert(0, "jarvis/plugins/jarvis-guard")
 from policy import check_tool_allowed
 
@@ -847,12 +848,28 @@ ok_q = check_tool_allowed("mcp__staple_brain__ask", {"question": "What did we de
 bad_extra = check_tool_allowed("mcp__staple_brain__ask", {"question": "hi", "write": True})
 bad_empty = check_tool_allowed("mcp__staple_brain__ask", {"question": "  "})
 bad_other = check_tool_allowed("mcp__staple_brain__ingest", {"text": "secret"})
-print(json.dumps({"ok_q": ok_q[0], "bad_extra": bad_extra[0], "bad_empty": bad_empty[0], "bad_other": bad_other[0]}))
+
+w_ok_q = check_tool_allowed("mcp__warwick_brain__ask", {"question": "What notes did I save on solar?"})
+w_bad_extra = check_tool_allowed("mcp__warwick_brain__ask", {"question": "hi", "write": True})
+w_bad_empty = check_tool_allowed("mcp__warwick_brain__ask", {"question": "  "})
+w_bad_other = check_tool_allowed("mcp__warwick_brain__write", {"text": "secret"})
+persona_match = Path("jarvis/persona.md").read_text(encoding="utf-8") == Path("jarvis/plugins/jarvis-guard/persona.md").read_text(encoding="utf-8")
+
+print(json.dumps({
+    "ok_q": ok_q[0], "bad_extra": bad_extra[0], "bad_empty": bad_empty[0], "bad_other": bad_other[0],
+    "w_ok_q": w_ok_q[0], "w_bad_extra": w_bad_extra[0], "w_bad_empty": w_bad_empty[0], "w_bad_other": w_bad_other[0],
+    "persona_match": persona_match,
+}))
 `);
   assert.equal(res.ok_q, true);
   assert.equal(res.bad_extra, false);
   assert.equal(res.bad_empty, false);
   assert.equal(res.bad_other, false);
+  assert.equal(res.w_ok_q, true);
+  assert.equal(res.w_bad_extra, false);
+  assert.equal(res.w_bad_empty, false);
+  assert.equal(res.w_bad_other, false);
+  assert.equal(res.persona_match, true);
 });
 
 test('jarvis gui: when Hermes restarts with desktop and phone open, both are dropped and the next message uses the new session', { skip: SCREEN_SKIP }, () => {
@@ -1187,20 +1204,31 @@ with tempfile.TemporaryDirectory() as d:
     cfg2 = setup.load_yaml_file(Path(r2["config_path"]))
 
 sb = cfg2["mcp_servers"]["staple_brain"]
+wb = cfg2["mcp_servers"]["warwick_brain"]
 print(json.dumps({
     "in_toolsets": "staple_brain" in REQUIRED_TOOLSETS and "staple_brain" in cfg2["platform_toolsets"]["api_server"],
+    "wb_in_toolsets": "warwick_brain" in REQUIRED_TOOLSETS and "warwick_brain" in cfg2["platform_toolsets"]["api_server"],
     "command": sb["command"],
     "args": sb["args"],
     "env": sb["env"],
     "tools": sb["tools"],
+    "wb_command": wb["command"],
+    "wb_args": wb["args"],
+    "wb_env": wb["env"],
+    "wb_tools": wb["tools"],
     "saved_setting": cfg2["plugins"]["entries"]["jarvis-guard"]["settings"]["staple_brain_dir"],
 }))
 `);
   assert.equal(res.in_toolsets, true);
+  assert.equal(res.wb_in_toolsets, true);
   assert.equal(res.command, 'node');
   assert.deepEqual(res.args, ['/srv/fusion/brain/src/bin/ask-staple-mcp.mjs']);
   assert.deepEqual(res.env, { STAPLE_BRAIN_KEY_FILE: '${STAPLE_BRAIN_KEY_FILE}' });
   assert.deepEqual(res.tools, { include: ['ask'] });
+  assert.equal(res.wb_command, 'node');
+  assert.deepEqual(res.wb_args, ['/srv/fusion/brain/src/bin/ask-staple-mcp.mjs']);
+  assert.deepEqual(res.wb_env, { WARWICK_BRAIN_KEY_FILE: '${WARWICK_BRAIN_KEY_FILE}' });
+  assert.deepEqual(res.wb_tools, { include: ['ask'] });
   assert.equal(res.saved_setting, '/srv/fusion/brain');
 });
 
