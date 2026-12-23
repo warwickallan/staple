@@ -1572,3 +1572,29 @@ test('jarvis gui: a page that loads shows the thread once, and one that slept mi
   await tick();
   assert.deepEqual([other.count('Asked here'), other.count('Claude: Par'), other.count('Claude: Part and whole.')], [1, 1, 1]);
 });
+
+test('jarvis gui: the Sources panel names the Brain the answer named, and never guesses', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const headingFor = async (text) => {
+    const els = {}, pill = { dataset: { msgIdx: '0', brainIdx: '0' } };
+    const el = () => new Proxy({ classList: { add() {} }, dataset: {}, style: {} }, {
+      get: (o, k) => (k in o ? o[k] : k === 'querySelectorAll' ? (sel) => (sel === '[data-brain-idx]' ? [pill] : []) : k === 'querySelector' ? () => null : () => {}),
+    });
+    const $ = (id) => (els[id] ??= el());
+    const fetch = async () => ({ ok: true, status: 200, json: async () => ({ ticket: 't', thread: { session_id: 's', messages: [{ role: 'assistant', text }] } }) });
+    class WebSocket { static OPEN = 1; close() {} send() {} }
+    const document = { getElementById: $, createElement: el, createElementNS: el, body: el() };
+    new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, { addEventListener() {}, innerWidth: 1200 }, fetch, WebSocket, { protocol: 'http:', host: 'x' });
+    await new Promise((r) => setTimeout(r, 40));
+    pill.onclick();
+    assert.doesNotMatch($('drawerBody').innerHTML, /unconnected|unwired/);
+    return $('drawerBody').innerHTML.match(/<h3>(.*?) — /)[1].replace('&#39;', "'");
+  };
+  const link = '\n- [A made-up source](https://example.com/a) (2026-12-22)';
+  assert.equal(await headingFor(`Claude: From Warwick's Brain:${link}`), "Warwick's Brain");
+  assert.equal(await headingFor(`Claude: From Warwick’s own Brain:${link}`), "Warwick's Brain");
+  assert.equal(await headingFor(`Claude: From Staple's Brain:${link}`), "Staple's Brain");
+  assert.equal(await headingFor(`Claude: Staple's Brain and Warwick's Brain both cover it:${link}`), 'Brain');
+  assert.equal(await headingFor(`Claude: Here it is:${link}`), 'Brain');
+});

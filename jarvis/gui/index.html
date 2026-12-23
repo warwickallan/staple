@@ -667,6 +667,13 @@
     return out;
   }
 
+  // JARVIS names the Brain in its answer. If it names both, or neither, don't guess.
+  function brainNamed(text) {
+    const t = String(text || "").replace(/’/g, "'");
+    const warwick = /Warwick's (?:own |personal )?Brain/i.test(t), staple = /Staple's Brain/i.test(t);
+    return warwick === staple ? "Brain" : warwick ? "Warwick's Brain" : "Staple's Brain";
+  }
+
   function handleWsEvent(evtType, payload) {
     if (evtType === "user.message") {
       const txt = String((payload && payload.text) || "").trim();
@@ -1186,7 +1193,7 @@
         const msg = app.messages[Number(btn.dataset.msgIdx)];
         const list = (msg && (msg.brain_sources && msg.brain_sources.length ? msg.brain_sources : extractBrainSources(msg.text || ""))) || [];
         const src = list[Number(btn.dataset.brainIdx)];
-        if (src) openBrainSource(src);
+        if (src) openBrainSource({ ...src, brain: brainNamed(msg.text) });
       };
     });
     wrap.scrollTop = wrap.scrollHeight;
@@ -1262,7 +1269,7 @@
         if (m.role !== "assistant") continue;
         const arr = (m.brain_sources && m.brain_sources.length) ? m.brain_sources : extractBrainSources(m.text || "");
         for (const s of arr) {
-          if (!seenUrl.has(s.url)) { seenUrl.add(s.url); threadBrainSources.push(s); }
+          if (!seenUrl.has(s.url)) { seenUrl.add(s.url); threadBrainSources.push({ ...s, brain: brainNamed(m.text) }); }
         }
       }
       const bChips = threadBrainSources.map((s, idx) => `<button class="src-pill" type="button" data-pick-brain="${idx}">${esc(s.title)}${s.date ? ` · ${esc(s.date)}` : ""}</button>`).join("");
@@ -1275,7 +1282,7 @@
       body.innerHTML = `
         ${bSrc ? `
           <div class="panel-box" id="brainSourceDetail">
-            <h3>Staple's Brain — ${esc(bSrc.title || "Source")}</h3>
+            <h3>${esc(bSrc.brain || "Brain")} — ${esc(bSrc.title || "Source")}</h3>
             <div style="font-size:12px;color:var(--ink-soft);">Date: ${esc(bSrc.date || "unknown")}</div>
             ${safeHref ? `<div style="font-size:13px;word-break:break-all;margin:6px 0;"><a class="action-btn primary" id="openBrainSourceLink" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;text-decoration:none;">Open source ↗</a><div style="margin-top:6px;font-size:12px;color:var(--ink-soft);">${esc(safeHref)}</div></div>` : ""}
             ${hpPath ? `<div style="font-size:12.5px;word-break:break-all;margin:6px 0;color:var(--ink-soft);">On the HP: <span id="openBrainSourceFile">${esc(hpPath)}</span></div>` : ""}
@@ -1295,9 +1302,8 @@
           <div class="msg-sources">${chips || '<span style="font-size:12.5px;color:var(--ink-soft)">No cards loaded yet.</span>'}</div>
         </div>
         <div class="panel-box">
-          <h3>Staple's Brain (read-only)</h3>
-          <div class="msg-sources">${bChips || '<span style="font-size:12.5px;color:var(--ink-soft)">No Staple\'s Brain sources cited in this thread yet.</span>'}</div>
-          <div style="font-size:12px;color:var(--ink-soft);margin-top:6px;">Warwick's personal Brain stays unconnected.</div>
+          <h3>Brain sources (read-only)</h3>
+          <div class="msg-sources">${bChips || '<span style="font-size:12.5px;color:var(--ink-soft)">No Brain sources cited in this thread yet.</span>'}</div>
         </div>
       `;
       body.querySelectorAll("[data-pick-card]").forEach((btn) => {
@@ -1452,7 +1458,7 @@
     svg.setAttribute("viewBox", portrait ? "0 0 390 560" : "0 0 1120 500");
 
     const nodes = [
-      { id: "brain-status", title: "Brain (unwired)", kind: "Pending #321 acceptance", x: portrait ? 54 : 100, y: portrait ? 54 : 250, r: 22, lit: false, align: portrait ? "start" : "middle", detail: "Brain stays unwired until #321 Brain PR is accepted. No local copy or index is kept." },
+      { id: "brain-status", title: "Brains", kind: "Read-only", x: portrait ? 54 : 100, y: portrait ? 54 : 250, r: 22, lit: false, align: portrait ? "start" : "middle", detail: "JARVIS names the Brain each answer came from. No local copy or index is kept." },
       { id: "board-hub", title: "Staple Board", kind: "Read-only live feed", x: portrait ? 54 : 290, y: portrait ? 130 : 250, r: 22, lit: true, align: portrait ? "start" : "middle", detail: `Connected live to jarvis-board (read-only). Showing ${cards.length} active cards.` },
     ];
     cards.forEach((c, idx) => {
