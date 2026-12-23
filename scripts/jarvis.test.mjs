@@ -314,8 +314,8 @@ with tempfile.TemporaryDirectory() as d:
     parsed = parse_dial_command("Set bluntness to 85")
     ser1 = is_serious_context("I got bad news about the hospital invoice")
     ser2 = is_serious_context("What cards are in review?")
-    l1 = pick_fresh_line(p, day="2026-12-22")
-    l2 = pick_fresh_line(p, day="2026-12-22")
+    l1 = pick_fresh_line(p)
+    l2 = pick_fresh_line(p)
     directive_ser = build_character_directive(d1, serious=True, fresh_line=l1)
     print(json.dumps({
         "ok_h": ok_h, "humour": d1["humour"],
