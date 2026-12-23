@@ -47,7 +47,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23k-card"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23l-card"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -244,6 +244,17 @@ def card_busy(model):
     if free < size * 1.2 and others:                           # its files, and the room it works in (measured: 18.6 GB of files takes 21.7)
         return others
     return None
+
+
+def layers_on_card(model, free):
+    """How many of the model's layers to put on the card, or None to leave it to Ollama because the whole model fits. Beside
+    a voice, Ollama put all of it there and Windows moved what didn't fit, so the speed swung; a set number keeps it steady."""
+    try:
+        need = 1.2 * next(m["size"] for m in ask_ollama("/api/tags")["models"] if m["name"] == model)
+        blocks = next(v for k, v in ask_ollama("/api/show", {"model": model})["model_info"].items() if k.endswith(".block_count"))
+        return None if free >= need else max(0, int((free - 1e9) / (need / (blocks + 1))))      # 1 GB is left for the others
+    except Exception:
+        return None
 
 
 def free_card(model):
@@ -573,10 +584,16 @@ def _run_accept(accept, work, logname, d, timeout=None):
     return rc, parse_counts(txt)
 
 
-def run_aider(job_id, work, log, goal, model, editable):
+def run_aider(job_id, work, log, goal, model, editable, layers=None):
     """The aider step. Returns "timeout" if it ran out of time."""
     cmd = [AIDER, "--model", f"ollama_chat/{model}", "--no-auto-commits", "--yes-always",
-           "--no-check-update", "--no-show-model-warnings", "--map-tokens", "0", "--message", goal] + editable
+           "--no-check-update", "--no-show-model-warnings", "--map-tokens", "0"]
+    if layers is not None:                # aider sends its own options with every request, so it has to send this one too
+        options = os.path.join(os.path.dirname(log), "aider.settings.yml")
+        with open(options, "w", encoding="utf-8") as f:
+            f.write(f"- name: aider/extra_params\n  extra_params:\n    num_gpu: {layers}\n")
+        cmd += ["--model-settings-file", options]
+    cmd += ["--message", goal] + editable
     _abort_point(job_id)                  # do not start a model run that has already been aborted
     with open(log, "w", encoding="utf-8", errors="replace") as lf:
         # Popen rather than subprocess.run so /kill can tree-kill this step on its own. aider spawns
@@ -667,14 +684,17 @@ def run_job(job_id, job):
                         editable.append(rel)
         editable = sorted(set(editable))
         rec["card_free_before"] = (graphics_card() or [None])[0]   # Ollama can call a model that didn't fit "100% GPU", so this is the sign
+        layers = rec["layers_on_card"] = None if rec["card_free_before"] is None else layers_on_card(model, rec["card_free_before"])
         used_model = time.time()
         if tool == "hermes":
             rec["step"] = "hermes"
+            if layers is not None:        # Hermes can't ask for it, but Ollama keeps a loaded model as it is for a request that doesn't
+                ask_ollama("/api/generate", {"model": model, "options": {"num_gpu": layers}}, 300)
             state = run_hermes(job_id, hermes_setup(), work, d, rec, goal, model, scope, oos, accept)
         # run aider, scoped + scrubbed, no auto-commit
         else:
             rec["step"] = "aider"
-            state = run_aider(job_id, work, log, goal, model, editable) or state
+            state = run_aider(job_id, work, log, goal, model, editable, layers) or state
         rec["tool_s"] = round(time.time() - used_model, 1)
         if _is_aborted(job_id):
             raise _Aborted()

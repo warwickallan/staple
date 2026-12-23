@@ -18,10 +18,12 @@ const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user
 
 // The runner, started without its Windows-only lock. The stand-in for aider writes the fix and notes how it was called.
 async function startRunner(dir, installed, usual = '') {
-  const loaded = new Set();   // Ollama's memory: a tool's first request loads its model, and it stays until told to go
+  const preloads = [], loaded = new Set();   // Ollama's memory: a tool's first request loads its model, and it stays until told to go
   const ollama = await listen(async (q, r) => {
     const b = await body(q);
-    if (q.url === '/api/chat') loaded.add(b.model);
+    if (q.url === '/api/show') return r.end(JSON.stringify({ model_info: { 'general.architecture': 'x', 'x.block_count': 48 } }));
+    if (q.url === '/api/chat' || (q.url === '/api/generate' && b.keep_alive !== 0)) loaded.add(b.model);
+    if (b.options) preloads.push([b.model, b.options]);
     if (q.url === '/api/generate' && b.keep_alive === 0) loaded.delete(b.model);
     r.end(JSON.stringify({ models: (q.url === '/api/ps' ? [...loaded] : installed).map((name) => ({ name, size: 10e9, size_vram: 9e9, context_length: 8192 })) }));
   });
@@ -30,7 +32,7 @@ async function startRunner(dir, installed, usual = '') {
   fs.mkdirSync(path.join(dir, 'jobs'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'runner.key'), `HB_RUNNER_KEY=${KEY}\n`);
   const stub = path.join(dir, 'aider.py'), calls = path.join(dir, 'aider-calls.txt');
-  fs.writeFileSync(stub, `import sys,json,urllib.request\nurllib.request.urlopen("${ollama.url}/api/chat",json.dumps({"model":sys.argv[2].split("/",1)[1]}).encode())\nopen(${JSON.stringify(calls)},"a").write(" ".join(sys.argv[1:4])+"\\n")\nopen("sum.mjs","w",newline="\\n").write("export const sum = (a, b) => a + b;\\n")\n`);
+  fs.writeFileSync(stub, `import sys,json,urllib.request\nurllib.request.urlopen("${ollama.url}/api/chat",json.dumps({"model":sys.argv[2].split("/",1)[1]}).encode())\nopen(${JSON.stringify(calls)},"a").write(" ".join(sys.argv[1:4])+(" "+" ".join(open(sys.argv[sys.argv.index("--model-settings-file")+1]).read().split()) if "--model-settings-file" in sys.argv else "")+"\\n")\nopen("sum.mjs","w",newline="\\n").write("export const sum = (a, b) => a + b;\\n")\n`);
   setCard(20e9, 3);
   const aider = path.join(dir, process.platform === 'win32' ? 'aider.cmd' : 'aider');
   fs.writeFileSync(aider, process.platform === 'win32' ? `@echo off\r\n"${PY}" "${stub}" %*\r\n` : `#!/bin/sh\nexec ${PY} "${stub}" "$@"\n`, { mode: 0o755 });
@@ -38,7 +40,7 @@ async function startRunner(dir, installed, usual = '') {
   const { NODE_TEST_CONTEXT, ...env } = process.env;   // or the job's own `node --test` reports to this run and prints no counts
   const p = spawn(PY, ['-B', '-c', boot], { env: { ...env, HB_HOME: dir, HB_AIDER: aider, SKY_EMBED_URL: ollama.url, HB_TOOL: usual }, stdio: ['ignore', 'pipe', 'inherit'] });
   const port = await new Promise((ok, no) => { p.stdout.once('data', (d) => ok(String(d).trim())); p.once('exit', () => no(new Error('the runner did not start'))); });
-  return { url: `http://127.0.0.1:${port}`, home: dir, loaded, setCard, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
+  return { url: `http://127.0.0.1:${port}`, home: dir, loaded, preloads, setCard, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
     // let a job in flight finish, or its git and node outlive the runner and hold the folder open
     for (let n = 0; n < 80; n++) { await new Promise((ok) => setTimeout(ok, 250)); if (!(await (await fetch(`http://127.0.0.1:${port}/health`)).json()).running) break; }
     const gone = new Promise((ok) => p.once('exit', ok)); p.kill(); await gone; ollama.s.close(); ollama.s.closeAllConnections(); } };
@@ -303,6 +305,19 @@ test("a job doesn't wait for something that stays on the card for good, such as 
   assert.equal((await x.finish()).ok, true);
 });
 
+test('a model that fits beside nothing else is left to Ollama; beside something else, aider asks for the layers there is room for', async (t) => {
+  const x = await setUp(t, { cards: [['ONE-1', FIRST], ['ONE-2', FIRST], ['ONE-3', FIRST]] });
+  const layers = [];
+  for (const free of [20e9, 8e9, 0.5e9]) {   // the model needs 12 in 49 parts, and 1 is kept back
+    x.runner.setCard(free, 2);
+    await x.tick();
+    const { job } = await x.finish();
+    layers.push((await (await fetch(`${x.runner.url}/result/${job}`, { headers: { 'X-Runner-Key': KEY } })).json()).receipt.layers_on_card);
+  }
+  assert.deepEqual(layers, [null, 28, 0]);
+  assert.deepEqual(x.runner.calls().map((c) => c.match(/- name: aider\/extra_params extra_params: num_gpu: (\d+)$/)?.[1]), [undefined, '28', '0']);
+});
+
 // ---- Hermes's sealed box (GH-350, point 3) -----------------------------------------------------------------------
 // The real box in a real Linux: this one, or Windows's Ubuntu. Only Hermes and Ollama are stand-ins.
 const LINUX = process.platform === 'linux' ? ['env'] : ['wsl.exe', '-d', 'Ubuntu-24.04', '--cd', '/', '--exec'];
@@ -392,6 +407,7 @@ test("Hermes's box: every limit is tried for real and holds, and the same attemp
 test('a Hermes job runs in the box; its in-scope files, new ones too, reach the branch and nothing else does', { skip: NO_BOX, timeout: 120_000 }, async (t) => {
   const h = await setUpHermes(t);
   const x = await setUp(t, { hermes: h.hermes, cards: [['STA-5', { ...STAPLE, scope: 'sum.mjs,plus.mjs,link.mjs', tool: 'hermes', model: 'gpt-oss:20b' }]] });
+  x.runner.setCard(8e9, 2);
   assert.equal((await x.tick()).phase, 'started');
   const r = await x.finish();
   assert.deepEqual([r.ok, r.branch], [true, 'hb/STA-5']);
@@ -408,6 +424,7 @@ test('a Hermes job runs in the box; its in-scope files, new ones too, reach the 
   assert.match(fs.readFileSync(path.join(x.runner.home, 'jobs', r.job, 'hermes.log'), 'utf8'), /a warning only in its log/);
   assert.deepEqual(receipt.ollama, { context: 65536, memory: 9, graphics_memory: 8 });
   assert.equal(leftovers(), '');
+  assert.deepEqual(x.runner.preloads, [['gpt-oss:20b', { num_gpu: 28 }]], 'the model is loaded with the layers there is room for before Hermes asks');
 });
 
 test("a Hermes job that filled the model's room fails, whatever Hermes says", { skip: NO_BOX, timeout: 120_000 }, async (t) => {
