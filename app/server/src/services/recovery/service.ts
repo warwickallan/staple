@@ -48,6 +48,7 @@ import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
+import { personStartedRunSince, repeatedAutomaticRunsLeftTaskUnmoved, runsMovedTask } from "./repeated-automatic-runs.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
 import { continuationAllowance } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
@@ -211,6 +212,7 @@ import {
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
+  buildRepeatedAutomaticRunsNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -408,6 +410,8 @@ type SuccessfulRunHandoffRecoveryEvidence = {
   handoffAttempt: number;
   maxHandoffAttempts: number;
 };
+
+const FOLLOW_UP_SPENT_NEXT_ACTION = "Mark the task done if it is, or comment to tell the agent what to do.";
 
 function compactRecoveryPresentation(title: string): IssueCommentPresentation {
   const normalizedTitle = title.trim();
@@ -3946,7 +3950,10 @@ export function recoveryService(
         await Promise.all([
           readDispositionRepairDurableWaitingState(db, { issue }),
           healthyOpenChildIssues(issue),
-          sourceHasNewPathOutsideRecoveryAction(action),
+          // The spent follow-up's notice is a person's to answer, so only a run they started clears it.
+          parseObject(action.wakePolicy).reason === "automatic_follow_up_limit"
+            && !await personStartedRunSince(db, issue, parseObject(action.evidence).latestRunId)
+            ? false : sourceHasNewPathOutsideRecoveryAction(action),
         ]);
       const durablePathRestored =
         action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
@@ -4058,7 +4065,8 @@ export function recoveryService(
     terminalReason: string;
     legacyEpisode?: LegacyDispositionEpisode;
   }) {
-    if (input.terminalReason === "automatic_follow_up_limit") {
+    const followUpSpent = input.terminalReason === "automatic_follow_up_limit";
+    if (followUpSpent) {
       const active = await recoveryActionsSvc.getActiveForIssue(input.issue.companyId, input.issue.id);
       if (active?.kind === "deliberate_wait_without_target" && active.ownerType === "board" &&
         active.previousOwnerAgentId === input.issue.assigneeAgentId) {
@@ -4087,12 +4095,13 @@ export function recoveryService(
           latestRunStatus: input.latestRun?.status ?? null,
           latestRunErrorCode: input.latestRun?.errorCode ?? null,
           terminalReason: input.terminalReason,
+          sourceStatusVersion: input.issue.statusVersion,
           sourceAttemptCount: input.attemptCount,
           sourceMaxAttempts: input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS,
           routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
         },
-        nextAction:
-          "The agent stopped without saying what happens next with this task. Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
+        nextAction: followUpSpent ? FOLLOW_UP_SPENT_NEXT_ACTION
+          : "The agent stopped without saying what happens next with this task. Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
         wakePolicy: {
           type: "board_escalation",
           reason: input.terminalReason,
@@ -4119,10 +4128,10 @@ export function recoveryService(
 
     await issuesSvc.addComment(
       input.issue.id,
-      [
-        input.terminalReason === "automatic_follow_up_limit"
-          ? "The automatic follow-up ended without a durable task disposition. No further automatic run will be queued."
-          : "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
+      // The task isn't Blocked here, so its Retry button is off: a comment is what starts the agent again.
+      followUpSpent ? "The agent finished its follow-up run without saying whether this task is done, so Paperclip has stopped starting it. "
+        + FOLLOW_UP_SPENT_NEXT_ACTION : [
+        "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
@@ -4340,6 +4349,11 @@ export function recoveryService(
     if (followUp && latestRun) {
       if (isOperatorCancelledRun(latestRun, latestRun.agentId)) return "skipped";
       if (!finishedRepair) return "skipped";
+      // A follow-up that moved the task is progress: no notice, and the assigned-work sweep carries it on.
+      if (await runsMovedTask(db, current, [latestRun.id])) {
+        await resolveDispositionRepairActionAsCovered(current, "follow_up_moved_task");
+        return "covered";
+      }
       const escalated = await escalateDispositionRepair({
         issue: current,
         latestRun,
@@ -7530,6 +7544,21 @@ export function recoveryService(
     settleLostRunProcess: deps.settleLostRunProcess,
     startSavedWorkRecovery: deps.startSavedWorkRecovery,
     cancelStalledQueuedRun: deps.cancelStalledQueuedRun,
+    stopRepeatedAutomaticRuns: async ({ companyId, issueId }) => {
+      // Read before the count: the escalation refuses if the task changed after this read.
+      const [issue] = await db.select(recoveryIssueFields).from(issues).where(and(
+        eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
+      if (!issue || (issue.status !== "todo" && issue.status !== "in_progress")) return "changed";
+      if (!await repeatedAutomaticRunsLeftTaskUnmoved(db, issue)) return "not_repeated";
+      const escalated = await escalateStrandedAssignedIssue({
+        issue,
+        previousStatus: issue.status,
+        latestRun: await getLatestIssueRun(companyId, issueId),
+        recoveryCause: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+        notice: buildRepeatedAutomaticRunsNoticeSeed(),
+      });
+      return escalated ? "stopped" : "changed";
+    },
   });
 
   return {

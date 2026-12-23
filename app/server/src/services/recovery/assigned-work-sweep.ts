@@ -35,6 +35,7 @@ import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
+import { personStartedRunSince } from "./repeated-automatic-runs.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
@@ -118,6 +119,8 @@ export type AssignedWorkDeps = {
   startSavedWorkRecovery?: (source: { companyId: string; issueId: string; runId: string; actionId: string }) =>
     Promise<"started" | "in_flight" | "busy" | "not_eligible">;
   cancelStalledQueuedRun?: (scope: { companyId: string; runId: string; version: string; attachedWakes: number }) => Promise<boolean>;
+  /** Blocks a task whose automatic runs keep ending without moving it, and tells a person. */
+  stopRepeatedAutomaticRuns?: (scope: { companyId: string; issueId: string }) => Promise<"stopped" | "changed" | "not_repeated">;
   /** Shared owner proof, injectable for tests. */
   proveOwner?: (stamp: LocalOwnerStamp) => Promise<OwnerProof>;
   now?: () => Date;
@@ -127,7 +130,7 @@ export type AssignedWorkCheck = {
   verdict: AssignedWorkVerdict;
   outcome: "ok" | "settling" | "repaired" | "settled_lost_run" | "deferred_rate_limit" | "deferred_cap" | "deferred_reattach_phase" | "stale_reported" | "left_to_hold_owner" | "left_to_native_recovery" | "changed" | "enqueue_refused"
     | "waiting_on_recovery" | "started_saved_work_recovery" | "saved_work_recovery_busy"
-    | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged";
+    | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged" | "handed_to_person";
   retryAt: Date | null;
 };
 
@@ -507,6 +510,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         openChildren: childCounts.get(issue.id) ?? 0,
         reviewPending: executionState.status === "pending" || Boolean(executionState.reviewRequest),
         activeRecoveryAction: action ? { id: action.id, cause: action.cause, ownerType: action.ownerType,
+          // A status change, or a run a person started, since the notice is the answer to it.
+          awaitingPerson: action.ownerType === "board" && action.wakePolicy?.reason === "automatic_follow_up_limit"
+            && Number(action.evidence?.sourceStatusVersion ?? issue.statusVersion) === issue.statusVersion
+            && !await personStartedRunSince(database, issue, action.evidence?.latestRunId),
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
           continuedBySweep: !writerRefusedIssueIds.has(issue.id) && strandedHoldContinuesAutomatically(action,
             strandedRuns.get(String(action.evidence?.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,
@@ -725,6 +732,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         return { verdict, outcome: stall?.personWork ? "left_person_work" : "left_stalled_replacement",
           retryAt: new Date(at.getTime() + CONTINUATION_CAP_WINDOW_MS) };
       }
+    }
+    if (issue.status !== "blocked" && facts.latestRun?.status === "succeeded" && deps.stopRepeatedAutomaticRuns) {
+      const stopped = await deps.stopRepeatedAutomaticRuns({ companyId: issue.companyId, issueId: issue.id });
+      if (stopped === "stopped") return { verdict, outcome: "handed_to_person", retryAt: null };
+      if (stopped === "changed") return { verdict, outcome: "changed", retryAt: new Date(at.getTime() + 90_000) };
     }
     const key = stateKey(facts, verdict);
     const refusals = await refusalsInState(issue, key, at);
