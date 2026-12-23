@@ -174,15 +174,17 @@
     width: 100%;
     max-width: 700px;
     flex: 1;
+    min-width: 0;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     scrollbar-width: thin;
     display: flex;
     flex-direction: column;
     gap: 10px;
     padding: 4px 10px 8px 4px;
   }
-  .msg { max-width: 90%; display: flex; flex-direction: column; gap: 5px; }
+  .msg { max-width: 90%; min-width: 0; display: flex; flex-direction: column; gap: 5px; overflow-wrap: anywhere; word-break: break-word; }
   .msg-user {
     align-self: flex-end;
     background: var(--bg-soft);
@@ -201,9 +203,9 @@
     border-bottom-left-radius: 4px;
     box-shadow: var(--shadow);
   }
-  .msg-who { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-soft); font-weight: 600; }
-  .msg-text { font-size: 15px; }
-  .msg-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .msg-who { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-soft); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  .msg-text { font-size: 15px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+  .msg-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; max-width: 100%; }
   .src-pill {
     border: 1px solid var(--line-strong);
     background: var(--bg);
@@ -215,6 +217,11 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    max-width: 100%;
+    white-space: normal;
+    text-align: left;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .src-pill:hover { border-color: var(--accent); background: var(--accent-soft); }
   .thread-note {
@@ -225,6 +232,9 @@
     border: 1px solid var(--line);
     padding: 3px 11px;
     border-radius: 999px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .refusal-note {
     align-self: stretch;
@@ -237,6 +247,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .talk-dock { width: 100%; max-width: 700px; flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; }

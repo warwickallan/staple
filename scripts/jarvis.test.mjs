@@ -2644,3 +2644,80 @@ print(json.dumps({"id": followed["session_id"], "texts": [m["text"] for m in fol
   assert.deepEqual(res.sizes, [38000, null]);                         // after shortening the old size isn't known to be right: "unknown"
   assert.equal(res.kept, true);
 });
+
+test('jarvis gui: #378 hides Hermes hand-over notes as JARVIS and Warwick across shortenings, keeps real user quotes, and wraps long text on phone', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, re, sqlite3, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+handoff_a = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below. "
+    "This is a handoff from a previous context window.\\n\\n"
+    "## Historical Task Snapshot\\nOld turn 1.\\n\\n"
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+)
+handoff_u_standalone = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below. "
+    "This is a handoff from a previous context window.\\n\\n"
+    "## Historical Task Snapshot\\nOld turn 2.\\n\\n"
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+)
+handoff_u_merged = handoff_u_standalone + "\\n\\nKeep talking about the lighthouse."
+real_quote = "[CONTEXT COMPACTION — REFERENCE ONLY] Please explain what --- END OF CONTEXT SUMMARY --- means."
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    conn = sqlite3.connect(td / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL, parent_session_id TEXT)")
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, "
+        "tool_name TEXT, timestamp REAL, token_count INTEGER, _compressed_summary INTEGER NOT NULL DEFAULT 0, "
+        "active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0, display_kind TEXT)"
+    )
+    conn.execute("INSERT INTO sessions VALUES ('s-comp', 'claude-sonnet-5-5', 'Shortened', 1700000100.0, NULL)")
+    # Older compacted turn (compacted=1)
+    conn.execute("INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, active, compacted) VALUES ('s-comp', 'user', 'Old compacted ask', 1700000101.0, 0, 1, 1)")
+    # First shortening stored by Hermes as assistant (_compressed_summary=1, active=1, compacted=0)
+    conn.execute("INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, active, compacted) VALUES ('s-comp', 'assistant', ?, 1700000110.0, 1, 1, 0)", (handoff_a,))
+    # Second shortening stored by Hermes as user standalone (_compressed_summary=1, active=1, compacted=0)
+    conn.execute("INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, active, compacted) VALUES ('s-comp', 'user', ?, 1700000120.0, 1, 1, 0)", (handoff_u_standalone,))
+    # Third shortening merged carrier stored by Hermes as user (_compressed_summary=1) with real user ask appended
+    conn.execute("INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, active, compacted) VALUES ('s-comp', 'user', ?, 1700000130.0, 1, 1, 0)", (handoff_u_merged,))
+    conn.execute("INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, active, compacted) VALUES ('s-comp', 'assistant', 'Claude: Continuing on the lighthouse.', 1700000135.0, 0, 1, 0)")
+    # Real message Warwick typed that quotes the same handoff words (_compressed_summary=0)
+    conn.execute("INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, active, compacted) VALUES ('s-comp', 'user', ?, 1700000140.0, 0, 1, 0)", (real_quote,))
+    conn.commit()
+    conn.close()
+
+    app = create_app(hermes_home=td, auth_checker=lambda r: True)
+    st = TestClient(app).get("/jarvis-api/state").json()
+
+html = Path("jarvis/gui/index.html").read_text(encoding="utf-8")
+msg_text_css = re.search(r"\\.msg-text\\s*\\{([^}]*)\\}", html)
+msg_css = re.search(r"\\.msg\\s*\\{([^}]*)\\}", html)
+thread_wrap_css = re.search(r"\\.thread-wrap\\s*\\{([^}]*)\\}", html)
+
+print(json.dumps({
+    "texts": [m["text"] for m in st["thread"]["messages"]],
+    "roles": [m["role"] for m in st["thread"]["messages"]],
+    "last_shortened": st["usage"]["last_shortened"],
+    "msg_text_wraps": bool(msg_text_css and ("overflow-wrap" in msg_text_css.group(1) or "word-break" in msg_text_css.group(1))),
+    "msg_min_width_0": bool(msg_css and "min-width: 0" in msg_css.group(1)),
+    "thread_overflow_x_hidden": bool(thread_wrap_css and "overflow-x: hidden" in thread_wrap_css.group(1)),
+}))
+`);
+  assert.deepEqual(res.roles, ['user', 'assistant', 'user']);
+  assert.deepEqual(res.texts, [
+    'Keep talking about the lighthouse.',
+    'Claude: Continuing on the lighthouse.',
+    '[CONTEXT COMPACTION — REFERENCE ONLY] Please explain what --- END OF CONTEXT SUMMARY --- means.',
+  ]);
+  assert.equal(res.last_shortened.endsWith('UTC'), true);
+  assert.equal(res.msg_text_wraps, true);
+  assert.equal(res.msg_min_width_0, true);
+  assert.equal(res.thread_overflow_x_hidden, true);
+});
