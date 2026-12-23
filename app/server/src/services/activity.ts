@@ -30,6 +30,7 @@ import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATIO
 import { logger } from "../middleware/logger.js";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { activityTaskReadCondition } from "./private-task-entries.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 
@@ -40,6 +41,8 @@ export interface ActivityFilters {
   entityId?: string;
   limit?: number;
   readCondition?: SQL<boolean>;
+  /** The tasks this person may read; not given for an agent (GH-360). */
+  personReadCondition?: SQL<boolean>;
   dashboardUserId?: string | null;
 }
 
@@ -437,6 +440,7 @@ export function activityService(db: Db) {
       ];
       const limit = normalizeActivityLimit(filters.limit);
 
+      if (filters.personReadCondition) conditions.push(activityTaskReadCondition(filters.personReadCondition));
       if (filters.agentId) {
         conditions.push(eq(activityLog.agentId, filters.agentId));
       }

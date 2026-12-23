@@ -1,0 +1,11 @@
+[
+ {"run": 285, "tool": "aider", "state": "failed", "tool_exit": null, "too_long": null, "files": ["scripts/benchmark.mjs"], "tests_before": {"pass": 16, "fail": 0, "run": 16}, "tests_after": {"pass": 0, "fail": 1, "run": 1}, "accept_exit": 1},
+ {"run": 286, "tool": "hermes", "state": "done", "tool_exit": 2, "too_long": 1, "files": [], "tests_before": {"pass": 16, "fail": 0, "run": 16}, "tests_after": {"pass": 16, "fail": 0, "run": 16}, "accept_exit": 0},
+ {"run": 290, "tool": "hermes", "state": "done", "tool_exit": 0, "too_long": 0, "files": ["src/core/models.mjs"], "tests_before": {"pass": 6, "fail": 0, "run": 6}, "tests_after": {"pass": 6, "fail": 0, "run": 6}, "accept_exit": 0},
+ {"run": 291, "tool": "hermes", "state": "done", "tool_exit": 2, "too_long": 1, "files": [], "tests_before": {"pass": 16, "fail": 0, "run": 16}, "tests_after": {"pass": 16, "fail": 0, "run": 16}, "accept_exit": 0},
+ {"run": 292, "tool": "aider", "state": "failed", "tool_exit": null, "too_long": null, "files": ["scripts/benchmark.mjs"], "tests_before": {"pass": 16, "fail": 0, "run": 16}, "tests_after": {"pass": 0, "fail": 1, "run": 1}, "accept_exit": 1},
+ {"run": 294, "tool": "hermes", "state": "done", "tool_exit": 0, "too_long": 1, "files": ["src/core/brainEval.mjs"], "tests_before": {"pass": 5, "fail": 0, "run": 5}, "tests_after": {"pass": 5, "fail": 0, "run": 5}, "accept_exit": 0},
+ {"run": 297, "tool": "aider", "state": "failed", "tool_exit": null, "too_long": null, "files": ["scripts/benchmark.mjs"], "tests_before": {"pass": 16, "fail": 0, "run": 16}, "tests_after": {"pass": 0, "fail": 1, "run": 1}, "accept_exit": 1},
+ {"run": 298, "tool": "hermes", "state": "done", "tool_exit": 2, "too_long": 1, "files": [], "tests_before": {"pass": 16, "fail": 0, "run": 16}, "tests_after": {"pass": 16, "fail": 0, "run": 16}, "accept_exit": 0},
+ {"run": 299, "tool": "hermes", "state": "done", "tool_exit": 2, "too_long": 1, "files": [], "tests_before": {"pass": 5, "fail": 0, "run": 5}, "tests_after": {"pass": 5, "fail": 0, "run": 5}, "accept_exit": 0}
+]

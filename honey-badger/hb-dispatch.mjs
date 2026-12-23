@@ -16,7 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { CHOICES, CODE, HB, JOB_RE, computer, readKey, settings } from './hb-common.mjs';
 
 const STATE = path.join(HB, 'state.json');
-const CHOSEN = ['model', 'tool', 'where', 'issue', 'gap', 'owner'];   // newer fields: read only from the block, never from the prose below it
+const CHOSEN = ['model', 'tool', 'where', 'issue', 'gap', 'owner', 'expect_change'];   // newer fields: read only from the block, never from the prose below it
 const NEEDED = ['repo', 'base', 'scope', 'out_of_scope', 'goal', 'accept'];
 const FIELDS = [...NEEDED, 'reviewer', ...CHOSEN];
 const needed = (board) => [...NEEDED, ...(board.programme ? ['issue', 'owner'] : ['reviewer'])];
@@ -110,15 +110,15 @@ if (state.current) {
   const a = step('hb-apply.mjs', ['--job', c.job, ...(c.where ? ['--where', c.where] : [])]);
   const passed = a.ok && a.accept_gate === 'PASS';
   const lines = [`**Honey Badger receipt** (${c.job}, runner: ${st.state})`,
-    a.ok ? `Branch **${a.branch}** (${a.commit}), local, not pushed: review before merge.` : `No branch: ${a.error}${a.outside ? ` (${a.outside.join(', ')})` : ''}`,
+    a.ok && !a.branch ? 'No branch: nothing was changed, which the ticket allows.' : a.ok ? `Branch **${a.branch}** (${a.commit}), local, not pushed: review before merge.` : `No branch: ${a.error}${a.outside ? ` (${a.outside.join(', ')})` : ''}`,
     `Base: ${c.repo} ${c.base} @ ${a.base_commit || '?'}. Changed: ${(a.changed || []).join(', ') || 'none'}.`,
     `Diffstat: ${(a.diffstat || '').split('\n').pop().trim() || `${a.files_changed ?? '?'} files, +${a.insertions ?? '?'}/-${a.deletions ?? '?'}`}.`,
     `Tests before: ${fmtTests(a.tests_before)}; after: ${fmtTests(a.tests_after)}${a.accept_exit !== undefined ? ` (accept exit ${a.accept_exit})` : ''}. Duration ${a.duration_s ?? '?'} s, model ${a.model || '?'}${a.tool ? `, tool ${a.tool}` : ''}${c.where ? `, on ${c.where}` : ''}.`,
     `**Accept gate: ${a.accept_gate || 'NO TEST EVIDENCE'}** (needs test counts with tests run > 0 and 0 failing; an exit code alone never passes).`,
     `Accept command (run it on the branch to review): \`${c.accept}\`.${board.programme ? '' : ` Reviewer: ${c.reviewer}.`}`];
-  if (board.programme) lines.push(passed
+  if (board.programme) lines.push(passed && a.branch
     ? `**Next, ${c.owner}:** read the branch, push it and open its PR for issue ${c.issue} with the line \`Built by: Honey Badger (${a.model || 'model unknown'}, ${a.tool || 'aider'})\`. Then run \`node scripts/programme.mjs ready <PR> --as ${c.owner}\`: it picks who checks it.`
-    : `**Next, ${c.owner}:** nothing to check. Change the ticket and give it back to Honey Badger, or close it.`);
+    : `**Next, ${c.owner}:** nothing to check. ${passed ? 'Close it if that is right.' : 'Change the ticket and give it back to Honey Badger, or close it.'}`);
   // the receipt is posted ONCE (remembered in state); only a failed post is retried next tick
   if (!c.receipt_posted) {
     try { await comment(board, card, lines.join('\n')); } catch (e) { done({ phase: 'receipt_failed', job: c.job, issue: c.identifier, error: e.message }); }
@@ -176,6 +176,7 @@ for (const i of queue) {
   if (!missing.length && !globList(t.scope)) missing.push('scope (comma-separated file globs, e.g. lib/a.mjs,lib/b/**)');
   if (!missing.length && t.out_of_scope !== 'none' && !globList(t.out_of_scope)) missing.push('out_of_scope (comma-separated globs, e.g. tests/**,fixtures/**, or none)');
   if (!missing.length && /[()]|\bmust\b/i.test(t.accept)) missing.push('accept (the exact test command only, no notes)');
+  if (t.expect_change && !/^(yes|no)$/.test(t.expect_change)) missing.push('expect_change (yes or no)');
   if (missing.length) {
     const reason = `brief: ${missing.join(', ')}`;
     if (!toldAlready(i.identifier, reason)) {
@@ -218,7 +219,7 @@ for (const i of queue) {
   try {
     r = await runner(t.where, 'POST', '/run', { ticket: job, source: state.pending.bundle_url, branch: `hb/${i.identifier}`, prompt: t.goal,
       files: t.scope.split(',').map((s) => s.trim()), out_of_scope: t.out_of_scope === 'none' ? [] : t.out_of_scope.split(',').map((s) => s.trim()), test_cmd: t.accept,
-      ...(t.model ? { model: t.model } : {}), ...(t.tool ? { tool: t.tool } : {}) });
+      ...(t.model ? { model: t.model } : {}), ...(t.tool ? { tool: t.tool } : {}), ...(t.expect_change === 'no' ? { expect_change: false } : {}) });
   } catch (e) {
     const reason = `runner: ${e.message}`;
     if (!toldAlready(i.identifier, reason)) {

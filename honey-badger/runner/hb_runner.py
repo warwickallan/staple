@@ -48,7 +48,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23n-card"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23o-reason"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -411,10 +411,10 @@ def run_hermes(job_id, setup, work, d, rec, goal, model, scope, oos, accept):
     if answer["state"] not in ("done", "timeout") or answer.get("exit") in (125, 127):
         raise RuntimeError(f"Hermes did not run: {answer.get('problem') or 'exit ' + str(answer.get('exit'))}")
     if (rec["most_tokens"] or 0) >= (setup.get("room") or 32768):
-        raise RuntimeError("the job filled the model's room, so part of it was cut off: make the job smaller")
+        raise Stopped("the job filled the model's room, so part of it was cut off: make the job smaller")
     given = (rec["ollama"] or {}).get("context")
     if given and given < (setup.get("room") or 32768):
-        raise RuntimeError(f"Ollama gave the model room for {given} tokens, less than hermes.json says, so its work may have been cut short")
+        raise Stopped(f"Ollama gave the model room for {given} tokens, less than hermes.json says, so its work may have been cut short")
     turned_down = []
     with tarfile.open(fileobj=io.BytesIO(back or bytes(10240))) as t:
         for m in t:
@@ -588,8 +588,47 @@ def _run_accept(accept, work, logname, d, timeout=None):
     return rc, parse_counts(txt)
 
 
+class Stopped(RuntimeError):
+    """A job that can't be trusted, in this file's own words, so they may go on the receipt. Any other error may quote the repo's text."""
+
+
+def aider_gave_up(log):
+    """aider exits 0 even when it gives up; only its log says so (0.86.2)."""
+    with open(log, encoding="utf-8", errors="replace") as f:
+        said = f.read()
+    if re.search(r"(?m)^Model \S+ has hit a token limit!", said):
+        return "the job was too long for the model's room"
+    if re.search(r"(?m)^Only \d+ reflections allowed, stopping\.", said):
+        return "its edits kept failing"
+    return None
+
+
+def verdict(rec, state, change_expected=True):
+    """How a job that reached its tests ended, and why in plain words if it isn't "done" (GH-366). Tests that pass prove
+    nothing about a job that stopped early or changed nothing: they passed before it, too."""
+    name, tests, why, step = str(rec["tool"]).capitalize(), rec.get("tests_after") or {}, [], "done"
+    if state == "timeout":
+        why.append(f"{name} ran out of time")
+    elif rec.get("gave_up"):
+        why.append(f"{name} stopped early: {rec['gave_up']}")
+    elif rec.get("tool_exit"):
+        why.append(f"{name} stopped early: " + ("the job was too long for the model's room" if rec.get("too_long") else f"it ended with exit code {rec['tool_exit']}"))
+    if why:
+        step = rec["tool"]
+    if not rec.get("files") and (change_expected or why):
+        why.append("nothing was changed")
+        step = "patch" if step == "done" else step
+    if not tests.get("run"):
+        why.append("no tests ran")
+    elif tests.get("fail") != 0:
+        why.append(f"{tests.get('fail')} of {tests['run']} tests failed afterwards")
+    if not why:
+        return "done", None, "done"
+    return "timeout" if state == "timeout" else "failed", "; ".join(why), "accept" if step == "done" else step
+
+
 def run_aider(job_id, work, log, goal, model, editable, layers=None):
-    """The aider step. Returns "timeout" if it ran out of time."""
+    """The aider step. Returns "timeout" if it ran out of time, or its exit code."""
     cmd = [AIDER, "--model", f"ollama_chat/{model}", "--no-auto-commits", "--yes-always",
            "--no-check-update", "--no-show-model-warnings", "--map-tokens", "0"]
     if layers is not None:                # aider sends its own options with every request, so it has to send this one too
@@ -615,6 +654,7 @@ def run_aider(job_id, work, log, goal, model, editable, layers=None):
             return "timeout"
         finally:
             _clear_proc()
+    return ap.returncode
 
 
 def run_job(job_id, job):
@@ -626,6 +666,7 @@ def run_job(job_id, job):
     t0 = time.time()
     model, tool = _get(job, "model", default=MODEL), _get(job, "tool", default=TOOL)
     rec = {"ticket": job_id, "model": model, "tool": tool, "base": _get(job, "base", default="hb-base"), "version": VERSION,
+           "expect_change": _get(job, "expect_change", default=True) is not False,   # GH-366: a job may say that changing nothing is fine
            "diffstat": None, "files": [], "out_of_scope": [], "tests_before": None, "tests_after": None}
     state, used_model = "failed", None
     # Claim the slot straight away: a bare POST /kill has to know which job is running from the first
@@ -698,7 +739,11 @@ def run_job(job_id, job):
         # run aider, scoped + scrubbed, no auto-commit
         else:
             rec["step"] = "aider"
-            state = run_aider(job_id, work, log, goal, model, editable, layers) or state
+            ended = run_aider(job_id, work, log, goal, model, editable, layers)
+            if ended == "timeout":
+                state = ended
+            else:
+                rec["tool_exit"], rec["gave_up"] = ended, aider_gave_up(log)
         rec["tool_s"] = round(time.time() - used_model, 1)
         if _is_aborted(job_id):
             raise _Aborted()
@@ -730,16 +775,15 @@ def run_job(job_id, job):
         ta = rec.get("tests_after") or {}
         tests_ok = (ta.get("run") or 0) > 0 and ta.get("fail") == 0   # tests actually RAN and none failed
         rec["tests_ok"] = tests_ok
-        if state != "timeout":
-            # GATE (FUS-77 fix): require counts, never the exit code — a 0-file glob exits 0 but runs nothing.
-            state = "done" if tests_ok else "failed"
-            rec["step"] = "done" if state == "done" else "accept"
+        # GATE (FUS-77 fix): require counts, never the exit code — a 0-file glob exits 0 but runs nothing.
+        state, rec["reason"], rec["step"] = verdict(rec, state, rec["expect_change"])
     except _Aborted:
         # Deliberate stop, not a defect in the patch. No error is recorded and the gate is not consulted;
         # the receipt still carries the diffstat below so the operator sees exactly how far it got.
         state = "aborted"
         rec["step"] = "aborted"
         rec["aborted"] = True
+        rec["reason"] = "it was stopped on purpose"
         if rec.get("diffstat") is None and os.path.isdir(os.path.join(work, ".git")):
             try:
                 fl, ins, dele = numstat(work, "HEAD")
@@ -749,6 +793,7 @@ def run_job(job_id, job):
                 pass
     except Exception as ex:
         rec["error"] = str(ex)[:200]
+        rec["reason"] = str(ex) if isinstance(ex, Stopped) else f"it stopped with an error at step {rec.get('step') or 'start'}"
         state = "failed"
         # capture what changed even on a late failure, so the receipt is never blank
         if rec.get("diffstat") is None and os.path.isdir(os.path.join(work, ".git")):
@@ -778,7 +823,9 @@ def run_job(job_id, job):
     tb = rec.get("tests_before") or {}
     ta = rec.get("tests_after") or {}
     open(os.path.join(d, "receipt.md"), "w", encoding="utf-8").write(
-        f"# Honey Badger receipt — {job_id}\n\nstate: {state}\nstep: {rec.get('step')}\nversion: {VERSION}\n"
+        f"# Honey Badger receipt — {job_id}\n\nstate: {state}\n"
+        + (f"reason: {rec['reason']}\n" if rec.get("reason") else "") +
+        f"step: {rec.get('step')}\nversion: {VERSION}\n"
         f"base: {rec.get('base')}\nmodel: {model}\ntool: {tool}\n"
         f"files changed: {ds.get('files_changed', 0)} (+{ds.get('insertions', 0)}/-{ds.get('deletions', 0)})\n"
         f"changed paths: {', '.join(rec.get('files') or []) or 'none'}\n"

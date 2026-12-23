@@ -1,11 +1,12 @@
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns, issueComments, issueDocuments, issues } from "@paperclipai/db";
 import { createActivityDetailsRedactor } from "./activity-log.js";
 import { badRequest } from "../errors.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { activityTaskReadCondition } from "./private-task-entries.js";
 
 export interface AgentActionAuditFilters {
   companyId: string;
@@ -22,6 +23,8 @@ export interface AgentActionAuditFilters {
   cursor?: string;
   limit: number;
   dashboardUserId?: string | null;
+  /** The tasks this person may read; not given for an agent (GH-360). */
+  personReadCondition?: SQL<boolean>;
 }
 
 type CursorValue = { createdAt: string; id: string };
@@ -62,6 +65,7 @@ export function agentActionAuditService(db: Db) {
       // Preserve the historical agent-audit query unless the caller opts into
       // the unified all-actors feed explicitly.
       if (filters.actorScope !== "all") conditions.push(isNotNull(activityLog.agentId));
+      if (filters.personReadCondition) conditions.push(activityTaskReadCondition(filters.personReadCondition));
       if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
       if (filters.responsibleUserId) conditions.push(or(
         eq(activityLog.responsibleUserId, filters.responsibleUserId),
