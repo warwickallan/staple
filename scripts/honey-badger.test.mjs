@@ -347,13 +347,13 @@ for r in json.load(open(sys.argv[2])):
     hb._run_accept = lambda accept, work, name, d: tests(name)
     hb.accept_in_box = lambda job, work, name, *a: tests(name)
     job = "hb-RUN-%d" % r["run"]; hb._jobs[job] = {}
-    hb.run_job(job, {"tool": r["tool"], "source": "file:" + __import__("urllib.request").request.pathname2url(bundle), "scope": ["a.mjs"], "accept": "x"})
+    hb.run_job(job, {"tool": r["tool"], "source": __import__("pathlib").Path(bundle).as_uri(), "scope": ["a.mjs"], "accept": "x"})
     print(json.dumps([r["run"], hb._jobs[job]["state"], open(os.path.join(home, job, "receipt.md"), encoding="utf-8").read()]))
 `;
 test('the real runs that stopped early, changed nothing or broke their tests say so; the good ones still pass', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-replay-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
-  const out = execFileSync(PY, ['-B', '-c', REPLAY, RUNNER, path.join(import.meta.dirname, 'fixtures', 'honey-badger-runs.json'), dir], { encoding: 'utf8', env: { ...process.env, HB_HOME: dir } });
+  const out = execFileSync(PY, ['-B', '-c', REPLAY, RUNNER, path.join(import.meta.dirname, 'fixtures', 'honey-badger-runs.json'), dir], { encoding: 'utf8', env: { ...process.env, HB_HOME: dir, HB_AIDER: 'aider' } });
   const said = Object.fromEntries(out.trim().split(/\r?\n/).map((l) => JSON.parse(l)).map(([run, state, receipt]) => [run, [state, /^reason: (.*)$/m.exec(receipt)?.[1] ?? null, /^state: (.*)$/m.exec(receipt)[1]]]));
   const full = ['failed', "Hermes stopped early: the job was too long for the model's room; nothing was changed", 'failed'];
   const broke = ['failed', '1 of 1 tests failed afterwards', 'failed'], good = ['done', null, 'done'];
