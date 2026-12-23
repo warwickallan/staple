@@ -256,7 +256,7 @@ test('a job unloads its model when it ends, and says what the model took', async
   const r = await x.finish();
   assert.deepEqual([...x.runner.loaded], []);
   const { receipt } = await (await fetch(`${x.runner.url}/result/${r.job}`, { headers: { 'X-Runner-Key': KEY } })).json();
-  assert.equal(receipt.card_freed, true);
+  assert.deepEqual([receipt.card_freed, receipt.card_free_before], [true, 20e9]);
   assert.deepEqual(receipt.ollama, { context: 8192, memory: 10e9, graphics_memory: 9e9 });
   assert.ok(receipt.tool_s > 0 && receipt.tool_s <= receipt.duration_s);
 });

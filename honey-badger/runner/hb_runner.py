@@ -47,7 +47,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23j-card"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23k-card"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -222,9 +222,9 @@ def graphics_card():
 
 def card_busy(model):
     """Why this job must wait for the graphics card (GH-350, point 5), or None. It waits only for what ends: work on the card, or
-    a model Ollama would have to push off. What stays on the card for good, such as a voice, doesn't hold a job up: Ollama then
-    keeps part of the model in ordinary memory, which is slower, and the receipt says how much. No figures in the reason: the
-    card is told once for each different reason, and figures change every time."""
+    a model Ollama would have to push off. What stays on the card for good, such as a voice, doesn't hold a job up: it runs
+    beside it, more slowly, and the receipt has what was free before it started. No figures in the reason: the card is told once
+    for each different reason, and figures change every time."""
     with _lock:
         if any(j["state"] in ("queued", "running") for j in _jobs.values()):
             return None                                        # a job of ours has it, and this one queues behind
@@ -666,6 +666,7 @@ def run_job(job_id, job):
                     if fnmatch.fnmatch(rel, g):
                         editable.append(rel)
         editable = sorted(set(editable))
+        rec["card_free_before"] = (graphics_card() or [None])[0]   # Ollama can call a model that didn't fit "100% GPU", so this is the sign
         used_model = time.time()
         if tool == "hermes":
             rec["step"] = "hermes"
