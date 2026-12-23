@@ -14,6 +14,16 @@ function runPythonTest(script) {
   return JSON.parse(out.trim());
 }
 
+// The screen's server needs fastapi, which GitHub's test machine doesn't have: those tests say they were skipped.
+const SCREEN_SKIP = (() => {
+  try {
+    execFileSync('python3', ['-c', 'import fastapi, httpx, yaml, uvicorn, multipart'], { stdio: 'ignore' });
+    return false;
+  } catch {
+    return 'needs fastapi, httpx, pyyaml, uvicorn and python-multipart';
+  }
+})();
+
 test('jarvis-guard brain_control: resolves Claude & Gemini, rejects unknown brains, preserves prefix', () => {
   const res = runPythonTest(`
 import json, sys
@@ -337,7 +347,7 @@ with tempfile.TemporaryDirectory() as d:
   assert.equal(res.directive_ser.includes('humour=0/100 (SERIOUS MODE ON: zero jokes)'), true);
 });
 
-test('jarvis gui: private bind enforcement, zero external URLs, state/board/dial endpoints', () => {
+test('jarvis gui: private bind enforcement, zero external URLs, state/board/dial endpoints', { skip: SCREEN_SKIP }, () => {
   const res = runPythonTest(`
 import json, sys, tempfile
 from pathlib import Path
@@ -395,15 +405,13 @@ with tempfile.TemporaryDirectory() as d:
   assert.equal(res.brain_idx, false);
 });
 
-test('jarvis voice_client & gui: spoken replies cap at ~15s + Shall I go on, and 200-call daily limit + reset show plainly', () => {
+test('jarvis voice_client: spoken replies cap at ~15s + Shall I go on', () => {
   const res = runPythonTest(`
 import json, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from fastapi.testclient import TestClient
 sys.path.insert(0, "jarvis")
 import voice_client
-from gui.server import create_app
 
 long_answer = (
     "Claude: STA-186 is about the weekly plan and is owned by Marley. "
@@ -454,6 +462,36 @@ try:
 finally:
     srv.shutdown()
 
+print(json.dumps({
+    "spoken": spoken,
+    "has_rem": bool(rem),
+    "short_spoken": short_spoken,
+    "short_rem": short_rem,
+    "turn_has_more": m.has_more_spoken,
+    "turn_full_kept": ("STA-133" in m.response_text),
+    "tts_offered_go_on": ("Shall I go on?" in " ".join(spoken_chunks)),
+    "tts_stopped_before_5th": ("STA-133" not in " ".join(spoken_chunks)),
+}))
+`);
+  assert.equal(res.spoken.endsWith('Shall I go on?'), true);
+  assert.equal(res.has_rem, true);
+  assert.equal(res.short_spoken, 'Claude: Nothing is waiting on you.');
+  assert.equal(res.short_rem, '');
+  assert.equal(res.turn_has_more, true);
+  assert.equal(res.turn_full_kept, true);
+  assert.equal(res.tts_offered_go_on, true);
+  assert.equal(res.tts_stopped_before_5th, true);
+});
+
+test('jarvis gui: 200-call daily limit + reset show plainly, and long answers are planned for short speech', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+long_answer = "One card is waiting. Two are in review. Three are in progress. Four are in the backlog."
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
     p = td / "plugin-data" / "jarvis-guard" / "usage.jsonl"
@@ -468,14 +506,6 @@ with tempfile.TemporaryDirectory() as d:
     plan = client.post("/jarvis-api/voice/tts-plan", json={"text": long_answer}).json()
 
 print(json.dumps({
-    "spoken": spoken,
-    "has_rem": bool(rem),
-    "short_spoken": short_spoken,
-    "short_rem": short_rem,
-    "turn_has_more": m.has_more_spoken,
-    "turn_full_kept": ("STA-133" in m.response_text),
-    "tts_offered_go_on": ("Shall I go on?" in " ".join(spoken_chunks)),
-    "tts_stopped_before_5th": ("STA-133" not in " ".join(spoken_chunks)),
     "limit_reached": st["usage"]["limit_reached"],
     "limit_calls": st["usage"]["calls"],
     "limit_msg": st["usage"]["limit_message"],
@@ -483,14 +513,6 @@ print(json.dumps({
     "plan_has_more": plan["has_more"],
 }))
 `);
-  assert.equal(res.spoken.endsWith('Shall I go on?'), true);
-  assert.equal(res.has_rem, true);
-  assert.equal(res.short_spoken, 'Claude: Nothing is waiting on you.');
-  assert.equal(res.short_rem, '');
-  assert.equal(res.turn_has_more, true);
-  assert.equal(res.turn_full_kept, true);
-  assert.equal(res.tts_offered_go_on, true);
-  assert.equal(res.tts_stopped_before_5th, true);
   assert.equal(res.limit_reached, true);
   assert.equal(res.limit_calls, 200);
   assert.equal(res.limit_msg.includes('200'), true);
