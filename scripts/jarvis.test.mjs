@@ -1169,3 +1169,118 @@ test('jarvis gui: browser page skips TTS when speak=false and reconnects on drop
   assert.equal(sockets.length >= 2, true);
   assert.equal(resumeCalls.at(-1).after_seq, 2);
 });
+
+test('jarvis profile_config & setup: adds staple_brain MCP from checkout setting with STAPLE_BRAIN_KEY_FILE and ask-only', () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from profile_config import REQUIRED_TOOLSETS, apply_jarvis_profile_settings
+import setup
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    r1 = setup.install_jarvis(td, backup=False, staple_brain_dir="/srv/fusion/brain")
+    cfg1 = setup.load_yaml_file(Path(r1["config_path"]))
+    # Re-running without passing staple_brain_dir preserves the setting from config.yaml
+    r2 = setup.install_jarvis(td, backup=False)
+    cfg2 = setup.load_yaml_file(Path(r2["config_path"]))
+
+sb = cfg2["mcp_servers"]["staple_brain"]
+print(json.dumps({
+    "in_toolsets": "staple_brain" in REQUIRED_TOOLSETS and "staple_brain" in cfg2["platform_toolsets"]["api_server"],
+    "command": sb["command"],
+    "args": sb["args"],
+    "env": sb["env"],
+    "tools": sb["tools"],
+    "saved_setting": cfg2["plugins"]["entries"]["jarvis-guard"]["settings"]["staple_brain_dir"],
+}))
+`);
+  assert.equal(res.in_toolsets, true);
+  assert.equal(res.command, 'node');
+  assert.deepEqual(res.args, ['/srv/fusion/brain/src/bin/ask-staple-mcp.mjs']);
+  assert.deepEqual(res.env, { STAPLE_BRAIN_KEY_FILE: '${STAPLE_BRAIN_KEY_FILE}' });
+  assert.deepEqual(res.tools, { include: ['ask'] });
+  assert.equal(res.saved_setting, '/srv/fusion/brain');
+});
+
+test('jarvis gui: "From Staple\'s Brain" sources (title, date, link) render pills and open in Sources drawer', { skip: SCREEN_SKIP }, async () => {
+  const py = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis")
+from gui.server import extract_brain_sources
+
+sample = """Claude: From Staple's Brain:
+- [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)
+- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342"""
+print(json.dumps(extract_brain_sources(sample)))
+`);
+  assert.deepEqual(py, [
+    { title: 'Voice pipeline decision', date: '2026-12-22', url: 'https://github.com/FusionOSv2/brain/pull/45' },
+    { title: 'Board STA-188 architecture note', date: '2026-12-21', url: 'https://github.com/warwickallan/staple/issues/342' },
+  ]);
+
+  const fs = await import('node:fs');
+  const html = fs.readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const sampleMsg = "Claude: From Staple's Brain:\n- [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)\n- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342";
+  const els = {};
+  const makeEl = () => {
+    const obj = {
+      children: [],
+      classList: { add() {} },
+      dataset: {},
+      style: {},
+      innerHTML: '',
+      appendChild(c) { this.children.push(c); },
+      addEventListener() {},
+      setAttribute() {},
+      _qCache: {},
+      querySelectorAll(sel) {
+        if (sel === '[data-brain-idx]') {
+          const out = [];
+          let k = 0;
+          for (const ch of this.children) {
+            const matches = [...String(ch.innerHTML || '').matchAll(/data-msg-idx="(\d+)" data-brain-idx="(\d+)"[^>]*>([^<]+)</g)];
+            for (const m of matches) {
+              const key = `${m[1]}:${m[2]}`;
+              const b = (this._qCache[key] ??= makeEl());
+              b.dataset = { msgIdx: m[1], brainIdx: m[2] };
+              b.textContent = m[3];
+              out.push(b);
+              k++;
+            }
+          }
+          return out;
+        }
+        return [];
+      },
+      querySelector() { return null; },
+    };
+    return obj;
+  };
+  const $ = (id) => (els[id] ??= makeEl());
+  const fetch = async (u) => ({
+    ok: true, status: 200,
+    json: async () => String(u).includes('/state') ? ({
+      active_brain: 'Claude', active_model: 'claude-sonnet-5-5', voice: 'Jarvis Voice 1 (local)',
+      dials: { humour: 40, bluntness: 65, speak_up: 30 },
+      usage: { calls: 1, daily_call_limit: 200, limit_reached: false, reset_label: '00:00 UTC' },
+      thread: { session_id: 's1', messages: [{ role: 'assistant', text: sampleMsg, brain: 'Claude', sources: ['STA-188'] }] },
+    }) : ({ ticket: 't' }),
+  });
+  class WebSocket { static OPEN = 1; readyState = 1; close() {} send() {} }
+  const document = { getElementById: $, createElement: makeEl, createElementNS: makeEl, body: makeEl() };
+  const window = { addEventListener() {}, innerWidth: 1200 };
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, window, fetch, WebSocket, { protocol: 'http:', host: '127.0.0.1:8465' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const brainPills = $('threadWrap').querySelectorAll('[data-brain-idx]');
+  assert.equal(brainPills.length, 2);
+  assert.equal(brainPills[0].textContent.includes('Voice pipeline decision'), true);
+  assert.equal(brainPills[0].textContent.includes('2026-12-22'), true);
+  brainPills[0].onclick();
+  assert.equal($('drawer').hidden, false);
+  assert.equal($('drawerBody').innerHTML.includes('https://github.com/FusionOSv2/brain/pull/45'), true);
+  assert.equal($('drawerBody').innerHTML.includes('2026-12-22'), true);
+});

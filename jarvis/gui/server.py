@@ -42,6 +42,45 @@ from usage_report import build_daily_report  # noqa: E402
 from voice_client import summarize_for_speech  # noqa: E402
 
 CARD_ID_RE = __import__("re").compile(r"\b([A-Z]{2,6}-\d+)\b")
+_RE = __import__("re")
+_MD_LINK_RE = _RE.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+_URL_RE = _RE.compile(r"https?://[^\s)\]>\"']+")
+_DATE_RE = _RE.compile(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b")
+
+
+def extract_brain_sources(text: str) -> list[dict[str, str]]:
+    """Extract {title, date, url} sources from 'From Staple's Brain' answers."""
+    if not text:
+        return []
+    sources: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        date_m = _DATE_RE.search(line)
+        date_str = date_m.group(1) if date_m else ""
+        md_matches = list(_MD_LINK_RE.finditer(line))
+        if md_matches:
+            for m in md_matches:
+                title = m.group(1).strip()
+                url = m.group(2).rstrip(".,;:")
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                sources.append({"title": title or url, "date": date_str, "url": url})
+            continue
+        for um in _URL_RE.finditer(line):
+            url = um.group(0).rstrip(".,;:")
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            prefix = line[:um.start()].lstrip("-*•0123456789. ").strip(" :-—|·()")
+            if date_str:
+                prefix = prefix.replace(date_str, "").strip(" :-—|·()")
+            title = prefix or url
+            sources.append({"title": title, "date": date_str, "url": url})
+    return sources
 
 
 def compute_daily_reset_info(now: datetime | None = None) -> tuple[str, str]:
@@ -237,7 +276,8 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
             if not txt:
                 continue
             sources = list(dict.fromkeys(CARD_ID_RE.findall(txt))) if role == "assistant" else []
-            item: dict[str, Any] = {"role": role, "text": txt, "ts": ts, "sources": sources}
+            brain_sources = extract_brain_sources(txt) if role == "assistant" else []
+            item: dict[str, Any] = {"role": role, "text": txt, "ts": ts, "sources": sources, "brain_sources": brain_sources}
             if role == "assistant":
                 item["brain"] = _infer_brain_from_text(txt, str(model or ""))
             items.append(item)

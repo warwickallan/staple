@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Any
 
 REQUIRED_PLUGINS: tuple[str, ...] = (
@@ -12,6 +13,7 @@ REQUIRED_PLUGINS: tuple[str, ...] = (
 
 REQUIRED_TOOLSETS: tuple[str, ...] = (
     "staple",
+    "staple_brain",
     "memory",
     "todo",
     "clarify",
@@ -27,7 +29,11 @@ REQUIRED_DISABLED_TOOLSETS: tuple[str, ...] = (
 )
 
 
-def apply_jarvis_profile_settings(existing: dict[str, Any] | None) -> dict[str, Any]:
+def apply_jarvis_profile_settings(
+    existing: dict[str, Any] | None,
+    *,
+    staple_brain_dir: str | None = None,
+) -> dict[str, Any]:
     """Return a copy of *existing* config.yaml with JARVIS v1 rules applied.
 
     Preserves existing secrets/env references, MCP endpoints, STT/TTS endpoints,
@@ -90,6 +96,32 @@ def apply_jarvis_profile_settings(existing: dict[str, Any] | None) -> dict[str, 
             jg_settings.setdefault("daily_equiv_usd_limit", 4.0)
             jg_settings.setdefault("warn_fraction", 0.7)
             jg_settings.setdefault("allow_live_session_switch", True)
+            if staple_brain_dir is not None:
+                jg_settings["staple_brain_dir"] = str(staple_brain_dir).strip()
+            else:
+                jg_settings.setdefault("staple_brain_dir", "")
+
+    # Optional read-only Staple's Brain MCP server (checkout path comes from setting).
+    brain_dir = ""
+    if isinstance(jg, dict) and isinstance(jg.get("settings"), dict):
+        brain_dir = str(jg["settings"].get("staple_brain_dir") or "").strip()
+    if not brain_dir:
+        existing_sb = (cfg.get("mcp_servers") or {}).get("staple_brain")
+        if isinstance(existing_sb, dict):
+            args = existing_sb.get("args") or []
+            if args and str(args[0]).endswith("src/bin/ask-staple-mcp.mjs"):
+                brain_dir = str(Path(str(args[0])).parents[2])
+    if brain_dir:
+        mcp_servers = cfg.setdefault("mcp_servers", {})
+        if not isinstance(mcp_servers, dict):
+            mcp_servers = {}
+            cfg["mcp_servers"] = mcp_servers
+        mcp_servers["staple_brain"] = {
+            "command": "node",
+            "args": [str(Path(brain_dir) / "src" / "bin" / "ask-staple-mcp.mjs")],
+            "env": {"STAPLE_BRAIN_KEY_FILE": "${STAPLE_BRAIN_KEY_FILE}"},
+            "tools": {"include": ["ask"]},
+        }
 
     # Tool lock-down: only read-only staple board + memory + todo + clarify + jarvis guard tools.
     pt = cfg.setdefault("platform_toolsets", {})

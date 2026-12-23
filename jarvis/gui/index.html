@@ -513,6 +513,7 @@
     usage: null,
     board: null,
     selectedCard: null,
+    selectedBrainSource: null,
     drawer: null,
     refusal: "",
     dbSessionId: "",
@@ -603,6 +604,42 @@
     });
   }
 
+  function extractBrainSources(text) {
+    if (!text) return [];
+    const mdRe = new RegExp("\\[([^\\]]+)\\]\\((https?://[^\\s)]+)\\)", "g");
+    const urlRe = new RegExp("https?://[^\\s)\\]>\"']+", "g");
+    const dateRe = /\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b/;
+    const out = [];
+    const seen = new Set();
+    for (const rawLine of String(text).split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const dm = line.match(dateRe);
+      const dateStr = dm ? dm[1] : "";
+      let matchedMd = false;
+      mdRe.lastIndex = 0;
+      let m;
+      while ((m = mdRe.exec(line)) !== null) {
+        matchedMd = true;
+        const url = m[2].replace(/[.,;:]+$/, "");
+        if (seen.has(url)) continue;
+        seen.add(url);
+        out.push({ title: (m[1] || url).trim(), date: dateStr, url });
+      }
+      if (matchedMd) continue;
+      urlRe.lastIndex = 0;
+      while ((m = urlRe.exec(line)) !== null) {
+        const url = m[0].replace(/[.,;:]+$/, "");
+        if (seen.has(url)) continue;
+        seen.add(url);
+        let prefix = line.slice(0, m.index).replace(/^[\s\-*•0-9.)]+/, "").replace(/[\s:\-—|·()]+$/, "");
+        if (dateStr) prefix = prefix.replace(dateStr, "").replace(/[\s:\-—|·()]+$/, "");
+        out.push({ title: prefix.trim() || url, date: dateStr, url });
+      }
+    }
+    return out;
+  }
+
   function handleWsEvent(evtType, payload) {
     if (evtType === "user.message") {
       const txt = String((payload && payload.text) || "").trim();
@@ -678,6 +715,7 @@
       }
       const matches = (last.text || "").match(/\b([A-Z]{2,6}-\d+)\b/g) || [];
       last.sources = [...new Set(matches)];
+      last.brain_sources = extractBrainSources(last.text || "");
       if (last.text.startsWith("Gemini:") || modelStr.includes("gemini")) {
         last.brain = "Gemini";
         app.brain = "Gemini";
@@ -996,11 +1034,19 @@
   }
 
   async function openCardSource(cardId) {
+    app.selectedBrainSource = null;
     app.drawer = "sources";
     render();
     const { data } = await apiJson(`/jarvis-api/card/${encodeURIComponent(cardId)}`);
     app.selectedCard = data.ok ? data.card : { id: cardId, error: data.error || "Could not read card" };
     renderDrawer();
+  }
+
+  function openBrainSource(src) {
+    app.selectedCard = null;
+    app.selectedBrainSource = src;
+    app.drawer = "sources";
+    render();
   }
 
   async function openSourcesDrawer() {
@@ -1072,6 +1118,11 @@
         const msgBrain = m.brain || app.brain;
         const msgIsGem = msgBrain.toLowerCase().includes("gemini");
         const pills = (m.sources || []).map((cid) => `<button class="src-pill" type="button" data-card-id="${esc(cid)}">${esc(cid)}</button>`).join("");
+        const bSrcs = Array.isArray(m.brain_sources) && m.brain_sources.length ? m.brain_sources : extractBrainSources(m.text || "");
+        const bPills = bSrcs.map((bs, idx) => {
+          const label = bs.date ? `${bs.title} · ${bs.date}` : bs.title;
+          return `<button class="src-pill" type="button" data-msg-idx="${app.messages.indexOf(m)}" data-brain-idx="${idx}">${esc(label)}</button>`;
+        }).join("");
         const moreBtn = m.hasMoreSpoken ? `<button class="src-pill" type="button" data-read-more="1">Read the rest</button>` : "";
         el.innerHTML = `
           <div class="msg-who">
@@ -1079,7 +1130,7 @@
             <span>${esc(msgBrain)} · ${esc(app.voice)}</span>
           </div>
           <div class="msg-text">${esc(m.text)}</div>
-          ${(pills || moreBtn) ? `<div class="msg-sources">${pills}${moreBtn}</div>` : ""}
+          ${(pills || bPills || moreBtn) ? `<div class="msg-sources">${pills}${bPills}${moreBtn}</div>` : ""}
         `;
         const rm = el.querySelector("[data-read-more]");
         if (rm) rm.onclick = () => speakReply(m.text, { msgRef: m, full: true });
@@ -1088,6 +1139,14 @@
     }
     wrap.querySelectorAll("[data-card-id]").forEach((btn) => {
       btn.onclick = () => openCardSource(btn.dataset.cardId);
+    });
+    wrap.querySelectorAll("[data-brain-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const msg = app.messages[Number(btn.dataset.msgIdx)];
+        const list = (msg && (msg.brain_sources && msg.brain_sources.length ? msg.brain_sources : extractBrainSources(msg.text || ""))) || [];
+        const src = list[Number(btn.dataset.brainIdx)];
+        if (src) openBrainSource(src);
+      };
     });
     wrap.scrollTop = wrap.scrollHeight;
 
@@ -1144,6 +1203,7 @@
     } else if (app.drawer === "sources") {
       $("drawerTitle").textContent = "Sources";
       const card = app.selectedCard;
+      const bSrc = app.selectedBrainSource;
       const b = app.board;
       const listOf = (v) => Array.isArray(v) ? v : (v && Array.isArray(v.cards) ? v.cards : (v && Array.isArray(v.waiting) ? v.waiting : []));
       const cardsList = b && b.ok ? [
@@ -1155,7 +1215,28 @@
         const cid = c.card || c.identifier || c.id || "";
         return `<button class="src-pill" type="button" data-pick-card="${esc(cid)}">${esc(cid)} · ${esc(c.title || "")}</button>`;
       }).join("");
+      const threadBrainSources = [];
+      const seenUrl = new Set();
+      for (const m of app.messages) {
+        if (m.role !== "assistant") continue;
+        const arr = (m.brain_sources && m.brain_sources.length) ? m.brain_sources : extractBrainSources(m.text || "");
+        for (const s of arr) {
+          if (!seenUrl.has(s.url)) { seenUrl.add(s.url); threadBrainSources.push(s); }
+        }
+      }
+      const bChips = threadBrainSources.map((s, idx) => `<button class="src-pill" type="button" data-pick-brain="${idx}">${esc(s.title)}${s.date ? ` · ${esc(s.date)}` : ""}</button>`).join("");
+      const safeHttpRe = new RegExp("^https?://", "i");
+      const safeHref = (bSrc && safeHttpRe.test(bSrc.url || "")) ? bSrc.url : "";
+      const linkedCards = bSrc ? [...new Set((`${bSrc.title || ""} ${bSrc.url || ""}`).match(/\b([A-Z]{2,6}-\d+)\b/g) || [])] : [];
       body.innerHTML = `
+        ${bSrc ? `
+          <div class="panel-box" id="brainSourceDetail">
+            <h3>Staple's Brain — ${esc(bSrc.title || "Source")}</h3>
+            <div style="font-size:12px;color:var(--ink-soft);">Date: ${esc(bSrc.date || "unknown")}</div>
+            ${safeHref ? `<div style="font-size:13px;word-break:break-all;margin:6px 0;"><a class="action-btn primary" id="openBrainSourceLink" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;text-decoration:none;">Open source ↗</a><div style="margin-top:6px;font-size:12px;color:var(--ink-soft);">${esc(safeHref)}</div></div>` : ""}
+            ${linkedCards.length ? `<div class="msg-sources">${linkedCards.map((cid) => `<button class="src-pill" type="button" data-pick-card="${esc(cid)}">Open ${esc(cid)}</button>`).join("")}</div>` : ""}
+          </div>
+        ` : ""}
         ${card ? `
           <div class="panel-box">
             <h3>${esc(card.card || card.identifier || card.id || "Card")} — ${esc(card.title || "")}</h3>
@@ -1169,12 +1250,16 @@
           <div class="msg-sources">${chips || '<span style="font-size:12.5px;color:var(--ink-soft)">No cards loaded yet.</span>'}</div>
         </div>
         <div class="panel-box">
-          <h3>Brain</h3>
-          <div style="font-size:12.5px;color:var(--ink-soft);">Brain stays unwired until #321 Brain PR is accepted; no local copy or index kept.</div>
+          <h3>Staple's Brain (read-only)</h3>
+          <div class="msg-sources">${bChips || '<span style="font-size:12.5px;color:var(--ink-soft)">No Staple\'s Brain sources cited in this thread yet.</span>'}</div>
+          <div style="font-size:12px;color:var(--ink-soft);margin-top:6px;">Warwick's personal Brain stays unconnected.</div>
         </div>
       `;
       body.querySelectorAll("[data-pick-card]").forEach((btn) => {
         btn.onclick = () => openCardSource(btn.dataset.pickCard);
+      });
+      body.querySelectorAll("[data-pick-brain]").forEach((btn) => {
+        btn.onclick = () => openBrainSource(threadBrainSources[Number(btn.dataset.pickBrain)]);
       });
     } else if (app.drawer === "usage") {
       $("drawerTitle").textContent = "Usage";
