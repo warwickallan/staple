@@ -519,3 +519,17 @@ print(json.dumps({
   assert.equal(res.reset_label.includes('00:00 UTC'), true);
   assert.equal(res.plan_has_more, true);
 });
+
+test('jarvis-guard brain_control: "Switch brain to Gemini" still switches, and GPT-5 is refused, not read as a card', () => {
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from brain_control import parse_switch_intent
+
+def seen(text):
+    i = parse_switch_intent(text)
+    return [i.requested, i.brain.key if i.brain else None]
+print(json.dumps([seen(t) for t in ["Switch brain to Gemini", "use GPT-5", "Switch to GPT-5", "switch model to gpt-5", "use sta-143", "Switch to STA-143"]]))
+`);
+  assert.deepEqual(res, [[true, 'gemini'], [true, null], [true, null], [true, null], [false, null], [false, null]]);
+});

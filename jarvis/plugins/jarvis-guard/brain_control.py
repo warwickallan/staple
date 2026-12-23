@@ -94,10 +94,10 @@ _USE_NAMED_RE = re.compile(
 )
 
 
-_CARD_ID_RE = re.compile(r"^[A-Z]{2,6}-\d+$")
+_CARD_ID_RE = re.compile(r"^STA-\d+$", re.IGNORECASE)  # not any LETTERS-n: "GPT-5" is a brain name
 _ADJACENT_BRAIN_TARGET_RE = re.compile(
     r"^\s*(?:(?:hey|ok|okay)\s+)?(?:jarvis[,:\s]+)?(?:please\s+)?"
-    r"(?:(?:switch|change|swap|move)\s+(?:your|the)\s+(?:brain|model)\s+(?:to|over\s+to)\s+|"
+    r"(?:(?:switch|change|swap|move)\s+(?:(?:your|the)\s+)?(?:brain|model)\s+(?:to|over\s+to)\s+|"
     r"(?:switch|change|swap|move)\s+(?:to|over\s+to)\s+(?:(?:the|your)\s+)?[A-Za-z0-9._:/-]+\s+(?:brain|model)\b|"
     r"use\s+(?:the\s+)?(?:(?:brain|model)\s+[A-Za-z0-9._:/-]+|[A-Za-z0-9._:/-]+\s+(?:brain|model)\b))",
     re.IGNORECASE,
