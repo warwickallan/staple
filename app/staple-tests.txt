@@ -159,3 +159,6 @@ server/src/__tests__/private-task-entries-routes.test.ts
 server/src/__tests__/speko-chaos.integration.test.ts
 server/src/__tests__/speko-live-progress.integration.test.ts
 ui/src/context/CompanyContext.storage.test.tsx
+
+# A stalled task that waits for a person says so on its page, with a Retry (#379).
+ui/src/pages/IssueDetail.stalledNotice.test.tsx
