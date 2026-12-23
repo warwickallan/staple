@@ -545,6 +545,7 @@ class _SharedScreenHub:
         self.revision: int | None = None
         self.pending_rpc: dict[int, tuple[WebSocket, Any]] = {}
         self.submit_rpc_uids: set[int] = set()
+        self.interrupt_rpc_uids: set[int] = set()
         self.pending_futures: dict[int, asyncio.Future] = {}
         self.next_uid: int = 1
         self.last_prompt_ws: WebSocket | None = None
@@ -621,9 +622,16 @@ class _SharedScreenHub:
                     target_ws, orig_id = self.pending_rpc.pop(uid)
                     was_submit = uid in self.submit_rpc_uids
                     self.submit_rpc_uids.discard(uid)
+                    was_interrupt = uid in self.interrupt_rpc_uids
+                    self.interrupt_rpc_uids.discard(uid)
                     if was_submit and msg.get("error"):
                         self.turn_in_flight = False
                         self.inflight_user_text = ""
+                    if was_interrupt and not msg.get("error"):
+                        self.turn_stopped = True
+                        self.turn_in_flight = False
+                        self.turn_brain_sources = []
+                        self.turn_brain_names = []
                     msg["id"] = orig_id
                     res = msg.get("result")
                     if isinstance(res, dict):
@@ -637,6 +645,8 @@ class _SharedScreenHub:
                             await target_ws.send_text(json.dumps(msg))
                         except Exception:
                             pass
+                    if was_interrupt and not msg.get("error"):
+                        await self.broadcast_event("turn.stopped", {}, skip=target_ws)
                     continue
 
                 if msg.get("method") == "event" and isinstance(msg.get("params"), dict):
@@ -723,6 +733,7 @@ class _SharedScreenHub:
                         pass
             self.pending_rpc.clear()
             self.submit_rpc_uids.clear()
+            self.interrupt_rpc_uids.clear()
             if dropped:   # each page reconnects and resumes the thread on its next message
                 for ws in drop_clients:
                     try:
@@ -839,11 +850,9 @@ class _SharedScreenHub:
         if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress", "session.mutate"):
             params["session_id"] = self.live_session_id
 
-        if method == "session.interrupt":   # one Stop silences every open page
+        if method == "session.interrupt":
             if self.execution_generation is not None:   # every page's calls pass here, so this is never older than the page's own
                 params["execution_generation"] = self.execution_generation
-            self.turn_stopped = True
-            await self.broadcast_event("turn.stopped", {}, skip=client_ws)
 
         if method == "session.mutate":
             if self.revision is not None:
@@ -880,6 +889,8 @@ class _SharedScreenHub:
             self.submit_rpc_uids.add(uid)
             self.turn_in_flight = True
             self.inflight_user_text = str(params.get("text") or "")
+        elif method == "session.interrupt":
+            self.interrupt_rpc_uids.add(uid)
         try:
             await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
         except Exception:
@@ -887,6 +898,8 @@ class _SharedScreenHub:
                 self.submit_rpc_uids.discard(uid)
                 self.turn_in_flight = False
                 self.inflight_user_text = ""
+            elif method == "session.interrupt":
+                self.interrupt_rpc_uids.discard(uid)
             raise
 
     async def close_if_idle(self) -> None:
