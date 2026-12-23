@@ -351,8 +351,8 @@
     gap: 8px;
   }
   .panel-box h3 { margin: 0; font-size: 14px; font-family: var(--font-display); }
-  .passage-quote { margin: 0; padding: 9px 11px; background: var(--bg-soft); border-left: 3px solid var(--accent); border-radius: 4px; font-size: 13.5px; }
-  .kv-grid { display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; font-size: 13px; }
+  .passage-quote { margin: 0; padding: 9px 11px; background: var(--bg-soft); border-left: 3px solid var(--accent); border-radius: 4px; font-size: 13.5px; white-space: pre-wrap; }
+  .kv-grid { display: grid; grid-template-columns: minmax(38%, 1fr) auto; gap: 6px 10px; font-size: 13px; }
   .kv-k { color: var(--ink-soft); }
   .kv-v { font-family: var(--font-mono); font-weight: 600; text-align: right; }
   .kv-unknown { color: var(--ink-faint); font-style: italic; }
@@ -964,7 +964,7 @@
     try {
       const st = await rpcCall(ws, "session.stats", { session_id: app.liveSessionId });
       if (st && typeof st === "object") app.liveStats = st;
-    } catch {}
+    } catch { app.liveStats = null; }   // don't go on showing an old figure as the current one
     try {
       const au = await rpcCall(ws, "session.account_usage", { session_id: app.liveSessionId });
       if (au && typeof au === "object") app.accountUsage = au;
@@ -979,13 +979,13 @@
     const joined = lines.join("\n").toLowerCase();
     const isGoogle = joined.includes("google") || joined.includes("monthly allowance");
     const isClaude = joined.includes("claude") || joined.includes("current session") || joined.includes("current week") || joined.includes("sonnet week");
-    const pctLine = lines.find((l) => /%\s*remaining/i.test(l));
-    if (isClaude && pctLine) {
-      claudeLeft = pctLine.replace(/^[^:]+:\s*/, "");
+    const pctLines = lines.filter((l) => /%\s*remaining/i.test(l)).join(" · ");   // all of them: the week can be nearly gone while the session isn't
+    if (isClaude && pctLines) {
+      claudeLeft = pctLines;
     }
     const resetLine = lines.find((l) => /resets?\s+/i.test(l));
     if (isGoogle) {
-      if (pctLine) geminiReset = pctLine.replace(/^[^:]+:\s*/, "");
+      if (pctLines) geminiReset = pctLines;
       else if (resetLine) geminiReset = resetLine;
     }
     return { claudeLeft: claudeLeft || "unknown", geminiReset: geminiReset || "unknown" };
@@ -1450,9 +1450,10 @@
         claude_allowance_left: "unknown", gemini_reset_time: "unknown", paid_fallback: "Off (stops at limit)"
       };
       const st = app.liveStats || {};
-      const targetTok = (typeof st.context_length === "number" && st.context_length > 0)
-        ? st.context_length
-        : (typeof u.compaction_target === "number" && u.compaction_target > 0 ? u.compaction_target : null);
+      // Full means due to be shortened. Hermes's context_length is the model's whole window, which is far bigger.
+      const targetTok = (typeof u.compaction_target === "number" && u.compaction_target > 0)
+        ? u.compaction_target
+        : (typeof st.context_length === "number" && st.context_length > 0 ? st.context_length : null);
       const liveCtx = (typeof st.context_tokens === "number" && st.context_tokens > 0) ? st.context_tokens : null;
       const curCtx = liveCtx !== null ? liveCtx : (typeof u.chat_tokens === "number" ? u.chat_tokens : null);
       const stTokSum = (typeof st.input_tokens === "number" || typeof st.output_tokens === "number")
@@ -1527,6 +1528,7 @@
           const mRes = await rpcCall(ws, "session.mutate", params);
           app.pendingCompressReqId = null;
           adoptSessionMeta(mRes, { replace: true });
+          if (!mRes || mRes.status !== "noop") app.liveStats = null;
           const noteText = (mRes && mRes.status === "noop") ? "Nothing to shorten yet" : "Chat shortened";
           app.messages.push({ role: "note", text: noteText });
           render();

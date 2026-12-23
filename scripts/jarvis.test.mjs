@@ -2501,7 +2501,7 @@ with tempfile.TemporaryDirectory() as d:
 
   const checkUi = async (innerWidth, withLiveUsage) => {
     const els = {}, cardBtns = [], socks = [];
-    let drawerHtml = '';
+    let drawerHtml = '', statsUp = withLiveUsage;
     const mk = (id) => {
       const o = {
         id, value: '', textContent: '', innerHTML: '', className: '',
@@ -2547,10 +2547,10 @@ with tempfile.TemporaryDirectory() as d:
         const m = JSON.parse(raw);
         setTimeout(() => {
           if (m.method === 'session.stats') {
-            if (withLiveUsage) this.onmessage({ data: JSON.stringify({ id: m.id, result: { context_tokens: 18500, context_length: 45000, input_tokens: 300, cache_read_tokens: 25000, cache_write_tokens: 800, output_tokens: 400 } }) });
+            if (statsUp) this.onmessage({ data: JSON.stringify({ id: m.id, result: { context_tokens: 18500, context_length: 500000, input_tokens: 300, cache_read_tokens: 25000, cache_write_tokens: 800, output_tokens: 400 } }) });
             else this.onmessage({ data: JSON.stringify({ id: m.id, error: { code: -32601, message: 'unknown' } }) });
           } else if (m.method === 'session.account_usage') {
-            if (withLiveUsage) this.onmessage({ data: JSON.stringify({ id: m.id, result: { lines: ['Claude Code', 'Current session: 88% remaining (12% used) • resets 18:00 UTC'] } }) });
+            if (withLiveUsage) this.onmessage({ data: JSON.stringify({ id: m.id, result: { lines: ['Claude Code', 'Current session: 88% remaining (12% used) • resets 18:00 UTC', 'Current week: 4% remaining (96% used)'] } }) });
             else this.onmessage({ data: JSON.stringify({ id: m.id, error: { code: -32601, message: 'unknown' } }) });
           } else {
             this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1' } }) });
@@ -2578,7 +2578,12 @@ with tempfile.TemporaryDirectory() as d:
       assert.equal(drawerHtml.includes('18,500 / 45,000 (41%)'), true);
       assert.equal(drawerHtml.includes('26,500'), true);
       assert.equal(drawerHtml.includes('88% remaining (12% used)'), true);
+      assert.equal(drawerHtml.includes('Current week: 4% remaining'), true);   // the week is never hidden behind the session
       assert.equal(drawerHtml.includes('unknown'), true); // Gemini reset time still unknown
+      statsUp = false;                                    // Hermes stops answering: its last figure isn't shown as current
+      $('btnOpenUsage').onclick(); $('btnOpenUsage').onclick();
+      await tick(60);
+      assert.equal(drawerHtml.includes('13,800 / 45,000 (31%)'), true);
     } else {
       assert.equal((drawerHtml.match(/unknown/g) || []).length >= 8, true);
     }
@@ -2587,4 +2592,55 @@ with tempfile.TemporaryDirectory() as d:
   await checkUi(1200, true);
   await checkUi(390, true);
   await checkUi(1200, false);
+});
+
+test('jarvis gui: a shortened chat still loads its newest messages and its own size, and a source keeps every passage', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sqlite3, sys, tempfile, time
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from gui.server import _SharedScreenHub, _read_shared_thread, extract_brain_tool_sources
+with tempfile.TemporaryDirectory() as d:
+    c = sqlite3.connect(Path(d) / "state.db")
+    c.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL, parent_session_id TEXT)")
+    c.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    c.execute("INSERT INTO sessions VALUES ('old', 'claude', 'T', 100.0, NULL)")
+    c.execute("INSERT INTO sessions VALUES ('new', 'claude', 'T', 200.0, 'old')")
+    c.execute("INSERT INTO sessions VALUES ('alone', 'claude', 'T', 50.0, NULL)")
+    for sid in ("old", "new", "alone"):
+        c.execute("INSERT INTO messages(session_id, role, content, timestamp, active, compacted) VALUES (?, 'user', ?, 1.0, 1, 0)", (sid, sid + " question"))
+    c.commit(); c.close()
+    log = Path(d) / "plugin-data" / "jarvis-guard"; log.mkdir(parents=True)
+    before = time.time() - 60
+    (log / "usage.jsonl").write_text(json.dumps({"session_id": "alone", "ts": before, "input_tokens": 38000}) + "\\n", encoding="utf-8")
+    followed = _read_shared_thread(Path(d), active_session_id="old")
+
+    class Page:
+        async def send_text(self, t): pass
+    class Hermes:
+        close_code = None
+        def __init__(self): self.q, self.status = asyncio.Queue(), "noop"
+        def __aiter__(self): return self
+        async def __anext__(self): return json.dumps(await self.q.get())
+        async def send(self, t): await self.q.put({"jsonrpc": "2.0", "id": json.loads(t)["id"], "result": {"status": self.status}})
+    async def shorten():
+        hub, up, out = _SharedScreenHub("ws://x", "http://x"), Hermes(), []
+        hub.upstream = up; hub.live_session_id = "s"
+        task = asyncio.create_task(hub._read_upstream_loop(up))
+        for status in ("noop", "committed"):
+            up.status = status
+            await hub.handle_client_text(Page(), json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.mutate", "params": {"operation": "compress"}}))
+            while hub.pending_rpc: await asyncio.sleep(0.01)
+            out.append(_read_shared_thread(Path(d), active_session_id="alone", shortened_at=hub.shortened_at)["chat_tokens"])
+        task.cancel()
+        return out
+    sizes = asyncio.run(shorten())
+chunk = lambda n, words: f"  • v / v:{n}\\n    Video (2026-12-01): https://example.com/v\\n    {words}\\n"
+text = "From Warwick's Brain\\n\\nSOURCE / CHUNK TRACE\\n" + chunk(1, "a" * 1100) + chunk(2, "b" * 900 + " the key fact")
+passage = extract_brain_tool_sources("mcp__warwick_brain__ask", json.dumps({"result": text}))[1][0]["passage"]
+print(json.dumps({"id": followed["session_id"], "texts": [m["text"] for m in followed["messages"]], "sizes": sizes, "kept": "the key fact" in passage}))
+`);
+  assert.deepEqual([res.id, res.texts], ['new', ['new question']]);   // a reload follows the chat into its new session
+  assert.deepEqual(res.sizes, [38000, null]);                         // after shortening the old size isn't known to be right: "unknown"
+  assert.equal(res.kept, true);
 });

@@ -133,8 +133,7 @@ def _dedupe_brain_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]
                 cur_p = existing.get("passage") or ""
                 existing_parts = [p.strip() for p in cur_p.split("\n\n") if p.strip()]
                 if passage not in existing_parts:
-                    combined = "\n\n".join([*existing_parts, passage])
-                    existing["passage"] = combined[:1200] + ("…" if len(combined) > 1200 else "")
+                    existing["passage"] = "\n\n".join([*existing_parts, passage[:1200] + ("…" if len(passage) > 1200 else "")])
             continue
         entry = {
             "title": title or url,
@@ -289,7 +288,7 @@ def _read_brain_connections(hermes_home: Path) -> list[dict[str, Any]]:
     return brains
 
 
-def _session_usage_from_jsonl(hermes_home: Path, session_id: str) -> tuple[int | None, int | None]:
+def _session_usage_from_jsonl(hermes_home: Path, session_id: str, shortened_at: float = 0.0) -> tuple[int | None, int | None]:
     """Return (latest_context_tokens, session_total_tokens) from usage.jsonl for *session_id*."""
     sid = (session_id or "").strip()
     log_path = hermes_home / "plugin-data" / "jarvis-guard" / "usage.jsonl"
@@ -315,7 +314,7 @@ def _session_usage_from_jsonl(hermes_home: Path, session_id: str) -> tuple[int |
         out = int(row.get("output_tokens") or 0)
         call_total = max(0, inp + cr + cw + out)
         total += call_total
-        if call_total > 0:
+        if call_total > 0 and (not shortened_at or float(row.get("ts") or 0) > shortened_at):   # an older call is the size before shortening
             last_ctx = call_total
     return last_ctx, (total if seen and total > 0 else None)
 
@@ -503,7 +502,7 @@ def _infer_brain_from_text(txt: str, default_model: str = "") -> str:
     return "Gemini" if "gemini" in (default_model or "").lower() else "Claude"
 
 
-def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: str = "") -> dict[str, Any]:
+def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: str = "", shortened_at: float = 0.0) -> dict[str, Any]:
     """Read the latest active JARVIS thread from Hermes's existing state.db (read-only)."""
     db = hermes_home / "state.db"
     if not db.exists():
@@ -521,6 +520,16 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: s
                 f"SELECT id, model, title, {parent_col}, {started_col}, ({tok_expr}) FROM sessions WHERE id = ? LIMIT 1",
                 (active_session_id,),
             ).fetchone()
+            seen_ids = {active_session_id}
+            while row is not None and "parent_session_id" in sess_cols:   # shortening can carry the chat on in a new session: follow it
+                child = conn.execute(
+                    f"SELECT id, model, title, {parent_col}, {started_col}, ({tok_expr}) FROM sessions WHERE parent_session_id = ? ORDER BY started_at DESC LIMIT 1",
+                    (row[0],),
+                ).fetchone()
+                if child is None or child[0] in seen_ids:
+                    break
+                seen_ids.add(child[0])
+                row = child
         if row is None:
             row = conn.execute(
                 f"SELECT s.id, s.model, s.title, {parent_col.replace('parent_session_id', 's.parent_session_id') if 'parent_session_id' in sess_cols else 'NULL'}, "
@@ -596,7 +605,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: s
             items = items[-limit:]
         shortened_ts = comp_row[0] if (comp_row and comp_row[0] is not None) else (started_at if parent_sid else None)
         last_short = _format_utc_ts(shortened_ts)
-        jsonl_ctx, jsonl_total = _session_usage_from_jsonl(hermes_home, str(sid or ""))
+        jsonl_ctx, jsonl_total = _session_usage_from_jsonl(hermes_home, str(sid or ""), shortened_at)
         db_msg_tokens = int(tok_row[0]) if (tok_row and tok_row[1] and tok_row[0] is not None) else None
         chat_tokens = db_msg_tokens if db_msg_tokens is not None else jsonl_ctx
         db_sess_tokens = int(sess_tok_sum) if (sess_tok_sum is not None and int(sess_tok_sum) > 0) else None
@@ -657,6 +666,8 @@ class _SharedScreenHub:
         self.pending_rpc: dict[int, tuple[WebSocket, Any]] = {}
         self.submit_rpc_uids: set[int] = set()
         self.interrupt_rpc_uids: set[int] = set()
+        self.mutate_rpc_uids: set[int] = set()
+        self.shortened_at: float = 0.0
         self.pending_futures: dict[int, asyncio.Future] = {}
         self.next_uid: int = 1
         self.last_prompt_ws: WebSocket | None = None
@@ -745,6 +756,10 @@ class _SharedScreenHub:
                         self.turn_brain_names = []
                     msg["id"] = orig_id
                     res = msg.get("result")
+                    if uid in self.mutate_rpc_uids:
+                        self.mutate_rpc_uids.discard(uid)
+                        if isinstance(res, dict) and res.get("status") != "noop":
+                            self.shortened_at = datetime.now(timezone.utc).timestamp()
                     if isinstance(res, dict):
                         self._adopt_meta(res)
                         if res.get("session_id"):
@@ -845,6 +860,7 @@ class _SharedScreenHub:
             self.pending_rpc.clear()
             self.submit_rpc_uids.clear()
             self.interrupt_rpc_uids.clear()
+            self.mutate_rpc_uids.clear()
             if dropped:   # each page reconnects and resumes the thread on its next message
                 for ws in drop_clients:
                     try:
@@ -1002,6 +1018,8 @@ class _SharedScreenHub:
             self.inflight_user_text = str(params.get("text") or "")
         elif method == "session.interrupt":
             self.interrupt_rpc_uids.add(uid)
+        elif method == "session.mutate":
+            self.mutate_rpc_uids.add(uid)
         try:
             await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
         except Exception:
@@ -1157,7 +1175,7 @@ def create_app(
         await require_api_auth(req)
         rep = build_daily_report(home)
         dials_state = load_character_state(dials_path)
-        thread = _read_shared_thread(home, active_session_id=hub.stored_session_id)
+        thread = _read_shared_thread(home, active_session_id=hub.stored_session_id, shortened_at=hub.shortened_at)
         brains = _read_brain_connections(home)
         compaction_target = _read_compaction_target(home)
         daily_call_limit, daily_usd_limit = _read_guard_limits(home)
