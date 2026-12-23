@@ -354,9 +354,12 @@ class _SharedScreenHub:
         self.live_session_id: str = ""
         self.stored_session_id: str = ""
         self.pending_rpc: dict[int, tuple[WebSocket, Any]] = {}
+        self.submit_rpc_uids: set[int] = set()
         self.pending_futures: dict[int, asyncio.Future] = {}
         self.next_uid: int = 1
         self.last_prompt_ws: WebSocket | None = None
+        self.turn_in_flight: bool = False
+        self.inflight_user_text: str = ""
         self.event_seq: int = 0
         self.recent_events: list[dict[str, Any]] = []
 
@@ -413,6 +416,11 @@ class _SharedScreenHub:
                     continue
                 if uid is not None and uid in self.pending_rpc:
                     target_ws, orig_id = self.pending_rpc.pop(uid)
+                    was_submit = uid in self.submit_rpc_uids
+                    self.submit_rpc_uids.discard(uid)
+                    if was_submit and msg.get("error"):
+                        self.turn_in_flight = False
+                        self.inflight_user_text = ""
                     msg["id"] = orig_id
                     res = msg.get("result")
                     if isinstance(res, dict) and res.get("session_id"):
@@ -431,6 +439,11 @@ class _SharedScreenHub:
                     evt_type = str(params.get("type") or "")
                     payload = dict(params.get("payload") or {})
                     sid = str(params.get("session_id") or self.live_session_id)
+                    if evt_type in ("message.start", "message.delta"):
+                        self.turn_in_flight = True
+                    elif evt_type in ("message.complete", "turn.error", "session.reset"):
+                        self.turn_in_flight = False
+                        self.inflight_user_text = ""
                     seq = None
                     if evt_type in ("message.complete", "turn.error", "session.reset"):
                         seq = self._record_event(evt_type, sid, payload)
@@ -445,6 +458,8 @@ class _SharedScreenHub:
                             await ws.send_text(json.dumps({"jsonrpc": "2.0", "method": "event", "params": out_params}))
                         except Exception:
                             pass
+                    if evt_type in ("message.complete", "turn.error", "session.reset") and not self.clients:
+                        asyncio.create_task(self.close_if_idle())
                     continue
 
                 await self.broadcast_raw(frame)
@@ -456,6 +471,8 @@ class _SharedScreenHub:
             if dropped:
                 self.upstream = None
                 self.live_session_id = ""   # it died with the connection; the next resume gets a new one
+                self.turn_in_flight = False
+                self.inflight_user_text = ""
             for _, fut in list(self.pending_futures.items()):
                 if not fut.done():
                     fut.set_exception(RuntimeError("Upstream WebSocket closed"))
@@ -471,6 +488,7 @@ class _SharedScreenHub:
                     except Exception:
                         pass
             self.pending_rpc.clear()
+            self.submit_rpc_uids.clear()
             if dropped:   # each page reconnects and resumes the thread on its next message
                 for ws in drop_clients:
                     try:
@@ -601,29 +619,46 @@ class _SharedScreenHub:
         self.next_uid += 1
         if orig_id is not None:
             self.pending_rpc[uid] = (client_ws, orig_id)
-        await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
+        if method == "prompt.submit":
+            self.submit_rpc_uids.add(uid)
+            self.turn_in_flight = True
+            self.inflight_user_text = str(params.get("text") or "")
+        try:
+            await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
+        except Exception:
+            if method == "prompt.submit":
+                self.submit_rpc_uids.discard(uid)
+                self.turn_in_flight = False
+                self.inflight_user_text = ""
+            raise
+
+    async def close_if_idle(self) -> None:
+        async with self.connect_lock:
+            if self.clients or self.turn_in_flight:
+                return
+            up = self.upstream
+            task = self.upstream_task
+            self.upstream = None
+            self.upstream_task = None
+            self.live_session_id = ""
+            self.inflight_user_text = ""
+            if up is not None:
+                try:
+                    await up.close()
+                except Exception:
+                    pass
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
 
     async def remove_client(self, ws: WebSocket) -> None:
         self.clients.discard(ws)
+        if self.last_prompt_ws is ws:
+            self.last_prompt_ws = None
         for uid, (target_ws, _) in list(self.pending_rpc.items()):
             if target_ws is ws:
                 self.pending_rpc.pop(uid, None)
-        if not self.clients:
-            async with self.connect_lock:
-                if self.clients:   # another page joined while this one was leaving
-                    return
-                up = self.upstream
-                task = self.upstream_task
-                self.upstream = None
-                self.upstream_task = None
-                self.live_session_id = ""
-                if up is not None:
-                    try:
-                        await up.close()
-                    except Exception:
-                        pass
-                if task is not None:
-                    task.cancel()
+        if not self.clients and not self.turn_in_flight:
+            await self.close_if_idle()
 
 
 def create_app(
@@ -780,7 +815,17 @@ def create_app(
                 "gemini_reset_time": "unknown",
                 "paid_fallback": "Off (stops at limit)",
             },
-            "thread": thread,
+            "thread": {
+                **thread,
+                "turn_in_flight": hub.turn_in_flight,
+                "messages": (
+                    list(thread.get("messages") or [])
+                    + ([{"role": "user", "text": hub.inflight_user_text}]
+                       if hub.turn_in_flight and hub.inflight_user_text
+                       and (not thread.get("messages") or thread["messages"][-1].get("text") != hub.inflight_user_text)
+                       else [])
+                ),
+            },
         })
 
     @app.post("/jarvis-api/dials")

@@ -1389,6 +1389,97 @@ asyncio.run(main())
   assert.equal(bodyEl.attrs['data-voice-state'], 'idle');
 });
 
+test('jarvis gui: keeps Hermes upstream open until answer finishes when last page closes mid-turn', { skip: SCREEN_SKIP }, async () => {
+  const res = runPythonTest(`
+import asyncio, json, sys, websockets
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+async def run():
+    upstream_events = []
+    answer_release = asyncio.Event()
+    turn_completed = asyncio.Event()
+
+    async def upstream_handler(ws):
+        upstream_events.append("connected")
+        try:
+            async for raw in ws:
+                req = json.loads(raw)
+                rid = req.get("id")
+                m = req.get("method")
+                if m in ("session.create", "session.resume"):
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"session_id": "live-keep"}}))
+                elif m == "prompt.submit":
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"accepted": True}}))
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                        "type": "message.start", "session_id": "live-keep", "payload": {}
+                    }}))
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                        "type": "message.delta", "session_id": "live-keep", "payload": {"delta": "Claude: Part 1 "}
+                    }}))
+                    async def finish_later():
+                        await answer_release.wait()
+                        await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                            "type": "message.complete", "session_id": "live-keep",
+                            "payload": {"text": "Claude: Part 1 and full answer finished."}
+                        }}))
+                        turn_completed.set()
+                    asyncio.create_task(finish_later())
+        except Exception as exc:
+            upstream_events.append(f"closed:{type(exc).__name__}")
+        else:
+            upstream_events.append("closed:clean")
+
+    srv = await websockets.serve(upstream_handler, "127.0.0.1", 0, max_size=None)
+    port = srv.sockets[0].getsockname()[1]
+    app = create_app(ws_upstream_url=f"ws://127.0.0.1:{port}", auth_checker=lambda r: True)
+    loop = asyncio.get_running_loop()
+
+    def sync_test():
+        import time
+        with TestClient(app) as client:
+            # Only one phone page connects, asks a question, starts receiving delta, then closes mid-answer
+            with client.websocket_connect("/api/ws?profile=jarvis") as ws:
+                ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.resume", "params": {"profile": "jarvis"}}))
+                ws.receive_text()
+                ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": {"text": "Tell me a long story"}}))
+                for _ in range(6):
+                    msg = json.loads(ws.receive_text())
+                    if msg.get("method") == "event" and msg.get("params", {}).get("type") == "message.delta":
+                        break
+            # Phone page is now closed; no clients remain connected.
+            time.sleep(0.15)
+            closed_mid = any(e.startswith("closed:") for e in upstream_events)
+            loop.call_soon_threadsafe(answer_release.set)
+            time.sleep(0.3)
+            closed_after = any(e.startswith("closed:") for e in upstream_events)
+            # Reopen page and catch up via after_seq=0
+            with client.websocket_connect("/api/ws?profile=jarvis") as ws2:
+                ws2.send_text(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session.resume", "params": {"profile": "jarvis", "after_seq": 0}}))
+                r1 = json.loads(ws2.receive_text())
+                r2 = json.loads(ws2.receive_text())
+                r3 = json.loads(ws2.receive_text())
+            return closed_mid, closed_after, [r1, r2, r3]
+
+    closed_while_thinking, closed_after_complete, reopen_msgs = await asyncio.to_thread(sync_test)
+    srv.close()
+    await srv.wait_closed()
+    print(json.dumps({
+        "closed_while_thinking": closed_while_thinking,
+        "closed_after_complete": closed_after_complete,
+        "reopen_events": [m.get("params", {}).get("type") for m in reopen_msgs if m.get("method") == "event"],
+        "reopen_texts": [m.get("params", {}).get("payload", {}).get("text") for m in reopen_msgs if m.get("method") == "event"],
+    }))
+
+asyncio.run(run())
+`);
+  assert.equal(res.closed_while_thinking, false);
+  assert.equal(res.closed_after_complete, true);
+  assert.deepEqual(res.reopen_events, ['user.message', 'message.complete']);
+  assert.deepEqual(res.reopen_texts, ['Tell me a long story', 'Claude: Part 1 and full answer finished.']);
+});
+
 test('jarvis gui: a page that loads shows the thread once, and one that slept mid-answer wakes to the whole answer', async () => {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];

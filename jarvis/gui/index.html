@@ -571,6 +571,7 @@
         } else {
           app.messages = [{ role: "note", text: "Shared JARVIS thread ready" }];
         }
+        if (th.turn_in_flight && app.voiceState === "idle") app.voiceState = "thinking";
       }
       render();
       if (!refreshUsageOnly && !th.db_error) {
