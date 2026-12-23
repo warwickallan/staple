@@ -513,10 +513,15 @@
     usage: null,
     board: null,
     selectedCard: null,
+    selectedBrainSource: null,
     drawer: null,
     refusal: "",
     dbSessionId: "",
     liveSessionId: "",
+    lastEventSeq: 0,
+    everConnected: false,
+    reconnectDelayMs: 800,
+    reconnectTimer: null,
     ws: null,
     wsReadyPromise: null,
     rpcNextId: 1,
@@ -566,6 +571,7 @@
         } else {
           app.messages = [{ role: "note", text: "Shared JARVIS thread ready" }];
         }
+        if (th.turn_in_flight && app.voiceState === "idle") app.voiceState = "thinking";
       }
       render();
       if (!refreshUsageOnly && !th.db_error) {
@@ -599,10 +605,76 @@
     });
   }
 
+  function cleanSourceTitle(raw, dateStr) {
+    let s = String(raw || "").trim();
+    if (dateStr) s = s.replace(dateStr, "");
+    s = s.replace(/^(?:source|link|its link is)\s*[:—-]?\s*/i, "");
+    s = s.replace(/\s*(?:its link is|link\s*:)\s*$/i, "");
+    s = s.replace(/^[\s:\-—|·(),."']+/, "").replace(/[\s:\-—|·(),."']+$/, "");
+    if (s.length > 72) {
+      const qm = String(raw || "").match(/"([^"]{6,72})"/);
+      if (qm) return qm[1].trim();
+      s = (s.slice(0, 72).replace(/\s+\S*$/, "") || s.slice(0, 72)).replace(/[\s,;:-]+$/, "") + "…";
+    }
+    return s;
+  }
+
+  function extractBrainSources(text) {
+    if (!text) return [];
+    const mdRe = new RegExp("\\[([^\\]]+)\\]\\(((?:https?|file)://[^\\s)]+)\\)", "g");
+    const urlRe = new RegExp("(?:https?|file)://[^\\s)\\]>\"']+", "g");
+    const dateRe = /\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b/;
+    const out = [];
+    const seen = new Set();
+    const lines = String(text).split(/\r?\n/).map((ln) => ln.trim());
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const dm = line.match(dateRe);
+      const dateStr = dm ? dm[1] : "";
+      let matchedMd = false;
+      mdRe.lastIndex = 0;
+      let m;
+      while ((m = mdRe.exec(line)) !== null) {
+        matchedMd = true;
+        const url = m[2].replace(/[.,;:]+$/, "");
+        if (seen.has(url)) continue;
+        seen.add(url);
+        out.push({ title: (m[1] || url).trim(), date: dateStr, url });
+      }
+      if (matchedMd) continue;
+      urlRe.lastIndex = 0;
+      while ((m = urlRe.exec(line)) !== null) {
+        const url = m[0].replace(/[.,;:]+$/, "");
+        if (seen.has(url)) continue;
+        seen.add(url);
+        const prefix = line.slice(0, m.index).replace(/^[\s\-*•0-9.)]+/, "").trim();
+        let effDate = dateStr;
+        let title = cleanSourceTitle(prefix, effDate);
+        if (!title && i > 0) {
+          const prev = lines[i - 1];
+          urlRe.lastIndex = 0;
+          if (prev && !urlRe.test(prev)) {
+            const pm = prev.match(dateRe);
+            if (pm && !effDate) effDate = pm[1];
+            title = cleanSourceTitle(prev, effDate);
+          }
+          urlRe.lastIndex = m.index + m[0].length;
+        }
+        out.push({ title: title || url, date: effDate, url });
+      }
+    }
+    return out;
+  }
+
   function handleWsEvent(evtType, payload) {
     if (evtType === "user.message") {
       const txt = String((payload && payload.text) || "").trim();
       if (txt) {
+        // Catching up: this page may already show the question it was waiting on.
+        const said = app.messages.filter((m) => m.role !== "note");
+        const waiting = said.length && said[said.length - 1].streaming ? said[said.length - 2] : said[said.length - 1];
+        if (payload.replay && waiting && waiting.role === "user" && waiting.text === txt) return;
         app.messages.push({ role: "user", text: txt });
         app.voiceState = "thinking";
         render();
@@ -674,6 +746,7 @@
       }
       const matches = (last.text || "").match(/\b([A-Z]{2,6}-\d+)\b/g) || [];
       last.sources = [...new Set(matches)];
+      last.brain_sources = extractBrainSources(last.text || "");
       if (last.text.startsWith("Gemini:") || modelStr.includes("gemini")) {
         last.brain = "Gemini";
         app.brain = "Gemini";
@@ -685,9 +758,11 @@
       }
       render();
       // A stopped answer still ends with message.complete: that must not be read out.
+      // Only the device that asked speaks the answer (server sets payload.speak=false on others).
       const stopped = app.stoppedTurn || (payload && payload.status === "interrupted");
+      const shouldSpeak = !payload || payload.speak !== false;
       app.stoppedTurn = false;
-      if (last.text && !stopped) {
+      if (last.text && !stopped && shouldSpeak) {
         speakReply(last.text, { msgRef: last, full: false });
       } else {
         app.voiceState = "idle";
@@ -703,10 +778,45 @@
     }
   }
 
+  function scheduleReconnect() {
+    if (app.reconnectTimer) return;
+    const delay = app.reconnectDelayMs;
+    app.reconnectDelayMs = Math.min(8000, Math.round(app.reconnectDelayMs * 1.6));
+    app.reconnectTimer = setTimeout(() => {
+      app.reconnectTimer = null;
+      ensureWs().catch(() => scheduleReconnect());
+    }, delay);
+  }
+
+  async function syncAfterReconnect(tries = 20) {
+    try {
+      const { data } = await apiJson("/jarvis-api/state");
+      app.brain = data.active_brain || app.brain;
+      app.model = data.active_model || app.model;
+      app.dials = data.dials || app.dials;
+      app.usage = data.usage || app.usage;
+      const th = data.thread || {};
+      if (th.session_id) app.dbSessionId = th.session_id;
+      if (Array.isArray(th.messages) && th.messages.length) {
+        const cur = app.messages.filter((m) => m.role !== "note");
+        const lastUser = (list) => (list.filter((m) => m.role === "user").pop() || {}).text;
+        const answered = th.messages[th.messages.length - 1].role === "assistant" && lastUser(th.messages) === lastUser(cur);
+        if (answered || th.messages.length > cur.length) {
+          app.messages = th.messages;
+          if (answered && app.voiceState === "thinking") app.voiceState = "idle";
+        } else if (tries > 0 && cur.length && (cur[cur.length - 1].streaming || cur[cur.length - 1].role === "user")) {
+          setTimeout(() => syncAfterReconnect(tries - 1), 3000);   // still being answered: look again
+        }
+      }
+      render();
+    } catch {}
+  }
+
   async function ensureWs() {
     if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) return app.ws;
     if (app.wsReadyPromise) return app.wsReadyPromise;
 
+    const wasReconnect = app.everConnected;
     app.wsReadyPromise = (async () => {
       const tRes = await fetch("/api/webapp/socket-ticket?socket=gateway&profile=jarvis", { method: "POST" });
       if (tRes.status === 401) {
@@ -742,6 +852,11 @@
           if (app.ws === sock) {
             app.ws = null;
             app.liveSessionId = "";
+            if (app.voiceState === "thinking") {
+              app.voiceState = "idle";
+              render();
+            }
+            if (app.everConnected) scheduleReconnect();
           }
           if (!settled) {
             settled = true;
@@ -759,6 +874,9 @@
               return;
             }
             if (msg.method === "event" && msg.params) {
+              if (typeof msg.params.seq === "number" && msg.params.seq > app.lastEventSeq) {
+                app.lastEventSeq = msg.params.seq;
+              }
               handleWsEvent(msg.params.type, msg.params.payload || {});
             } else if (msg.type) {
               handleWsEvent(msg.type, msg.payload || msg);
@@ -768,22 +886,34 @@
       });
 
       app.ws = ws;
+      app.everConnected = true;
+      app.reconnectDelayMs = 800;
+      if (app.reconnectTimer) {
+        clearTimeout(app.reconnectTimer);
+        app.reconnectTimer = null;
+      }
       // Attach or create the JARVIS live gateway session without letting dbSessionId overwrite it.
+      // A page that has just loaded already has the thread, so only a reconnect asks for what it missed.
+      const attachParams = wasReconnect ? { profile: "jarvis", after_seq: app.lastEventSeq } : { profile: "jarvis" };
       if (app.dbSessionId) {
         try {
-          const res = await rpcCall(ws, "session.resume", { session_id: app.dbSessionId, profile: "jarvis" });
+          const res = await rpcCall(ws, "session.resume", { ...attachParams, session_id: app.dbSessionId });
           if (res && res.session_id) app.liveSessionId = res.session_id;
           if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+          if (res && typeof res.seq === "number" && !wasReconnect && res.seq > app.lastEventSeq) app.lastEventSeq = res.seq;
         } catch {
-          const created = await rpcCall(ws, "session.create", { profile: "jarvis" });
+          const created = await rpcCall(ws, "session.create", attachParams);
           app.liveSessionId = (created && created.session_id) || "";
           if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+          if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
         }
       } else {
-        const created = await rpcCall(ws, "session.create", { profile: "jarvis" });
+        const created = await rpcCall(ws, "session.create", attachParams);
         app.liveSessionId = (created && created.session_id) || "";
         if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+        if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
       }
+      if (wasReconnect) syncAfterReconnect();
       return ws;
     })();
 
@@ -945,11 +1075,19 @@
   }
 
   async function openCardSource(cardId) {
+    app.selectedBrainSource = null;
     app.drawer = "sources";
     render();
     const { data } = await apiJson(`/jarvis-api/card/${encodeURIComponent(cardId)}`);
     app.selectedCard = data.ok ? data.card : { id: cardId, error: data.error || "Could not read card" };
     renderDrawer();
+  }
+
+  function openBrainSource(src) {
+    app.selectedCard = null;
+    app.selectedBrainSource = src;
+    app.drawer = "sources";
+    render();
   }
 
   async function openSourcesDrawer() {
@@ -1021,6 +1159,11 @@
         const msgBrain = m.brain || app.brain;
         const msgIsGem = msgBrain.toLowerCase().includes("gemini");
         const pills = (m.sources || []).map((cid) => `<button class="src-pill" type="button" data-card-id="${esc(cid)}">${esc(cid)}</button>`).join("");
+        const bSrcs = Array.isArray(m.brain_sources) && m.brain_sources.length ? m.brain_sources : extractBrainSources(m.text || "");
+        const bPills = bSrcs.map((bs, idx) => {
+          const label = bs.date ? `${bs.title} · ${bs.date}` : bs.title;
+          return `<button class="src-pill" type="button" data-msg-idx="${app.messages.indexOf(m)}" data-brain-idx="${idx}">${esc(label)}</button>`;
+        }).join("");
         const moreBtn = m.hasMoreSpoken ? `<button class="src-pill" type="button" data-read-more="1">Read the rest</button>` : "";
         el.innerHTML = `
           <div class="msg-who">
@@ -1028,7 +1171,7 @@
             <span>${esc(msgBrain)} · ${esc(app.voice)}</span>
           </div>
           <div class="msg-text">${esc(m.text)}</div>
-          ${(pills || moreBtn) ? `<div class="msg-sources">${pills}${moreBtn}</div>` : ""}
+          ${(pills || bPills || moreBtn) ? `<div class="msg-sources">${pills}${bPills}${moreBtn}</div>` : ""}
         `;
         const rm = el.querySelector("[data-read-more]");
         if (rm) rm.onclick = () => speakReply(m.text, { msgRef: m, full: true });
@@ -1037,6 +1180,14 @@
     }
     wrap.querySelectorAll("[data-card-id]").forEach((btn) => {
       btn.onclick = () => openCardSource(btn.dataset.cardId);
+    });
+    wrap.querySelectorAll("[data-brain-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const msg = app.messages[Number(btn.dataset.msgIdx)];
+        const list = (msg && (msg.brain_sources && msg.brain_sources.length ? msg.brain_sources : extractBrainSources(msg.text || ""))) || [];
+        const src = list[Number(btn.dataset.brainIdx)];
+        if (src) openBrainSource(src);
+      };
     });
     wrap.scrollTop = wrap.scrollHeight;
 
@@ -1093,6 +1244,7 @@
     } else if (app.drawer === "sources") {
       $("drawerTitle").textContent = "Sources";
       const card = app.selectedCard;
+      const bSrc = app.selectedBrainSource;
       const b = app.board;
       const listOf = (v) => Array.isArray(v) ? v : (v && Array.isArray(v.cards) ? v.cards : (v && Array.isArray(v.waiting) ? v.waiting : []));
       const cardsList = b && b.ok ? [
@@ -1104,7 +1256,32 @@
         const cid = c.card || c.identifier || c.id || "";
         return `<button class="src-pill" type="button" data-pick-card="${esc(cid)}">${esc(cid)} · ${esc(c.title || "")}</button>`;
       }).join("");
+      const threadBrainSources = [];
+      const seenUrl = new Set();
+      for (const m of app.messages) {
+        if (m.role !== "assistant") continue;
+        const arr = (m.brain_sources && m.brain_sources.length) ? m.brain_sources : extractBrainSources(m.text || "");
+        for (const s of arr) {
+          if (!seenUrl.has(s.url)) { seenUrl.add(s.url); threadBrainSources.push(s); }
+        }
+      }
+      const bChips = threadBrainSources.map((s, idx) => `<button class="src-pill" type="button" data-pick-brain="${idx}">${esc(s.title)}${s.date ? ` · ${esc(s.date)}` : ""}</button>`).join("");
+      const safeHttpRe = new RegExp("^https?://", "i");
+      const safeFileRe = new RegExp("^file://", "i");
+      const safeHref = (bSrc && safeHttpRe.test(bSrc.url || "")) ? bSrc.url : "";
+      const fileUri = (bSrc && safeFileRe.test(bSrc.url || "")) ? bSrc.url : "";
+      const hpPath = fileUri ? fileUri.replace(/^file:\/\/\/([A-Za-z]:)/i, "$1").replace(/^file:\/\/\/?/, "/") : "";
+      const linkedCards = bSrc ? [...new Set((`${bSrc.title || ""} ${bSrc.url || ""}`).match(/\b([A-Z]{2,6}-\d+)\b/g) || [])] : [];
       body.innerHTML = `
+        ${bSrc ? `
+          <div class="panel-box" id="brainSourceDetail">
+            <h3>Staple's Brain — ${esc(bSrc.title || "Source")}</h3>
+            <div style="font-size:12px;color:var(--ink-soft);">Date: ${esc(bSrc.date || "unknown")}</div>
+            ${safeHref ? `<div style="font-size:13px;word-break:break-all;margin:6px 0;"><a class="action-btn primary" id="openBrainSourceLink" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;text-decoration:none;">Open source ↗</a><div style="margin-top:6px;font-size:12px;color:var(--ink-soft);">${esc(safeHref)}</div></div>` : ""}
+            ${hpPath ? `<div style="font-size:12.5px;word-break:break-all;margin:6px 0;color:var(--ink-soft);">On the HP: <span id="openBrainSourceFile">${esc(hpPath)}</span></div>` : ""}
+            ${linkedCards.length ? `<div class="msg-sources">${linkedCards.map((cid) => `<button class="src-pill" type="button" data-pick-card="${esc(cid)}">Open ${esc(cid)}</button>`).join("")}</div>` : ""}
+          </div>
+        ` : ""}
         ${card ? `
           <div class="panel-box">
             <h3>${esc(card.card || card.identifier || card.id || "Card")} — ${esc(card.title || "")}</h3>
@@ -1118,12 +1295,16 @@
           <div class="msg-sources">${chips || '<span style="font-size:12.5px;color:var(--ink-soft)">No cards loaded yet.</span>'}</div>
         </div>
         <div class="panel-box">
-          <h3>Brain</h3>
-          <div style="font-size:12.5px;color:var(--ink-soft);">Brain stays unwired until #321 Brain PR is accepted; no local copy or index kept.</div>
+          <h3>Staple's Brain (read-only)</h3>
+          <div class="msg-sources">${bChips || '<span style="font-size:12.5px;color:var(--ink-soft)">No Staple\'s Brain sources cited in this thread yet.</span>'}</div>
+          <div style="font-size:12px;color:var(--ink-soft);margin-top:6px;">Warwick's personal Brain stays unconnected.</div>
         </div>
       `;
       body.querySelectorAll("[data-pick-card]").forEach((btn) => {
         btn.onclick = () => openCardSource(btn.dataset.pickCard);
+      });
+      body.querySelectorAll("[data-pick-brain]").forEach((btn) => {
+        btn.onclick = () => openBrainSource(threadBrainSources[Number(btn.dataset.pickBrain)]);
       });
     } else if (app.drawer === "usage") {
       $("drawerTitle").textContent = "Usage";
@@ -1402,6 +1583,18 @@
     }
   };
   window.addEventListener("resize", () => { if (mapOpen) renderMapOverlay(); });
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && app.everConnected && (!app.ws || app.ws.readyState !== WebSocket.OPEN)) {
+        ensureWs().catch(() => scheduleReconnect());
+      }
+    });
+  }
+  window.addEventListener("online", () => {
+    if (app.everConnected && (!app.ws || app.ws.readyState !== WebSocket.OPEN)) {
+      ensureWs().catch(() => scheduleReconnect());
+    }
+  });
 
   $("btnOpenBrain").onclick = () => { app.drawer = app.drawer === "brain" ? null : "brain"; render(); };
   $("btnOpenSources").onclick = openSourcesDrawer;
