@@ -131,7 +131,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await sql`INSERT INTO labels (company_id, name, color) VALUES (${company}, 'Urgent', '#ff0000')`;
       await sql`INSERT INTO tool_invocations (company_id, tool_name) VALUES (${company}, 'example')`;
       // Cases is switched on on live, and v2026.1221.0 removes the feature (GH-357). Its setting and its empty tables stay as they are.
-      await sql`INSERT INTO instance_settings (experimental) VALUES (${sql.json({ enableCases: true, enableEnvironments: true })})`;
+      await sql`UPDATE instance_settings SET experimental = ${sql.json({ enableCases: true, enableEnvironments: true })}`;
     });
     return url;
   }
