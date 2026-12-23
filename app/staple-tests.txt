@@ -149,3 +149,4 @@ cli/src/__tests__/live-start-check.test.ts
 packages/db/src/migration-deadlock-retry.test.ts
 server/src/__tests__/secrets-connection-oauth-binding.test.ts
 server/src/__tests__/paperclip-1221-rules.test.ts
+server/src/__tests__/instance-settings-service.test.ts

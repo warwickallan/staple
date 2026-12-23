@@ -130,6 +130,8 @@ const support = await getEmbeddedPostgresTestSupport();
       await sql`INSERT INTO agent_wakeup_requests (company_id, agent_id, source, status, payload) VALUES (${company}, ${agent}, 'assignment', 'queued', ${sql.json({ issueId: issue })})`;
       await sql`INSERT INTO labels (company_id, name, color) VALUES (${company}, 'Urgent', '#ff0000')`;
       await sql`INSERT INTO tool_invocations (company_id, tool_name) VALUES (${company}, 'example')`;
+      // Cases is switched on on live, and v2026.1221.0 removes the feature (GH-357). Its setting and its empty tables stay as they are.
+      await sql`INSERT INTO instance_settings (experimental) VALUES (${sql.json({ enableCases: true, enableEnvironments: true })})`;
     });
     return url;
   }
@@ -199,6 +201,12 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(state.status === "needsMigrations" && state.pendingMigrations).toEqual(FILES_1221);
     await applyPendingMigrations(url);
     await expectUpgraded(url, before);
+    expect(await open(url, (sql) => sql`SELECT experimental FROM instance_settings`.then((r) => [...r])))
+      .toEqual([{ experimental: { enableCases: true, enableEnvironments: true } }]);
+    const after = await rows(url);
+    for (const table of ["cases", "case_issue_links", "case_events", "case_documents", "case_labels", "case_attachments", "case_access_sources", "case_handoffs"]) {
+      expect(after[table], table).toBe("0:");
+    }
     expect(await open(url, (sql) => sql`SELECT stopped_at, ai_billing_policy FROM companies`.then((r) => [...r])))
       .toEqual([{ stopped_at: null, ai_billing_policy: "allow_paid" }]);
   }, 300_000);
