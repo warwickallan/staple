@@ -234,6 +234,12 @@ for (const i of queue) {
       await comment(board, i, `**Honey Badger: job deferred by the runner:** ${r.reason}. No job started.`).catch(() => {});
       recordTold(i.identifier, reason);
     }
+    // Nobody should have to wonder about a card that has waited an hour, whatever it waited for along the way.
+    state.pending.waiting_since ??= new Date().toISOString();
+    if (!state.pending.told_long && Date.now() - Date.parse(state.pending.waiting_since) >= 3600e3) {
+      state.pending.told_long = await comment(board, i, `**Honey Badger: still waiting after an hour:** ${r.reason}. It is checked at every round and needs nothing from you.`).then(() => true, () => false);
+    }
+    save();
     done({ phase: 'deferred', issue: i.identifier, job, reason: r.reason });
   }
   state.current = { issue_id: i.id, identifier: i.identifier, job, repo: t.repo, base: t.base, accept: t.accept, reviewer: t.reviewer, issue: t.issue, owner: t.owner, where: t.where, started_at: new Date().toISOString() };

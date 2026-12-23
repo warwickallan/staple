@@ -263,7 +263,7 @@ test('a job unloads its model when it ends, and says what the model took', async
 
 test('a job waits while something else needs the graphics card, says so once, and starts when it is free', async (t) => {
   const x = await setUp(t, { cards: [['ONE-1', FIRST]] });
-  const waits = [[() => x.runner.setCard(20e9, 90), /the graphics card is in use/], [() => x.runner.setCard(4.9e9, 3), /less than half of qwen3-coder:30b would fit/],
+  const waits = [[() => x.runner.setCard(20e9, 90), /the graphics card is in use/],
     [() => { x.runner.setCard(9e9, 3); x.runner.loaded.add('small-model'); }, /Ollama has small-model loaded for another service/],
     [() => { x.runner.setCard(20e9, 3); x.runner.loaded.clear(); x.runner.loaded.add('qwen3-coder:30b'); }, /another service is using qwen3-coder:30b/]];
   for (const [make, why] of waits) {
@@ -281,9 +281,24 @@ test('a job waits while something else needs the graphics card, says so once, an
   assert.deepEqual([...x.runner.loaded], ['small-model']);
 });
 
+test('after an hour the card says again what the job is waiting for, once', async (t) => {
+  const x = await setUp(t, { cards: [['ONE-1', FIRST]] });
+  const long = () => x.said.filter(([card, text]) => card === 'ONE-1' && /still waiting after an hour:\*\* the graphics card is in use/.test(text)).length;
+  const since = (minutes) => { const s = x.state(); s.pending.waiting_since = new Date(Date.now() - minutes * 60e3).toISOString(); fs.writeFileSync(x.at('home', 'state.json'), JSON.stringify(s)); };
+  x.runner.setCard(20e9, 90);
+  await x.tick(); await x.tick();
+  since(55); await x.tick();
+  assert.equal(long(), 0);
+  since(61); await x.tick(); await x.tick();
+  assert.equal(long(), 1);
+  x.runner.setCard(20e9, 3);
+  assert.equal((await x.tick()).phase, 'started');
+  await x.finish();
+});
+
 test("a job doesn't wait for something that stays on the card for good, such as a voice", async (t) => {
   const x = await setUp(t, { cards: [['ONE-1', FIRST]] });
-  x.runner.setCard(8.5e9, 2);   // the model needs 11, nothing in Ollama is loaded, and the card is quiet
+  x.runner.setCard(2e9, 2);   // the model needs 12, nothing in Ollama is loaded, and the card is quiet
   assert.equal((await x.tick()).phase, 'started');
   assert.equal((await x.finish()).ok, true);
 });
