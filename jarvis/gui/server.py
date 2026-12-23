@@ -48,14 +48,29 @@ _URL_RE = _RE.compile(r"(?:https?|file)://[^\s)\]>\"']+")
 _DATE_RE = _RE.compile(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b")
 
 
+def _clean_source_title(raw: str, date_str: str) -> str:
+    s = (raw or "").strip()
+    if date_str:
+        s = s.replace(date_str, "")
+    s = _RE.sub(r"^(?:source|link|its link is)\s*[:—-]?\s*", "", s, flags=_RE.IGNORECASE)
+    s = _RE.sub(r"\s*(?:its link is|link\s*:)\s*$", "", s, flags=_RE.IGNORECASE)
+    s = s.strip(" :-—|·(),.\"'")
+    if len(s) > 72:
+        q_m = _RE.search(r'"([^"]{6,72})"', raw or "")
+        if q_m:
+            return q_m.group(1).strip()
+        s = s[:72].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+    return s
+
+
 def extract_brain_sources(text: str) -> list[dict[str, str]]:
     """Extract {title, date, url} sources from 'From Staple's Brain' answers."""
     if not text:
         return []
     sources: list[dict[str, str]] = []
     seen_urls: set[str] = set()
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
+    lines = [ln.strip() for ln in text.splitlines()]
+    for i, line in enumerate(lines):
         if not line:
             continue
         date_m = _DATE_RE.search(line)
@@ -75,11 +90,17 @@ def extract_brain_sources(text: str) -> list[dict[str, str]]:
             if url in seen_urls:
                 continue
             seen_urls.add(url)
-            prefix = line[:um.start()].lstrip("-*•0123456789. ").strip(" :-—|·()")
-            if date_str:
-                prefix = prefix.replace(date_str, "").strip(" :-—|·()")
-            title = prefix or url
-            sources.append({"title": title, "date": date_str, "url": url})
+            prefix = line[:um.start()].lstrip("-*•0123456789. ").strip()
+            eff_date = date_str
+            title = _clean_source_title(prefix, eff_date)
+            if not title and i > 0:
+                prev = lines[i - 1]
+                if prev and not _URL_RE.search(prev):
+                    pm = _DATE_RE.search(prev)
+                    if pm and not eff_date:
+                        eff_date = pm.group(1)
+                    title = _clean_source_title(prev, eff_date)
+            sources.append({"title": title or url, "date": eff_date, "url": url})
     return sources
 
 

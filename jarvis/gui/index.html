@@ -604,6 +604,20 @@
     });
   }
 
+  function cleanSourceTitle(raw, dateStr) {
+    let s = String(raw || "").trim();
+    if (dateStr) s = s.replace(dateStr, "");
+    s = s.replace(/^(?:source|link|its link is)\s*[:—-]?\s*/i, "");
+    s = s.replace(/\s*(?:its link is|link\s*:)\s*$/i, "");
+    s = s.replace(/^[\s:\-—|·(),."']+/, "").replace(/[\s:\-—|·(),."']+$/, "");
+    if (s.length > 72) {
+      const qm = String(raw || "").match(/"([^"]{6,72})"/);
+      if (qm) return qm[1].trim();
+      s = (s.slice(0, 72).replace(/\s+\S*$/, "") || s.slice(0, 72)).replace(/[\s,;:-]+$/, "") + "…";
+    }
+    return s;
+  }
+
   function extractBrainSources(text) {
     if (!text) return [];
     const mdRe = new RegExp("\\[([^\\]]+)\\]\\(((?:https?|file)://[^\\s)]+)\\)", "g");
@@ -611,8 +625,9 @@
     const dateRe = /\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b/;
     const out = [];
     const seen = new Set();
-    for (const rawLine of String(text).split(/\r?\n/)) {
-      const line = rawLine.trim();
+    const lines = String(text).split(/\r?\n/).map((ln) => ln.trim());
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (!line) continue;
       const dm = line.match(dateRe);
       const dateStr = dm ? dm[1] : "";
@@ -632,9 +647,20 @@
         const url = m[0].replace(/[.,;:]+$/, "");
         if (seen.has(url)) continue;
         seen.add(url);
-        let prefix = line.slice(0, m.index).replace(/^[\s\-*•0-9.)]+/, "").replace(/[\s:\-—|·()]+$/, "");
-        if (dateStr) prefix = prefix.replace(dateStr, "").replace(/[\s:\-—|·()]+$/, "");
-        out.push({ title: prefix.trim() || url, date: dateStr, url });
+        const prefix = line.slice(0, m.index).replace(/^[\s\-*•0-9.)]+/, "").trim();
+        let effDate = dateStr;
+        let title = cleanSourceTitle(prefix, effDate);
+        if (!title && i > 0) {
+          const prev = lines[i - 1];
+          urlRe.lastIndex = 0;
+          if (prev && !urlRe.test(prev)) {
+            const pm = prev.match(dateRe);
+            if (pm && !effDate) effDate = pm[1];
+            title = cleanSourceTitle(prev, effDate);
+          }
+          urlRe.lastIndex = m.index + m[0].length;
+        }
+        out.push({ title: title || url, date: effDate, url });
       }
     }
     return out;
