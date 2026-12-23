@@ -546,9 +546,9 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const body = linkRecordIssueSchema.parse(req.body);
     const actor = await resolveRecordServiceActor(db, req, companyId);
     const updated = await service.linkRecordIssue(companyId, recordId, body, actor);
+    // Neither link entry names the task: the company activity feed is not filtered by who may open it.
     await logMutation(req, companyId, "record.issue_linked", "record", updated.id, {
       databaseId: updated.databaseId,
-      issueId: body.issueId,
       relationship: body.relationship,
     });
     res.json(updated);
@@ -563,7 +563,6 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const updated = await service.unlinkRecordIssue(companyId, recordId, issueId, actor);
     await logMutation(req, companyId, "record.issue_unlinked", "record", updated.id, {
       databaseId: updated.databaseId,
-      issueId,
     });
     res.json(updated);
   });
