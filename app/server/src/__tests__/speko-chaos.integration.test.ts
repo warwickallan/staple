@@ -907,6 +907,45 @@ function signWebhook(
     expect(swappedRows.find((r) => r.endpointId === third.endpointId)?.providerNumberId).toBe(h.providerNumberId);
   });
 
+  // staple#376: a listed number is a person only when it is exactly one person's saved callback.
+  async function callFromListedNumber(input: { savedBy: Array<"callerId" | "secondCallerId">; guestIntake?: boolean }) {
+    const h = await createHarness();
+    const from = "+16616078789", callId = `call_listed_${randomUUID()}`;
+    await db.update(chatVoicePhoneLines)
+      .set({ callerAllowlistEnabled: true, allowedCallerNumbers: [from], guestIntake: input.guestIntake ?? false, configuredByUserId: h.callerId, configuredByAuthority: "member" })
+      .where(eq(chatVoicePhoneLines.endpointId, h.endpointId));
+    for (const who of input.savedBy) {
+      await db.insert(chatVoiceCallbacks).values({ companyId: h.companyId, endpointId: h.endpointId, userId: h[who], phoneNumber: from, enabled: true });
+    }
+    const body = JSON.stringify({ type: "call.pre_call", call_id: callId, session_id: callId, organization_id: h.providerAccountId, direction: "inbound", phone_number_id: h.providerNumberId, dialed_number: h.phoneNumber, from });
+    const res = await request(h.app).post(`/api/voice-webhooks/${h.publicId}/events`).set(signWebhook(body, h.signingSecret)).send(body);
+    expect(res.status).toBe(200);
+    const [admission] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, callId));
+    const sessions = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.endpointId, h.endpointId));
+    return { h, res, admission, sessions };
+  }
+
+  it.each([
+    ["nobody's saved callback", []],
+    ["two people's saved callback", ["callerId", "secondCallerId"]],
+  ] as Array<[string, Array<"callerId" | "secondCallerId">]>)("asks for the approval code when a listed number is %s", async (_name, savedBy) => {
+    const { res, admission, sessions } = await callFromListedNumber({ savedBy });
+    expect(admission).toMatchObject({ state: "awaiting_approval", approvedByUserId: null, callerAuthority: null, sessionId: null });
+    expect(res.body.firstMessage).toMatch(/approve the live call with code/i);
+    expect(sessions).toEqual([]);
+
+    const guest = await callFromListedNumber({ savedBy, guestIntake: true });
+    expect(guest.admission).toMatchObject({ state: "guest_intake", approvedByUserId: null, callerAuthority: "guest_intake", sessionId: null });
+    expect(guest.sessions).toEqual([]);
+  });
+
+  it("lets a listed number that is exactly one person's saved callback straight in as that person, not whoever set up the line", async () => {
+    const { h, res, admission, sessions } = await callFromListedNumber({ savedBy: ["secondCallerId"] });
+    expect(admission).toMatchObject({ state: "approved", approvedByUserId: h.secondCallerId, callerAuthority: "member" });
+    expect(admission!.sessionId).toBe(sessions[0]!.id);
+    expect(res.body.firstMessage).toMatch(/What would you like to work on/i);
+  });
+
   it("auto-approves inbound calls from allowlisted caller IDs, stays idempotent on retry, and falls back when unallowlisted or disabled", async () => {
     const h = await createHarness();
     const listNumbers = vi.fn(async () => [{
@@ -928,6 +967,9 @@ function signWebhook(
       .send({ numberId: h.providerNumberId, enabled: true, allowedCallerNumbers: ["+16616078789", "+12015550199", "+16616078789"] });
     expect(saved.status).toBe(200);
     expect(saved.body.number).toMatchObject({ callerAllowlistEnabled: true, allowedCallerNumbers: ["+16616078789", "+12015550199"] });
+
+    // The number is one person's saved callback, so the call can be tied to them (staple#376).
+    await db.insert(chatVoiceCallbacks).values({ companyId: h.companyId, endpointId: h.endpointId, userId: h.callerId, phoneNumber: "+16616078789", enabled: true });
 
     // 1. Allowlisted caller -> auto-approved immediately without approval code, and idempotent on webhook retry.
     const allowedCallId = `call_allow_${randomUUID()}`;

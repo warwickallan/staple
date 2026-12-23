@@ -49,6 +49,7 @@ function makeCompany(id: string): Company {
     feedbackDataSharingTermsVersion: null,
     logoAssetId: null,
     logoUrl: null,
+    onboardingCompletedAt: null,
     createdAt: new Date(),
     updatedAt: new Date(),
   };
