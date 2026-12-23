@@ -39,9 +39,10 @@ const TICKET = { repo: 'demo', base: 'main', scope: 'sum.mjs', out_of_scope: 'no
 const FIRST = { ...TICKET, reviewer: 'Rae' }, STAPLE = { ...TICKET, issue: '7', owner: 'Olive' };
 const block = (t) => Object.entries(t).map(([k, v]) => `${k}: ${v}`).join('\n');
 
-async function setUp(t, { installed = ['qwen3-coder:30b', 'gpt-oss:20b', 'secret-model:1b'], cards, edit = () => {} } = {}) {
+async function setUp(t, { installed = ['qwen3-coder:30b', 'gpt-oss:20b', 'secret-model:1b'], cards, edit = () => {}, hermes } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-test-')), at = (...p) => path.join(dir, ...p);
   const runner = await startRunner(at('runner'), installed);
+  if (hermes) fs.writeFileSync(at('runner', 'hermes.json'), JSON.stringify(hermes));
   // Two boards on one address, each its own company, as in real life.
   const issues = cards.map(([identifier, fields, more = {}], n) => ({ id: `id-${identifier}`, identifier, status: 'todo', assigneeAgentId: `hb-${identifier.split('-')[0]}`,
     createdAt: `2026-12-23T00:0${n}:00Z`, description: typeof fields === 'string' ? fields : block(fields), ...more }));
@@ -224,4 +225,116 @@ test("the runner's own unit tests", () => {
 test('the programme script knows who made each model on the short list', () => {
   const { models } = JSON.parse(fs.readFileSync(path.join(HB, 'choices.json'), 'utf8'));
   assert.deepEqual(models.map(modelFamily), ['qwen', 'qwen', 'gemini', 'gpt', 'qwen']);
+});
+
+// ---- Hermes's sealed box (GH-350, point 3) -----------------------------------------------------------------------
+// The real box in a real Linux: this one, or Windows's Ubuntu. Only Hermes and Ollama are stand-ins.
+const LINUX = process.platform === 'linux' ? ['env'] : ['wsl.exe', '-d', 'Ubuntu-24.04', '--cd', '/', '--exec'];
+const inLinux = (...a) => execFileSync(LINUX[0], [...LINUX.slice(1), ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64e6 }).trim();
+const NO_BOX = (() => {
+  try {
+    // GitHub's own test machine stops ordinary users making a box; it is thrown away afterwards, so the test turns that off there.
+    if (process.env.GITHUB_ACTIONS) execFileSync('sudo', ['-n', 'sysctl', '-w', 'kernel.apparmor_restrict_unprivileged_userns=0'], { stdio: 'ignore' });
+    inLinux('python3', '-c', 'import os; os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)');
+    return false;
+  } catch (e) { if (process.env.GITHUB_ACTIONS) throw e; return 'needs a Linux with Python 3.12 that lets a user make a box'; }
+})();
+const BOX = fs.readFileSync(path.join(RUNNER, 'hermes_box.py'), 'utf8');
+
+const HERMES = `#!/usr/bin/python3
+import json, os, subprocess, sys, time, urllib.request
+goal = sys.argv[sys.argv.index("-z") + 1]
+conf = json.load(open(os.environ["HERMES_HOME"] + "/config.yaml"))
+def ask(model): return urllib.request.urlopen(urllib.request.Request(conf["model"]["base_url"] + "/chat/completions", json.dumps({"model": model, "messages": [goal]}).encode())).read()
+ask(conf["model"]["default"])
+if "sleep" in goal:
+    subprocess.Popen(["sleep", "98765"], start_new_session=True); print("asleep", flush=True); time.sleep(600)
+open("sum.mjs", "w").write('import { plus } from "./plus.mjs";\\nexport const sum = plus;\\n')
+open("plus.mjs", "w").write("export const plus = (a, b) => a + b;\\n")
+open("sum.test.mjs", "w").write("// no tests, no failures\\n")
+open("notes.txt", "w").write("x")
+os.symlink("/etc/passwd", "link.mjs")
+`;
+const OLLAMA = `import http.server, json
+seen = []
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def say(self, o):
+        b = json.dumps(o).encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self): self.say(seen if self.path == "/seen" else {"models": [{"name": "gpt-oss:20b", "context_length": 65536, "size": 9, "size_vram": 8}]})
+    def do_POST(self): seen.append([self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))).get("model")]); self.say({})
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); print(s.server_address[1], flush=True); s.serve_forever()`;
+
+async function setUpHermes(t) {
+  const home = inLinux('sh', '-c', 'd=$(mktemp -d "$HOME/hb-test-XXXXXX"); mkdir "$d/code"; echo KEY=x > "$d/.env"; echo "$d"');
+  execFileSync(LINUX[0], [...LINUX.slice(1), 'sh', '-c', 'cat > "$0/code/hermes"; chmod +x "$0/code/hermes"', home], { input: HERMES });
+  const p = spawn(LINUX[0], [...LINUX.slice(1), 'python3', '-c', OLLAMA], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const port = await new Promise((ok) => p.stdout.once('data', (d) => ok(Number(String(d).trim()))));
+  t.after(() => { p.kill(); inLinux('sh', '-c', `pkill -f "seen = \\[\\]" ; rm -rf "${home}"; true`); });
+  const hermes = { command: LINUX, hermes: `${home}/code/hermes`, show: [`${home}/code`], ollama: `http://127.0.0.1:${port}` };
+  return { hermes, home, port, seen: () => JSON.parse(inLinux('python3', '-c', `import urllib.request as u; print(u.urlopen("http://127.0.0.1:${port}/seen").read().decode())`)) };
+}
+// Ask the box directly, as the runner does.
+const box = (spec) => new Promise((ok) => {
+  const p = spawn(LINUX[0], [...LINUX.slice(1), 'python3', '-I', '-c', 'import sys;n=int(sys.stdin.buffer.readline());exec(compile(sys.stdin.buffer.read(n),"hermes_box","exec"))'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let out = ''; p.stdout.on('data', (d) => { out += d; }); p.on('close', () => ok(JSON.parse(out.split('\n')[0])));
+  p.stdin.write(`${Buffer.byteLength(BOX)}\n${BOX}${JSON.stringify(spec)}\n`);
+});
+const leftovers = () => inLinux('sh', '-c', 'ls -d /tmp/hb-box-* 2>/dev/null; pgrep -x sleep -a | grep 98765; true');
+
+test("Hermes's box: every limit is tried for real and holds, and the same attempts succeed outside it", { skip: NO_BOX, timeout: 120_000 }, async (t) => {
+  const h = await setUpHermes(t), { hermes } = h;
+  const inside = await box({ mode: 'check', model: 'gpt-oss:20b', ollama: hermes.ollama, show: hermes.show });
+  assert.deepEqual(Object.entries(inside.limits).filter(([, v]) => v !== 'held' && v !== 'works'), []);
+  assert.equal(inside.ok, true);
+  assert.deepEqual(h.seen(), [], 'nothing refused at the door reached Ollama');
+  // the control: outside a box these get through, so "held" above is the box's doing
+  const outside = JSON.parse(execFileSync(LINUX[0], [...LINUX.slice(1), 'sh', '-c', 'cd "$0" && exec python3 - "$1"', h.home,
+    JSON.stringify({ port: h.port, model: 'gpt-oss:20b', host: '127.0.0.1', host_port: h.port, home: h.home, show: hermes.show, outside: Number(inLinux('pgrep', '-of', 'seen = ')) })],
+    { input: `src = ${JSON.stringify(BOX)}\nns = {"__name__": "x"}\nexec(src, ns)\nexec(ns["PROBE"])\n`, encoding: 'utf8' }).split('PROBE ')[1]);
+  inLinux('sh', '-c', 'rm -f /tmp/hb-probe-memory /dev/shm/hb-probe-memory');
+  for (const name of ['internet by address', 'internet by name', 'Ollama without the door', 'Ollama fetching a model', 'another model', 'writing outside the job', 'the real home folder', 'saved keys and sessions', 'other programs', 'a virtual socket to Windows',
+    ...(process.platform === 'win32' ? ['a Windows program', 'Windows drives'] : [])]) assert.match(outside[name], /^OPEN/, name);
+  assert.equal(leftovers(), '');
+});
+
+test('a Hermes job runs in the box; its in-scope files, new ones too, reach the branch and nothing else does', { skip: NO_BOX, timeout: 120_000 }, async (t) => {
+  const h = await setUpHermes(t);
+  const x = await setUp(t, { hermes: h.hermes, cards: [['STA-5', { ...STAPLE, scope: 'sum.mjs,plus.mjs,link.mjs', tool: 'hermes', model: 'gpt-oss:20b' }]] });
+  assert.equal((await x.tick()).phase, 'started');
+  const r = await x.finish();
+  assert.deepEqual([r.ok, r.branch], [true, 'hb/STA-5']);
+  assert.equal(git(x.repo, 'diff', '--name-only', 'main', 'hb/STA-5'), 'plus.mjs\nsum.mjs');
+  assert.deepEqual(h.seen(), [['/v1/chat/completions', 'gpt-oss:20b']]);
+  assert.match(x.said.at(-1)[1], /model gpt-oss:20b, tool hermes/);
+  assert.deepEqual(x.runner.calls(), [], 'aider was not used');
+  const { receipt } = await (await fetch(`${x.runner.url}/result/${r.job}`, { headers: { 'X-Runner-Key': KEY } })).json();
+  assert.deepEqual(receipt.out_of_scope.sort(), ['notes.txt', 'sum.test.mjs']);
+  assert.deepEqual(receipt.ollama, { context: 65536, memory: 9, graphics_memory: 8 });
+  assert.equal(leftovers(), '');
+});
+
+test('stopping a Hermes job, or running out of time, leaves nothing running in its Linux', { skip: NO_BOX, timeout: 120_000 }, async (t) => {
+  const h = await setUpHermes(t);
+  const x = await setUp(t, { hermes: h.hermes, cards: [['ONE-1', { ...FIRST, goal: 'sleep', tool: 'hermes' }]] });
+  const { job } = await x.tick();
+  for (let n = 0; n < 80 && !leftovers().includes('98765'); n++) await new Promise((ok) => setTimeout(ok, 250));
+  assert.match(leftovers(), /98765/, 'the job and the program it left in the background are running');
+  await fetch(`${x.runner.url}/kill`, { method: 'POST', headers: { 'X-Runner-Key': KEY }, body: JSON.stringify({ job }) });
+  assert.equal((await x.finish()).ok, false);
+  for (let n = 0; n < 40 && leftovers(); n++) await new Promise((ok) => setTimeout(ok, 250));
+  assert.equal(leftovers(), '');
+  const late = await box({ mode: 'job', model: 'm', ollama: h.hermes.ollama, show: [], timeout: 1, argv: ['/bin/sh', '-c', 'setsid sleep 98765 & sleep 98765'] });
+  assert.equal(late.state, 'timeout');
+  assert.equal(leftovers(), '');
+});
+
+test('if any limit does not hold, Hermes takes no jobs', { skip: NO_BOX, timeout: 120_000 }, async (t) => {
+  const h = await setUpHermes(t);
+  const x = await setUp(t, { hermes: { ...h.hermes, show: [h.home] }, cards: [['ONE-1', { ...FIRST, tool: 'hermes' }]] });   // shows a folder with a key in it
+  assert.equal((await x.tick()).phase, 'no_qualifying_runnable_ticket');
+  assert.match(x.said[0][1], /hermes is not ready on main/);
+  const has = await (await fetch(`${x.runner.url}/choices`, { headers: { 'X-Runner-Key': KEY } })).json();
+  assert.match(has.hermes.limits['saved keys and sessions'], /^OPEN/);
+  assert.equal(has.tools.hermes, false);
 });
