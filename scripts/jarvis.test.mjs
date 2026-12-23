@@ -14,6 +14,16 @@ function runPythonTest(script) {
   return JSON.parse(out.trim());
 }
 
+// The screen's server needs fastapi, which GitHub's test machine doesn't have: those tests say they were skipped.
+const SCREEN_SKIP = (() => {
+  try {
+    execFileSync('python3', ['-c', 'import fastapi, httpx, yaml, uvicorn, multipart'], { stdio: 'ignore' });
+    return false;
+  } catch {
+    return 'needs fastapi, httpx, pyyaml, uvicorn and python-multipart';
+  }
+})();
+
 test('jarvis-guard brain_control: resolves Claude & Gemini, rejects unknown brains, preserves prefix', () => {
   const res = runPythonTest(`
 import json, sys
@@ -275,4 +285,251 @@ print(json.dumps({
 `);
   assert.deepEqual(res.broken, [false, false, true]);
   assert.deepEqual(res.ok, [true, true, true]);
+});
+
+test('jarvis-guard brain_control: ignores Use STA-143 and Switch to my notes in the Brain', () => {
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from brain_control import parse_switch_intent
+
+i_card = parse_switch_intent("Use STA-143")
+i_notes = parse_switch_intent("Switch to my notes in the Brain")
+i_gem = parse_switch_intent("Switch to the Gemini brain")
+print(json.dumps({
+    "card": i_card.requested,
+    "notes": i_notes.requested,
+    "gem": [i_gem.requested, i_gem.brain.key if i_gem.brain else None],
+}))
+`);
+  assert.equal(res.card, false);
+  assert.equal(res.notes, false);
+  assert.deepEqual(res.gem, [true, 'gemini']);
+});
+
+test('jarvis-guard character: dials, serious mode, honesty fixed, and non-repeating fresh lines', () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from character import (
+    build_character_directive, is_serious_context, load_character_state,
+    parse_dial_command, pick_fresh_line, set_dial
+)
+
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d) / "dials.json"
+    ok_h, d1, _ = set_dial(p, "humour", 120)
+    ok_hon, _, hon_msg = set_dial(p, "honesty", 10)
+    parsed = parse_dial_command("Set bluntness to 85")
+    ser1 = is_serious_context("I got bad news about the hospital invoice")
+    ser2 = is_serious_context("What cards are in review?")
+    l1 = pick_fresh_line(p)
+    l2 = pick_fresh_line(p)
+    directive_ser = build_character_directive(d1, serious=True, fresh_line=l1)
+    print(json.dumps({
+        "ok_h": ok_h, "humour": d1["humour"],
+        "ok_hon": ok_hon, "hon_msg": hon_msg,
+        "parsed": list(parsed) if parsed else None,
+        "ser1": ser1, "ser2": ser2,
+        "distinct_lines": l1 != l2,
+        "directive_ser": directive_ser,
+    }))
+`);
+  assert.equal(res.ok_h, true);
+  assert.equal(res.humour, 100);
+  assert.equal(res.ok_hon, false);
+  assert.equal(res.hon_msg.includes('honesty'), true);
+  assert.deepEqual(res.parsed, ['bluntness', 85]);
+  assert.equal(res.ser1, true);
+  assert.equal(res.ser2, false);
+  assert.equal(res.distinct_lines, true);
+  assert.equal(res.directive_ser.includes('humour=0/100 (SERIOUS MODE ON: zero jokes)'), true);
+});
+
+test('jarvis gui: private bind enforcement, zero external URLs, state/board/dial endpoints', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app, is_private_bind_host
+
+html = Path("jarvis/gui/index.html").read_text(encoding="utf-8")
+import re
+ext_urls = [u for u in re.findall(r'''https?://[^\\s"'<>]+''', html) if u != "http://www.w3.org/2000/svg"]
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    def fake_board(tool, args):
+        if tool == "waiting_approvals": return []
+        if tool == "list_cards": return [{"identifier": "STA-174", "title": "JARVIS GUI"}]
+        if tool == "read_card": return {"identifier": args["card"], "title": "JARVIS GUI", "description": "Read-only test"}
+        return {}
+
+    app = create_app(hermes_home=td, board_caller=fake_board)
+    client = TestClient(app)
+    r_idx = client.get("/")
+    r_state = client.get("/jarvis-api/state").json()
+    r_dial = client.post("/jarvis-api/dials", json={"dial": "humour", "value": 55}).json()
+    r_sw_bad = client.post("/jarvis-api/check-switch", json={"text": "Switch to Astra-9", "current": "Claude"}).json()
+    r_sw_card = client.post("/jarvis-api/check-switch", json={"text": "Use STA-143", "current": "Claude"}).json()
+    r_card = client.get("/jarvis-api/card/STA-174").json()
+    r_brain = client.get("/jarvis-api/brain").json()
+    print(json.dumps({
+        "priv_loopback": is_private_bind_host("127.0.0.1"),
+        "priv_tailnet": is_private_bind_host("100.88.12.34"),
+        "priv_public": is_private_bind_host("0.0.0.0"),
+        "ext_urls": ext_urls,
+        "idx_ok": r_idx.status_code == 200 and "JARVIS" in r_idx.text,
+        "voice": r_state["voice"],
+        "dial_val": r_dial["dials"]["humour"],
+        "sw_bad_allowed": r_sw_bad["allowed"],
+        "sw_card_req": r_sw_card["switch_requested"],
+        "card_id": r_card["card"]["identifier"],
+        "brain_conn": r_brain["connected"],
+        "brain_idx": r_brain["local_index"],
+    }))
+`);
+  assert.equal(res.priv_loopback, true);
+  assert.equal(res.priv_tailnet, true);
+  assert.equal(res.priv_public, false);
+  assert.deepEqual(res.ext_urls, []);
+  assert.equal(res.idx_ok, true);
+  assert.equal(res.voice, 'Jarvis Voice 1 (local)');
+  assert.equal(res.dial_val, 55);
+  assert.equal(res.sw_bad_allowed, false);
+  assert.equal(res.sw_card_req, false);
+  assert.equal(res.card_id, 'STA-174');
+  assert.equal(res.brain_conn, false);
+  assert.equal(res.brain_idx, false);
+});
+
+test('jarvis voice_client: spoken replies cap at ~15s + Shall I go on', () => {
+  const res = runPythonTest(`
+import json, sys, tempfile, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+import voice_client
+
+long_answer = (
+    "Claude: STA-186 is about the weekly plan and is owned by Marley. "
+    "STA-187 covers shared memory across Gen 3 agents and is owned by Pax. "
+    "STA-188 tracks the Staple Brain work assigned to Keel. "
+    "STA-117 holds the original Brain RAG card in progress. "
+    "STA-133 and STA-116 are Android app items waiting in review."
+)
+spoken, rem = voice_client.summarize_for_speech(long_answer, max_sentences=3, max_chars=240)
+short_spoken, short_rem = voice_client.summarize_for_speech("Claude: Nothing is waiting on you.", max_sentences=3, max_chars=240)
+
+spoken_chunks = []
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        spoken_chunks.append(json.loads(raw.decode())["input"])
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+        self.wfile.write(b"\\x00" * 1024)
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{srv.server_port}/v1"
+
+class LongAgent:
+    provider = "p"
+    model = "m"
+    def interrupt(self, reason=""): pass
+    def run_conversation(self, msg, conversation_history=None, stream_callback=None):
+        for part in [
+            "Claude: STA-186 is owned by Marley. ",
+            "STA-187 is owned by Pax. ",
+            "STA-188 is owned by Keel. ",
+            "STA-117 is owned by Marley too. ",
+            "STA-133 is in review now. ",
+        ]:
+            stream_callback(part)
+        return {"final_response": long_answer, "interrupted": False}
+
+try:
+    m = voice_client.run_spoken_turn(
+        LongAgent(), "x.wav",
+        transcribe_fn=lambda p: {"success": True, "transcript": "what is on the board"},
+        tts_base_url=base,
+    )
+finally:
+    srv.shutdown()
+
+print(json.dumps({
+    "spoken": spoken,
+    "has_rem": bool(rem),
+    "short_spoken": short_spoken,
+    "short_rem": short_rem,
+    "turn_has_more": m.has_more_spoken,
+    "turn_full_kept": ("STA-133" in m.response_text),
+    "tts_offered_go_on": ("Shall I go on?" in " ".join(spoken_chunks)),
+    "tts_stopped_before_5th": ("STA-133" not in " ".join(spoken_chunks)),
+}))
+`);
+  assert.equal(res.spoken.endsWith('Shall I go on?'), true);
+  assert.equal(res.has_rem, true);
+  assert.equal(res.short_spoken, 'Claude: Nothing is waiting on you.');
+  assert.equal(res.short_rem, '');
+  assert.equal(res.turn_has_more, true);
+  assert.equal(res.turn_full_kept, true);
+  assert.equal(res.tts_offered_go_on, true);
+  assert.equal(res.tts_stopped_before_5th, true);
+});
+
+test('jarvis gui: 200-call daily limit + reset show plainly, and long answers are planned for short speech', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+long_answer = "One card is waiting. Two are in review. Three are in progress. Four are in the backlog."
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    p = td / "plugin-data" / "jarvis-guard" / "usage.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    from datetime import datetime, timezone
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    lines = [json.dumps({"day_utc": day, "model": "claude-sonnet-5-5", "input_tokens": 10, "output_tokens": 5}) for _ in range(200)]
+    p.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+    app = create_app(hermes_home=td)
+    client = TestClient(app)
+    st = client.get("/jarvis-api/state").json()
+    plan = client.post("/jarvis-api/voice/tts-plan", json={"text": long_answer}).json()
+
+print(json.dumps({
+    "limit_reached": st["usage"]["limit_reached"],
+    "limit_calls": st["usage"]["calls"],
+    "limit_msg": st["usage"]["limit_message"],
+    "reset_label": st["usage"]["reset_label"],
+    "plan_has_more": plan["has_more"],
+}))
+`);
+  assert.equal(res.limit_reached, true);
+  assert.equal(res.limit_calls, 200);
+  assert.equal(res.limit_msg.includes('200'), true);
+  assert.equal(res.reset_label.includes('00:00 UTC'), true);
+  assert.equal(res.plan_has_more, true);
+});
+
+test('jarvis-guard brain_control: "Switch brain to Gemini" still switches, and GPT-5 is refused, not read as a card', () => {
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from brain_control import parse_switch_intent
+
+def seen(text):
+    i = parse_switch_intent(text)
+    return [i.requested, i.brain.key if i.brain else None]
+print(json.dumps([seen(t) for t in ["Switch brain to Gemini", "use GPT-5", "Switch to GPT-5", "switch model to gpt-5", "use sta-143", "Switch to STA-143"]]))
+`);
+  assert.deepEqual(res, [[true, 'gemini'], [true, null], [true, null], [true, null], [false, null], [false, null]]);
 });

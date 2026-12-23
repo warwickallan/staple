@@ -94,10 +94,23 @@ _USE_NAMED_RE = re.compile(
 )
 
 
+_CARD_ID_RE = re.compile(r"^STA-\d+$", re.IGNORECASE)  # not any LETTERS-n: "GPT-5" is a brain name
+_ADJACENT_BRAIN_TARGET_RE = re.compile(
+    r"^\s*(?:(?:hey|ok|okay)\s+)?(?:jarvis[,:\s]+)?(?:please\s+)?"
+    r"(?:(?:switch|change|swap|move)\s+(?:(?:your|the)\s+)?(?:brain|model)\s+(?:to|over\s+to)\s+|"
+    r"(?:switch|change|swap|move)\s+(?:to|over\s+to)\s+(?:(?:the|your)\s+)?[A-Za-z0-9._:/-]+\s+(?:brain|model)\b|"
+    r"use\s+(?:the\s+)?(?:(?:brain|model)\s+[A-Za-z0-9._:/-]+|[A-Za-z0-9._:/-]+\s+(?:brain|model)\b))",
+    re.IGNORECASE,
+)
+
+
 def _looks_like_brain_target(raw_target: str) -> bool:
     if resolve_brain(raw_target) is not None:
         return True
-    low = normalize_brain_token(raw_target)
+    cleaned = (raw_target or "").strip().strip("\"'`.,!?;:")
+    if not cleaned or _CARD_ID_RE.match(cleaned):
+        return False
+    low = normalize_brain_token(cleaned)
     if not low or low in _NON_BRAIN_USE_WORDS:
         return False
     if low.endswith(("brain", "model")):
@@ -169,21 +182,22 @@ def parse_switch_intent(user_text: str) -> SwitchIntent:
             trailing_text=trailing,
         )
 
-    has_brain_keyword = bool(re.search(r"\b(?:brain|model)\b", clean, re.IGNORECASE))
+    has_brain_keyword = bool(_ADJACENT_BRAIN_TARGET_RE.match(clean))
     if has_brain_keyword:
         m = _SWITCH_WITH_KEYWORD_RE.match(clean)
         if m:
             raw_target = m.group(1).strip().strip("\"'`.,!?;:")
-            trailing = (m.group(2) or "").strip()
-            trailing = re.sub(r"^(?:brain|model)\b\s*[,.;!?]*\s*", "", trailing, flags=re.IGNORECASE)
-            trailing = re.sub(r"^(?:now|please)\b\s*[,.;!?]*\s*", "", trailing, flags=re.IGNORECASE)
-            trailing = re.sub(r"^(?:and|then)\b\s*", "", trailing, flags=re.IGNORECASE).strip()
-            return SwitchIntent(
-                requested=True,
-                raw_target=raw_target,
-                brain=resolve_brain(raw_target),
-                trailing_text=trailing,
-            )
+            if normalize_brain_token(raw_target) not in _NON_BRAIN_USE_WORDS:
+                trailing = (m.group(2) or "").strip()
+                trailing = re.sub(r"^(?:brain|model)\b\s*[,.;!?]*\s*", "", trailing, flags=re.IGNORECASE)
+                trailing = re.sub(r"^(?:now|please)\b\s*[,.;!?]*\s*", "", trailing, flags=re.IGNORECASE)
+                trailing = re.sub(r"^(?:and|then)\b\s*", "", trailing, flags=re.IGNORECASE).strip()
+                return SwitchIntent(
+                    requested=True,
+                    raw_target=raw_target,
+                    brain=resolve_brain(raw_target),
+                    trailing_text=trailing,
+                )
 
     m = _BARE_SWITCH_RE.match(clean)
     if m:

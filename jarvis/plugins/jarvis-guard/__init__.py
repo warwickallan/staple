@@ -19,6 +19,14 @@ from .brain_control import (
     resolve_brain,
     unknown_brain_refusal,
 )
+from .character import (
+    build_character_directive,
+    is_serious_context,
+    load_character_state,
+    parse_dial_command,
+    pick_fresh_line,
+    set_dial,
+)
 from .policy import check_tool_allowed
 from .usage_guard import (
     append_usage_event,
@@ -51,6 +59,10 @@ def _hermes_home() -> Path:
 
 def _usage_log_path() -> Path:
     return _hermes_home() / "plugin-data" / "jarvis-guard" / "usage.jsonl"
+
+
+def _dials_path() -> Path:
+    return _hermes_home() / "plugin-data" / "jarvis-guard" / "dials.json"
 
 
 def _load_persona_text() -> str:
@@ -259,6 +271,18 @@ def register(ctx) -> None:
             f"start reply with '{active_label}:'; "
             f"today_calls={summary.calls}, today_equiv=${summary.equiv_usd:.2f} (subscription plan).]"
         )
+        dial_cmd = parse_dial_command(clean_text)
+        if dial_cmd:
+            d_name, d_val = dial_cmd
+            cur_dials = load_character_state(_dials_path())["dials"]
+            target_val = (cur_dials.get(d_name, 50) + int(d_val)) if isinstance(d_val, str) else d_val
+            _, updated_dials, dial_msg = set_dial(_dials_path(), d_name, target_val)
+            note += f"\n[Dial updated: {dial_msg} Current dials={updated_dials}]"
+        else:
+            updated_dials = load_character_state(_dials_path())["dials"]
+        serious = is_serious_context(clean_text)
+        fresh_line = "" if serious else pick_fresh_line(_dials_path())
+        note += "\n" + build_character_directive(updated_dials, serious=serious, fresh_line=fresh_line)
         if just_switched:
             note += (
                 f"\n[Brain switch to {active_label} ({active_model}) is ALREADY complete — "
@@ -388,6 +412,15 @@ def register(ctx) -> None:
             ensure_ascii=False,
         )
 
+    def tool_dials(args: dict, **_: Any) -> str:
+        a = args or {}
+        d_path = _dials_path()
+        if "dial" in a and "value" in a:
+            ok, dials, msg = set_dial(d_path, str(a["dial"]), a["value"])
+            return json.dumps({"ok": ok, "dials": dials, "honesty": "fixed", "message": msg}, ensure_ascii=False)
+        st = load_character_state(d_path)
+        return json.dumps({"ok": True, "dials": st["dials"], "honesty": "fixed", "used_lines_today": len(st["used_lines"])}, ensure_ascii=False)
+
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("post_api_request", on_post_api_request)
@@ -434,4 +467,22 @@ def register(ctx) -> None:
         },
         handler=tool_switch_brain,
         description="Switch active JARVIS brain between Claude and Gemini.",
+    )
+    ctx.register_tool(
+        name="jarvis_dials",
+        toolset="jarvis",
+        schema={
+            "name": "jarvis_dials",
+            "description": "Read or set JARVIS character dials (humour, bluntness, speak_up from 0 to 100). Honesty cannot be changed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dial": {"type": "string", "description": "Optional dial name: humour, bluntness, or speak_up"},
+                    "value": {"type": "integer", "description": "Optional value 0..100"},
+                },
+                "required": [],
+            },
+        },
+        handler=tool_dials,
+        description="Read or adjust JARVIS's humour, bluntness, and speak_up dials.",
     )
