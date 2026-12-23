@@ -324,6 +324,28 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     expect((await card(f)).status).toBe("in_progress");
   });
 
+  it.each([
+    ["saves a document", async (f: Fixture, runId: string) => { await saveDocument(f, runId, "draft"); }],
+    ["changes the task's status", async (f: Fixture, runId: string) => { await db.insert(activityLog).values({ companyId: f.companyId,
+      actorType: "agent", actorId: f.agentId, agentId: f.agentId, runId, action: "issue.updated", entityType: "issue", entityId: f.issueId,
+      createdAt: ago(45), details: { status: "in_progress", _previous: { status: "todo" } } }); }],
+  ] as Array<[string, (f: Fixture, runId: string) => Promise<void>]>)("asks nobody and carries on when the one follow-up %s", async (_name, act) => {
+    const f = await fixture();
+    const original = await endedRun(f, 60, { wakeReason: "issue_commented" });
+    expect(await f.recovery.reconcileLegacyContinuation(original.id)).toBe("queued");
+    const [repair] = (await db.select().from(heartbeatRuns)).filter(run => run.id !== original.id);
+    await db.update(heartbeatRuns).set({ status: "succeeded", createdAt: ago(50), finishedAt: ago(40) }).where(eq(heartbeatRuns.id, repair!.id));
+    await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, repair!.wakeupRequestId!));
+    await act(f, repair!.id);
+
+    expect(await f.recovery.reconcileLegacyContinuation(repair!.id)).toBe("covered");
+    await f.recovery.reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active")).toHaveLength(0);
+    expect((await db.select().from(issueComments)).filter(comment => comment.authorType === "system")).toHaveLength(0);
+    expect(await check(f)).toMatchObject({ outcome: "repaired" });
+    expect(await sweepWakes()).toHaveLength(1);
+  });
+
   it("still continues an agent whose automatic runs save work", async () => {
     const f = await fixture();
     await sweepRun(f, 50);
