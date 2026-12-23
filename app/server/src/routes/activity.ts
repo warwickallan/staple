@@ -132,6 +132,11 @@ export function activityRoutes(db: Db) {
   const issueSvc = issueService(db);
   const agentAudit = agentActionAuditService(db);
 
+  /** GH-360: entries about a task a signed-in person may not read are left out. What agents see is unchanged. */
+  async function personReadCondition(actor: import("express").Request["actor"]) {
+    return actor.type === "board" ? issueReadSqlCondition(db, actor) : undefined;
+  }
+
   async function hasAgentAuditPermission(req: import("express").Request, companyId: string) {
     if (req.actor.type !== "board") return false;
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
@@ -244,6 +249,7 @@ export function activityRoutes(db: Db) {
       entityId: req.query.entityId as string | undefined,
       limit: normalizeActivityLimit(Number(req.query.limit)),
       readCondition: await issueReadSqlCondition(db, req.actor),
+      personReadCondition: await personReadCondition(req.actor),
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
     const result = await svc.list(filters);
@@ -271,7 +277,8 @@ export function activityRoutes(db: Db) {
     }
     if (parsedQuery.data.actorScope === "agents") {
       const result = await agentAudit.list({ companyId, ...parsedQuery.data,
-        dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
+        dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
+        personReadCondition: await personReadCondition(req.actor) });
       res.json({ ...result, accessTier: "full" });
       return;
     }
@@ -281,7 +288,8 @@ export function activityRoutes(db: Db) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
     }
     const result = await agentAudit.list({ companyId, ...parsedQuery.data,
-      dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
+      dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
+      personReadCondition: await personReadCondition(req.actor) });
     res.json({
       ...(canViewAttribution ? result : stripAuditAttribution(result)),
       accessTier: canViewAttribution ? "full" : "basic",
@@ -299,9 +307,11 @@ export function activityRoutes(db: Db) {
     // would silently truncate the export, so ignore them.
     const { cursor: _cursor, limit: _limit, ...filters } = parsedQuery.data;
     const rows: Awaited<ReturnType<typeof agentAudit.list>>["items"] = [];
+    const readable = await personReadCondition(req.actor);
     let cursor: string | undefined;
     do {
-      const page = await agentAudit.list({ companyId, ...filters, cursor, limit: AUDIT_CSV_PAGE_SIZE, dashboardUserId: req.actor.userId });
+      const page = await agentAudit.list({ companyId, ...filters, cursor, limit: AUDIT_CSV_PAGE_SIZE, dashboardUserId: req.actor.userId,
+        personReadCondition: readable });
       for (const item of page.items) {
         if (rows.length >= AUDIT_CSV_EXPORT_MAX_ROWS) break;
         rows.push(item);

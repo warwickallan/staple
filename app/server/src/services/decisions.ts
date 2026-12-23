@@ -1,7 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { decisionTargetService, notifyDecisionTargetWork } from "./decision-targets.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { databaseWorkScopeKey, companyMemberships, decisionBundles, decisionEffectExecutions, decisionRetention, decisions, decisionTargetIssues, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { ATTENTION_SOURCE_KINDS, decisionEffectTargetIssueIds } from "@paperclipai/shared";
@@ -15,6 +15,7 @@ import {
   type IssuePostCommitAction,
 } from "./issues.js";
 import { decisionRetentionService, hashAttentionArchiveManifest } from "./decision-retention.js";
+import { decisionTaskReadCondition } from "./private-task-entries.js";
 
 import { decisionContinuationService, type DecisionContinuationWake } from "./decision-continuations.js";
 import { decisionEffectRecoveryService } from "./decision-effect-recovery.js";
@@ -371,10 +372,11 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
     });
   }
 
-  async function stats(companyId: string, filter: { originAgentId?: string; since?: Date } = {}): Promise<DecisionStatsResponse> {
+  async function stats(companyId: string, filter: { originAgentId?: string; since?: Date; personReadCondition?: SQL<boolean> } = {}): Promise<DecisionStatsResponse> {
     const conditions = [eq(decisions.companyId, companyId)];
     if (filter.originAgentId) conditions.push(eq(decisions.originAgentId, filter.originAgentId));
     if (filter.since) conditions.push(gte(decisions.createdAt, filter.since));
+    if (filter.personReadCondition) conditions.push(decisionTaskReadCondition(filter.personReadCondition));
     const dismissed = sql<boolean>`coalesce(${decisions.metadata}->'dismissed' = 'true'::jsonb, false)`;
     const rows = await db.select({
       ruleKey: decisions.ruleKey,

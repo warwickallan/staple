@@ -15,7 +15,7 @@ import { decisionService, type DecisionServiceOptions } from "../services/decisi
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { attentionService } from "../services/attention.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
-import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { authorizationDeniedDetails, authorizationService, issueReadSqlCondition } from "../services/authorization.js";
 import { canReadDecisionSource } from "../services/decision-queues.js";
 import { hashAttentionArchiveManifest } from "../services/decision-retention.js";
 import { forbidden, unprocessable } from "../errors.js";
@@ -184,7 +184,8 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
       res.status(403).json({ error: "Agents may only read their own decision stats" }); return;
     }
     const originAgentId = req.actor.type === "agent" ? req.actor.agentId : query.data.originAgentId;
-    res.json(await svc.stats(companyId, { originAgentId, since: query.data.since }));
+    res.json(await svc.stats(companyId, { originAgentId, since: query.data.since,
+      personReadCondition: req.actor.type === "board" ? await issueReadSqlCondition(db, req.actor) : undefined }));
   });
   router.get("/decisions/:id", async (req, res) => {
     assertBoardOrAgent(req);
