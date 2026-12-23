@@ -54,13 +54,6 @@ def is_brain_tool_name(name: str | None) -> bool:
 
 
 def brain_name_for_tool(tool_name: str | None = None, text: str = "") -> str:
-    low = (text or "").replace("’", "'").lower()
-    if "from warwick's brain" in low or "from warwick's own brain" in low or "from warwick's personal brain" in low:
-        return "Warwick's Brain"
-    if "from staple's brain" in low:
-        return "Staple's Brain"
-    if "from mabel's brain" in low:
-        return "MABEL's Brain"
     t = str(tool_name or "").strip().lower()
     if "warwick_brain" in t:
         return "Warwick's Brain"
@@ -68,7 +61,9 @@ def brain_name_for_tool(tool_name: str | None = None, text: str = "") -> str:
         return "Staple's Brain"
     if "mabel_brain" in t:
         return "MABEL's Brain"
-    return "Brain"
+    # No Brain in the tool's name: only the Brain's own heading line counts, never a passage that mentions a Brain.
+    head = next((ln.strip() for ln in (text or "").splitlines() if ln.startswith("From ")), "")
+    return head[5:] if head[5:] in ("Warwick's Brain", "Staple's Brain", "MABEL's Brain") else "Brain"
 
 
 def combine_brain_names(names: list[str]) -> str:
@@ -160,7 +155,7 @@ def extract_brain_tool_sources(tool_name: str | None, raw_result: Any, *, is_err
     chunks: list[tuple[str, list[str]]] = []
     cur_bullet: str | None = None
     cur_body: list[str] = []
-    for ln in lines[start_idx:]:
+    for i, ln in enumerate(lines[start_idx:], start_idx + 1):
         stripped = ln.strip()
         if not stripped:
             continue
@@ -168,7 +163,8 @@ def extract_brain_tool_sources(tool_name: str | None, raw_result: Any, *, is_err
             break
         if stripped == "(no supporting source passage returned)":
             continue
-        if ln.lstrip().startswith("• "):
+        # As the Brain writes a source: its id, or an indented line under it. A bullet inside a passage has neither.
+        if ln.startswith("  • ") and (" / " in ln or "".join(lines[i:i + 1]).startswith("    ")):
             if cur_bullet is not None:
                 chunks.append((cur_bullet, cur_body))
             cur_bullet = stripped[2:].strip()
@@ -194,9 +190,9 @@ def extract_brain_tool_sources(tool_name: str | None, raw_result: Any, *, is_err
             continue
         url = ""
         head = cite_line
-        um = _URL_RE.search(cite_line)
+        um = _RE.search(r"(?:https?|file)://\S+$", cite_line) or _URL_RE.search(cite_line)   # the Brain's link ends its line, brackets and all
         if um:
-            url = um.group(0).rstrip(".,;:")
+            url = um.group(0) if um.end() == len(cite_line) else um.group(0).rstrip(".,;:")
             head = cite_line[:um.start()].rstrip(" :").strip()
         date_str = ""
         title = head
@@ -460,6 +456,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
         items = []
         pending_brain_sources: list[dict[str, str]] = []
         pending_brain_names: list[str] = []
+        turn_answer: dict[str, Any] | None = None   # as on the live screen, a turn's sources go with its last words
         for role, content, ts, tool_name in msgs:
             txt = str(content or "").strip()
             if role == "tool":
@@ -475,18 +472,21 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
             if role == "user":
                 pending_brain_sources = []
                 pending_brain_names = []
+                turn_answer = None
                 items.append({"role": role, "text": txt, "ts": ts, "sources": [], "brain_sources": []})
                 continue
             sources = list(dict.fromkeys(CARD_ID_RE.findall(txt))) if role == "assistant" else []
             brain_sources = _dedupe_brain_sources(pending_brain_sources) if role == "assistant" else []
             brain_source_name = combine_brain_names(pending_brain_names) if (role == "assistant" and brain_sources) else ""
-            pending_brain_sources = []
-            pending_brain_names = []
+            if turn_answer is not None:
+                turn_answer["brain_sources"] = []
+                turn_answer.pop("brain_source_name", None)
             item: dict[str, Any] = {"role": role, "text": txt, "ts": ts, "sources": sources, "brain_sources": brain_sources}
             if brain_source_name:
                 item["brain_source_name"] = brain_source_name
             if role == "assistant":
                 item["brain"] = _infer_brain_from_text(txt, str(model or ""))
+                turn_answer = item
             items.append(item)
         if len(items) > limit:
             items = items[-limit:]
@@ -552,6 +552,7 @@ class _SharedScreenHub:
         self.inflight_user_text: str = ""
         self.turn_brain_sources: list[dict[str, str]] = []
         self.turn_brain_names: list[str] = []
+        self.turn_stopped: bool = False
         self.event_seq: int = 0
         self.recent_events: list[dict[str, Any]] = []
 
@@ -661,6 +662,7 @@ class _SharedScreenHub:
                         self.turn_in_flight = True
                     elif evt_type in ("message.complete", "turn.error", "session.reset"):
                         self.turn_in_flight = False
+                        self.turn_stopped = False
                         self.inflight_user_text = ""
                     if evt_type == "message.complete":
                         attached_srcs = _dedupe_brain_sources(self.turn_brain_sources)
@@ -840,6 +842,7 @@ class _SharedScreenHub:
         if method == "session.interrupt":   # one Stop silences every open page
             if self.execution_generation is not None:   # every page's calls pass here, so this is never older than the page's own
                 params["execution_generation"] = self.execution_generation
+            self.turn_stopped = True
             await self.broadcast_event("turn.stopped", {}, skip=client_ws)
 
         if method == "session.mutate":
@@ -849,6 +852,10 @@ class _SharedScreenHub:
                 params["expected_generation"] = self.execution_generation
 
         if method == "prompt.submit":
+            if self.turn_stopped or not self.turn_in_flight:   # a stopped answer's sources never carry over to this one
+                self.turn_brain_sources = []
+                self.turn_brain_names = []
+                self.turn_stopped = False
             self.last_prompt_ws = client_ws
             await self.broadcast_event(
                 "user.message",

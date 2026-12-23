@@ -1655,6 +1655,62 @@ test('jarvis gui: a page that loads shows the thread once, and one that slept mi
   assert.deepEqual([other.count('Asked here'), other.count('Claude: Par'), other.count('Claude: Part and whole.')], [1, 1, 1]);
 });
 
+test('jarvis gui: Sources are only what the Brain listed, for the answer it was asked for (bullets, links, names, Stop, reload)', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sqlite3, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from gui.server import _SharedScreenHub, _read_shared_thread, extract_brain_tool_sources
+W, S = "mcp__warwick_brain__ask", "mcp__staple_brain__ask"
+def said(cite, passage="passage", brain="Warwick's Brain"):   # laid out as FusionOSv2/brain src/core/resultText.mjs writes it
+    return json.dumps({"result": f"Q: q\\n\\nFrom {brain}\\n\\nSOURCE / CHUNK TRACE\\n  • s / s:1\\n    {cite}\\n    {passage}\\n\\nUNCERTAINTY: low"})
+bullets = extract_brain_tool_sources(W, said("House rules (2026-12-01): https://example.com/a", "Rules:\\n• First\\n  • Second\\nEnd"))[1]
+link = extract_brain_tool_sources(W, said("Wiki (2026-12-01): https://example.com/Mercury_(planet)"))[1][0]["url"]
+quoted = extract_brain_tool_sources(S, said("Card (2026-12-01): https://example.com/a", "It says From Warwick's Brain first.", "Staple's Brain"))[0]
+
+with tempfile.TemporaryDirectory() as d:
+    conn = sqlite3.connect(Path(d) / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('s1', 'claude-sonnet-5-5', 'Test', 1.0)")
+    for role, text, tool in [("user", "q", None), ("tool", said("A: https://example.com/a"), W), ("assistant", "Found it. Now the board.", None), ("tool", "{}", "mcp__staple__list_cards"), ("assistant", "The answer.", None)]:
+        conn.execute("INSERT INTO messages(session_id, role, content, tool_name, timestamp, active, compacted) VALUES ('s1', ?, ?, ?, 1.0, 1, 0)", (role, text, tool))
+    conn.commit(); conn.close()
+    reloaded = [[s["title"] for s in m["brain_sources"]] for m in _read_shared_thread(Path(d))["messages"]]
+
+class Page:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+class Hermes:
+    close_code = None
+    def __init__(self): self.q = asyncio.Queue()
+    def __aiter__(self): return self
+    async def __anext__(self): return json.dumps(await self.q.get())
+    async def send(self, t): await self.q.put({"jsonrpc": "2.0", "id": json.loads(t)["id"], "result": {}})
+async def stopped():
+    hub, page, up = _SharedScreenHub("ws://x", "http://x"), Page(), Hermes()
+    hub.clients.add(page); hub.upstream = up; hub.live_session_id = "s1"
+    task = asyncio.create_task(hub._read_upstream_loop(up))
+    async def settled():
+        while not up.q.empty() or hub.pending_rpc: await asyncio.sleep(0.01)
+        await asyncio.sleep(0.01)
+    async def call(n, method):
+        await hub.handle_client_text(page, json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": {"text": "t"}})); await settled()
+    async def event(kind, payload):
+        await up.q.put({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "session_id": "s1", "payload": payload}}); await settled()
+    await call(1, "prompt.submit"); await event("tool.complete", {"name": W, "result": said("A: https://example.com/a")})
+    await call(2, "session.interrupt"); await call(3, "prompt.submit"); await event("message.complete", {"text": "No Brain used."})
+    task.cancel()
+    return [m["params"]["payload"]["brain_sources"] for m in page.sent if m.get("method") == "event" and m["params"]["type"] == "message.complete"]
+print(json.dumps({"bullets": [s["title"] for s in bullets], "link": link, "quoted": quoted, "reloaded": reloaded, "stopped": asyncio.run(stopped())}))
+`);
+  assert.deepEqual(res.bullets, ['House rules']);                    // bullets inside a passage are not sources
+  assert.equal(res.link, 'https://example.com/Mercury_(planet)');    // the whole link, brackets and all
+  assert.equal(res.quoted, "Staple's Brain");                        // a passage that mentions the other Brain doesn't rename it
+  assert.deepEqual(res.reloaded, [[], [], ['A']]);                   // on the turn's last words, as on the live screen
+  assert.deepEqual(res.stopped, [[]]);                               // a stopped answer's sources don't show under the next one
+});
+
 test('jarvis gui: the Sources panel names the Brain from the Brain tool result, and never guesses', async () => {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
