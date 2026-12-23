@@ -183,6 +183,15 @@ class Choices(unittest.TestCase):
         self.assertIn("not installed", hb.choice_problem({"model": "gpt-oss:20b"}))          # can't tell: no
 
 
+class HandedBack(unittest.TestCase):
+    def test_only_plain_files_inside_the_copy(self):
+        for good in ("a.mjs", "lib/b c.mjs", ".github/x.yml", ".gitignore", "lib/console.mjs"):
+            self.assertTrue(hb.safe_name(good), good)
+        for bad in ("/etc/x", "../x", "a/../../x", "a//b", "./a", ".git/hooks/x", "lib/.GIT/config", "git~1/config", "C:x", "a\\b", "a.txt:s",
+                    "nul", "lib/CON.txt", "x.", ".git ", "a\x00b"):
+            self.assertFalse(hb.safe_name(bad), bad)
+
+
 class Misc(unittest.TestCase):
     def test_get_aliases(self):
         self.assertEqual(hb._get({"bundle_url": "u"}, "source", "bundle_url"), "u")

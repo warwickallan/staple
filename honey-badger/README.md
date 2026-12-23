@@ -20,14 +20,29 @@ Gives one small coding job at a time to a local model, and keeps the result only
 | `issue`, `owner` | on Staple's board: the GitHub issue, and the agent who gets the branch back. `gap` too, if the issue already has merged PRs |
 | `model`, `tool`, `where` | optional. Leave them out for the usual ones |
 
-`choices.json` is the short list of models and tools; computers are named in `settings.json`. A choice must be on the list and there now, or the card says why and no job starts. `hermes` is on the list but refused until its sealed setup is built and checked.
+`choices.json` is the short list of models and tools; computers are named in `settings.json`. A choice must be on the list and there now, or the card says why and no job starts. `hermes` is refused on a computer where its box isn't set up or fails its check.
 
 **Staple's rules.** `programme.mjs dispatch` must clear the issue before the job starts. The owner reads the branch, opens the PR with the `Built by:` line from the receipt, and runs `programme.mjs ready`, which picks the checker.
 
 ## Setting up
 - **Dispatcher:** copy `settings.example.json` to `settings.json` (git-ignored) and fill it in, or point `HB_SETTINGS` at one. `home` is where `state.json` and `jobs/` live. Mark a repo `publicRef` only if anyone can read it.
 - **Runner:** keep `choices.json` in the folder above `runner/`. Set `HB_BIND_IP` (it listens only to its own machine otherwise) and `HB_SENTINELS`, the live files a job must never change. `/health` says how many it watches: 0 means that check does nothing. `run-runner.ps1` starts it and restarts it.
+- **Hermes:** copy `runner/hermes.example.json` to `hermes.json` in the runner's folder (`HB_HOME`) and fill it in. `python hb_runner.py --check-box` tries every limit and says which held. Nothing is installed in Hermes's Linux, which needs Python 3.12. `room` is how many tokens Ollama really gives the model (`ollama ps`); a request that wouldn't fit is refused rather than cut off, and a job that fills it anyway fails. The receipt has `too_long` (refused requests) and `most_tokens` (the fullest it got). Trust the tests, not Hermes's own summary: it has said "all fixed" with half the work undone.
 - **Install the runner first.** An older runner still takes plain tickets from this dispatcher, and any choice is refused.
+
+## Hermes's box
+Hermes skips its own approval prompts when it runs one job, so `runner/hermes_box.py` is the protection. Each job gets a throwaway box in Hermes's Linux:
+
+| Limit | How |
+|---|---|
+| No internet | an empty network of its own. The one way out is a door that only allows chatting with this job's model; Ollama's `pull`, `push` and the rest are refused, because Ollama can reach the internet |
+| No writing outside the job | everything it can see is read-only except the job's copy, a temporary folder and its own home, and those two go when it ends |
+| No keys | the real home folders aren't there, only the code folders named in `show` |
+| No memory | its home starts empty every time, so there are no sessions, skills or notes |
+| No Windows | no drives, programs or virtual sockets |
+| Nothing left running | the whole box dies when the job ends or is stopped |
+
+Before every Hermes job, a probe inside the box really tries to break each limit, twice in a row so the second can look for what the first left. If one gives way, there is no job and the card says which. The job's tests run in a box too, because they run code Hermes wrote. Only files in `scope` are copied back.
 
 ## Tests
 `node --test scripts/honey-badger.test.mjs` runs the real dispatcher and runner with stand-ins for the board, the tool and Ollama. `runner/test_kill_abort.py` needs Windows and something answering at `SKY_EMBED_URL`.

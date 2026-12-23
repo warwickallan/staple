@@ -14,7 +14,7 @@ ENFORCED (not requested):
 Run: python hb_runner.py   (foreground; register as the scheduled task Beast-HoneyBadger-Runner)
 """
 from __future__ import annotations
-import fnmatch, json, os, re, shlex, shutil, subprocess, sys, threading, time, urllib.request
+import fnmatch, io, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Trust fix: urllib's default on Windows path-builds through the system store to an expired LE cross-sign.
@@ -45,7 +45,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23a-choices"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23f-hermes-box"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -98,8 +98,19 @@ def _abort_point(job_id):
 def _tree_kill(pid):
     """Kill a process and its children. node --test and aider both spawn workers that outlive the parent."""
     try:
+        if os.name != "nt":
+            os.kill(pid, signal.SIGTERM)               # Hermes's box clears its folder away before it goes
+            for _ in range(50):
+                time.sleep(0.1)
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return True
+            os.kill(pid, signal.SIGKILL)
+            return True
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30)
         return True
+    except FileNotFoundError:
+        return os.name != "nt"                         # it has gone
     except Exception:
         return False
 
@@ -183,9 +194,178 @@ def installed_models():
         return None
 
 
+# Hermes runs only inside its sealed box (hermes_box.py, GH-350 point 3). <HB_HOME>/hermes.json says how to reach Hermes's
+# Linux; without that file, or if any limit of the box fails when tried, Hermes takes no jobs here.
+BOX_START = 'import sys;n=int(sys.stdin.buffer.readline());exec(compile(sys.stdin.buffer.read(n),"hermes_box","exec"))'
+_box = {"at": 0.0, "answer": None}
+_box_lock = threading.Lock()
+
+
+def hermes_setup():
+    try:
+        with open(os.path.join(HB, "hermes.json"), encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def open_box(setup, spec, tar=b""):
+    """Start the box: the script, the job and its files all go down stdin, so nothing is installed in Hermes's Linux. The
+    caller keeps stdin open for as long as the job may run, because closing it (or this runner dying) stops the job."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hermes_box.py"), "rb") as f:
+        script = f.read()
+    p = subprocess.Popen([*setup["command"], "python3", "-I", "-c", BOX_START], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL)
+    spec = {**spec, "hermes": setup["hermes"], "room": setup.get("room") or 32768, "ollama": setup["ollama"], "show": setup.get("show") or [], "path": setup.get("path") or [], "tar": len(tar)}
+
+    def feed():
+        try:
+            p.stdin.write(b"%d\n" % len(script) + script + json.dumps(spec).encode() + b"\n" + tar)
+            p.stdin.flush()
+        except OSError:
+            pass                                   # it ended early: the empty answer says so
+    threading.Thread(target=feed, daemon=True).start()
+    return p
+
+
+def box_answer(p, timeout):
+    """The box's answer and the files it hands back. A box that says nothing in time is stopped."""
+    late = threading.Timer(timeout, lambda: _tree_kill(p.pid))
+    late.start()
+    try:
+        line = p.stdout.readline()
+        if not line:
+            return {"state": "failed", "ok": False, "problem": "the box gave no answer"}, b""
+        answer = json.loads(line)
+        return answer, p.stdout.read(answer["tar"])
+    finally:
+        late.cancel()
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            _tree_kill(p.pid)
+
+
+def check_box(fresh=False):
+    """Try every limit of the box for real. Asked before each Hermes job; /choices may use an answer up to 10 minutes old."""
+    with _box_lock:
+        if fresh or _box["answer"] is None or time.time() - _box["at"] > 600:
+            setup = hermes_setup()
+            if setup is None:
+                return {"ok": False, "problem": "not set up on this computer"}
+            try:
+                _box["answer"] = box_answer(open_box(setup, {"mode": "check", "model": MODEL}), 150)[0]
+            except Exception as ex:  # noqa: BLE001
+                _box["answer"] = {"ok": False, "problem": f"{type(ex).__name__}: {str(ex)[:150]}"}
+            _box["at"] = time.time()
+        return _box["answer"]
+
+
 def ready_tools():
-    """Which tools can run a job here. Hermes stays off until its sealed setup is built and checked (GH-350, point 3)."""
-    return {"aider": bool(shutil.which(AIDER)), "hermes": False}
+    """Which tools can run a job here."""
+    return {"aider": bool(shutil.which(AIDER)), "hermes": bool(check_box().get("ok"))}
+
+
+def safe_name(rel):
+    """A path the box handed back may only name a plain file inside the job's copy, on Windows too, and never git's own."""
+    parts = rel.split("/")
+    return not (rel.startswith("/") or re.search(r'[\\:*?"<>|\x00-\x1f]', rel)
+                or any(p in ("", ".", "..") or p.lower() == ".git"
+                       or p != p.rstrip(". ") or re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d|git~\d+)(\..*)?", p) for p in parts))
+
+
+def box_files(work, hidden, changed=()):
+    """The job's copy as a tar for the box: what was committed, with the changed files as they are now."""
+    raw = subprocess.run(["git", "-c", "core.autocrlf=false", "-C", work, "archive", "--format=tar", "HEAD"], capture_output=True, timeout=300, check=True).stdout
+    out = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(raw)) as src, tarfile.open(fileobj=out, mode="w") as dst:
+        for m in src:
+            if m.name not in hidden and m.name not in changed:
+                dst.addfile(m, src.extractfile(m) if m.isreg() else None)
+        for rel in changed:
+            path = os.path.join(work, *rel.split("/"))
+            if os.path.isfile(path) and not os.path.islink(path):
+                dst.add(path, arcname=rel)
+    return out.getvalue()
+
+
+def accept_in_box(job_id, work, logname, d, accept, model, hidden, changed=()):
+    """A Hermes job's tests run in the box as well: they run code Hermes wrote, so outside they would undo every limit."""
+    argv = ["/usr/bin/env", *(accept if isinstance(accept, list) else shlex.split(accept, posix=True))]
+    p = open_box(hermes_setup(), {"mode": "job", "model": model, "argv": argv, "timeout": ACCEPT_TIMEOUT}, box_files(work, hidden, changed))
+    _set_proc(job_id, p)
+    try:
+        answer, _back = box_answer(p, ACCEPT_TIMEOUT + 120)
+    finally:
+        _set_proc(job_id, None)
+    with open(os.path.join(d, logname), "w", encoding="utf-8", errors="replace") as f:
+        f.write(answer.get("log") or answer.get("problem") or "")
+    return 124 if answer["state"] == "timeout" else answer.get("exit", 126), parse_counts(answer.get("log"))
+
+
+def run_hermes(job_id, setup, work, d, rec, goal, model, scope, oos, accept):
+    """One job in the box. Only in-scope files it changed are copied back over the job's own copy. Returns its end state."""
+    hidden = set(rec.get("secrets_removed") or [])
+    ask = (f"{goal}\n\nThe code is in /work. Change only these files: {', '.join(scope) or 'any'}."
+           + (f" Never change: {', '.join(oos)}." if oos else "")
+           + (f"\nThe work is done when this passes: {accept if isinstance(accept, str) else shlex.join(accept)}" if accept else ""))
+    argv = ["hermes", "-z", ask, "-m", model, "--provider", "custom", "-t", "terminal,file", "--ignore-rules"]
+    _abort_point(job_id)
+    p = open_box(setup, {"mode": "job", "model": model, "argv": argv, "timeout": JOB_TIMEOUT}, box_files(work, hidden))
+    _set_proc(job_id, p)
+    try:
+        answer, back = box_answer(p, JOB_TIMEOUT + 120)
+    finally:
+        _clear_proc()
+    if _is_aborted(job_id):
+        raise _Aborted()
+    with open(os.path.join(d, "hermes.log"), "w", encoding="utf-8", errors="replace") as f:
+        f.write(answer.get("log") or "")
+    rec["tool_exit"], rec["ollama"], rec["too_long"] = answer.get("exit"), answer.get("ollama"), answer.get("too_long")
+    rec["most_tokens"], rec["uncounted"] = answer.get("most_tokens"), answer.get("uncounted")   # the fullest the room got
+    if answer["state"] not in ("done", "timeout") or answer.get("exit") in (125, 127):
+        raise RuntimeError(f"Hermes did not run: {answer.get('problem') or 'exit ' + str(answer.get('exit'))}")
+    if (rec["most_tokens"] or 0) >= (setup.get("room") or 32768):
+        raise RuntimeError("the job filled the model's room, so part of it was cut off: make the job smaller")
+    given = (rec["ollama"] or {}).get("context")
+    if given and given < (setup.get("room") or 32768):
+        raise RuntimeError(f"Ollama gave the model room for {given} tokens, less than hermes.json says, so its work may have been cut short")
+    turned_down = []
+    with tarfile.open(fileobj=io.BytesIO(back or bytes(10240))) as t:
+        for m in t:
+            if not (m.isreg() and safe_name(m.name) and in_scope(m.name, scope, oos)):
+                turned_down.append(m.name)
+                continue
+            path = os.path.join(work, *m.name.split("/"))
+            if os.path.islink(path) or not os.path.realpath(path).startswith(os.path.realpath(work) + os.sep):
+                turned_down.append(m.name)         # a link in the repo must not carry a write out of it
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                shutil.copyfileobj(t.extractfile(m), f)
+    for rel in answer.get("deleted") or []:
+        if safe_name(rel) and in_scope(rel, scope, oos) and rel not in hidden:
+            try:
+                os.remove(os.path.join(work, *rel.split("/")))
+            except FileNotFoundError:
+                pass
+        else:
+            turned_down.append(rel)
+    rec["turned_down"] = turned_down[:50]
+    return "timeout" if answer["state"] == "timeout" else "failed"     # "failed" until its tests pass, as for aider
+
+
+def add_new_files(work, scope, oos):
+    """A new file isn't in `git diff` until git is told of it. Without this a job could pass its tests with a file that is
+    then missing from the patch."""
+    new = (git(work, "ls-files", "-z", "--others", "--exclude-standard").stdout or "").split("\0")
+    new = [n for n in new if n and not n.startswith(".aider") and in_scope(n, scope, oos)]
+    for i in range(0, len(new), 50):
+        git(work, "add", "-N", "--", *new[i:i + 50])
 
 
 def choice_problem(job):
@@ -327,6 +507,29 @@ def _run_accept(accept, work, logname, d, timeout=None):
     return rc, parse_counts(txt)
 
 
+def run_aider(job_id, work, log, goal, model, editable):
+    """The aider step. Returns "timeout" if it ran out of time."""
+    cmd = [AIDER, "--model", f"ollama_chat/{model}", "--no-auto-commits", "--yes-always",
+           "--no-check-update", "--no-show-model-warnings", "--map-tokens", "0", "--message", goal] + editable
+    _abort_point(job_id)                  # do not start a model run that has already been aborted
+    with open(log, "w", encoding="utf-8", errors="replace") as lf:
+        # Popen rather than subprocess.run so /kill can tree-kill this step on its own. aider spawns
+        # children that outlive it, so a plain terminate() is not enough and never was.
+        ap = subprocess.Popen(cmd, cwd=work, stdout=lf, stderr=subprocess.STDOUT, env=clean_env())
+        _set_proc(job_id, ap)
+        try:
+            ap.wait(timeout=JOB_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _tree_kill(ap.pid)
+            try:
+                ap.wait(timeout=30)
+            except Exception:
+                pass
+            return "timeout"
+        finally:
+            _clear_proc()
+
+
 def run_job(job_id, job):
     d = os.path.join(JOBS, job_id)
     work = os.path.join(d, "work")
@@ -374,9 +577,17 @@ def run_job(job_id, job):
         git(work, "remote", "remove", "origin")      # ENFORCE no push: no remote
         base_sha = git(work, "rev-parse", "HEAD").stdout.strip()
         rec["secrets_removed"] = scrub_secrets(work)
+        if tool == "hermes":
+            rec["step"] = "env"
+            limits = check_box(fresh=True)
+            if not limits.get("ok"):
+                bad = [k for k, v in (limits.get("limits") or {}).items() if v not in ("held", "works")]
+                raise RuntimeError("Hermes's box failed its check, so no job: " + (limits.get("problem") or ", ".join(bad)))
         # baseline tests BEFORE the change (counts only)
         rec["step"] = "baseline_tests"
-        if accept:
+        if accept and tool == "hermes":
+            _, rec["tests_before"] = accept_in_box(job_id, work, "accept-before.log", d, accept, model, set(rec["secrets_removed"]))
+        elif accept:
             _, rec["tests_before"] = _run_accept(accept, work, "accept-before.log", d)
         # scope files that exist, for aider to edit
         editable = []
@@ -389,35 +600,22 @@ def run_job(job_id, job):
                     if fnmatch.fnmatch(rel, g):
                         editable.append(rel)
         editable = sorted(set(editable))
+        if tool == "hermes":
+            rec["step"] = "hermes"
+            state = run_hermes(job_id, hermes_setup(), work, d, rec, goal, model, scope, oos, accept)
         # run aider, scoped + scrubbed, no auto-commit
-        rec["step"] = "aider"
-        cmd = [AIDER, "--model", f"ollama_chat/{model}", "--no-auto-commits", "--yes-always",
-               "--no-check-update", "--no-show-model-warnings", "--map-tokens", "0", "--message", goal] + editable
-        _abort_point(job_id)                  # do not start a model run that has already been aborted
-        with open(log, "w", encoding="utf-8", errors="replace") as lf:
-            # Popen rather than subprocess.run so /kill can tree-kill this step on its own. aider spawns
-            # children that outlive it, so a plain terminate() is not enough and never was.
-            ap = subprocess.Popen(cmd, cwd=work, stdout=lf, stderr=subprocess.STDOUT, env=clean_env())
-            _set_proc(job_id, ap)
-            try:
-                ap.wait(timeout=JOB_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                _tree_kill(ap.pid)
-                try:
-                    ap.wait(timeout=30)
-                except Exception:
-                    pass
-                state = "timeout"
-            finally:
-                _clear_proc()
+        else:
+            rec["step"] = "aider"
+            state = run_aider(job_id, work, log, goal, model, editable) or state
         if _is_aborted(job_id):
             raise _Aborted()
+        add_new_files(work, scope, oos)
         # ENFORCE scope: revert any changed path outside scope / inside out_of_scope
         changed = [l for l in (git(work, "diff", "--name-only", base_sha).stdout or "").splitlines() if l.strip()]
         violations = [p for p in changed if not in_scope(p, scope, oos)]
         for p in violations:
             git(work, "checkout", "--", p)
-        rec["out_of_scope"] = violations
+        rec["out_of_scope"] = violations + (rec.get("turned_down") or [])
         files, ins, dele = numstat(work, base_sha)
         rec["files"] = files
         rec["diffstat"] = {"files_changed": len(files), "insertions": ins, "deletions": dele}
@@ -428,7 +626,9 @@ def run_job(job_id, job):
         # acceptance command (tests AFTER the change)
         rec["step"] = "accept"
         acc = None
-        if accept:
+        if accept and tool == "hermes":
+            acc, rec["tests_after"] = accept_in_box(job_id, work, "accept.log", d, accept, model, set(rec["secrets_removed"]), files)
+        elif accept:
             acc, rec["tests_after"] = _run_accept(accept, work, "accept.log", d)
         rec["accept_exit"] = acc
         if acc is not None:
@@ -523,7 +723,7 @@ class H(BaseHTTPRequestHandler):
         if not self._auth():
             return self._send(401, {"error": "bad key"})
         if self.path == "/choices":
-            return self._send(200, {"tools": ready_tools(), "models": installed_models()})
+            return self._send(200, {"tools": ready_tools(), "models": installed_models(), "hermes": check_box()})
         if self.path.startswith("/status/"):
             j = self.path.split("/", 2)[2]
             return self._send(200, {"job": j, "state": _jobs.get(j, {}).get("state", "unknown")})
@@ -650,4 +850,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--check-box" in sys.argv:             # try every limit of Hermes's box here and print the result; starts nothing else
+        print(json.dumps(check_box(fresh=True), indent=1))
+        sys.exit(0 if ready_tools()["hermes"] else 1)
     main()
