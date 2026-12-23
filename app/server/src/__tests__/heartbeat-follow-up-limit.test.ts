@@ -324,6 +324,15 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     expect((await card(f)).status).toBe("in_progress");
   });
 
+  async function endedFollowUp(f: Fixture) {
+    const original = await endedRun(f, 60, { wakeReason: "issue_commented" });
+    expect(await f.recovery.reconcileLegacyContinuation(original.id)).toBe("queued");
+    const [repair] = (await db.select().from(heartbeatRuns)).filter(run => run.id !== original.id);
+    await db.update(heartbeatRuns).set({ status: "succeeded", createdAt: ago(50), finishedAt: ago(50) }).where(eq(heartbeatRuns.id, repair!.id));
+    await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, repair!.wakeupRequestId!));
+    return repair!.id;
+  }
+
   it.each([
     ["saves a document", async (f: Fixture, runId: string) => { await saveDocument(f, runId, "draft"); }],
     ["changes the task's status", async (f: Fixture, runId: string) => { await db.insert(activityLog).values({ companyId: f.companyId,
@@ -331,19 +340,41 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
       createdAt: ago(45), details: { status: "in_progress", _previous: { status: "todo" } } }); }],
   ] as Array<[string, (f: Fixture, runId: string) => Promise<void>]>)("asks nobody and carries on when the one follow-up %s", async (_name, act) => {
     const f = await fixture();
-    const original = await endedRun(f, 60, { wakeReason: "issue_commented" });
-    expect(await f.recovery.reconcileLegacyContinuation(original.id)).toBe("queued");
-    const [repair] = (await db.select().from(heartbeatRuns)).filter(run => run.id !== original.id);
-    await db.update(heartbeatRuns).set({ status: "succeeded", createdAt: ago(50), finishedAt: ago(40) }).where(eq(heartbeatRuns.id, repair!.id));
-    await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, repair!.wakeupRequestId!));
-    await act(f, repair!.id);
+    const repairId = await endedFollowUp(f);
+    await act(f, repairId);
 
-    expect(await f.recovery.reconcileLegacyContinuation(repair!.id)).toBe("covered");
+    expect(await f.recovery.reconcileLegacyContinuation(repairId)).toBe("covered");
     await f.recovery.reconcileActiveRecoveryActions({ companyId: f.companyId });
     expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active")).toHaveLength(0);
     expect((await db.select().from(issueComments)).filter(comment => comment.authorType === "system")).toHaveLength(0);
     expect(await check(f)).toMatchObject({ outcome: "repaired" });
     expect(await sweepWakes()).toHaveLength(1);
+  });
+
+  it("stops an agent that saved work in its one follow-up and then stalls", async () => {
+    const f = await fixture();
+    const repairId = await endedFollowUp(f);
+    await saveDocument(f, repairId, "draft");
+    expect(await f.recovery.reconcileLegacyContinuation(repairId)).toBe("covered");
+    const first = await sweepRun(f, 40);
+    expect(await f.recovery.reconcileLegacyContinuation(first.id)).toBe("skipped");
+    await sweepRun(f, 30);
+    expect(await check(f)).toMatchObject({ outcome: "handed_to_person", retryAt: null });
+    expect(await sweepWakes()).toHaveLength(0);
+    expect((await card(f)).status).toBe("blocked");
+    expect((await db.select().from(issueComments)).filter(comment => comment.authorType === "system")).toHaveLength(1);
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active")).toMatchObject([{ ownerType: "board" }]);
+  });
+
+  it("still asks a person when the one follow-up leaves only a comment and Paperclip's own summary", async () => {
+    const f = await fixture();
+    const repairId = await endedFollowUp(f);
+    await saveDocument(f, repairId, "continuation-summary");
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId,
+      authorType: "agent", createdByRunId: repairId, body: "I changed some files.", createdAt: ago(50) });
+    expect(await f.recovery.reconcileLegacyContinuation(repairId)).toBe("escalated");
+    expect(await check(f)).toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "board_confirmation" } });
+    expect(await sweepWakes()).toHaveLength(0);
   });
 
   it("still continues an agent whose automatic runs save work", async () => {
