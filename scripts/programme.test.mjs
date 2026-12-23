@@ -1179,12 +1179,12 @@ test('GH-343 Done when 1: cap#n works wherever mabel#n does, with MABEL\'s setti
   assert.equal(riskOf({ files: ['src/auth.js'], repo: CAP, issue: issue() }), 'high');
   assert.deepEqual(issueRef({ title: 'x', body: 'Closes #8' }, CAP), { repo: CAP, number: 8 });
   assert.deepEqual(issueRef({ title: 'x', body: 'Part of warwickallan/staple#343' }, CAP), { repo: REPO, number: 343 });
-  has(checkProblems(capJob({ comments: [say(capSays('Kimbal').body.replace(/\nRan:.*/, ''), 'marley-wa[bot]')] })), /has no CI, so the PASS must state/);
+  has(checkProblems(capJob({ pr: pr({ body: 'Built by: Percy (Claude)' }), comments: [say(capSays('Gravity').body.replace(/\nRan:.*/, ''))] })), /has no CI, so the PASS must state/);
 
   // Each command, on CAP's own issue 9 and PR 7; the Staple client refuses to be asked for either.
   const writes = [], full = { number: 7, html_url: PR_URL(CAP, 7), title: 'A change', body: 'Built by: Antigravity (Gemini)\nCloses #9', state: 'open', draft: false, changed_files: 1, created_at: '2026-12-23T00:00:00Z', head: { sha: SHA, ref: 'x' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
   const cap = { repo: CAP, get: p => (p === 'pulls/7' ? full : p === 'issues/9' ? issue({ title: 'Its own nine' }) : null), write: a => { writes.push(a); return ''; },
-    list: p => (p.startsWith('pulls/7/files') ? [{ filename: 'src/x.js' }] : p.startsWith('issues/7/comments') ? [capSays('Kimbal', 'PASS', 'marley-wa[bot]')] : p.startsWith('pulls?state=all&head=') ? [] : p.startsWith('pulls?state=closed') ? [] : p.startsWith('pulls?') ? [full] : []) };
+    list: p => (p.startsWith('pulls/7/files') ? [{ filename: 'src/x.js' }] : p.startsWith('issues/7/comments') ? [capSays('Gravity, fresh')] : p.startsWith('pulls?state=all&head=') ? [] : p.startsWith('pulls?state=closed') ? [] : p.startsWith('pulls?') ? [full] : []) };
   const staple = { repo: REPO, get: p => { throw new Error(`staple asked for ${p}`); }, list: () => [], write: () => { throw new Error('staple write'); } };
   const go = (...argv) => { const r = quietly(() => main(argv, staple, r => (r === CAP ? cap : { ...staple, repo: r }))); return { code: r.code, text: r.logs.join('\n') }; };
   for (const [argv, re] of [[['dispatch', 'cap#9'], /DISPATCH FusionOSv2\/cap #9: Its own nine/], [['brief', 'cap#7'], /Issue FusionOSv2\/cap#9: Its own nine/], [['pr', 'cap#7'], /follows the programme/], [['ready', 'cap#7'], /already checked at this commit/], [['merge', 'cap#7'], /^FusionOSv2\/cap PR 7 merged\./m]]) {
@@ -1194,45 +1194,81 @@ test('GH-343 Done when 1: cap#n works wherever mabel#n does, with MABEL\'s setti
   assert.match(go('dispatch').text, /cap#n/);
 });
 
-test('GH-343 Done when 2: ready asks a Grok checker for a Gemini build, Gravity for a Claude one, and never Veritas', () => {
-  for (const risk of ['normal', 'high']) {
-    for (const built of ['Antigravity (Gemini)', 'Carbon (Gemini)', 'Gravity (Gemini 3 Pro)']) assert.equal(who(readyCase({ repo: CAP, risk, built })), 'Kimbal', `${built}, ${risk}`);
-    assert.equal(who(readyCase({ repo: CAP, risk, built: 'Percy (Claude)' })), 'Gravity');
+const FRESH = n => capSays(`${n}, fresh`, 'PASS', `${n.toLowerCase()}-wa[bot]`);
+const capMay = (built, o = {}) => whoMayCheck(capJob({ pr: pr({ body: `Built by: ${built}` }), ...o }));
+
+test('GH-370 Done when 1: ready asks Gravity for a fresh check of a Gemini build, Carbon if Gravity built it, and never the builder', () => {
+  for (const [built, asked] of [['Antigravity (Gemini)', 'Gravity'], ['Carbon / Antigravity / Gemini Carbon (Medium)', 'Gravity'], ['Gravity (Gemini 3 Pro)', 'Carbon'], ['Gravity / Antigravity (Gemini)', 'Carbon']]) {
+    const x = readyCase({ repo: CAP, built }); assert.equal(who(x), asked, built);
+    assert.match(x.room[0], /same provider: use a new chat and say "fresh" in the verdict, or it won't count\./);
+    assert.deepEqual(capMay(built), [asked], built);
+    // The PASS it asks for is one merge accepts; without "fresh", or from the builder, it isn't.
+    const job = c => checkProblems(capJob({ pr: pr({ body: `Built by: ${built}` }), comments: [c] })), builder = asked === 'Gravity' ? 'Carbon' : 'Gravity';
+    assert.deepEqual(job(FRESH(asked)), []);
+    has(job(capSays(asked, 'PASS', `${asked.toLowerCase()}-wa[bot]`)), /both gemini: use another provider, or a fresh checker/);
+    for (const login of [`${builder.toLowerCase()}-wa[bot]`, 'marley-wa[bot]']) assert.deepEqual(job(capSays(`${builder}, fresh`, 'PASS', login)), [`no checker's verdict yet: ${builder}'s doesn't count on ${CAP}, because it built this`]);
   }
-  const can = built => whoMayCheck(capJob({ pr: pr({ body: `Built by: ${built}` }) }));
-  assert.deepEqual(can('Antigravity (Gemini)'), ['Kimbal', 'Elon']);
-  assert.deepEqual(can('Percy (Claude)'), ['Gravity', 'Carbon', 'Kimbal', 'Elon']);
-  for (const built of ['Antigravity (Gemini)', 'Percy (Claude)', 'Rook (GPT-5)']) {
-    const x = readyCase({ repo: CAP, built }), r = x.go('--to', 'Veritas');
-    assert.equal(r.code, 1); assert.match(r.text, /Veritas's verdict wouldn't count here/); assert.deepEqual(x.asks, []);
-    // Whoever it does ask can give a PASS that merge accepts; those with no GitHub app of ours are relayed by Marley.
-    const j = capJob({ pr: pr({ body: `Built by: ${built}` }) });
-    for (const n of whoMayCheck(j)) assert.deepEqual(checkProblems({ ...j, comments: [capSays(n, 'PASS', /Kimbal|Elon/.test(n) ? 'marley-wa[bot]' : `${n.toLowerCase()}-wa[bot]`)] }), [], n);
-  }
-  // Without the Grok checkers nobody is left for a Gemini build, and it says why.
-  const none = readyPlan({ ...capJob(), pr: { ...capJob().pr, state: 'open' }, ci: { status: 'no CI', runs: [] }, checkers: ['Gravity', 'Carbon'] });
-  assert.match(none.refuse[0], /nobody can check this: it was built by gemini, and Gravity is gemini, Carbon is gemini; Veritas never checks FusionOSv2\/cap\. Ask Marley/);
+  const claude = readyCase({ repo: CAP, built: 'Percy (Claude)' }); assert.equal(who(claude), 'Gravity'); assert.doesNotMatch(claude.room[0], /same provider/);
+  assert.deepEqual(capMay('Percy (Claude)'), ['Gravity', 'Carbon']);
+  // A FAIL is answered by a fresh re-check from the same seat.
+  const again = readyCase({ repo: CAP, built: 'Antigravity (Gemini)', comments: [capSays('Gravity, fresh', 'FAIL', 'gravity-wa[bot]', OLD)] });
+  assert.equal(who(again), 'Gravity'); assert.match(again.room[0], /RE-CHECK of a FAIL/); assert.doesNotMatch(again.room[0], /same provider/);
+  // Nothing changes elsewhere: a checker of the builder's own provider still isn't asked.
+  for (const repo of [REPO, MABEL, BRAIN]) assert.equal(who(readyCase({ repo, built: 'Carbon (Gemini)' })), 'Veritas', repo);
 });
 
-test('GH-343 Done when 2: a Veritas verdict on CAP is passed over, PASS or FAIL, whoever posts it; elsewhere it still counts', () => {
-  for (const c of [capSays('Veritas', 'PASS', 'veritas-wa[bot]'), capSays('Veritas, Claude, fresh', 'PASS', 'marley-wa[bot]'), capSays('Claude, fresh', 'PASS', 'veritas-wa[bot]'), capSays('Veritas', 'FAIL', 'veritas-wa[bot]')]) {
-    assert.deepEqual(checkProblems(capJob({ comments: [c] })), ["no checker's verdict yet: Veritas's doesn't count on FusionOSv2/cap"]);
+test('GH-370 Done when 2: the Grok seats and Veritas are not asked about CAP, even by name', () => {
+  for (const built of ['Antigravity (Gemini)', 'Percy (Claude)', 'Rook (GPT-5)']) for (const no of ['Veritas', 'Kimbal', 'Elon']) {
+    const x = readyCase({ repo: CAP, built }), r = x.go('--to', no);
+    assert.equal(r.code, 1); assert.match(r.text, new RegExp(`${no}'s verdict wouldn't count here`)); assert.deepEqual(x.asks, []);
+  }
+});
+
+test('GH-370 Done when 3: a high-risk CAP change nobody may check goes to Marley, once, and never to the builder\'s provider', () => {
+  for (const built of ['Antigravity (Gemini)', 'Gravity (Gemini 3 Pro)']) {
+    const x = readyCase({ repo: CAP, risk: 'high', built }); assert.equal(who(x), 'Marley', built);
+    assert.deepEqual(x.asks, ['cap', 'id-of-cap']);
+    assert.match(x.room[0], /Risk HIGH\.\n.*\nNobody may check this: it is high risk and built by gemini, and the checkers for FusionOSv2\/cap are Gravity \(gemini.*\) and Carbon \(gemini.*\)\. Marley decides who does\./);
+    assert.doesNotMatch(x.room[0], /new chat|Give your verdict|Ran:/);
+    assert.match(x.go().text, /Marley was already asked at this commit/); assert.equal(x.room.length, 1);
+    for (const n of ['Gravity', 'Carbon']) assert.notDeepEqual(checkProblems(capJob({ pr: pr({ body: `Built by: ${built}` }), issue: issue({ labels: ['type:tool', 'risk:high', 'ready-to-build'] }), comments: [FRESH(n)] })), []);
+  }
+  assert.equal(who(readyCase({ repo: CAP, risk: 'high', built: 'Percy (Claude)' })), 'Gravity');
+  assert.equal(who(readyCase({ repo: CAP, built: 'Gravity and Carbon (Gemini)' })), 'Marley', 'normal risk, but both built it');
+});
+
+test('GH-370 Done when 4: the rules and the brief say who checks CAP, as the code does', () => {
+  assert.match(rulesText(), /CAP is checked by Gravity, or by Carbon if Gravity built it, in a fresh chat when the builder is Gemini too\. The builder,\s+Veritas and the Grok seats \(Kimbal, Elon\) never check it.*When nobody may.*"ready" asks Marley who does/s);
+  const b = (built, o = {}) => briefText({ ...capJob({ pr: pr({ body: `Built by: ${built}` }) }), ...o });
+  assert.match(b('Antigravity (Gemini)'), /Who may check: Gravity \(in a fresh chat\), never the builder\./);
+  assert.match(b('Gravity (Gemini)'), /Who may check: Carbon \(in a fresh chat\), never the builder\./);
+  // As on cap PR 4: a PASS already there doesn't make the builder a checker.
+  assert.match(b('Carbon / Antigravity / Gemini Carbon (Medium)', { comments: [capSays('Gravity, fresh')] }), /Who may check: Gravity \(in a fresh chat\), never the builder\./);
+  assert.match(b('Percy (Claude)'), /Who may check: Gravity or Carbon, never the builder\./);
+  assert.match(b('Antigravity (Gemini)', { files: ['src/auth.js'] }), /Who may check: nobody on this repo's list\. Marley decides who does\./);
+  assert.doesNotMatch(b('Carbon (Gemini)', { repo: MABEL }), /Who may check/);
+});
+
+test('GH-343 and GH-370 Done when 2: a Veritas or Grok verdict on CAP is passed over, PASS or FAIL, whoever posts it; elsewhere it still counts', () => {
+  for (const [c, name = 'Veritas'] of [[capSays('Veritas', 'PASS', 'veritas-wa[bot]')], [capSays('Veritas, Claude, fresh', 'PASS', 'marley-wa[bot]')], [capSays('Claude, fresh', 'PASS', 'veritas-wa[bot]')], [capSays('Veritas', 'FAIL', 'veritas-wa[bot]')],
+    ...['Kimbal', 'Elon', 'Grok'].flatMap(n => ['PASS', 'FAIL'].map(v => [capSays(n, v, 'marley-wa[bot]'), n]))]) {
+    assert.deepEqual(checkProblems(capJob({ comments: [c] })), [`no checker's verdict yet: ${name}'s doesn't count on FusionOSv2/cap`]);
     // It neither undoes a real PASS nor answers a real FAIL, before or after it.
-    const pass = capSays('Kimbal', 'PASS', 'marley-wa[bot]'), fail = capSays('Kimbal', 'FAIL', 'marley-wa[bot]');
+    const pass = capSays('Gravity, fresh'), fail = say(`${capSays('Gravity, fresh', 'FAIL').body}\nRan: npm test, 2/3`, 'gravity-wa[bot]');
     for (const comments of [[pass, c], [c, pass]]) assert.deepEqual(checkProblems(capJob({ comments })), []);
     for (const comments of [[fail, c], [c, fail]]) has(checkProblems(capJob({ comments })), /^checker failed it: done-when/);
-    assert.equal(who(readyCase({ repo: CAP, built: 'Antigravity (Gemini)', comments: [c] })), 'Kimbal');
+    assert.equal(who(readyCase({ repo: CAP, built: 'Antigravity (Gemini)', comments: [c] })), 'Gravity');
   }
   assert.deepEqual(checkProblems(capJob({ repo: MABEL, comments: [capSays('Veritas', 'PASS', 'veritas-wa[bot]')] })), []);
 });
 
 test('GH-343 Done when 3: CAP\'s asks and verdicts go to #cap only; the others go where they did', () => {
-  const c = readyCase({ repo: CAP, built: 'Antigravity (Gemini)' }); assert.equal(who(c), 'Kimbal');
+  const c = readyCase({ repo: CAP, built: 'Antigravity (Gemini)' }); assert.equal(who(c), 'Gravity');
   assert.deepEqual(c.asks, ['cap', 'id-of-cap']);
-  assert.match(c.room[0], /Give your verdict in #cap only\. Your own GitHub account isn't counted, so Marley copies it to the PR\./);
+  assert.match(c.room[0], /Give your verdict in #cap only, and on the PR\./);
   const claude = readyCase({ repo: CAP, built: 'Percy (Claude)' }); claude.go(); assert.match(claude.room[0], /verdict in #cap only, and on the PR\./);
   const brief = o => briefText({ ...capJob(), ...o });
-  const failed = [capSays('Kimbal', 'FAIL', 'marley-wa[bot]', OLD)];
+  const failed = [capSays('Gravity, fresh', 'FAIL', 'gravity-wa[bot]', OLD)];
   for (const text of [c.room[0], brief({}), brief({ comments: failed })]) assert.doesNotMatch(text, /#staple|#general/);
   for (const comments of [[], failed]) {
     assert.match(brief({ comments }), /@mention Marley in Buzz #cap with the verdict/);
@@ -1243,7 +1279,6 @@ test('GH-343 Done when 3: CAP\'s asks and verdicts go to #cap only; the others g
 
 test('GH-343 Done when 4: the rules and AGENTS.md say who leads and builds CAP, and the limit on its material stays', () => {
   assert.match(rulesText(), /Travers leads CAP \(FusionOSv2\/cap\) and Antigravity \(Gemini\) builds it/);
-  assert.match(rulesText(), /CAP is checked by Gravity, Carbon, Kimbal, Elon, never Veritas/);
   const agents = readFileSync(new URL('../AGENTS.md', import.meta.url), 'utf8');
   assert.match(agents, /Travers leads CAP \(`FusionOSv2\/cap`\) and Antigravity builds it/);
   assert.match(agents, /^- No CAP or biosafety material\./m);

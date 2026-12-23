@@ -71,8 +71,9 @@ export const REPOS = Object.freeze({
   // GH-301: its issues live in its own repo, so a bare "#n" in one of its PRs is its own issue, never one of ours.
   'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'mabel', base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
   // GH-343: CAP, run as MABEL is, with its own checkers (in the order asked) and its own room for asks and verdicts.
-  // `never`: that agent's verdict is passed over, whoever posts it.
-  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon', 'Kimbal', 'Elon']), never: 'veritas', base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  // `never`: those agents' verdicts are passed over, whoever posts them, and so are the builder's own. CAP material is outside
+  // the Grok seats (GH-370), so a checker of the builder's own provider is asked, for a fresh check, unless the risk is high.
+  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok']), base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues).
@@ -471,8 +472,14 @@ export function prProblems({ pr, files, issue, issuePrs, siblings, comments = []
 // compare(sha, to) gives the builder's change from that commit to `to`, or to the PR's head, as GitHub's [{filename, patch}].
 // The agents a verdict's "(...)" names. A relayed verdict names the checker only: naming two agents ("Marley for
 // Gravity") leaves it unclear whose check it is, so it doesn't count (GH-262).
-// GH-343: a verdict by an agent who never checks this repo. It is passed over, so its FAIL doesn't stand either.
-const passedOver = (repo, who, poster) => Boolean(rulesFor(repo).never) && (poster === rulesFor(repo).never || agentsNamed(who).includes(rulesFor(repo).never));
+// GH-343: a verdict by an agent who never checks this repo, or who built this PR (GH-370): that agent's name, else null.
+// It is passed over, so its FAIL doesn't stand either.
+const passedOver = (repo, who, poster, pr) => {
+  const { never } = rulesFor(repo), words = String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? [];
+  return never ? [...never, ...buildersOf(pr)].find(n => n === poster || words.includes(n)) ?? null : null;
+};
+// The agents who built a PR. Antigravity is the program Carbon works in, so on its own that name means Carbon.
+const buildersOf = pr => { const built = builtBy(pr), named = agentsNamed(built); return named.length ? named : /\bantigravity\b/i.test(built) ? ['carbon'] : []; };
 export const agentsNamed = who => [...new Set((String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? []).filter(w => Object.hasOwn(NAMES, w)))];
 
 // GH-310: the last FAIL, unless a later PASS counted when it was given. A PASS that was refused, or would have been, changes
@@ -487,7 +494,7 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   const risk = riskOf({ files, issue, comments, repo });
   if (wordsOnly(files) || risk === 'low') return [];
   const head = pr.head.sha, verdicts = [];
-  let over = false;
+  let over = null;
   for (const [at, c] of comments.entries()) {
     if (!TRUSTED.has(c.user?.login)) continue;
     const ruling = /^\s*Ruling at `([0-9a-f]{7,40})`: \*\*MERGE\*\* \S/i.exec(c.body ?? '');
@@ -495,11 +502,12 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     const v = parseVerdict(c, head);
     if (!v) continue;
     const who = /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(c.body)?.[1] ?? '', poster = agentOf(c.user.login);
-    if (passedOver(repo, who, poster)) { over = true; continue; }
+    const barred = passedOver(repo, who, poster, pr);
+    if (barred) { over = barred; continue; }
     verdicts.push({ ...v, at, body: c.body, poster, who, blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
   }
   const last = verdicts.at(-1);
-  if (!last) return [over ? `no checker's verdict yet: ${named(rulesFor(repo).never)}'s doesn't count on ${repo}` : 'no checker\'s verdict yet'];
+  if (!last) return [over ? `no checker's verdict yet: ${named(over)}'s doesn't count on ${repo}${rulesFor(repo).never.includes(over) ? '' : ', because it built this'}` : 'no checker\'s verdict yet'];
   const built = traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim(), builder = family(built), checker = family(last.who);
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
   if (agentsNamed(last.who).length > 1) return [`the verdict names ${agentsNamed(last.who).join(' and ')}: a verdict, relayed or not, names only the checking agent, e.g. "(Gravity, at \`<sha>\`)"`];
@@ -756,16 +764,18 @@ const verdictRoom = repo => rulesFor(repo).verdictRoom ?? 'staple';
 const named = who => `${who[0].toUpperCase()}${who.slice(1)}`;
 const hasGitHub = name => TRUSTED.has(`${name.toLowerCase()}-wa[bot]`);
 const verdictsOn = ({ pr, comments = [], repo = REPO }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login) })).filter(x => x.v)
-  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(x.body)?.[1] ?? '' })).filter(x => !passedOver(repo, x.who, x.poster));
+  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(x.body)?.[1] ?? '' })).filter(x => !passedOver(repo, x.who, x.poster, pr));
 const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
 
 // Who could give a PASS that counts? Each checker's PASS is tried against checkProblems itself, so the asking and the
 // merging can't disagree. A checker of the builder's own provider is never asked, even at normal risk: that verdict needs
-// a fresh chat somebody else starts, and a mention in Buzz only reaches the chat that is already open.
+// a fresh chat somebody else starts, and a mention in Buzz only reaches the chat that is already open. A repo with its own
+// checkers is the exception (GH-370): there the ask itself tells them to start a new chat.
 export function whoMayCheck(x, checkers = checkersFor(x.repo ?? REPO)) {
   const builder = family(builtBy(x.pr)), failed = standingFail(x), recheck = Boolean(failed);
-  const pass = name => ({ user: { login: hasGitHub(name) ? `${name.toLowerCase()}-wa[bot]` : 'marley-wa[bot]' }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
-  const can = checkers.filter(n => builder && family(n) !== builder && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
+  const own = Boolean(rulesFor(x.repo ?? REPO).checkers), same = name => family(name) === builder;
+  const pass = name => ({ user: { login: hasGitHub(name) ? `${name.toLowerCase()}-wa[bot]` : 'marley-wa[bot]' }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : same(name) ? ', fresh' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
+  const can = checkers.filter(n => builder && (own || !same(n)) && !passedOver(x.repo ?? REPO, n, null, x.pr) && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
   const before = recheck ? agentsNamed(failed.who)[0] : null;   // whoever failed it knows the blocker: ask them first
   return can.sort((a, b) => (b.toLowerCase() === before) - (a.toLowerCase() === before));
 }
@@ -783,7 +793,8 @@ export function readyPlan({ problems = [], ci, to = null, checkers, ...x }) {
   if (last && fails >= RULES.checksBeforeRuling) return { refuse: [`failed ${fails} times: Marley fixes it, drops it from the release, or rules`] };
   if (!family(builtBy(pr))) return { refuse: ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'] };
   const can = whoMayCheck(x, checkers), own = rulesFor(repo).checkers && (checkers ?? checkersFor(repo));
-  if (!can.length) return { refuse: [own ? `nobody can check this: it was built by ${family(builtBy(pr))}, and ${own.map(n => `${n} is ${family(n)}`).join(', ')}; ${named(rulesFor(repo).never)} never checks ${repo}. Ask Marley` : 'no checker\'s verdict would count here: ask Marley'] };
+  if (!can.length && own) return { ask: ['Marley'], nobody: `Nobody may check this: it is ${risk} risk and built by ${family(builtBy(pr))}, and the checkers for ${repo} are ${own.map(n => `${n} (${family(n)}${buildersOf(pr).includes(n.toLowerCase()) ? ', the builder' : ''})`).join(' and ')}. Marley decides who does.`, risk, room: roomFor(repo), recheck: false, confirm: null, needs: open };
+  if (!can.length) return { refuse: ['no checker\'s verdict would count here: ask Marley'] };
   if (to && !can.some(n => n.toLowerCase() === to.toLowerCase())) return { refuse: [`${to}'s verdict wouldn't count here (${risk} risk, built by ${builtBy(pr).replace(/@/g, '')}); ask ${can.join(' or ')}`] };
   const ask = to ? can.filter(n => n.toLowerCase() === to.toLowerCase()) : can, recheck = Boolean(last);
   return { ask, risk, room: roomFor(repo), recheck, confirm: recheck && agentsNamed(last.who)[0] === ask[0].toLowerCase() ? testsToConfirm(last, x.compare?.(last.sha)) : null, needs: open };
@@ -796,13 +807,15 @@ function testsToConfirm(fail, files) {
 
 // The start of every ask. Finding it in the room is how a repeat is recognised, so it holds the PR and the whole commit.
 export const askStart = (name, pr) => `@${name} ready to check: ${pr.html_url} at \`${pr.head.sha}\``;
-export function askText({ name, pr, repo = REPO, risk, recheck, confirm }) {
+export function askText({ name, pr, repo = REPO, risk, recheck, confirm, nobody }) {
   const plain = (s, n) => String(s ?? '').replace(/@/g, '').replace(/\s+/g, ' ').trim().slice(0, n);   // only the checker is mentioned
   return [`${askStart(name, pr)}. Risk ${risk.toUpperCase()}.`, `${plain(pr.title, 160)} (built by ${plain(builtBy(pr), 80)})`,
+    ...(nobody ? [nobody] : []),
     ...(confirm ? [`This is a RE-CHECK of your FAIL. Only your patch and added tests (${plain(confirm.join(', '), 300)}) changed, so you can confirm in the same chat: name those tests and say what you ran on a "Ran:" line.`]
-      : recheck ? ['This is a RE-CHECK of a FAIL: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
-    ...(rulesFor(repo).ci ? [] : ['This repo has no CI: put your own test run on a "Ran:" line.']),
-    ...(rulesFor(repo).verdictRoom ? [`Give your verdict in #${verdictRoom(repo)} only${hasGitHub(name) ? ', and on the PR' : '. Your own GitHub account isn\'t counted, so Marley copies it to the PR'}.`] : []),
+      : recheck ? ['This is a RE-CHECK of a FAIL: use a new chat and say "fresh" in the verdict, or it won\'t count.']
+      : family(name) === family(builtBy(pr)) && !nobody ? ['You and the builder have the same provider: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
+    ...(nobody || rulesFor(repo).ci ? [] : ['This repo has no CI: put your own test run on a "Ran:" line.']),
+    ...(rulesFor(repo).verdictRoom && !nobody ? [`Give your verdict in #${verdictRoom(repo)} only${hasGitHub(name) ? ', and on the PR' : '. Your own GitHub account isn\'t counted, so Marley copies it to the PR'}.`] : []),
     `Brief: node scripts/programme.mjs brief ${repo === REPO ? '' : `${repo}#`}${pr.number}`].join('\n');
 }
 
@@ -811,6 +824,9 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
   const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, files, issue, comments, compare, repo }), risk = riskOf({ files, issue, comments, repo });
   const where = repo === REPO ? '' : `${repo} `;
   const noCi = rulesFor(repo).ci ? [] : ['', `${repo} has no CI: run its tests yourself and put what ran, with the counts, on a "Ran:" line. A PASS without one doesn't count.`];
+  // From the same function that picks the checker, so the brief can't say otherwise (GH-370).
+  const may = rulesFor(repo).checkers && builtBy(pr) ? whoMayCheck({ pr, files, issue, comments, compare, repo }) : null;
+  const only = may ? [`Who may check: ${may.length ? `${may.map(n => `${n}${family(n) === family(builtBy(pr)) ? ' (in a fresh chat)' : ''}`).join(' or ')}, never the builder` : 'nobody on this repo\'s list. Marley decides who does'}.`] : [];
   const verdict = re => `Your verdict's first line: Cross-family check (<your name>${re}, at \`${at}\`): **PASS** or **FAIL**`;
   const confirm = fail && testsToConfirm(fail, fix);
   if (fail) return [
@@ -818,7 +834,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     '', 'The FAIL being answered:', fail.body.trim(),
     '', 'The fix:', ...(fix ?? []).map(f => `--- ${f.filename}\n${f.patch ?? '(no text diff)'}`),
     '', 'Tests on this commit:', ...(ci ?? []).map(r => `  ${r.status}  ${r.name}`),
-    '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.', ...noCi,
+    '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.', ...only, ...noCi,
     ...(confirm ? ['', `Only the checker's own patch and added tests (${confirm.join(', ')}) changed. Whoever failed it can confirm in the same chat, leaving out "fresh re-check": name those tests and put what you ran on a "Ran:" line.`] : []),
     `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), `Then @mention Marley in Buzz #${verdictRoom(repo)} with the verdict.`,
   ].join('\n');
@@ -827,7 +843,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
   return [
     `CHECK of ${where}PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
     issue ? `Issue ${!issueRepo || issueRepo === REPO ? '' : issueRepo}#${issue.number}: ${issue.title}` : 'No issue.', intro,
-    '', `Risk: ${risk}, set by the script. ${risk === 'high' ? 'Only a checker from a provider other than the builder\'s counts.' : 'Another provider, or a fresh chat of the builder\'s provider, not started by the builder.'}`,
+    '', `Risk: ${risk}, set by the script. ${risk === 'high' ? 'Only a checker from a provider other than the builder\'s counts.' : 'Another provider, or a fresh chat of the builder\'s provider, not started by the builder.'}`, ...only,
     '', `Model: use the one your own instructions name for ${risk} risk.`,
     '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
     ...(risks.length ? ['', 'Look hardest at:', ...risks] : []),
@@ -865,7 +881,9 @@ export function rulesText() {
    own instructions, not here. A fresh one says "fresh": Marley asks the usual checker to start a new chat, never a
    one-off run. The builder asks with "programme.mjs ready <PR> --as <you>": it picks a checker whose verdict will count and
    mentions them in Buzz (#mabel for MABEL, #cap for CAP, else #staple), once for each commit. The checker @mentions Marley in Buzz #staple with the verdict.
-   CAP is checked by ${checkersFor('FusionOSv2/cap').join(', ')}, never Veritas: a Veritas verdict there doesn't count. Its verdicts go to #cap, not #staple.
+   CAP is checked by ${checkersFor('FusionOSv2/cap').join(', or by ')} if ${checkersFor('FusionOSv2/cap')[0]} built it, in a fresh chat when the builder is Gemini too. The builder,
+   Veritas and the Grok seats (Kimbal, Elon) never check it: their verdicts there don't count. When nobody may, as at high risk
+   for a Gemini build, "ready" asks Marley who does. Its verdicts go to #cap, not #staple.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
    diff block; if the builder applies it unchanged, no re-check, and the same checker may confirm it at the new
