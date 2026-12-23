@@ -2286,7 +2286,7 @@ asyncio.run(main())
 
   const runWidthSuite = async (innerWidth) => {
     const els = {}, items = [], socks = [];
-    let mutateMode = 'noop', refuseInterrupt = false, drawerHtml = '';
+    let mutateMode = 'noop', refuseInterrupt = false, drawerHtml = '', spoken = 0;
     const mk = (id) => {
       const o = {
         id, value: '', textContent: '', innerHTML: '', className: '',
@@ -2309,7 +2309,7 @@ asyncio.run(main())
       return o;
     };
     const $ = (id) => (els[id] ??= mk(id));
-    const fetch = async (u) => ({
+    const fetch = async (u) => (String(u).includes('/tts') ? (spoken++, new Promise(() => {})) : {
       ok: true, status: 200,
       json: async () => String(u).includes('/state') ? ({
         active_brain: 'Claude', active_model: 'claude-sonnet-5-5', voice: 'Jarvis Voice 1 (local)',
@@ -2388,6 +2388,42 @@ asyncio.run(main())
     await tick(30);
     assert.equal(items.some((x) => x.cls === 'refusal-note' && x.html.includes('Could not stop:') && x.html.includes('stale_generation')), true);
     assert.equal(items.filter((x) => x.cls === 'thread-note' && x.text === 'Stopped').length, stoppedNotesBefore);
+
+    // Hermes ends a stopped answer with message.complete, before or after it accepts the Stop
+    const send = (type, payload = {}) => ws.onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) });
+    const ask = async (q) => { send('message.complete', { text: 'Claude: done', speak: false }); send('user.message', { text: q }); send('message.start'); await tick(10); };
+    const since = (q) => items.slice(items.findIndex((x) => x.html.includes(q)) + 1).filter((x) => x.cls.includes('msg-jarvis'));
+    const refused = () => items.some((x) => x.cls === 'refusal-note' && x.html.includes('Could not stop'));
+    const clear = () => $('btnDismissRefusal').onclick();
+    clear();
+    for (const [q, stop] of [['kept-here', () => $('btnTalkStop').onclick()], ['kept-elsewhere', () => send('turn.stopped')]]) {
+      refuseInterrupt = false;
+      await ask(q);
+      send('message.delta', { text: 'Claude: Part' });
+      await stop();
+      send('message.delta', { text: ' one' });   // was already on its way
+      send('message.complete', { text: 'Claude: Part one', status: 'interrupted' });
+      await tick(20);
+      assert.equal(since(q).length, 1, q);       // one bubble, not the part-answer twice
+      assert.match(since(q)[0].html, /Stopped[^]*Claude: Part one/);
+    }
+    for (const refuse of [false, true]) {        // the answer ends while Stop is on its way: not read out, not left "thinking"
+      refuseInterrupt = refuse;
+      await ask(`race-${refuse}`);
+      const before = spoken, stopping = $('btnTalkStop').onclick();
+      send('message.complete', { text: 'Claude: Whole answer', status: 'complete' });
+      await stopping; await tick(20);
+      assert.equal(spoken, before);
+      assert.equal(since(`race-${refuse}`).length, 1);
+      assert.equal($('btnTalkStop').textContent, 'Talk');
+    }
+    clear();
+    await ask('spoken-answer');                  // only the voice is going: it stops, even if Hermes has nothing to stop
+    send('message.complete', { text: 'Claude: Read me out' });
+    const stopping = $('btnTalkStop').onclick();
+    await stopping; await tick(20);
+    assert.equal(refused(), false);
+    assert.equal(items.at(-1).text, 'Stopped');
   };
 
   await runWidthSuite(1200);   // desktop
