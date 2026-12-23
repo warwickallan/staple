@@ -42,12 +42,13 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "choice
     CHOICES = json.load(_f)
 if TOOL not in CHOICES["tools"]:
     raise SystemExit(f"HB_TOOL is {TOOL}, which is not in choices.json")
+LAYERS = int(os.environ["HB_LAYERS"]) if os.environ.get("HB_LAYERS") else None   # the same number on the card for every job, for a fair comparison
 TASK_NAME = os.environ.get("HB_TASK_NAME", "Beast-HoneyBadger-Runner")
 OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23l-card"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23m-card"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -249,6 +250,8 @@ def card_busy(model):
 def layers_on_card(model, free):
     """How many of the model's layers to put on the card, or None to leave it to Ollama because the whole model fits. Beside
     a voice, Ollama put all of it there and Windows moved what didn't fit, so the speed swung; a set number keeps it steady."""
+    if LAYERS is not None:
+        return LAYERS
     try:
         need = 1.2 * next(m["size"] for m in ask_ollama("/api/tags")["models"] if m["name"] == model)
         blocks = next(v for k, v in ask_ollama("/api/show", {"model": model})["model_info"].items() if k.endswith(".block_count"))

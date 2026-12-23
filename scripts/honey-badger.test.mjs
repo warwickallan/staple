@@ -17,7 +17,7 @@ const body = async (req) => { let b = ''; for await (const c of req) b += c; ret
 const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8' }).trim();
 
 // The runner, started without its Windows-only lock. The stand-in for aider writes the fix and notes how it was called.
-async function startRunner(dir, installed, usual = '') {
+async function startRunner(dir, installed, usual = '', layers = '') {
   const preloads = [], loaded = new Set();   // Ollama's memory: a tool's first request loads its model, and it stays until told to go
   const ollama = await listen(async (q, r) => {
     const b = await body(q);
@@ -38,7 +38,7 @@ async function startRunner(dir, installed, usual = '') {
   fs.writeFileSync(aider, process.platform === 'win32' ? `@echo off\r\n"${PY}" "${stub}" %*\r\n` : `#!/bin/sh\nexec ${PY} "${stub}" "$@"\n`, { mode: 0o755 });
   const boot = `import sys,threading\nsys.path.insert(0,${JSON.stringify(RUNNER)})\nimport hb_runner as hb\nhb.guard_state=lambda:{"gaming":False}\nimport json\nhb.graphics_card=lambda:json.load(open(${JSON.stringify(card)}))\nthreading.Thread(target=hb.worker,daemon=True).start()\ns=hb.ThreadingHTTPServer(("127.0.0.1",0),hb.H)\nprint(s.server_address[1],flush=True)\ns.serve_forever()`;
   const { NODE_TEST_CONTEXT, ...env } = process.env;   // or the job's own `node --test` reports to this run and prints no counts
-  const p = spawn(PY, ['-B', '-c', boot], { env: { ...env, HB_HOME: dir, HB_AIDER: aider, SKY_EMBED_URL: ollama.url, HB_TOOL: usual }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const p = spawn(PY, ['-B', '-c', boot], { env: { ...env, HB_HOME: dir, HB_AIDER: aider, SKY_EMBED_URL: ollama.url, HB_TOOL: usual, HB_LAYERS: layers }, stdio: ['ignore', 'pipe', 'inherit'] });
   const port = await new Promise((ok, no) => { p.stdout.once('data', (d) => ok(String(d).trim())); p.once('exit', () => no(new Error('the runner did not start'))); });
   return { url: `http://127.0.0.1:${port}`, home: dir, loaded, preloads, setCard, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
     // let a job in flight finish, or its git and node outlive the runner and hold the folder open
@@ -50,9 +50,9 @@ const TICKET = { repo: 'demo', base: 'main', scope: 'sum.mjs', out_of_scope: 'no
 const FIRST = { ...TICKET, reviewer: 'Rae' }, STAPLE = { ...TICKET, issue: '7', owner: 'Olive' };
 const block = (t) => Object.entries(t).map(([k, v]) => `${k}: ${v}`).join('\n');
 
-async function setUp(t, { installed = ['qwen3-coder:30b', 'gpt-oss:20b', 'secret-model:1b'], cards, edit = () => {}, hermes, usual } = {}) {
+async function setUp(t, { installed = ['qwen3-coder:30b', 'gpt-oss:20b', 'secret-model:1b'], cards, edit = () => {}, hermes, usual, layers } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-test-')), at = (...p) => path.join(dir, ...p);
-  const runner = await startRunner(at('runner'), installed, usual);
+  const runner = await startRunner(at('runner'), installed, usual, layers);
   if (hermes) fs.writeFileSync(at('runner', 'hermes.json'), JSON.stringify(hermes));
   // Two boards on one address, each its own company, as in real life.
   const issues = cards.map(([identifier, fields, more = {}], n) => ({ id: `id-${identifier}`, identifier, status: 'todo', assigneeAgentId: `hb-${identifier.split('-')[0]}`,
@@ -315,7 +315,11 @@ test('a model that fits beside nothing else is left to Ollama; beside something 
     layers.push((await (await fetch(`${x.runner.url}/result/${job}`, { headers: { 'X-Runner-Key': KEY } })).json()).receipt.layers_on_card);
   }
   assert.deepEqual(layers, [null, 28, 0]);
-  assert.deepEqual(x.runner.calls().map((c) => c.match(/- name: aider\/extra_params extra_params: num_gpu: (\d+)$/)?.[1]), [undefined, '28', '0']);
+  const asked = (y) => y.runner.calls().map((c) => c.match(/- name: aider\/extra_params extra_params: num_gpu: (\d+)$/)?.[1]);
+  assert.deepEqual(asked(x), [undefined, '28', '0']);
+  const y = await setUp(t, { layers: '34', cards: [['ONE-1', FIRST], ['ONE-2', FIRST]] });   // fixed, for a fair comparison
+  for (const free of [20e9, 8e9]) { y.runner.setCard(free, 2); await y.tick(); await y.finish(); }
+  assert.deepEqual(asked(y), ['34', '34']);
 });
 
 // ---- Hermes's sealed box (GH-350, point 3) -----------------------------------------------------------------------
