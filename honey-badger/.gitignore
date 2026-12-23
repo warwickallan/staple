@@ -1,0 +1,4 @@
+settings.json
+state.json*
+jobs/
+__pycache__/

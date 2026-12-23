@@ -1,0 +1,7 @@
+{
+  "board": { "api": "http://127.0.0.1:3100/api", "company": "<company id>", "agent": "<Honey Badger's agent id>", "keyFile": "<path to its key file>" },
+  "receptionist": { "url": "http://127.0.0.1:5678/webhook/<name>", "keyFile": "<path to its key file>" },
+  "runner": { "url": "http://127.0.0.1:8128", "keyFile": "<path to the runner's key file>" },
+  "share": { "dir": "<folder the runner can fetch from>", "url": "http://127.0.0.1:8448/<that folder>" },
+  "repos": { "my-repo": { "path": "<local clone>", "exempt": ["lib/credential-store.mjs"] } }
+}
