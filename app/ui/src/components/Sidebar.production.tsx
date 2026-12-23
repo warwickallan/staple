@@ -13,7 +13,6 @@ import {
   Network,
   Boxes,
   Repeat,
-  Layers,
   GitBranch,
   Package,
   Settings,
@@ -91,7 +90,6 @@ export function Sidebar() {
     enabled: showDecisions,
     refetchInterval: 60_000,
   });
-  const showCases = experimentalSettings?.enableCases === true;
   // Streamlined left navigation (top-level Projects link + starred children) is
   // now the standard product sidebar (PAP-12472). The former experimental
   // opt-out was retired; classic per-project collapsible mode is no longer
@@ -172,9 +170,6 @@ export function Sidebar() {
 
         <SidebarSection label="Work" collapsible={{ open: workOpen, onOpenChange: setWorkOpen }}>
           {responsibilitiesHome ? null : tasksItem}
-          {showCases ? (
-            <SidebarNavItem to="/cases" label="Cases" icon={Layers} textBadge="beta" />
-          ) : null}
           <SidebarNavItem to="/routines" label="Routines" icon={Repeat} />
           {showGoalsLink ? (
             <SidebarNavItem to="/goals" label="Goals" icon={Target} />
