@@ -914,3 +914,51 @@ print(json.dumps({"before": before, "codes": codes, "after": after, "submits": s
 `);
   assert.deepEqual(res, { before: ['live-1', 'live-1'], codes: [1012, 1012], after: 'live-2', submits: [['live-2', 'live-2']] });
 });
+
+test('jarvis gui: Stop during an answer is not followed by that answer being read out, on either page', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  const openPage = async () => {
+    const els = {}, spoken = [], sent = [];
+    const el = () => new Proxy({ classList: { add() {} }, dataset: {}, style: {} }, {
+      get: (o, k) => (k in o ? o[k] : k === 'querySelectorAll' ? () => [] : k === 'querySelector' ? () => null : () => {}),
+    });
+    const $ = (id) => (els[id] ??= el());
+    let sock;
+    class WebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { sock = this; setTimeout(() => this.onopen()); }
+      send(raw) {
+        const m = JSON.parse(raw);
+        sent.push(m.method);
+        setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1' } }) }));
+      }
+    }
+    const fetch = async (url, opts) => {
+      if (url.endsWith('/voice/tts')) spoken.push(JSON.parse(opts.body).text);
+      return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => ({ ticket: 't', thread: {} }) };
+    };
+    const document = { getElementById: $, createElement: el, createElementNS: el, body: el() };
+    const window = { addEventListener() {}, innerWidth: 1200 };
+    new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, window, fetch, WebSocket, { protocol: 'http:', host: 'x' });
+    await tick();
+    await tick();
+    const event = async (type, payload = {}) => { sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) }); await tick(); };
+    return { spoken, sent, event, stop: async () => { await $('btnTalkStop').onclick(); await tick(); } };
+  };
+  const desktop = await openPage(), phone = await openPage();
+  for (const p of [desktop, phone]) {
+    await p.event('message.start');
+    await p.event('message.delta', { text: 'Claude: A long ans' });
+  }
+  await desktop.stop();
+  await phone.event('turn.stopped');
+  for (const p of [desktop, phone]) await p.event('message.complete', { text: 'Claude: A long ans' });
+  assert.equal(desktop.sent.includes('session.interrupt'), true);
+  assert.deepEqual([desktop.spoken, phone.spoken], [[], []]);
+  await desktop.event('message.start');
+  await desktop.event('message.complete', { text: 'Claude: The next answer.' });
+  assert.deepEqual(desktop.spoken, ['Claude: The next answer.']);
+});

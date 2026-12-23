@@ -621,7 +621,12 @@
       render();
       return;
     }
+    if (evtType === "turn.stopped") {   // Stop was pressed on another open page
+      stopSpeechHere();
+      return;
+    }
     if (evtType === "message.start") {
+      app.stoppedTurn = false;
       app.voiceState = "thinking";
       const last = app.messages[app.messages.length - 1];
       if (!last || last.role !== "assistant" || !last.streaming) {
@@ -679,7 +684,10 @@
         last.brain = last.brain || app.brain;
       }
       render();
-      if (last.text) {
+      // A stopped answer still ends with message.complete: that must not be read out.
+      const stopped = app.stoppedTurn || (payload && payload.status === "interrupted");
+      app.stoppedTurn = false;
+      if (last.text && !stopped) {
         speakReply(last.text, { msgRef: last, full: false });
       } else {
         app.voiceState = "idle";
@@ -881,12 +889,19 @@
     }
   }
 
-  async function stopSpeechNow() {
+  function stopSpeechHere() {
+    if (app.voiceState === "thinking") app.stoppedTurn = true;
     stopAudioNodes();
     if (app.audioAbort) {
       app.audioAbort.abort();
       app.audioAbort = null;
     }
+    app.voiceState = "interrupted";
+    render();
+  }
+
+  async function stopSpeechNow() {
+    stopSpeechHere();
     if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) {
       try {
         await rpcCall(app.ws, "session.interrupt", { session_id: app.liveSessionId });

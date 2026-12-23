@@ -433,6 +433,9 @@ class _SharedScreenHub:
         if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress"):
             params["session_id"] = self.live_session_id
 
+        if method == "session.interrupt":   # one Stop silences every open page
+            await self.broadcast_event("turn.stopped", {}, skip=client_ws)
+
         if method == "prompt.submit":
             await self.broadcast_event(
                 "user.message",
