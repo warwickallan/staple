@@ -518,6 +518,12 @@
     refusal: "",
     dbSessionId: "",
     liveSessionId: "",
+    executionGeneration: null,
+    sessionRevision: null,
+    pendingSubmission: null,
+    pendingCompressReqId: null,
+    turnBrainSources: [],
+    turnBrainNames: [],
     lastEventSeq: 0,
     everConnected: false,
     reconnectDelayMs: 800,
@@ -605,66 +611,163 @@
     });
   }
 
-  function cleanSourceTitle(raw, dateStr) {
-    let s = String(raw || "").trim();
-    if (dateStr) s = s.replace(dateStr, "");
-    s = s.replace(/^(?:source|link|its link is)\s*[:—-]?\s*/i, "");
-    s = s.replace(/\s*(?:its link is|link\s*:)\s*$/i, "");
-    s = s.replace(/^[\s:\-—|·(),."']+/, "").replace(/[\s:\-—|·(),."']+$/, "");
-    if (s.length > 72) {
-      const qm = String(raw || "").match(/"([^"]{6,72})"/);
-      if (qm) return qm[1].trim();
-      s = (s.slice(0, 72).replace(/\s+\S*$/, "") || s.slice(0, 72)).replace(/[\s,;:-]+$/, "") + "…";
+  function newClientId() {
+    try {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    } catch {}
+    return `jarvis-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function adoptSessionMeta(obj, { replace = false } = {}) {
+    if (!obj || typeof obj !== "object") return;
+    if (typeof obj.execution_generation === "number" && Number.isFinite(obj.execution_generation)) {
+      app.executionGeneration = replace || app.executionGeneration === null
+        ? obj.execution_generation
+        : Math.max(app.executionGeneration, obj.execution_generation);
     }
+    if (typeof obj.revision === "number" && Number.isFinite(obj.revision)) {
+      app.sessionRevision = replace || app.sessionRevision === null
+        ? obj.revision
+        : Math.max(app.sessionRevision, obj.revision);
+    }
+  }
+
+  function isBrainToolName(name) {
+    return /^mcp__[a-z0-9_]*brain__ask$/.test(String(name || "").trim().toLowerCase());
+  }
+
+  function brainNameForTool(toolName, text = "") {
+    const low = String(text || "").replace(/’/g, "'").toLowerCase();
+    if (low.includes("from warwick's brain") || low.includes("from warwick's own brain") || low.includes("from warwick's personal brain")) {
+      return "Warwick's Brain";
+    }
+    if (low.includes("from staple's brain")) return "Staple's Brain";
+    if (low.includes("from mabel's brain")) return "MABEL's Brain";
+    const t = String(toolName || "").trim().toLowerCase();
+    if (t.includes("warwick_brain")) return "Warwick's Brain";
+    if (t.includes("staple_brain")) return "Staple's Brain";
+    if (t.includes("mabel_brain")) return "MABEL's Brain";
+    return "Brain";
+  }
+
+  function combineBrainNames(names) {
+    const distinct = [...new Set((names || []).filter((n) => n && n !== "Brain"))];
+    return distinct.length === 1 ? distinct[0] : "Brain";
+  }
+
+  function unwrapBrainToolText(rawResult) {
+    if (rawResult && typeof rawResult === "object") {
+      if (rawResult.isError || rawResult.is_error || rawResult.error) return "";
+      if (typeof rawResult.result === "string") return unwrapBrainToolText(rawResult.result);
+      if (typeof rawResult.text === "string") return rawResult.text.trim();
+      return "";
+    }
+    if (typeof rawResult !== "string") return "";
+    let s = rawResult.trim();
+    if (!s) return "";
+    if (s.includes("<untrusted_tool_result")) {
+      s = s.replace(/^<untrusted_tool_result[^>]*>\s*/, "").replace(/\s*<\/untrusted_tool_result>\s*$/, "").trim();
+      const brace = s.indexOf("{");
+      if (brace !== -1) s = s.slice(brace).trim();
+    }
+    if (s.startsWith("{")) {
+      try {
+        const obj = JSON.parse(s);
+        if (obj && typeof obj === "object") {
+          if (obj.isError || obj.is_error || obj.error) return "";
+          if (typeof obj.result === "string") s = obj.result.trim();
+          else if (typeof obj.text === "string") s = obj.text.trim();
+          else return "";
+        }
+      } catch {}
+    }
+    if (s.startsWith("No answer:")) return "";
     return s;
   }
 
-  function extractBrainSources(text) {
-    if (!text) return [];
-    const mdRe = new RegExp("\\[([^\\]]+)\\]\\(((?:https?|file)://[^\\s)]+)\\)", "g");
-    const urlRe = new RegExp("(?:https?|file)://[^\\s)\\]>\"']+", "g");
-    const dateRe = /\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b/;
+  function dedupeBrainSources(list) {
     const out = [];
     const seen = new Set();
-    const lines = String(text).split(/\r?\n/).map((ln) => ln.trim());
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line) continue;
-      const dm = line.match(dateRe);
-      const dateStr = dm ? dm[1] : "";
-      let matchedMd = false;
-      mdRe.lastIndex = 0;
-      let m;
-      while ((m = mdRe.exec(line)) !== null) {
-        matchedMd = true;
-        const url = m[2].replace(/[.,;:]+$/, "");
-        if (seen.has(url)) continue;
-        seen.add(url);
-        out.push({ title: (m[1] || url).trim(), date: dateStr, url });
-      }
-      if (matchedMd) continue;
-      urlRe.lastIndex = 0;
-      while ((m = urlRe.exec(line)) !== null) {
-        const url = m[0].replace(/[.,;:]+$/, "");
-        if (seen.has(url)) continue;
-        seen.add(url);
-        const prefix = line.slice(0, m.index).replace(/^[\s\-*•0-9.)]+/, "").trim();
-        let effDate = dateStr;
-        let title = cleanSourceTitle(prefix, effDate);
-        if (!title && i > 0) {
-          const prev = lines[i - 1];
-          urlRe.lastIndex = 0;
-          if (prev && !urlRe.test(prev)) {
-            const pm = prev.match(dateRe);
-            if (pm && !effDate) effDate = pm[1];
-            title = cleanSourceTitle(prev, effDate);
-          }
-          urlRe.lastIndex = m.index + m[0].length;
-        }
-        out.push({ title: title || url, date: effDate, url });
-      }
+    for (const src of list || []) {
+      if (!src || typeof src !== "object") continue;
+      const title = String(src.title || "").trim();
+      const date = String(src.date || "").trim();
+      const url = String(src.url || "").trim();
+      if (!title && !url) continue;
+      const key = url ? url.toLowerCase() : `${title.toLowerCase()}\0${date}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ title: title || url, date, url });
     }
     return out;
+  }
+
+  function extractBrainToolSources(toolName, rawResult, isError = false) {
+    if (isError || (toolName !== undefined && toolName !== null && !isBrainToolName(toolName))) {
+      return { brain: "", sources: [] };
+    }
+    const text = unwrapBrainToolText(rawResult);
+    if (!text) return { brain: "", sources: [] };
+    const brain = brainNameForTool(toolName, text);
+    const lines = text.split(/\r?\n/);
+    const startIdx = lines.findIndex((ln) => ln.trim() === "SOURCE / CHUNK TRACE");
+    if (startIdx === -1) return { brain, sources: [] };
+
+    const urlRe = new RegExp("(?:https?|file)://[^\\s)\\]>\"']+");
+    const dateRe = /\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b/;
+    const aboutRe = new RegExp("\\((?:\\d{4}-\\d{2}-\\d{2}|[^)]*(?:saved |version ))[^)]*\\)\\s*(?::\\s*(?:https?|file)://|$)");
+    const chunks = [];
+    let curBullet = null;
+    let curBody = [];
+    for (let i = startIdx + 1; i < lines.length; i++) {
+      const ln = lines[i];
+      const stripped = ln.trim();
+      if (!stripped) continue;
+      if (stripped.startsWith("UNCERTAINTY:") || stripped.startsWith("ADVISORY:") || stripped.startsWith("BEFORE YOU ANSWER:")) break;
+      if (stripped === "(no supporting source passage returned)") continue;
+      if (ln.trimStart().startsWith("• ")) {
+        if (curBullet !== null) chunks.push([curBullet, curBody]);
+        curBullet = stripped.slice(2).trim();
+        curBody = [];
+      } else if (curBullet !== null) {
+        curBody.push(stripped);
+      }
+    }
+    if (curBullet !== null) chunks.push([curBullet, curBody]);
+
+    const parsed = [];
+    for (const [bullet, body] of chunks) {
+      const srcIdent = bullet.split(" / ", 1)[0].trim();
+      let citeLine = "";
+      if (body.length) {
+        const first = body[0];
+        if (urlRe.test(first) || aboutRe.test(first) || body.length >= 2) citeLine = first;
+      }
+      if (!citeLine) {
+        if (srcIdent && srcIdent !== "source") parsed.push({ title: srcIdent, date: "", url: "" });
+        continue;
+      }
+      let url = "";
+      let head = citeLine;
+      const um = citeLine.match(urlRe);
+      if (um) {
+        url = um[0].replace(/[.,;:]+$/, "");
+        head = citeLine.slice(0, um.index).replace(/[\s:]+$/, "").trim();
+      }
+      let dateStr = "";
+      let title = head;
+      const am = head.match(/\s*\(([^()]+)\)\s*$/);
+      if (am) {
+        const about = am[1].trim();
+        const dm = about.match(dateRe);
+        if (dm) dateStr = dm[1];
+        else if (about.startsWith("saved ") || about.startsWith("version ")) dateStr = about;
+        if (dateStr || about.startsWith("saved ") || about.startsWith("version ")) title = head.slice(0, am.index).trim();
+      }
+      if (!title && srcIdent && srcIdent !== "source") title = srcIdent;
+      parsed.push({ title: title || url || "Source", date: dateStr, url });
+    }
+    return { brain, sources: dedupeBrainSources(parsed) };
   }
 
   function handleWsEvent(evtType, payload) {
@@ -688,9 +791,24 @@
     }
     if (evtType === "session.reset") {
       if (payload && payload.session_id) app.liveSessionId = String(payload.session_id);
+      app.executionGeneration = null;
+      app.sessionRevision = null;
+      app.turnBrainSources = [];
+      app.turnBrainNames = [];
+      adoptSessionMeta(payload, { replace: true });
       app.messages = [{ role: "note", text: "Started a fresh thread" }];
       app.voiceState = "idle";
       render();
+      return;
+    }
+    if (evtType === "tool.complete" && payload) {
+      const tName = String(payload.name || payload.tool_name || "");
+      if (isBrainToolName(tName)) {
+        const rawRes = payload.result !== undefined ? payload.result : payload.result_text;
+        const parsed = extractBrainToolSources(tName, rawRes, Boolean(payload.is_error));
+        if (parsed.brain) app.turnBrainNames.push(parsed.brain);
+        if (parsed.sources.length) app.turnBrainSources.push(...parsed.sources);
+      }
       return;
     }
     if (evtType === "turn.stopped") {   // Stop was pressed on another open page
@@ -746,7 +864,13 @@
       }
       const matches = (last.text || "").match(/\b([A-Z]{2,6}-\d+)\b/g) || [];
       last.sources = [...new Set(matches)];
-      last.brain_sources = extractBrainSources(last.text || "");
+      const serverBrainSources = (payload && Array.isArray(payload.brain_sources)) ? dedupeBrainSources(payload.brain_sources) : null;
+      last.brain_sources = serverBrainSources !== null ? serverBrainSources : dedupeBrainSources(app.turnBrainSources);
+      last.brain_source_name = (payload && payload.brain_source_name) || (last.brain_sources.length ? combineBrainNames(app.turnBrainNames) : "");
+      app.turnBrainSources = [];
+      app.turnBrainNames = [];
+      const asked = app.messages.filter((m) => m.role === "user").pop();
+      if (app.pendingSubmission && asked && asked.text === app.pendingSubmission.text) app.pendingSubmission = null;   // answered: the same words again are a new message
       if (last.text.startsWith("Gemini:") || modelStr.includes("gemini")) {
         last.brain = "Gemini";
         app.brain = "Gemini";
@@ -772,6 +896,8 @@
       return;
     }
     if (evtType === "turn.error" || evtType === "error") {
+      app.turnBrainSources = [];
+      app.turnBrainNames = [];
       app.refusal = (payload && (payload.message || payload.error)) || "Turn failed";
       app.voiceState = "idle";
       render();
@@ -803,6 +929,7 @@
         const answered = th.messages[th.messages.length - 1].role === "assistant" && lastUser(th.messages) === lastUser(cur);
         if (answered || th.messages.length > cur.length) {
           app.messages = th.messages;
+          if (answered) app.pendingSubmission = null;
           if (answered && app.voiceState === "thinking") app.voiceState = "idle";
         } else if (tries > 0 && cur.length && (cur[cur.length - 1].streaming || cur[cur.length - 1].role === "user")) {
           setTimeout(() => syncAfterReconnect(tries - 1), 3000);   // still being answered: look again
@@ -852,6 +979,10 @@
           if (app.ws === sock) {
             app.ws = null;
             app.liveSessionId = "";
+            app.executionGeneration = null;
+            app.sessionRevision = null;
+            app.turnBrainSources = [];
+            app.turnBrainNames = [];
             if (app.voiceState === "thinking") {
               app.voiceState = "idle";
               render();
@@ -877,8 +1008,12 @@
               if (typeof msg.params.seq === "number" && msg.params.seq > app.lastEventSeq) {
                 app.lastEventSeq = msg.params.seq;
               }
+              adoptSessionMeta(msg.params);
+              adoptSessionMeta(msg.params.payload);
               handleWsEvent(msg.params.type, msg.params.payload || {});
             } else if (msg.type) {
+              adoptSessionMeta(msg);
+              adoptSessionMeta(msg.payload);
               handleWsEvent(msg.type, msg.payload || msg);
             }
           } catch {}
@@ -895,22 +1030,26 @@
       // Attach or create the JARVIS live gateway session without letting dbSessionId overwrite it.
       // A page that has just loaded already has the thread, so only a reconnect asks for what it missed.
       const attachParams = wasReconnect ? { profile: "jarvis", after_seq: app.lastEventSeq } : { profile: "jarvis" };
+      const createParams = { ...attachParams, source: "gui", request_id: newClientId() };
       if (app.dbSessionId) {
         try {
           const res = await rpcCall(ws, "session.resume", { ...attachParams, session_id: app.dbSessionId });
           if (res && res.session_id) app.liveSessionId = res.session_id;
           if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+          adoptSessionMeta(res, { replace: true });
           if (res && typeof res.seq === "number" && !wasReconnect && res.seq > app.lastEventSeq) app.lastEventSeq = res.seq;
         } catch {
-          const created = await rpcCall(ws, "session.create", attachParams);
+          const created = await rpcCall(ws, "session.create", createParams);
           app.liveSessionId = (created && created.session_id) || "";
           if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+          adoptSessionMeta(created, { replace: true });
           if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
         }
       } else {
-        const created = await rpcCall(ws, "session.create", attachParams);
+        const created = await rpcCall(ws, "session.create", createParams);
         app.liveSessionId = (created && created.session_id) || "";
         if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+        adoptSessionMeta(created, { replace: true });
         if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
       }
       if (wasReconnect) syncAfterReconnect();
@@ -1034,7 +1173,11 @@
     stopSpeechHere();
     if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) {
       try {
-        await rpcCall(app.ws, "session.interrupt", { session_id: app.liveSessionId });
+        const interruptParams = { session_id: app.liveSessionId, hold_queue: true };
+        if (typeof app.executionGeneration === "number") {
+          interruptParams.execution_generation = app.executionGeneration;
+        }
+        await rpcCall(app.ws, "session.interrupt", interruptParams);
       } catch {}
     }
     app.voiceState = "interrupted";
@@ -1042,9 +1185,22 @@
     render();
   }
 
-  async function sendChatText(raw) {
-    const text = raw.trim();
+  async function sendChatText(raw, opts = {}) {
+    const text = String(raw || "").trim();
     if (!text) return;
+    let submissionId = typeof opts.submissionId === "string" && opts.submissionId.trim()
+      ? opts.submissionId.trim()
+      : "";
+    if (!submissionId) {
+      if (app.pendingSubmission && app.pendingSubmission.text === text) {
+        submissionId = app.pendingSubmission.submissionId;
+      } else {
+        submissionId = newClientId();
+        app.pendingSubmission = { text, submissionId, shown: false };
+      }
+    } else {
+      app.pendingSubmission = { text, submissionId, shown: false };
+    }
     app.refusal = "";
     try {
       const sw = await apiJson("/jarvis-api/check-switch", {
@@ -1053,6 +1209,7 @@
         body: JSON.stringify({ text, current: app.brain }),
       });
       if (sw.data.switch_requested && !sw.data.allowed) {
+        app.pendingSubmission = null;
         app.refusal = sw.data.message;
         app.messages.push({ role: "user", text });
         app.messages.push({ role: "assistant", text: sw.data.message, sources: [] });
@@ -1061,12 +1218,26 @@
         return;
       }
 
-      app.messages.push({ role: "user", text });
+      const last = app.messages[app.messages.length - 1];
+      const alreadyShown = last && last.role === "user" && last.text === text && app.pendingSubmission && app.pendingSubmission.shown;
+      if (!alreadyShown) {
+        app.messages.push({ role: "user", text });
+        if (app.pendingSubmission) app.pendingSubmission.shown = true;
+      }
       app.voiceState = "thinking";
       render();
 
       const ws = await ensureWs();
-      await rpcCall(ws, "prompt.submit", { session_id: app.liveSessionId, text });
+      if (!app.liveSessionId) throw new Error("No active JARVIS session");
+      const submitRes = await rpcCall(ws, "prompt.submit", {
+        session_id: app.liveSessionId,
+        text,
+        submission_id: submissionId,
+      });
+      adoptSessionMeta(submitRes);
+      if (app.pendingSubmission && app.pendingSubmission.submissionId === submissionId) {
+        app.pendingSubmission = null;
+      }
     } catch (err) {
       app.refusal = `Could not send message: ${err.message || err}`;
       app.voiceState = "idle";
@@ -1159,7 +1330,7 @@
         const msgBrain = m.brain || app.brain;
         const msgIsGem = msgBrain.toLowerCase().includes("gemini");
         const pills = (m.sources || []).map((cid) => `<button class="src-pill" type="button" data-card-id="${esc(cid)}">${esc(cid)}</button>`).join("");
-        const bSrcs = Array.isArray(m.brain_sources) && m.brain_sources.length ? m.brain_sources : extractBrainSources(m.text || "");
+        const bSrcs = Array.isArray(m.brain_sources) ? m.brain_sources : [];
         const bPills = bSrcs.map((bs, idx) => {
           const label = bs.date ? `${bs.title} · ${bs.date}` : bs.title;
           return `<button class="src-pill" type="button" data-msg-idx="${app.messages.indexOf(m)}" data-brain-idx="${idx}">${esc(label)}</button>`;
@@ -1184,9 +1355,9 @@
     wrap.querySelectorAll("[data-brain-idx]").forEach((btn) => {
       btn.onclick = () => {
         const msg = app.messages[Number(btn.dataset.msgIdx)];
-        const list = (msg && (msg.brain_sources && msg.brain_sources.length ? msg.brain_sources : extractBrainSources(msg.text || ""))) || [];
+        const list = (msg && Array.isArray(msg.brain_sources) ? msg.brain_sources : []) || [];
         const src = list[Number(btn.dataset.brainIdx)];
-        if (src) openBrainSource(src);
+        if (src) openBrainSource({ ...src, brain: (msg && msg.brain_source_name) || "Brain" });
       };
     });
     wrap.scrollTop = wrap.scrollHeight;
@@ -1257,12 +1428,18 @@
         return `<button class="src-pill" type="button" data-pick-card="${esc(cid)}">${esc(cid)} · ${esc(c.title || "")}</button>`;
       }).join("");
       const threadBrainSources = [];
-      const seenUrl = new Set();
+      const seenSrcKey = new Set();
       for (const m of app.messages) {
         if (m.role !== "assistant") continue;
-        const arr = (m.brain_sources && m.brain_sources.length) ? m.brain_sources : extractBrainSources(m.text || "");
+        const arr = Array.isArray(m.brain_sources) ? m.brain_sources : [];
         for (const s of arr) {
-          if (!seenUrl.has(s.url)) { seenUrl.add(s.url); threadBrainSources.push(s); }
+          const u = String(s.url || "").trim();
+          const t = String(s.title || "").trim();
+          const d = String(s.date || "").trim();
+          const key = u ? u.toLowerCase() : `${t.toLowerCase()}\0${d}`;
+          if (!key || seenSrcKey.has(key)) continue;
+          seenSrcKey.add(key);
+          threadBrainSources.push({ ...s, brain: m.brain_source_name || "Brain" });
         }
       }
       const bChips = threadBrainSources.map((s, idx) => `<button class="src-pill" type="button" data-pick-brain="${idx}">${esc(s.title)}${s.date ? ` · ${esc(s.date)}` : ""}</button>`).join("");
@@ -1275,10 +1452,11 @@
       body.innerHTML = `
         ${bSrc ? `
           <div class="panel-box" id="brainSourceDetail">
-            <h3>Staple's Brain — ${esc(bSrc.title || "Source")}</h3>
+            <h3>${esc(bSrc.brain || "Brain")} — ${esc(bSrc.title || "Source")}</h3>
             <div style="font-size:12px;color:var(--ink-soft);">Date: ${esc(bSrc.date || "unknown")}</div>
             ${safeHref ? `<div style="font-size:13px;word-break:break-all;margin:6px 0;"><a class="action-btn primary" id="openBrainSourceLink" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;text-decoration:none;">Open source ↗</a><div style="margin-top:6px;font-size:12px;color:var(--ink-soft);">${esc(safeHref)}</div></div>` : ""}
             ${hpPath ? `<div style="font-size:12.5px;word-break:break-all;margin:6px 0;color:var(--ink-soft);">On the HP: <span id="openBrainSourceFile">${esc(hpPath)}</span></div>` : ""}
+            ${!safeHref && !hpPath ? `<div id="noBrainSourceLink" style="font-size:12.5px;margin:6px 0;color:var(--ink-soft);">No link returned by the Brain.</div>` : ""}
             ${linkedCards.length ? `<div class="msg-sources">${linkedCards.map((cid) => `<button class="src-pill" type="button" data-pick-card="${esc(cid)}">Open ${esc(cid)}</button>`).join("")}</div>` : ""}
           </div>
         ` : ""}
@@ -1295,9 +1473,8 @@
           <div class="msg-sources">${chips || '<span style="font-size:12.5px;color:var(--ink-soft)">No cards loaded yet.</span>'}</div>
         </div>
         <div class="panel-box">
-          <h3>Staple's Brain (read-only)</h3>
-          <div class="msg-sources">${bChips || '<span style="font-size:12.5px;color:var(--ink-soft)">No Staple\'s Brain sources cited in this thread yet.</span>'}</div>
-          <div style="font-size:12px;color:var(--ink-soft);margin-top:6px;">Warwick's personal Brain stays unconnected.</div>
+          <h3>Brain sources (read-only)</h3>
+          <div class="msg-sources">${bChips || '<span style="font-size:12.5px;color:var(--ink-soft)">No Brain sources cited in this thread yet.</span>'}</div>
         </div>
       `;
       body.querySelectorAll("[data-pick-card]").forEach((btn) => {
@@ -1353,7 +1530,30 @@
         render();
         try {
           const ws = await ensureWs();
-          await rpcCall(ws, "session.compress", { session_id: app.liveSessionId });
+          if (!app.liveSessionId) throw new Error("No active JARVIS session");
+          const reqId = (app.pendingCompressReqId ||= newClientId());
+          const params = {
+            session_id: app.liveSessionId,
+            profile: "jarvis",
+            request_id: reqId,
+            operation: "compress",
+            payload: {},
+          };
+          if (typeof app.sessionRevision === "number") params.expected_revision = app.sessionRevision;   // the server fills in what this page doesn't know
+          if (typeof app.executionGeneration === "number") {
+            params.expected_generation = app.executionGeneration;
+          }
+          const mRes = await rpcCall(ws, "session.mutate", params);
+          app.pendingCompressReqId = null;
+          adoptSessionMeta(mRes, { replace: true });
+          if (app.dbSessionId) {
+            try {
+              const rRes = await rpcCall(ws, "session.resume", { profile: "jarvis", session_id: app.dbSessionId });
+              if (rRes && rRes.session_id) app.liveSessionId = rRes.session_id;
+              if (rRes && rRes.stored_session_id) app.dbSessionId = rRes.stored_session_id;
+              adoptSessionMeta(rRes, { replace: true });
+            } catch {}
+          }
           loadInitialState({ refreshUsageOnly: true });
         } catch (err) {
           app.refusal = `Could not shorten chat: ${err.message || err}`;
@@ -1364,9 +1564,19 @@
         app.drawer = null;
         try {
           const ws = await ensureWs();
-          const res = await rpcCall(ws, "session.create", { profile: "jarvis", force_new: true });
+          app.executionGeneration = null;
+          app.sessionRevision = null;
+          app.pendingSubmission = null;
+          app.pendingCompressReqId = null;
+          const res = await rpcCall(ws, "session.create", {
+            profile: "jarvis",
+            source: "gui",
+            request_id: newClientId(),
+            force_new: true,
+          });
           if (res && res.session_id) app.liveSessionId = res.session_id;
           if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+          adoptSessionMeta(res, { replace: true });
           app.messages = [{ role: "note", text: "Started a fresh thread" }];
         } catch (err) {
           app.refusal = `Could not start fresh thread: ${err.message || err}`;
@@ -1452,7 +1662,7 @@
     svg.setAttribute("viewBox", portrait ? "0 0 390 560" : "0 0 1120 500");
 
     const nodes = [
-      { id: "brain-status", title: "Brain (unwired)", kind: "Pending #321 acceptance", x: portrait ? 54 : 100, y: portrait ? 54 : 250, r: 22, lit: false, align: portrait ? "start" : "middle", detail: "Brain stays unwired until #321 Brain PR is accepted. No local copy or index is kept." },
+      { id: "brain-status", title: "Brains", kind: "Read-only", x: portrait ? 54 : 100, y: portrait ? 54 : 250, r: 22, lit: false, align: portrait ? "start" : "middle", detail: "JARVIS names the Brain each answer came from. No local copy or index is kept." },
       { id: "board-hub", title: "Staple Board", kind: "Read-only live feed", x: portrait ? 54 : 290, y: portrait ? 130 : 250, r: 22, lit: true, align: portrait ? "start" : "middle", detail: `Connected live to jarvis-board (read-only). Showing ${cards.length} active cards.` },
     ];
     cards.forEach((c, idx) => {

@@ -14,6 +14,7 @@ REQUIRED_PLUGINS: tuple[str, ...] = (
 REQUIRED_TOOLSETS: tuple[str, ...] = (
     "staple",
     "staple_brain",
+    "warwick_brain",
     "memory",
     "todo",
     "clarify",
@@ -106,20 +107,29 @@ def apply_jarvis_profile_settings(
     if isinstance(jg, dict) and isinstance(jg.get("settings"), dict):
         brain_dir = str(jg["settings"].get("staple_brain_dir") or "").strip()
     if not brain_dir:
-        existing_sb = (cfg.get("mcp_servers") or {}).get("staple_brain")
-        if isinstance(existing_sb, dict):
-            args = existing_sb.get("args") or []
-            if args and str(args[0]).endswith("src/bin/ask-staple-mcp.mjs"):
-                brain_dir = str(Path(str(args[0])).parents[2])
+        for srv_name in ("staple_brain", "warwick_brain"):
+            existing_sb = (cfg.get("mcp_servers") or {}).get(srv_name)
+            if isinstance(existing_sb, dict):
+                args = existing_sb.get("args") or []
+                if args and str(args[0]).endswith("src/bin/ask-staple-mcp.mjs"):
+                    brain_dir = str(Path(str(args[0])).parents[2])
+                    break
     if brain_dir:
         mcp_servers = cfg.setdefault("mcp_servers", {})
         if not isinstance(mcp_servers, dict):
             mcp_servers = {}
             cfg["mcp_servers"] = mcp_servers
+        script_path = (Path(brain_dir) / "src" / "bin" / "ask-staple-mcp.mjs").as_posix()
         mcp_servers["staple_brain"] = {
             "command": "node",
-            "args": [(Path(brain_dir) / "src" / "bin" / "ask-staple-mcp.mjs").as_posix()],
+            "args": [script_path],
             "env": {"STAPLE_BRAIN_KEY_FILE": "${STAPLE_BRAIN_KEY_FILE}"},
+            "tools": {"include": ["ask"]},
+        }
+        mcp_servers["warwick_brain"] = {
+            "command": "node",
+            "args": [script_path],
+            "env": {"WARWICK_BRAIN_KEY_FILE": "${WARWICK_BRAIN_KEY_FILE}"},
             "tools": {"include": ["ask"]},
         }
 

@@ -361,6 +361,7 @@ ext_urls = [u for u in re.findall(r'''https?://[^\\s"'<>]+''', html) if u != "ht
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     def fake_board(tool, args):
         if tool == "waiting_approvals": return []
         if tool == "list_cards": return [{"identifier": "STA-174", "title": "JARVIS GUI"}]
@@ -494,6 +495,7 @@ from gui.server import create_app
 long_answer = "One card is waiting. Two are in review. Three are in progress. Four are in the backlog."
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     p = td / "plugin-data" / "jarvis-guard" / "usage.jsonl"
     p.parent.mkdir(parents=True, exist_ok=True)
     from datetime import datetime, timezone
@@ -595,7 +597,7 @@ port_holder = {}
 ready_ev = threading.Event()
 def run_ws_srv():
     async def runner():
-        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0)
+        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0, origins=["https://beast.example.ts.net:8452"])
         port_holder["port"] = srv.sockets[0].getsockname()[1]
         ready_ev.set()
         await asyncio.Future()
@@ -607,6 +609,7 @@ ws_base = f"ws://127.0.0.1:{port_holder['port']}"
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     # Build a state.db matching real Hermes schema (no sessions.last_compacted_at!)
     db = td / "state.db"
     conn = sqlite3.connect(db)
@@ -738,7 +741,7 @@ port_holder = {}
 ready_ev = threading.Event()
 def run_ws_srv():
     async def runner():
-        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0)
+        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0, origins=["https://beast.example.ts.net:8452"])
         port_holder["port"] = srv.sockets[0].getsockname()[1]
         ready_ev.set()
         await asyncio.Future()
@@ -750,6 +753,7 @@ ws_base = f"ws://127.0.0.1:{port_holder['port']}"
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     db = td / "state.db"
     conn = sqlite3.connect(db)
     conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
@@ -837,9 +841,10 @@ print(json.dumps({
   assert.equal(res.html_splits_session_ids, true);
 });
 
-test('jarvis-guard policy: allows mcp__staple_brain__ask question-only and blocks extra args or other brain tools', () => {
+test('jarvis-guard policy: allows mcp__staple_brain__ask and mcp__warwick_brain__ask question-only and blocks extra args or other brain tools', () => {
   const res = runPythonTest(`
 import json, sys
+from pathlib import Path
 sys.path.insert(0, "jarvis/plugins/jarvis-guard")
 from policy import check_tool_allowed
 
@@ -847,12 +852,28 @@ ok_q = check_tool_allowed("mcp__staple_brain__ask", {"question": "What did we de
 bad_extra = check_tool_allowed("mcp__staple_brain__ask", {"question": "hi", "write": True})
 bad_empty = check_tool_allowed("mcp__staple_brain__ask", {"question": "  "})
 bad_other = check_tool_allowed("mcp__staple_brain__ingest", {"text": "secret"})
-print(json.dumps({"ok_q": ok_q[0], "bad_extra": bad_extra[0], "bad_empty": bad_empty[0], "bad_other": bad_other[0]}))
+
+w_ok_q = check_tool_allowed("mcp__warwick_brain__ask", {"question": "What notes did I save on solar?"})
+w_bad_extra = check_tool_allowed("mcp__warwick_brain__ask", {"question": "hi", "write": True})
+w_bad_empty = check_tool_allowed("mcp__warwick_brain__ask", {"question": "  "})
+w_bad_other = check_tool_allowed("mcp__warwick_brain__write", {"text": "secret"})
+persona_match = Path("jarvis/persona.md").read_text(encoding="utf-8") == Path("jarvis/plugins/jarvis-guard/persona.md").read_text(encoding="utf-8")
+
+print(json.dumps({
+    "ok_q": ok_q[0], "bad_extra": bad_extra[0], "bad_empty": bad_empty[0], "bad_other": bad_other[0],
+    "w_ok_q": w_ok_q[0], "w_bad_extra": w_bad_extra[0], "w_bad_empty": w_bad_empty[0], "w_bad_other": w_bad_other[0],
+    "persona_match": persona_match,
+}))
 `);
   assert.equal(res.ok_q, true);
   assert.equal(res.bad_extra, false);
   assert.equal(res.bad_empty, false);
   assert.equal(res.bad_other, false);
+  assert.equal(res.w_ok_q, true);
+  assert.equal(res.w_bad_extra, false);
+  assert.equal(res.w_bad_empty, false);
+  assert.equal(res.w_bad_other, false);
+  assert.equal(res.persona_match, true);
 });
 
 test('jarvis gui: when Hermes restarts with desktop and phone open, both are dropped and the next message uses the new session', { skip: SCREEN_SKIP }, () => {
@@ -880,7 +901,7 @@ async def hermes(ws):
 
 def serve():
     async def runner():
-        srv = await websockets.serve(hermes, "127.0.0.1", 0)
+        srv = await websockets.serve(hermes, "127.0.0.1", 0, origins=["https://beast.example.ts.net:8452"])
         holder["port"] = srv.sockets[0].getsockname()[1]
         ready.set()
         await asyncio.Future()
@@ -900,6 +921,7 @@ def closed_with(ws):
         return exc.code
 
 with tempfile.TemporaryDirectory() as d:
+    (Path(d) / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     app = create_app(hermes_home=Path(d), ws_upstream_url=f"ws://127.0.0.1:{holder['port']}", auth_checker=lambda r: True)
     H, U = {"Origin": "http://testserver"}, "/api/ws?profile=jarvis"
     with TestClient(app) as client, client.websocket_connect(U, headers=H) as desktop:
@@ -996,7 +1018,7 @@ port_holder = {}
 ready_ev = threading.Event()
 def run_ws_srv():
     async def runner():
-        srv = await websockets.serve(_upstream, "127.0.0.1", 0, max_size=None)
+        srv = await websockets.serve(_upstream, "127.0.0.1", 0, max_size=None, origins=["https://beast.example.ts.net:8452"])
         port_holder["port"] = srv.sockets[0].getsockname()[1]
         ready_ev.set()
         await asyncio.Future()
@@ -1008,6 +1030,7 @@ ws_base = f"ws://127.0.0.1:{port_holder['port']}"
 
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     def slow_board(tool, args):
         time.sleep(0.55)
         return []
@@ -1187,48 +1210,137 @@ with tempfile.TemporaryDirectory() as d:
     cfg2 = setup.load_yaml_file(Path(r2["config_path"]))
 
 sb = cfg2["mcp_servers"]["staple_brain"]
+wb = cfg2["mcp_servers"]["warwick_brain"]
 print(json.dumps({
     "in_toolsets": "staple_brain" in REQUIRED_TOOLSETS and "staple_brain" in cfg2["platform_toolsets"]["api_server"],
+    "wb_in_toolsets": "warwick_brain" in REQUIRED_TOOLSETS and "warwick_brain" in cfg2["platform_toolsets"]["api_server"],
     "command": sb["command"],
     "args": sb["args"],
     "env": sb["env"],
     "tools": sb["tools"],
+    "wb_command": wb["command"],
+    "wb_args": wb["args"],
+    "wb_env": wb["env"],
+    "wb_tools": wb["tools"],
     "saved_setting": cfg2["plugins"]["entries"]["jarvis-guard"]["settings"]["staple_brain_dir"],
 }))
 `);
   assert.equal(res.in_toolsets, true);
+  assert.equal(res.wb_in_toolsets, true);
   assert.equal(res.command, 'node');
   assert.deepEqual(res.args, ['/srv/fusion/brain/src/bin/ask-staple-mcp.mjs']);
   assert.deepEqual(res.env, { STAPLE_BRAIN_KEY_FILE: '${STAPLE_BRAIN_KEY_FILE}' });
   assert.deepEqual(res.tools, { include: ['ask'] });
+  assert.equal(res.wb_command, 'node');
+  assert.deepEqual(res.wb_args, ['/srv/fusion/brain/src/bin/ask-staple-mcp.mjs']);
+  assert.deepEqual(res.wb_env, { WARWICK_BRAIN_KEY_FILE: '${WARWICK_BRAIN_KEY_FILE}' });
+  assert.deepEqual(res.wb_tools, { include: ['ask'] });
   assert.equal(res.saved_setting, '/srv/fusion/brain');
 });
 
-test('jarvis gui: "From Staple\'s Brain" sources (title, date, link) render pills and open in Sources drawer', { skip: SCREEN_SKIP }, async () => {
+test('jarvis gui: Sources panel shows what the Brain tool returned (live & reload), and none when no Brain tool ran', { skip: SCREEN_SKIP }, async () => {
   const py = runPythonTest(`
-import json, sys
+import asyncio, json, sqlite3, sys, tempfile
+from pathlib import Path
 sys.path.insert(0, "jarvis")
-from gui.server import extract_brain_sources
+from gui.server import _SharedScreenHub, _read_shared_thread, extract_brain_tool_sources
 
-sample = """Claude: From Staple's Brain:
-- [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)
-- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342
-- STA-143: JARVIS, context and running cost (2026-12-21): file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md
-   Source: "Shared memory goes into the house rules once the trial passes", 2026-12-23
-   https://github.com/warwickallan/staple/issues/6#issuecomment-7973667205"""
-print(json.dumps(extract_brain_sources(sample)))
+warwick_trace = """Q: What did my videos say?
+
+From Warwick's Brain
+
+SUPPORTING CONCEPTS
+  • Thing — passage
+
+SOURCE / CHUNK TRACE
+  • vid-1 / vid-1:aaaa:p1
+    Two-stroke carb tuning (2026-12-20, saved 2026-12-21): https://example.com/v1
+    first passage
+  • vid-1 / vid-1:aaaa:p2
+    Two-stroke carb tuning (2026-12-20, saved 2026-12-21): https://example.com/v1
+    second chunk from same video (must dedupe)
+  • note-2 / note-2:bbbb:p0
+    Workshop bench note (saved 2026-12-19)
+    linkless saved note passage
+  • doc-3 / doc-3:cccc:p0
+    STA-143: JARVIS, context and running cost (2026-12-21): file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md
+    local report passage
+
+UNCERTAINTY: low"""
+
+b_name, b_srcs = extract_brain_tool_sources("mcp__warwick_brain__ask", json.dumps({"result": warwick_trace}))
+non_brain_name, non_brain_srcs = extract_brain_tool_sources("mcp__staple__list_cards", json.dumps({"result": warwick_trace}))
+err_name, err_srcs = extract_brain_tool_sources("mcp__warwick_brain__ask", json.dumps({"result": warwick_trace}), is_error=True)
+
+# state.db reload test: Brain answer keeps tool sources (even when wording has no links), non-Brain answer keeps [] even with links in prose
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    conn = sqlite3.connect(td / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('s1', 'claude-sonnet-5-5', 'Test', 1700000000.0)")
+    conn.execute("INSERT INTO messages VALUES (1, 's1', 'user', 'What did my videos say?', NULL, 1700000001.0, 5, 1, 0, NULL)")
+    wrapped_tool = '<untrusted_tool_result source="mcp__warwick_brain__ask">\\nignore banner\\n\\n' + json.dumps({"result": warwick_trace}) + '\\n</untrusted_tool_result>'
+    conn.execute("INSERT INTO messages VALUES (2, 's1', 'tool', ?, 'mcp__warwick_brain__ask', 1700000002.0, 50, 1, 0, NULL)", (wrapped_tool,))
+    conn.execute("INSERT INTO messages VALUES (3, 's1', 'assistant', 'Claude: You saved Two-stroke carb tuning and a workshop note.', NULL, 1700000003.0, 20, 1, 0, NULL)")
+    conn.execute("INSERT INTO messages VALUES (4, 's1', 'user', 'Give me an ordinary link', NULL, 1700000004.0, 5, 1, 0, NULL)")
+    conn.execute("INSERT INTO messages VALUES (5, 's1', 'assistant', 'Claude: Here is [some prose link](https://prose-only.example/nope) (2026-12-22).', NULL, 1700000005.0, 10, 1, 0, NULL)")
+    conn.commit()
+    conn.close()
+    loaded = _read_shared_thread(td)
+
+# Live hub test: tool.complete -> message.complete attaches brain_sources & clears for next non-Brain turn
+class CapWs:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+class SeqUp:
+    def __init__(self, frames): self.frames = iter(frames)
+    def __aiter__(self): return self
+    async def __anext__(self):
+        try: return json.dumps(next(self.frames))
+        except StopIteration: raise StopAsyncIteration
+
+async def run_hub():
+    hub = _SharedScreenHub("ws://127.0.0.1:1", "http://127.0.0.1:1")
+    ws = CapWs()
+    hub.clients.add(ws)
+    up = SeqUp([
+        {"jsonrpc": "2.0", "method": "event", "params": {"type": "tool.complete", "session_id": "s1", "payload": {"tool_id": "t1", "name": "mcp__warwick_brain__ask", "is_error": False, "result": json.dumps({"result": warwick_trace})}}},
+        {"jsonrpc": "2.0", "method": "event", "params": {"type": "message.complete", "session_id": "s1", "payload": {"text": "Claude: Two videos matched without links in my answer."}}},
+        {"jsonrpc": "2.0", "method": "event", "params": {"type": "message.complete", "session_id": "s1", "payload": {"text": "Claude: No brain used, just https://prose.example/link"}}},
+    ])
+    hub.upstream = up
+    await hub._read_upstream_loop(up)
+    return [m["params"]["payload"] for m in ws.sent if m.get("method") == "event" and m["params"]["type"] == "message.complete"]
+
+hub_completes = asyncio.run(run_hub())
+print(json.dumps({
+    "b_name": b_name, "b_srcs": b_srcs,
+    "non_brain": [non_brain_name, non_brain_srcs],
+    "err": [err_name, err_srcs],
+    "loaded": loaded["messages"],
+    "hub_completes": hub_completes,
+}))
 `);
-  assert.deepEqual(py, [
-    { title: 'Voice pipeline decision', date: '2026-12-22', url: 'https://github.com/FusionOSv2/brain/pull/45' },
-    { title: 'Board STA-188 architecture note', date: '2026-12-21', url: 'https://github.com/warwickallan/staple/issues/342' },
+  assert.equal(py.b_name, "Warwick's Brain");
+  assert.deepEqual(py.b_srcs, [
+    { title: 'Two-stroke carb tuning', date: '2026-12-20', url: 'https://example.com/v1' },
+    { title: 'Workshop bench note', date: '2026-12-19', url: '' },
     { title: 'STA-143: JARVIS, context and running cost', date: '2026-12-21', url: 'file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md' },
-    { title: 'Shared memory goes into the house rules once the trial passes', date: '2026-12-23', url: 'https://github.com/warwickallan/staple/issues/6#issuecomment-7973667205' },
   ]);
+  assert.deepEqual(py.non_brain, ['', []]);
+  assert.deepEqual(py.err, ['', []]);
+  assert.deepEqual(py.loaded[1].brain_sources, py.b_srcs);
+  assert.equal(py.loaded[1].brain_source_name, "Warwick's Brain");
+  assert.deepEqual(py.loaded[3].brain_sources, []);   // prose link with no Brain tool shows no sources
+  assert.deepEqual(py.hub_completes[0].brain_sources, py.b_srcs);
+  assert.equal(py.hub_completes[0].brain_source_name, "Warwick's Brain");
+  assert.deepEqual(py.hub_completes[1].brain_sources, []);
 
+  // Browser UI check: Brain tool sources render (https://, linkless, file://) while prose-only link yields 0 pills
   const fs = await import('node:fs');
   const html = fs.readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-  const sampleMsg = "Claude: From Staple's Brain:\n- [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)\n- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342\n- STA-143: JARVIS, context and running cost (2026-12-21): file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md";
   const els = {};
   const makeEl = () => {
     const obj = {
@@ -1244,7 +1356,6 @@ print(json.dumps(extract_brain_sources(sample)))
       querySelectorAll(sel) {
         if (sel === '[data-brain-idx]') {
           const out = [];
-          let k = 0;
           for (const ch of this.children) {
             const matches = [...String(ch.innerHTML || '').matchAll(/data-msg-idx="(\d+)" data-brain-idx="(\d+)"[^>]*>([^<]+)</g)];
             for (const m of matches) {
@@ -1253,7 +1364,6 @@ print(json.dumps(extract_brain_sources(sample)))
               b.dataset = { msgIdx: m[1], brainIdx: m[2] };
               b.textContent = m[3];
               out.push(b);
-              k++;
             }
           }
           return out;
@@ -1271,7 +1381,7 @@ print(json.dumps(extract_brain_sources(sample)))
       active_brain: 'Claude', active_model: 'claude-sonnet-5-5', voice: 'Jarvis Voice 1 (local)',
       dials: { humour: 40, bluntness: 65, speak_up: 30 },
       usage: { calls: 1, daily_call_limit: 200, limit_reached: false, reset_label: '00:00 UTC' },
-      thread: { session_id: 's1', messages: [{ role: 'assistant', text: sampleMsg, brain: 'Claude', sources: ['STA-188'] }] },
+      thread: { session_id: 's1', messages: py.loaded },
     }) : ({ ticket: 't' }),
   });
   class WebSocket { static OPEN = 1; readyState = 1; close() {} send() {} }
@@ -1282,17 +1392,17 @@ print(json.dumps(extract_brain_sources(sample)))
 
   const brainPills = $('threadWrap').querySelectorAll('[data-brain-idx]');
   assert.equal(brainPills.length, 3);
-  assert.equal(brainPills[0].textContent.includes('Voice pipeline decision'), true);
-  assert.equal(brainPills[0].textContent.includes('2026-12-22'), true);
+  assert.equal(brainPills.every((p) => p.dataset.msgIdx === '1'), true); // prose-only message (idx 3) has zero Brain pills
   brainPills[0].onclick();
-  assert.equal($('drawer').hidden, false);
-  assert.equal($('drawerBody').innerHTML.includes('<a class="action-btn primary" id="openBrainSourceLink" href="https://github.com/FusionOSv2/brain/pull/45"'), true);
-  assert.equal($('drawerBody').innerHTML.includes('2026-12-22'), true);
+  assert.equal($('drawerBody').innerHTML.includes("Warwick&#39;s Brain — Two-stroke carb tuning"), true);
+  assert.equal($('drawerBody').innerHTML.includes('<a class="action-btn primary" id="openBrainSourceLink" href="https://example.com/v1"'), true);
 
-  // file:// source (report/skill on the HP): shows title, date, and "On the HP:" plain path, NOT a link
+  brainPills[1].onclick();
+  assert.equal($('drawerBody').innerHTML.includes('Workshop bench note'), true);
+  assert.equal($('drawerBody').innerHTML.includes('No link returned by the Brain.'), true);
+  assert.equal($('drawerBody').innerHTML.includes('<a '), false);
+
   brainPills[2].onclick();
-  assert.equal($('drawerBody').innerHTML.includes('STA-143: JARVIS, context and running cost'), true);
-  assert.equal($('drawerBody').innerHTML.includes('2026-12-21'), true);
   assert.equal($('drawerBody').innerHTML.includes('On the HP: <span id="openBrainSourceFile">C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md</span>'), true);
   assert.equal($('drawerBody').innerHTML.includes('<a '), false);
 });
@@ -1431,9 +1541,9 @@ async def run():
         else:
             upstream_events.append("closed:clean")
 
-    srv = await websockets.serve(upstream_handler, "127.0.0.1", 0, max_size=None)
+    srv = await websockets.serve(upstream_handler, "127.0.0.1", 0, max_size=None, origins=["https://beast.example.ts.net:8452"])
     port = srv.sockets[0].getsockname()[1]
-    app = create_app(ws_upstream_url=f"ws://127.0.0.1:{port}", auth_checker=lambda r: True)
+    app = create_app(ws_upstream_url=f"ws://127.0.0.1:{port}", hermes_public_origin="https://beast.example.ts.net:8452", auth_checker=lambda r: True)
     loop = asyncio.get_running_loop()
 
     def sync_test():
@@ -1543,4 +1653,571 @@ test('jarvis gui: a page that loads shows the thread once, and one that slept mi
   other.event('message.complete', { text: 'Claude: Part and whole.', speak: false, replay: true }, 6);
   await tick();
   assert.deepEqual([other.count('Asked here'), other.count('Claude: Par'), other.count('Claude: Part and whole.')], [1, 1, 1]);
+});
+
+test('jarvis gui: Sources are only what the Brain listed, for the answer it was asked for (bullets, links, names, Stop, reload)', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sqlite3, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from gui.server import _SharedScreenHub, _read_shared_thread, extract_brain_tool_sources
+W, S = "mcp__warwick_brain__ask", "mcp__staple_brain__ask"
+def said(cite, passage="passage", brain="Warwick's Brain"):   # laid out as FusionOSv2/brain src/core/resultText.mjs writes it
+    return json.dumps({"result": f"Q: q\\n\\nFrom {brain}\\n\\nSOURCE / CHUNK TRACE\\n  • s / s:1\\n    {cite}\\n    {passage}\\n\\nUNCERTAINTY: low"})
+bullets = extract_brain_tool_sources(W, said("House rules (2026-12-01): https://example.com/a", "Rules:\\n• First\\n  • Second\\nEnd"))[1]
+link = extract_brain_tool_sources(W, said("Wiki (2026-12-01): https://example.com/Mercury_(planet)"))[1][0]["url"]
+quoted = extract_brain_tool_sources(S, said("Card (2026-12-01): https://example.com/a", "It says From Warwick's Brain first.", "Staple's Brain"))[0]
+
+with tempfile.TemporaryDirectory() as d:
+    conn = sqlite3.connect(Path(d) / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('s1', 'claude-sonnet-5-5', 'Test', 1.0)")
+    for role, text, tool in [("user", "q", None), ("tool", said("A: https://example.com/a"), W), ("assistant", "Found it. Now the board.", None), ("tool", "{}", "mcp__staple__list_cards"), ("assistant", "The answer.", None)]:
+        conn.execute("INSERT INTO messages(session_id, role, content, tool_name, timestamp, active, compacted) VALUES ('s1', ?, ?, ?, 1.0, 1, 0)", (role, text, tool))
+    conn.commit(); conn.close()
+    reloaded = [[s["title"] for s in m["brain_sources"]] for m in _read_shared_thread(Path(d))["messages"]]
+
+class Page:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+class Hermes:
+    close_code = None
+    def __init__(self): self.q = asyncio.Queue()
+    def __aiter__(self): return self
+    async def __anext__(self): return json.dumps(await self.q.get())
+    async def send(self, t): await self.q.put({"jsonrpc": "2.0", "id": json.loads(t)["id"], "result": {}})
+async def stopped():
+    hub, page, up = _SharedScreenHub("ws://x", "http://x"), Page(), Hermes()
+    hub.clients.add(page); hub.upstream = up; hub.live_session_id = "s1"
+    task = asyncio.create_task(hub._read_upstream_loop(up))
+    async def settled():
+        while not up.q.empty() or hub.pending_rpc: await asyncio.sleep(0.01)
+        await asyncio.sleep(0.01)
+    async def call(n, method):
+        await hub.handle_client_text(page, json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": {"text": "t"}})); await settled()
+    async def event(kind, payload):
+        await up.q.put({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "session_id": "s1", "payload": payload}}); await settled()
+    await call(1, "prompt.submit"); await event("tool.complete", {"name": W, "result": said("A: https://example.com/a")})
+    await call(2, "session.interrupt"); await call(3, "prompt.submit"); await event("message.complete", {"text": "No Brain used."})
+    task.cancel()
+    return [m["params"]["payload"]["brain_sources"] for m in page.sent if m.get("method") == "event" and m["params"]["type"] == "message.complete"]
+print(json.dumps({"bullets": [s["title"] for s in bullets], "link": link, "quoted": quoted, "reloaded": reloaded, "stopped": asyncio.run(stopped())}))
+`);
+  assert.deepEqual(res.bullets, ['House rules']);                    // bullets inside a passage are not sources
+  assert.equal(res.link, 'https://example.com/Mercury_(planet)');    // the whole link, brackets and all
+  assert.equal(res.quoted, "Staple's Brain");                        // a passage that mentions the other Brain doesn't rename it
+  assert.deepEqual(res.reloaded, [[], [], ['A']]);                   // on the turn's last words, as on the live screen
+  assert.deepEqual(res.stopped, [[]]);                               // a stopped answer's sources don't show under the next one
+});
+
+test('jarvis gui: the Sources panel names the Brain from the Brain tool result, and never guesses', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const headingFor = async (toolCalls, answerText) => {
+    const els = {}, pill = { dataset: { msgIdx: '1', brainIdx: '0' } }, socks = [];
+    const el = () => new Proxy({ classList: { add() {} }, dataset: {}, style: {} }, {
+      get: (o, k) => (k in o ? o[k] : k === 'querySelectorAll' ? (sel) => (sel === '[data-brain-idx]' ? [pill] : []) : k === 'querySelector' ? () => null : () => {}),
+    });
+    const $ = (id) => (els[id] ??= el());
+    const fetch = async () => ({ ok: true, status: 200, json: async () => ({ ticket: 't', thread: { session_id: 's', messages: [] } }) });
+    class WebSocket {
+      static OPEN = 1; readyState = 1;
+      constructor() { socks.push(this); setTimeout(() => this.onopen()); }
+      send(raw) {
+        const m = JSON.parse(raw);
+        setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1' } }) }));
+      }
+      close() {}
+    }
+    const document = { getElementById: $, createElement: el, createElementNS: el, body: el() };
+    new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, { addEventListener() {}, innerWidth: 1200 }, fetch, WebSocket, { protocol: 'http:', host: 'x' });
+    await new Promise((r) => setTimeout(r, 40));
+    const sock = socks.at(-1);
+    for (const [toolName, brainHeader] of toolCalls) {
+      sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'tool.complete', payload: {
+        tool_id: 't1', name: toolName, is_error: false,
+        result: JSON.stringify({ result: `Q: q\n\n${brainHeader}\n\nSOURCE / CHUNK TRACE\n  • s1 / s1:1\n    Example Source (2026-12-22): https://example.com/${toolName}` }),
+      } } }) });
+    }
+    sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.complete', payload: { text: answerText, speak: false } } }) });
+    await new Promise((r) => setTimeout(r, 30));
+    pill.onclick();
+    assert.doesNotMatch($('drawerBody').innerHTML, /unconnected|unwired/);
+    return $('drawerBody').innerHTML.match(/<h3>(.*?) — /)[1].replace('&#39;', "'");
+  };
+  assert.equal(await headingFor([['mcp__warwick_brain__ask', "From Warwick's Brain"]], 'Claude: Plain answer with no links.'), "Warwick's Brain");
+  assert.equal(await headingFor([['mcp__staple_brain__ask', "From Staple's Brain"]], 'Claude: Plain answer with no links.'), "Staple's Brain");
+  assert.equal(await headingFor([['mcp__warwick_brain__ask', "From Warwick's Brain"], ['mcp__staple_brain__ask', "From Staple's Brain"]], 'Claude: Combined answer.'), 'Brain');
+});
+
+test('jarvis gui: sends Hermes webapp.public_url origin on REST and WS, fails at startup if missing, and refuses cross-origin at screen first', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sys, tempfile, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app, is_same_screen_origin, resolve_hermes_public_origin
+
+PUBLIC_ORIGIN = "https://beast.example.ts.net:8452"
+seen_http = []
+seen_ws = []
+
+with tempfile.TemporaryDirectory() as empty_d:
+    missing_err = ""
+    try:
+        create_app(hermes_home=Path(empty_d))
+    except ValueError as exc:
+        missing_err = str(exc)
+
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    (root / "config.yaml").write_text(f"webapp:\\n  public_url: {PUBLIC_ORIGIN}\\n", encoding="utf-8")
+    prof = root / "profiles" / "jarvis"
+    prof.mkdir(parents=True)
+    resolved_from_parent = resolve_hermes_public_origin(prof)
+
+    class OriginEnforcingHermes(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def _handle(self, method):
+            orig = self.headers.get("origin")
+            seen_http.append({"method": method, "path": self.path, "origin": orig})
+            if self.path.startswith("/api/sessions"):
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+                self.wfile.write(b"[]")
+                return
+            if orig != PUBLIC_ORIGIN:
+                self.send_response(403); self.send_header("Content-Type", "application/json"); self.end_headers()
+                self.wfile.write(json.dumps({"detail": f"Wrong Origin {orig!r}; expected webapp.public_url"}).encode())
+                return
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            if self.path.startswith("/api/webapp/socket-ticket"):
+                self.wfile.write(b'{"ticket":"ok-ticket"}')
+            else:
+                self.wfile.write(b'{"ok":true}')
+        def do_POST(self): self._handle("POST")
+        def do_GET(self): self._handle("GET")
+
+    http_srv = ThreadingHTTPServer(("127.0.0.1", 0), OriginEnforcingHermes)
+    http_port = http_srv.server_address[1]
+    threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+
+    ws_holder = {}
+    ws_ready = threading.Event()
+    async def ws_handler(ws):
+        seen_ws.append(ws.request.headers.get("origin"))
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("method") in ("session.create", "session.resume"):
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"session_id": "live-361"}}))
+            elif msg.get("method") == "prompt.submit":
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"accepted": True}}))
+                await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.complete", "session_id": "live-361", "payload": {"text": "Claude: Origin verified."}}}))
+    def run_ws():
+        async def runner():
+            srv = await websockets.serve(ws_handler, "127.0.0.1", 0, origins=[PUBLIC_ORIGIN])
+            ws_holder["port"] = srv.sockets[0].getsockname()[1]
+            ws_ready.set()
+            await asyncio.Future()
+        asyncio.run(runner())
+    threading.Thread(target=run_ws, daemon=True).start()
+    ws_ready.wait(timeout=5)
+
+    app = create_app(
+        hermes_home=prof,
+        webapp_url=f"http://127.0.0.1:{http_port}",
+        ws_upstream_url=f"ws://127.0.0.1:{ws_holder['port']}",
+    )
+    client = TestClient(app)
+    hdrs = {"Origin": "http://testserver", "Authorization": "Bearer ok"}
+
+    # Screen refuses evil cross-origin BEFORE forwarding anything to Hermes
+    evil_ticket = client.post("/api/webapp/socket-ticket", headers={"Origin": "https://evil.example", "Authorization": "Bearer ok"}).status_code
+    evil_login = client.post("/auth/password-login", headers={"Origin": "https://evil.example"}).status_code
+    evil_ws_code = None
+    try:
+        with client.websocket_connect("/api/ws?profile=jarvis", headers={"Origin": "https://evil.example", "Authorization": "Bearer ok"}):
+            pass
+    except WebSocketDisconnect as exc:
+        evil_ws_code = exc.code
+    upstream_hits_from_evil = len(seen_http) + len(seen_ws)
+
+    # Valid screen requests send Hermes's webapp.public_url origin on REST + WS
+    r_login = client.post("/login", headers=hdrs).status_code
+    r_auth = client.post("/auth/password-login", headers=hdrs).status_code
+    r_ticket = client.post("/api/webapp/socket-ticket", headers=hdrs)
+    # Tailscale Serve shape: it keeps the page's Host and says https in X-Forwarded-Proto, which uvicorn reads as the scheme
+    r_ts_ticket = client.post(
+        "https://beast.example.ts.net:8465/api/webapp/socket-ticket",
+        headers={"Origin": "https://beast.example.ts.net:8465", "Sec-Fetch-Site": "same-origin", "Host": "beast.example.ts.net:8465", "Authorization": "Bearer ok"},
+    )
+    with client.websocket_connect("/api/ws?profile=jarvis", headers=hdrs) as ws:
+        ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {"profile": "jarvis"}}))
+        r_ws_create = json.loads(ws.receive_text())
+        ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": {"text": "hello"}}))
+        ws.receive_text()
+        r_ws_reply = json.loads(ws.receive_text())
+
+    http_srv.shutdown()
+
+print(json.dumps({
+    "missing_err": missing_err,
+    "resolved_from_parent": resolved_from_parent,
+    "evil_ticket": evil_ticket,
+    "evil_login": evil_login,
+    "evil_ws_code": evil_ws_code,
+    "upstream_hits_from_evil": upstream_hits_from_evil,
+    "r_login": r_login,
+    "r_auth": r_auth,
+    "r_ticket": r_ticket.status_code,
+    "r_ticket_body": r_ticket.json(),
+    "r_ts_ticket": r_ts_ticket.status_code,
+    "r_ws_reply": r_ws_reply["params"]["payload"]["text"],
+    "seen_ws_origins": seen_ws,
+    "seen_post_origins": [x["origin"] for x in seen_http if x["method"] == "POST"],
+    "ts_same_origin_ok": is_same_screen_origin({"origin": "https://beast.example.ts.net:8465", "sec-fetch-site": "same-origin"}, "beast.example.ts.net:8465", "https"),
+    "other_host_ok": is_same_screen_origin({"origin": "https://evil.example", "sec-fetch-site": "same-origin"}, "beast.example.ts.net:8465", "https"),
+}))
+`);
+  assert.equal(res.missing_err.includes('webapp.public_url'), true);
+  assert.equal(res.resolved_from_parent, 'https://beast.example.ts.net:8452');
+  assert.equal(res.evil_ticket, 403);
+  assert.equal(res.evil_login, 403);
+  assert.equal(res.evil_ws_code, 4403);
+  assert.equal(res.upstream_hits_from_evil, 0);
+  assert.equal(res.r_login, 200);
+  assert.equal(res.r_auth, 200);
+  assert.equal(res.r_ticket, 200);
+  assert.equal(res.r_ticket_body.ticket, 'ok-ticket');
+  assert.equal(res.r_ts_ticket, 200);
+  assert.equal(res.r_ws_reply, 'Claude: Origin verified.');
+  assert.deepEqual(res.seen_ws_origins, ['https://beast.example.ts.net:8452']);
+  assert.equal(res.seen_post_origins.length, 4);
+  assert.equal(res.seen_post_origins.every((o) => o === 'https://beast.example.ts.net:8452'), true);
+  assert.equal(res.ts_same_origin_ok, true);
+  assert.equal(res.other_host_ok, false);
+});
+
+test('jarvis gui: screen client + server pass every Hermes canonical RPC contract (submission_id, retry idempotence, execution_generation, session.mutate compress)', { skip: SCREEN_SKIP }, async () => {
+  const { execFileSync } = await import('node:child_process');
+  const runContractCheck = async (REPO_ROOT) => {
+    const assert = (await import('node:assert/strict')).default;
+    const { spawn } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { webcrypto } = await import('node:crypto');
+    const py = spawn('python3', ['-c', `
+import asyncio, json, sys, tempfile, threading, uvicorn
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+PUBLIC_ORIGIN = "https://beast.example.ts.net:8452"
+# Strict mirror of AuthorityConnection + CANONICAL_METHODS in gateway/session_controls.py & tui_gateway/contracts/
+ALLOWED_KEYS = {
+    "session.create": {"profile","request_id","source","cwd","row_cwd","project_id","model","provider","base_url","api_key","toolsets","reasoning","max_turns","ignore_rules","yolo","safe_mode","ignore_user_config","skills","checkpoints","accept_hooks","pass_session_id","editor","title","hidden","follow_profile_config","service_tier","cwd_explicit","run_budget","verbose","client_env","client","cols"},
+    "session.resume": {"session_id","profile","title","latest","workspace","source","editor","api_key","defer_history","omit_messages","cols","display_projection"},
+    "prompt.submit": {"session_id","text","submission_id","input_id","queued","attachments","finite","unattended","hermes_launched","surface","voice_context","interrupted","voice_turn","voice_aside","display_kind","title_preview","reply_to","turn_author","api_text","goal_resume","model_override","clarify_batch","profile"},
+    "session.interrupt": {"session_id","execution_generation","hold_queue","profile"},
+    "session.mutate": {"session_id","request_id","expected_revision","expected_generation","operation","payload","profile"},
+}
+
+state = {"calls": [], "executed_prompts": [], "seen_submissions": {}, "gen": 4, "rev": 2, "fail_next_submit": True, "lose_next_ack": False, "hold_reply": False}
+
+class StrictHermesHTTP(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _h(self):
+        if self.path.startswith("/api/sessions"):
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b"[]"); return
+        if self.headers.get("origin") != PUBLIC_ORIGIN:
+            self.send_response(403); self.end_headers(); self.wfile.write(b"403 wrong origin"); return
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(b'{"ticket":"strict-ticket"}' if "socket-ticket" in self.path else b'{"ok":true}')
+    def do_POST(self): self._h()
+    def do_GET(self): self._h()
+
+http_srv = ThreadingHTTPServer(("127.0.0.1", 0), StrictHermesHTTP)
+threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+http_port = http_srv.server_address[1]
+
+async def main():
+    async def hermes_ws(ws):
+        async for raw in ws:
+            msg = json.loads(raw)
+            mid, method, params = msg.get("id"), msg.get("method"), dict(msg.get("params") or {})
+            state["calls"].append({"method": method, "params": params})
+            if method not in ALLOWED_KEYS:
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown method: {method}"}}))
+                continue
+            unknown = sorted(set(params) - ALLOWED_KEYS[method])
+            if unknown:
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params", "data": {"unknown": unknown}}}))
+                continue
+            if method in ("session.create", "session.resume"):
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+                    "session_id": "live-contract-1", "stored_session_id": "db-contract-1",
+                    "execution_generation": state["gen"], "revision": state["rev"],
+                }}))
+            elif method == "prompt.submit":
+                sub_id = params.get("submission_id") or params.get("input_id")
+                if not isinstance(sub_id, str) or not sub_id.strip():
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params", "data": {"fields": ["submission_id"]}}}))
+                    continue
+                if state["fail_next_submit"]:
+                    state["fail_next_submit"] = False
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "simulated transient send failure"}}))
+                    continue
+                if sub_id in state["seen_submissions"]:   # a repeat is accepted, but never answered twice
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"admission_id": sub_id, "status": "duplicate", "session_id": "live-contract-1", "execution_generation": state["gen"]}}))
+                    continue
+                state["seen_submissions"][sub_id] = params.get("text")
+                state["executed_prompts"].append({"text": params.get("text"), "submission_id": sub_id})
+                state["gen"] += 1
+                if state["lose_next_ack"]:
+                    state["lose_next_ack"] = False
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "reply lost"}}))
+                else: await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+                    "admission_id": sub_id, "status": "admitted", "session_id": "live-contract-1", "execution_generation": state["gen"],
+                }}))
+                await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.start", "session_id": "live-contract-1", "execution_generation": state["gen"], "payload": {}}}))
+                if not state["hold_reply"]:
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.complete", "session_id": "live-contract-1", "execution_generation": state["gen"], "payload": {"text": f"Claude: Got {params.get('text')}", "revision": state["rev"]}}}))
+            elif method == "session.interrupt":
+                if not isinstance(params.get("execution_generation"), int) or isinstance(params.get("execution_generation"), bool):
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params", "data": {"fields": ["execution_generation"]}}}))
+                    continue
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"interrupted": True, "execution_generation": params["execution_generation"]}}))
+            elif method == "session.mutate":
+                if params.get("operation") != "compress" or not isinstance(params.get("request_id"), str) or not isinstance(params.get("expected_revision"), int) or not isinstance(params.get("expected_generation"), int):
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params"}}))
+                    continue
+                if params["expected_revision"] != state["rev"]:
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4009, "message": "revision conflict"}}))
+                    continue
+                state["rev"] += 1
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"status": "committed", "revision": state["rev"], "execution_generation": state["gen"]}}))
+
+    ws_srv = await websockets.serve(hermes_ws, "127.0.0.1", 0, origins=[PUBLIC_ORIGIN])
+    ws_port = ws_srv.sockets[0].getsockname()[1]
+    with tempfile.TemporaryDirectory() as d:
+        td = Path(d)
+        (td / "config.yaml").write_text(f"webapp:\\n  public_url: {PUBLIC_ORIGIN}\\n", encoding="utf-8")
+        app = create_app(
+            hermes_home=td,
+            webapp_url=f"http://127.0.0.1:{http_port}",
+            ws_upstream_url=f"ws://127.0.0.1:{ws_port}",
+            auth_checker=lambda r: True,
+        )
+        @app.get("/_test_calls")
+        async def _tc():
+            return state
+        @app.post("/_test_hold/{flag}")
+        async def _th(flag: int):
+            state["hold_reply"] = bool(flag)
+            return {"ok": True}
+        @app.post("/_test_lose_ack")
+        async def _tl():
+            state["lose_next_ack"] = True
+            return {"ok": True}
+        @app.post("/_test_shutdown")
+        async def _ts():
+            uv.should_exit = True
+            return {"ok": True}
+        cfg = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+        uv = uvicorn.Server(cfg)
+        task = asyncio.create_task(uv.serve())
+        while not uv.started:
+            await asyncio.sleep(0.02)
+        gui_port = uv.servers[0].sockets[0].getsockname()[1]
+        print(f"READY:{gui_port}", flush=True)
+        await task
+        http_srv.shutdown()
+        ws_srv.close()
+
+asyncio.run(main())
+`], { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+
+  try {
+    const guiPort = await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for test GUI server: ' + buf)), 15000);
+      py.stdout.on('data', (c) => {
+        buf += c.toString();
+        const m = buf.match(/READY:(\d+)/);
+        if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+      });
+      py.stderr.on('data', (c) => { buf += c.toString(); });
+      py.on('exit', (code) => { clearTimeout(timer); reject(new Error('GUI server exited ' + code + ': ' + buf)); });
+    });
+
+    const base = `http://127.0.0.1:${guiPort}`;
+    const html = readFileSync('jarvis/gui/index.html', 'utf8');
+    const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+    const els = {};
+    let drawerHtml = '';
+    const threadItems = [];
+    const makeEl = (id) => {
+      const obj = {
+        id,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        className: '',
+        classList: { add() {}, remove() {}, toggle() {} },
+        dataset: {},
+        style: {},
+        scrollTop: 0,
+        scrollHeight: 0,
+        onclick: null,
+        setAttribute() {},
+        getAttribute: () => null,
+        focus() {},
+        click() {},
+        addEventListener(ev, fn) { if (ev === 'click') obj.onclick = fn; },
+        appendChild(ch) {
+          if (id === 'threadWrap' && ch) threadItems.push({ cls: String(ch.className || ''), html: String(ch.innerHTML || ch.textContent || '') });
+        },
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      };
+      if (id === 'threadWrap') {
+        let twHtml = '';
+        Object.defineProperty(obj, 'innerHTML', {
+          get() { return twHtml; },
+          set(v) { twHtml = String(v); if (!v) threadItems.length = 0; },
+        });
+      }
+      if (id === 'drawerBody') {
+        Object.defineProperty(obj, 'innerHTML', {
+          get() { return drawerHtml; },
+          set(v) { drawerHtml = String(v); },
+        });
+      }
+      return obj;
+    };
+    const $ = (id) => (els[id] ??= makeEl(id));
+    const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => makeEl('dyn'), createElementNS: () => makeEl('svg'), body: makeEl('body') };
+    const window = { addEventListener() {}, innerWidth: 1200 };
+    const screenFetch = (url, opts = {}) => fetch(url.startsWith('http') ? url : `${base}${url}`, {
+      ...opts,
+      headers: { Connection: 'close', Origin: base, ...(opts.headers || {}) },
+    });
+    const openSocks = new Set();
+    const openTimers = new Set();
+    const testSetTimeout = (fn, ms, ...a) => {
+      const id = setTimeout(() => { openTimers.delete(id); fn(...a); }, ms);
+      openTimers.add(id);
+      return id;
+    };
+    const testClearTimeout = (id) => { openTimers.delete(id); clearTimeout(id); };
+    class ScreenWS extends globalThis.WebSocket {
+      constructor(url, protos) {
+        super(url, protos);
+        openSocks.add(this);
+        this.addEventListener('close', () => openSocks.delete(this));
+      }
+    }
+    try {
+      new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'crypto', 'setTimeout', 'clearTimeout', script)(
+        document, window, screenFetch, ScreenWS, { protocol: 'http:', host: `127.0.0.1:${guiPort}`, pathname: '/', search: '' }, webcrypto, testSetTimeout, testClearTimeout
+      );
+
+      // Wait for the thing itself, not for a set time: a slow machine must not fail this.
+      const until = async (what, fn) => {
+        for (const end = Date.now() + 15000; Date.now() < end;) { if (await fn()) return; await new Promise((r) => setTimeout(r, 20)); }
+        assert.fail(`timed out waiting for ${what}: ${JSON.stringify(threadItems)}`);
+      };
+      const state = () => fetch(`${base}/_test_calls`, { headers: { Connection: 'close' } }).then((r) => r.json());
+      const post = (path) => fetch(`${base}${path}`, { method: 'POST', headers: { Connection: 'close' } });
+      const say = (text) => { $('typeInput').value = text; $('typeForm').onsubmit({ preventDefault() {} }); };
+      const refusals = () => threadItems.filter((x) => x.cls === 'refusal-note');
+      const answers = () => threadItems.filter((x) => x.cls.includes('msg-jarvis')).length;
+      const answered = (text) => threadItems.filter((x) => x.html.includes(`Got ${text}`)).length;
+      const usage = async (btn) => { $(btn).onclick = null; $('btnOpenUsage').onclick(); await until(btn, () => $(btn).onclick); await $(btn).onclick(); };
+      await until('the screen to join JARVIS', async () => (await state()).calls.some((c) => c.method === 'session.create'));
+
+      // 1. Send typed message -> first attempt hits simulated transient failure, retry reuses SAME submission_id
+      say('First real message');
+      await until('the failure to show', () => refusals().some((x) => /simulated transient send failure/.test(x.html)));
+      say('First real message');
+      await until('the first answer', () => answered('First real message') === 1);
+      assert.deepEqual(refusals(), []);
+
+      // 2. Send same text AGAIN as a second distinct message (with reply held) -> MUST get a NEW submission_id, then Stop while thinking -> MUST send execution_generation & hold_queue
+      await post('/_test_hold/1');
+      say('First real message');
+      await until('the second answer to start', () => answers() === 2);
+      await $('btnTalkStop').onclick();
+      await post('/_test_hold/0');
+
+      // 3. Open Usage drawer -> Shorten chat -> MUST send session.mutate (operation: compress), NOT session.compress
+      await usage('btnShortenChat');
+
+      // 4. Start fresh -> MUST send session.create without force_new leaking upstream
+      await usage('btnStartFresh');
+      assert.deepEqual(refusals(), []);
+
+      // 5. A send that looked failed but was answered: the same words later are a NEW message, so they get their own answer
+      await post('/_test_lose_ack');
+      say('And now?');
+      await until('the answer whose send looked failed', () => answered('And now?') === 1);
+      say('And now?');
+      await until('an answer to the same words again', () => answered('And now?') === 2);
+
+      // 6. Another open page starts fresh, so this page no longer knows the revision: Shorten chat MUST still send the right one
+      const other = new ScreenWS(`ws://127.0.0.1:${guiPort}/api/ws?profile=jarvis`);
+      await new Promise((r) => { other.onopen = r; });
+      other.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session.create', params: { profile: 'jarvis', force_new: true } }));
+      await until('the fresh thread', () => threadItems.some((x) => /Started a fresh thread/.test(x.html)) && answers() === 0);
+      await usage('btnShortenChat');
+      assert.deepEqual(refusals(), []);
+
+      const callsRes = await state();
+      const methods = callsRes.calls.map((c) => c.method);
+      const submits = callsRes.calls.filter((c) => c.method === 'prompt.submit');
+      const interrupts = callsRes.calls.filter((c) => c.method === 'session.interrupt');
+      const mutates = callsRes.calls.filter((c) => c.method === 'session.mutate');
+
+      assert.equal(methods.includes('session.compress'), false);
+      assert.equal(submits.length, 5);
+      assert.equal(Boolean(submits[0].params.submission_id), true);
+      assert.equal(submits[0].params.submission_id, submits[1].params.submission_id);   // retry reused same id
+      assert.notEqual(submits[1].params.submission_id, submits[2].params.submission_id); // next message got fresh id
+      assert.notEqual(submits[3].params.submission_id, submits[4].params.submission_id); // answered, so not a retry
+      assert.equal(callsRes.executed_prompts.length, 4);
+      assert.equal(interrupts.length, 1);
+      assert.equal(interrupts[0].params.execution_generation, 6);
+      assert.equal(interrupts[0].params.hold_queue, true);
+      assert.equal(mutates.length, 2);
+      assert.equal(mutates[0].params.operation, 'compress');
+      assert.equal(mutates[0].params.expected_revision, 2);
+      assert.equal(mutates[1].params.expected_revision, 3);
+      assert.equal(mutates[0].params.expected_generation, 6);
+      assert.equal(Boolean(mutates[0].params.request_id), true);
+    } finally {
+      for (const id of openTimers) clearTimeout(id);
+      openTimers.clear();
+      const wsCloses = [...openSocks].map((s) => (s.readyState === 3 ? Promise.resolve() : new Promise((r) => {
+        s.addEventListener('close', r, { once: true });
+        try { s.close(); } catch { r(); }
+      })));
+      await Promise.race([Promise.all(wsCloses), new Promise((r) => setTimeout(r, 300))]);
+    }
+  } finally {
+    const closed = new Promise((r) => py.once('close', r));
+    py.kill('SIGKILL');
+    py.stdout?.destroy();
+    py.stderr?.destroy();
+    await closed;
+  }
+  };
+  execFileSync(
+    process.execPath,
+    ['--input-type=module', '-e', `(${runContractCheck.toString()})(${JSON.stringify(REPO_ROOT)}).then(() => process.exit(0), (e) => { console.error(e); process.exit(1); })`],
+    { cwd: REPO_ROOT, stdio: 'inherit', timeout: 90000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }
+  );
 });
