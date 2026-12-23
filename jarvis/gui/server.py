@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -502,7 +503,48 @@ def _infer_brain_from_text(txt: str, default_model: str = "") -> str:
     return "Gemini" if "gemini" in (default_model or "").lower() else "Claude"
 
 
-def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: str = "", shortened_at: float = 0.0) -> dict[str, Any]:
+_MERGED_PRIOR_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
+_MERGED_SUMMARY_DELIM = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+_COMPACTION_NOTE_HEADER = "[CONTEXT COMPACTION"
+_SUMMARY_END_MARKERS = (
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---",
+    "--- END OF CONTEXT SUMMARY ---",
+)
+
+
+def _is_compressed_summary_flag(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return bool(val)
+    if isinstance(val, (int, float)):
+        return val != 0
+    s = str(val).strip().lower()
+    return bool(s) and s not in ("0", "false", "no", "null", "none")
+
+
+def _unwrap_compressed_summary_text(txt: str, compressed_summary: Any) -> str:
+    """Hide Hermes's own hand-over note (_compressed_summary truthy), keeping any real prior/live ask inside a merged carrier."""
+    if not _is_compressed_summary_flag(compressed_summary):
+        return txt
+    # Hermes gives its marker a line to itself. The same words inside Warwick's own sentence are just text.
+    def split_at(text: str, markers: tuple[str, ...]) -> tuple[str, str] | None:
+        marker = "(?:" + "|".join(map(re.escape, markers)) + ")"
+        found = re.search(rf"^[ \t]*{marker}[ \t]*\r?$", text, re.M) or re.search(marker, text)
+        return (text[:found.start()].strip(), text[found.end():].strip()) if found else None
+
+    cur = txt.strip()
+    for _ in range(8):
+        merged = split_at(cur, (_MERGED_SUMMARY_DELIM,))
+        if merged is not None and cur.startswith(_MERGED_PRIOR_HEADER):
+            cur = merged[0][len(_MERGED_PRIOR_HEADER):].strip()
+        else:
+            note = split_at(cur, _SUMMARY_END_MARKERS)
+            cur = note[1] if note is not None else ""
+        if not cur.startswith((_MERGED_PRIOR_HEADER, _COMPACTION_NOTE_HEADER)):
+            break   # what's left is what was really said; go round again only for an older note inside this one
+    return cur
+
+
+def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id: str = "", shortened_at: float | None = None) -> dict[str, Any]:
     """Read the latest active JARVIS thread from Hermes's existing state.db (read-only)."""
     db = hermes_home / "state.db"
     if not db.exists():
@@ -548,17 +590,22 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: s
         sid, model, title, parent_sid, started_at, sess_tok_sum = row
         msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
         tool_col = "tool_name" if "tool_name" in msg_cols else "NULL AS tool_name"
+        comp_col = "_compressed_summary" if "_compressed_summary" in msg_cols else "0 AS _compressed_summary"
         fetch_limit = max(int(limit) * 6, 120)
         msgs = conn.execute(
-            f"SELECT role, content, timestamp, {tool_col} FROM messages WHERE session_id = ? "
+            f"SELECT role, content, timestamp, {tool_col}, {comp_col} FROM messages WHERE session_id = ? "
             "AND role IN ('user', 'assistant', 'tool') AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0 "
             "ORDER BY id DESC LIMIT ?",
             (sid, fetch_limit),
         ).fetchall()
         msgs.reverse()
+        comp_cond = (
+            "COALESCE(compacted, 0) = 1 OR "
+            "(typeof(_compressed_summary) IN ('integer', 'real') AND _compressed_summary != 0) OR "
+            "(typeof(_compressed_summary) = 'text' AND length(trim(_compressed_summary)) > 0 AND lower(trim(_compressed_summary)) NOT IN ('0', 'false', 'no'))"
+        ) if "_compressed_summary" in msg_cols else "COALESCE(compacted, 0) = 1"
         comp_row = conn.execute(
-            "SELECT MAX(timestamp) FROM messages WHERE session_id = ? "
-            "AND (COALESCE(compacted, 0) = 1 OR (typeof(_compressed_summary) = 'text' AND length(trim(_compressed_summary)) > 0))",
+            f"SELECT MAX(timestamp) FROM messages WHERE session_id = ? AND ({comp_cond})",
             (sid,),
         ).fetchone()
         tok_row = conn.execute(
@@ -570,7 +617,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: s
         pending_brain_sources: list[dict[str, str]] = []
         pending_brain_names: list[str] = []
         turn_answer: dict[str, Any] | None = None   # as on the live screen, a turn's sources go with its last words
-        for role, content, ts, tool_name in msgs:
+        for role, content, ts, tool_name, compressed_summary in msgs:
             txt = str(content or "").strip()
             if role == "tool":
                 if is_brain_tool_name(tool_name):
@@ -580,6 +627,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 30, active_session_id: s
                     if b_srcs:
                         pending_brain_sources.extend(b_srcs)
                 continue
+            txt = _unwrap_compressed_summary_text(txt, compressed_summary)
             if not txt:
                 continue
             if role == "user":
