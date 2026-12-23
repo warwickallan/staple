@@ -31,6 +31,7 @@ import { useTaskPluginPanels, taskPluginPanelActivationKey } from "@/hooks/useTa
 import { useTaskBrowsers, useBrowserArrivals } from "@/hooks/useTaskBrowsers";
 import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../components/WorkspaceExportRecovery";
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
+import { isSystemHandledNotice, personRecoveryAction } from "../lib/person-recovery";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { AgentIdentity } from "@/components/AgentIdentity";
@@ -4400,17 +4401,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [issue, comments, optimisticComments, currentUserId, assignmentActivity],
   );
 
+  const waitingForPerson = isPreviousServerStopCause(issue?.activeRecoveryAction?.cause) ? null
+    : personRecoveryAction(issue?.status, issue?.activeRecoveryAction, issue?.interruption);
   const threadComments = useMemo(
     () =>
       mergeIssueComments(comments ?? [], optimisticComments)
-      .filter(comment => !(comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system"))
+      .filter(comment => !isSystemHandledNotice(comment, waitingForPerson))
       .map((comment) => {
         if ("clientId" in comment && comment.clientId)
           commentRenderKeys.current.set(comment.id, comment.clientId);
         const clientId = commentRenderKeys.current.get(comment.id);
         return clientId ? { ...comment, clientId } : comment;
       }),
-    [comments, optimisticComments],
+    [comments, optimisticComments, waitingForPerson],
   );
   const breadcrumbTitle = issue?.title ?? issueHeaderSeed?.title ?? "";
   const breadcrumbIdentifier =
@@ -8989,7 +8992,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   stalledDependencies={issue.stalledDependencies}
                   successfulRunHandoff={issue.successfulRunHandoff ?? null}
                   scheduledRetry={issue.scheduledRetry ?? null}
-                  recoveryAction={issue.interruption?.responsibility === "system" || isPreviousServerStopCause(issue.activeRecoveryAction?.cause) ? null : issue.activeRecoveryAction ?? null}
+                  recoveryAction={(issue.interruption?.responsibility === "system" && !waitingForPerson) || isPreviousServerStopCause(issue.activeRecoveryAction?.cause) ? null : issue.activeRecoveryAction ?? null}
                   onResolveRecoveryAction={handleResolveRecoveryAction}
                   onReissueIsolatedRecoveryAction={
                     handleReissueIsolatedRecoveryAction
@@ -9209,7 +9212,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   resumeAssigneePending={resumeAssigneeAgent.isPending}
                   onTryAgainNoLiveExecutionPath={
-                    issue.status === "blocked" && !issue.interruption && issue.activeRecoveryAction
+                    issue.status === "blocked" && issue.activeRecoveryAction
+                      && (!issue.interruption || (waitingForPerson && canResolveBoardRecoveryAction && issue.executionBlocker?.canRetry !== false))
                       ? handleTryAgainNoLiveExecutionPath
                       : undefined
                   }
