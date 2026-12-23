@@ -1780,7 +1780,7 @@ ALLOWED_KEYS = {
     "session.mutate": {"session_id","request_id","expected_revision","expected_generation","operation","payload","profile"},
 }
 
-state = {"calls": [], "executed_prompts": [], "seen_submissions": {}, "gen": 4, "rev": 2, "fail_next_submit": True, "hold_reply": False}
+state = {"calls": [], "executed_prompts": [], "seen_submissions": {}, "gen": 4, "rev": 2, "fail_next_submit": True, "lose_next_ack": False, "hold_reply": False}
 
 class StrictHermesHTTP(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -1825,11 +1825,16 @@ async def main():
                     state["fail_next_submit"] = False
                     await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "simulated transient send failure"}}))
                     continue
-                if sub_id not in state["seen_submissions"]:
-                    state["seen_submissions"][sub_id] = params.get("text")
-                    state["executed_prompts"].append({"text": params.get("text"), "submission_id": sub_id})
+                if sub_id in state["seen_submissions"]:   # a repeat is accepted, but never answered twice
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"admission_id": sub_id, "status": "duplicate", "session_id": "live-contract-1", "execution_generation": state["gen"]}}))
+                    continue
+                state["seen_submissions"][sub_id] = params.get("text")
+                state["executed_prompts"].append({"text": params.get("text"), "submission_id": sub_id})
                 state["gen"] += 1
-                await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+                if state["lose_next_ack"]:
+                    state["lose_next_ack"] = False
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "reply lost"}}))
+                else: await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
                     "admission_id": sub_id, "status": "admitted", "session_id": "live-contract-1", "execution_generation": state["gen"],
                 }}))
                 await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "message.start", "session_id": "live-contract-1", "execution_generation": state["gen"], "payload": {}}}))
@@ -1843,6 +1848,9 @@ async def main():
             elif method == "session.mutate":
                 if params.get("operation") != "compress" or not isinstance(params.get("request_id"), str) or not isinstance(params.get("expected_revision"), int) or not isinstance(params.get("expected_generation"), int):
                     await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4001, "message": "invalid_params"}}))
+                    continue
+                if params["expected_revision"] != state["rev"]:
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 4009, "message": "revision conflict"}}))
                     continue
                 state["rev"] += 1
                 await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"status": "committed", "revision": state["rev"], "execution_generation": state["gen"]}}))
@@ -1864,6 +1872,10 @@ async def main():
         @app.post("/_test_hold/{flag}")
         async def _th(flag: int):
             state["hold_reply"] = bool(flag)
+            return {"ok": True}
+        @app.post("/_test_lose_ack")
+        async def _tl():
+            state["lose_next_ack"] = True
             return {"ok": True}
         @app.post("/_test_shutdown")
         async def _ts():
@@ -1968,59 +1980,76 @@ asyncio.run(main())
         document, window, screenFetch, ScreenWS, { protocol: 'http:', host: `127.0.0.1:${guiPort}`, pathname: '/', search: '' }, webcrypto, testSetTimeout, testClearTimeout
       );
 
-      const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
-      await tick(250);
+      // Wait for the thing itself, not for a set time: a slow machine must not fail this.
+      const until = async (what, fn) => {
+        for (const end = Date.now() + 15000; Date.now() < end;) { if (await fn()) return; await new Promise((r) => setTimeout(r, 20)); }
+        assert.fail(`timed out waiting for ${what}: ${JSON.stringify(threadItems)}`);
+      };
+      const state = () => fetch(`${base}/_test_calls`, { headers: { Connection: 'close' } }).then((r) => r.json());
+      const post = (path) => fetch(`${base}${path}`, { method: 'POST', headers: { Connection: 'close' } });
+      const say = (text) => { $('typeInput').value = text; $('typeForm').onsubmit({ preventDefault() {} }); };
+      const refusals = () => threadItems.filter((x) => x.cls === 'refusal-note');
+      const answers = () => threadItems.filter((x) => x.cls.includes('msg-jarvis')).length;
+      const answered = (text) => threadItems.filter((x) => x.html.includes(`Got ${text}`)).length;
+      const usage = async (btn) => { $(btn).onclick = null; $('btnOpenUsage').onclick(); await until(btn, () => $(btn).onclick); await $(btn).onclick(); };
+      await until('the screen to join JARVIS', async () => (await state()).calls.some((c) => c.method === 'session.create'));
 
       // 1. Send typed message -> first attempt hits simulated transient failure, retry reuses SAME submission_id
-      $('typeInput').value = 'First real message';
-      $('typeForm').onsubmit({ preventDefault() {} });
-      await tick(150);
-      assert.equal(threadItems.some((x) => /simulated transient send failure/.test(x.html)), true);
-
-      $('typeInput').value = 'First real message';
-      $('typeForm').onsubmit({ preventDefault() {} });
-      await tick(150);
-      assert.deepEqual(threadItems.filter((x) => x.cls === 'refusal-note'), []);
+      say('First real message');
+      await until('the failure to show', () => refusals().some((x) => /simulated transient send failure/.test(x.html)));
+      say('First real message');
+      await until('the first answer', () => answered('First real message') === 1);
+      assert.deepEqual(refusals(), []);
 
       // 2. Send same text AGAIN as a second distinct message (with reply held) -> MUST get a NEW submission_id, then Stop while thinking -> MUST send execution_generation & hold_queue
-      await fetch(`${base}/_test_hold/1`, { method: 'POST', headers: { Connection: 'close' } });
-      $('typeInput').value = 'First real message';
-      $('typeForm').onsubmit({ preventDefault() {} });
-      await tick(150);
+      await post('/_test_hold/1');
+      say('First real message');
+      await until('the second answer to start', () => answers() === 2);
       await $('btnTalkStop').onclick();
-      await tick(100);
+      await post('/_test_hold/0');
 
-      // 4. Open Usage drawer -> Shorten chat -> MUST send session.mutate (operation: compress), NOT session.compress
-      $('btnOpenUsage').onclick();
-      await tick(80);
-      await $('btnShortenChat').onclick();
-      await tick(150);
+      // 3. Open Usage drawer -> Shorten chat -> MUST send session.mutate (operation: compress), NOT session.compress
+      await usage('btnShortenChat');
 
-      // 5. Start fresh -> MUST send session.create without force_new leaking upstream
-      $('btnOpenUsage').onclick();
-      await tick(80);
-      await $('btnStartFresh').onclick();
-      await tick(150);
-      assert.deepEqual(threadItems.filter((x) => x.cls === 'refusal-note'), []);
+      // 4. Start fresh -> MUST send session.create without force_new leaking upstream
+      await usage('btnStartFresh');
+      assert.deepEqual(refusals(), []);
 
-      const callsRes = await fetch(`${base}/_test_calls`, { headers: { Connection: 'close' } }).then((r) => r.json());
+      // 5. A send that looked failed but was answered: the same words later are a NEW message, so they get their own answer
+      await post('/_test_lose_ack');
+      say('And now?');
+      await until('the answer whose send looked failed', () => answered('And now?') === 1);
+      say('And now?');
+      await until('an answer to the same words again', () => answered('And now?') === 2);
+
+      // 6. Another open page starts fresh, so this page no longer knows the revision: Shorten chat MUST still send the right one
+      const other = new ScreenWS(`ws://127.0.0.1:${guiPort}/api/ws?profile=jarvis`);
+      await new Promise((r) => { other.onopen = r; });
+      other.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session.create', params: { profile: 'jarvis', force_new: true } }));
+      await until('the fresh thread', () => threadItems.some((x) => /Started a fresh thread/.test(x.html)) && answers() === 0);
+      await usage('btnShortenChat');
+      assert.deepEqual(refusals(), []);
+
+      const callsRes = await state();
       const methods = callsRes.calls.map((c) => c.method);
       const submits = callsRes.calls.filter((c) => c.method === 'prompt.submit');
       const interrupts = callsRes.calls.filter((c) => c.method === 'session.interrupt');
       const mutates = callsRes.calls.filter((c) => c.method === 'session.mutate');
 
       assert.equal(methods.includes('session.compress'), false);
-      assert.equal(submits.length, 3);
+      assert.equal(submits.length, 5);
       assert.equal(Boolean(submits[0].params.submission_id), true);
       assert.equal(submits[0].params.submission_id, submits[1].params.submission_id);   // retry reused same id
       assert.notEqual(submits[1].params.submission_id, submits[2].params.submission_id); // next message got fresh id
-      assert.equal(callsRes.executed_prompts.length, 2);
+      assert.notEqual(submits[3].params.submission_id, submits[4].params.submission_id); // answered, so not a retry
+      assert.equal(callsRes.executed_prompts.length, 4);
       assert.equal(interrupts.length, 1);
       assert.equal(interrupts[0].params.execution_generation, 6);
       assert.equal(interrupts[0].params.hold_queue, true);
-      assert.equal(mutates.length, 1);
+      assert.equal(mutates.length, 2);
       assert.equal(mutates[0].params.operation, 'compress');
       assert.equal(mutates[0].params.expected_revision, 2);
+      assert.equal(mutates[1].params.expected_revision, 3);
       assert.equal(mutates[0].params.expected_generation, 6);
       assert.equal(Boolean(mutates[0].params.request_id), true);
     } finally {
@@ -2043,6 +2072,6 @@ asyncio.run(main())
   execFileSync(
     process.execPath,
     ['--input-type=module', '-e', `(${runContractCheck.toString()})(${JSON.stringify(REPO_ROOT)}).then(() => process.exit(0), (e) => { console.error(e); process.exit(1); })`],
-    { cwd: REPO_ROOT, stdio: 'inherit', timeout: 30000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }
+    { cwd: REPO_ROOT, stdio: 'inherit', timeout: 90000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }
   );
 });

@@ -782,6 +782,8 @@
       const matches = (last.text || "").match(/\b([A-Z]{2,6}-\d+)\b/g) || [];
       last.sources = [...new Set(matches)];
       last.brain_sources = extractBrainSources(last.text || "");
+      const asked = app.messages.filter((m) => m.role === "user").pop();
+      if (app.pendingSubmission && asked && asked.text === app.pendingSubmission.text) app.pendingSubmission = null;   // answered: the same words again are a new message
       if (last.text.startsWith("Gemini:") || modelStr.includes("gemini")) {
         last.brain = "Gemini";
         app.brain = "Gemini";
@@ -838,6 +840,7 @@
         const answered = th.messages[th.messages.length - 1].role === "assistant" && lastUser(th.messages) === lastUser(cur);
         if (answered || th.messages.length > cur.length) {
           app.messages = th.messages;
+          if (answered) app.pendingSubmission = null;
           if (answered && app.voiceState === "thinking") app.voiceState = "idle";
         } else if (tries > 0 && cur.length && (cur[cur.length - 1].streaming || cur[cur.length - 1].role === "user")) {
           setTimeout(() => syncAfterReconnect(tries - 1), 3000);   // still being answered: look again
@@ -1435,10 +1438,10 @@
             session_id: app.liveSessionId,
             profile: "jarvis",
             request_id: reqId,
-            expected_revision: typeof app.sessionRevision === "number" ? app.sessionRevision : 0,
             operation: "compress",
             payload: {},
           };
+          if (typeof app.sessionRevision === "number") params.expected_revision = app.sessionRevision;   // the server fills in what this page doesn't know
           if (typeof app.executionGeneration === "number") {
             params.expected_generation = app.executionGeneration;
           }

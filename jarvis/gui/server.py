@@ -675,14 +675,14 @@ class _SharedScreenHub:
             params["session_id"] = self.live_session_id
 
         if method == "session.interrupt":   # one Stop silences every open page
-            if params.get("execution_generation") is None and self.execution_generation is not None:
+            if self.execution_generation is not None:   # every page's calls pass here, so this is never older than the page's own
                 params["execution_generation"] = self.execution_generation
             await self.broadcast_event("turn.stopped", {}, skip=client_ws)
 
         if method == "session.mutate":
-            if params.get("expected_revision") is None and self.revision is not None:
+            if self.revision is not None:
                 params["expected_revision"] = self.revision
-            if params.get("operation") == "compress" and params.get("expected_generation") is None and self.execution_generation is not None:
+            if params.get("operation") == "compress" and self.execution_generation is not None:
                 params["expected_generation"] = self.execution_generation
 
         if method == "prompt.submit":
