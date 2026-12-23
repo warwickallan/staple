@@ -1259,6 +1259,7 @@
       const safeFileRe = new RegExp("^file://", "i");
       const safeHref = (bSrc && safeHttpRe.test(bSrc.url || "")) ? bSrc.url : "";
       const fileUri = (bSrc && safeFileRe.test(bSrc.url || "")) ? bSrc.url : "";
+      const hpPath = fileUri ? fileUri.replace(/^file:\/\/\/([A-Za-z]:)/i, "$1").replace(/^file:\/\/\/?/, "/") : "";
       const linkedCards = bSrc ? [...new Set((`${bSrc.title || ""} ${bSrc.url || ""}`).match(/\b([A-Z]{2,6}-\d+)\b/g) || [])] : [];
       body.innerHTML = `
         ${bSrc ? `
@@ -1266,7 +1267,7 @@
             <h3>Staple's Brain — ${esc(bSrc.title || "Source")}</h3>
             <div style="font-size:12px;color:var(--ink-soft);">Date: ${esc(bSrc.date || "unknown")}</div>
             ${safeHref ? `<div style="font-size:13px;word-break:break-all;margin:6px 0;"><a class="action-btn primary" id="openBrainSourceLink" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;text-decoration:none;">Open source ↗</a><div style="margin-top:6px;font-size:12px;color:var(--ink-soft);">${esc(safeHref)}</div></div>` : ""}
-            ${fileUri ? `<div style="font-size:12.5px;word-break:break-all;margin:6px 0;color:var(--ink-soft);">Local source reference (read-only): <code id="openBrainSourceFile">${esc(fileUri)}</code></div>` : ""}
+            ${hpPath ? `<div style="font-size:12.5px;word-break:break-all;margin:6px 0;color:var(--ink-soft);">On the HP: <span id="openBrainSourceFile">${esc(hpPath)}</span></div>` : ""}
             ${linkedCards.length ? `<div class="msg-sources">${linkedCards.map((cid) => `<button class="src-pill" type="button" data-pick-card="${esc(cid)}">Open ${esc(cid)}</button>`).join("")}</div>` : ""}
           </div>
         ` : ""}

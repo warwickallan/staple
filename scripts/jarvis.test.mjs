@@ -1228,7 +1228,7 @@ print(json.dumps(extract_brain_sources(sample)))
   const fs = await import('node:fs');
   const html = fs.readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-  const sampleMsg = "Claude: From Staple's Brain:\n- [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)\n- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342";
+  const sampleMsg = "Claude: From Staple's Brain:\n- [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)\n- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342\n- STA-143: JARVIS, context and running cost (2026-12-21): file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md";
   const els = {};
   const makeEl = () => {
     const obj = {
@@ -1281,13 +1281,20 @@ print(json.dumps(extract_brain_sources(sample)))
   await new Promise((r) => setTimeout(r, 40));
 
   const brainPills = $('threadWrap').querySelectorAll('[data-brain-idx]');
-  assert.equal(brainPills.length, 2);
+  assert.equal(brainPills.length, 3);
   assert.equal(brainPills[0].textContent.includes('Voice pipeline decision'), true);
   assert.equal(brainPills[0].textContent.includes('2026-12-22'), true);
   brainPills[0].onclick();
   assert.equal($('drawer').hidden, false);
-  assert.equal($('drawerBody').innerHTML.includes('https://github.com/FusionOSv2/brain/pull/45'), true);
+  assert.equal($('drawerBody').innerHTML.includes('<a class="action-btn primary" id="openBrainSourceLink" href="https://github.com/FusionOSv2/brain/pull/45"'), true);
   assert.equal($('drawerBody').innerHTML.includes('2026-12-22'), true);
+
+  // file:// source (report/skill on the HP): shows title, date, and "On the HP:" plain path, NOT a link
+  brainPills[2].onclick();
+  assert.equal($('drawerBody').innerHTML.includes('STA-143: JARVIS, context and running cost'), true);
+  assert.equal($('drawerBody').innerHTML.includes('2026-12-21'), true);
+  assert.equal($('drawerBody').innerHTML.includes('On the HP: <span id="openBrainSourceFile">C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md</span>'), true);
+  assert.equal($('drawerBody').innerHTML.includes('<a '), false);
 });
 
 test('jarvis gui: snapshots open clients at upstream drop and resets waiting page from thinking to idle on drop', { skip: SCREEN_SKIP }, async () => {
