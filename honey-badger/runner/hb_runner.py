@@ -48,7 +48,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23m-card"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23n-card"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -249,7 +249,8 @@ def card_busy(model):
 
 def layers_on_card(model, free):
     """How many of the model's layers to put on the card, or None to leave it to Ollama because the whole model fits. Beside
-    a voice, Ollama put all of it there and Windows moved what didn't fit, so the speed swung; a set number keeps it steady."""
+    a voice, Ollama put all of it there and Windows moved what didn't fit, and the voice was at times slow to
+    answer; with a set number it stayed quick. Short jobs took about as long either way."""
     if LAYERS is not None:
         return LAYERS
     try:
