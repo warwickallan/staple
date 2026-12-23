@@ -333,8 +333,10 @@ class _SharedScreenHub:
         except Exception:
             pass
         finally:
-            if self.upstream is upstream:
+            dropped = self.upstream is upstream
+            if dropped:
                 self.upstream = None
+                self.live_session_id = ""   # it died with the connection; the next resume gets a new one
             for _, fut in list(self.pending_futures.items()):
                 if not fut.done():
                     fut.set_exception(RuntimeError("Upstream WebSocket closed"))
@@ -350,6 +352,12 @@ class _SharedScreenHub:
                     except Exception:
                         pass
             self.pending_rpc.clear()
+            if dropped:   # each page reconnects and resumes the thread on its next message
+                for ws in list(self.clients):
+                    try:
+                        await ws.close(code=1012, reason="Hermes restarted")
+                    except Exception:
+                        pass
 
     async def broadcast_raw(self, text: str, *, skip: WebSocket | None = None) -> None:
         for ws in list(self.clients):
@@ -453,6 +461,8 @@ class _SharedScreenHub:
                 self.pending_rpc.pop(uid, None)
         if not self.clients:
             async with self.connect_lock:
+                if self.clients:   # another page joined while this one was leaving
+                    return
                 up = self.upstream
                 task = self.upstream_task
                 self.upstream = None
@@ -775,9 +785,9 @@ def create_app(
                 fwd_headers[h] = val
 
         try:
+            hub.clients.add(ws)   # before connecting, so a page that is leaving doesn't close the shared connection
             sub = await hub.ensure_upstream(target, fwd_headers, offered)
             await ws.accept(subprotocol=sub or accepted_sub)
-            hub.clients.add(ws)
             while True:
                 msg = await ws.receive()
                 mtype = msg.get("type")

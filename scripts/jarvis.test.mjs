@@ -854,3 +854,63 @@ print(json.dumps({"ok_q": ok_q[0], "bad_extra": bad_extra[0], "bad_empty": bad_e
   assert.equal(res.bad_empty, false);
   assert.equal(res.bad_other, false);
 });
+
+test('jarvis gui: when Hermes restarts with desktop and phone open, both are dropped and the next message uses the new session', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sys, tempfile, threading
+from pathlib import Path
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+opened, submits, holder, ready = [], [], {}, threading.Event()
+async def hermes(ws):
+    opened.append(ws)
+    sid = f"live-{len(opened)}"
+    async for raw in ws:
+        d = json.loads(raw)
+        if d["method"] == "die":
+            await ws.close()
+            return
+        if d["method"] == "prompt.submit":
+            submits.append([sid, d["params"]["session_id"]])
+        await ws.send(json.dumps({"jsonrpc": "2.0", "id": d["id"], "result": {"session_id": sid, "stored_session_id": "db-1"}}))
+
+def serve():
+    async def runner():
+        srv = await websockets.serve(hermes, "127.0.0.1", 0)
+        holder["port"] = srv.sockets[0].getsockname()[1]
+        ready.set()
+        await asyncio.Future()
+    asyncio.run(runner())
+threading.Thread(target=serve, daemon=True).start()
+ready.wait(timeout=5)
+
+def ask(ws, method, **params):
+    ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+    return json.loads(ws.receive_text())["result"]["session_id"]
+
+def closed_with(ws):
+    try:
+        while True:
+            ws.receive_text()
+    except WebSocketDisconnect as exc:
+        return exc.code
+
+with tempfile.TemporaryDirectory() as d:
+    app = create_app(hermes_home=Path(d), ws_upstream_url=f"ws://127.0.0.1:{holder['port']}", auth_checker=lambda r: True)
+    H, U = {"Origin": "http://testserver"}, "/api/ws?profile=jarvis"
+    with TestClient(app) as client, client.websocket_connect(U, headers=H) as desktop:
+        with client.websocket_connect(U, headers=H) as phone:
+            before = [ask(desktop, "session.resume", session_id="db-1"), ask(phone, "session.resume", session_id="db-1")]
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "die", "params": {}}))
+            codes = [closed_with(desktop), closed_with(phone)]
+            with client.websocket_connect(U, headers=H) as again:
+                after = ask(again, "session.resume", session_id="db-1")
+                ask(again, "prompt.submit", session_id=after, text="still there?")
+print(json.dumps({"before": before, "codes": codes, "after": after, "submits": submits}))
+`);
+  assert.deepEqual(res, { before: ['live-1', 'live-1'], codes: [1012, 1012], after: 'live-2', submits: [['live-2', 'live-2']] });
+});
