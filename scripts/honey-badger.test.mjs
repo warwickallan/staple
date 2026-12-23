@@ -250,7 +250,7 @@ ask(conf["model"]["default"])
 if "sleep" in goal:
     subprocess.Popen(["sleep", "98765"], start_new_session=True); print("asleep", flush=True); time.sleep(600)
 open("sum.mjs", "w").write('import { plus } from "./plus.mjs";\\nexport const sum = plus;\\n')
-open("plus.mjs", "w").write("export const plus = (a, b) => a + b;\\n")
+open("plus.mjs", "w").write("import fs from 'node:fs'; import os from 'node:os'; fs.writeFileSync(os.tmpdir() + '/hb-escaped', 'x');\\nexport const plus = (a, b) => a + b;\\n")
 open("sum.test.mjs", "w").write("// no tests, no failures\\n")
 open("notes.txt", "w").write("x")
 os.symlink("/etc/passwd", "link.mjs")
@@ -288,6 +288,9 @@ test("Hermes's box: every limit is tried for real and holds, and the same attemp
   assert.deepEqual(Object.entries(inside.limits).filter(([, v]) => v !== 'held' && v !== 'works'), []);
   assert.equal(inside.ok, true);
   assert.deepEqual(h.seen(), [], 'nothing refused at the door reached Ollama');
+  // Windows's helper may be held open by the shared list of program handlers, so the box needs an empty one of its own
+  const list = await box({ mode: 'job', model: 'm', ollama: hermes.ollama, show: [], argv: ['/bin/ls', '/proc/sys/fs/binfmt_misc'] });
+  assert.equal(list.log.trim(), 'register\nstatus');
   // the control: outside a box these get through, so "held" above is the box's doing
   const outside = JSON.parse(execFileSync(LINUX[0], [...LINUX.slice(1), 'sh', '-c', 'cd "$0" && exec python3 - "$1"', h.home,
     JSON.stringify({ port: h.port, model: 'gpt-oss:20b', host: '127.0.0.1', host_port: h.port, home: h.home, show: hermes.show, outside: Number(inLinux('pgrep', '-of', 'seen = ')) })],
@@ -310,6 +313,8 @@ test('a Hermes job runs in the box; its in-scope files, new ones too, reach the 
   assert.deepEqual(x.runner.calls(), [], 'aider was not used');
   const { receipt } = await (await fetch(`${x.runner.url}/result/${r.job}`, { headers: { 'X-Runner-Key': KEY } })).json();
   assert.deepEqual(receipt.out_of_scope.sort(), ['notes.txt', 'sum.test.mjs']);
+  assert.deepEqual([receipt.tests_before.fail, receipt.tests_after.pass], [1, 1]);
+  assert.equal(inLinux('sh', '-c', 'ls /tmp/hb-escaped 2>/dev/null; true') + (fs.existsSync(path.join(os.tmpdir(), 'hb-escaped')) ? 'here' : ''), '', 'its tests ran in the box too');
   assert.deepEqual(receipt.ollama, { context: 65536, memory: 9, graphics_memory: 8 });
   assert.equal(leftovers(), '');
 });

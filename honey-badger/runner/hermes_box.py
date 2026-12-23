@@ -88,6 +88,12 @@ def build(job, work, pipe):
     mount("devpts", root + "/dev/pts", "devpts", MS_NOSUID, "newinstance,ptmxmode=0666,mode=620")
     os.mkdir(root + "/proc")
     mount("proc", root + "/proc", "proc", MS_NOSUID | MS_NODEV | 8)
+    # Its own, empty list of program handlers. The shared one can hold Windows's helper already open, so a Windows program
+    # would start it even though the helper can't be seen from here. If this kernel can't, the check before each job says so.
+    try:
+        mount("binfmt_misc", root + "/proc/sys/fs/binfmt_misc", "binfmt_misc", MS_NOSUID | MS_NODEV | 8)
+    except OSError:
+        pass
     show(work, root, writable=True, at="/work")
     show(pipe, root, writable=True, at="/ollama.sock")
     os.mkdir(root + "/old")

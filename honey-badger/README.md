@@ -42,7 +42,7 @@ Hermes skips its own approval prompts when it runs one job, so `runner/hermes_bo
 | No Windows | no drives, programs or virtual sockets |
 | Nothing left running | the whole box dies when the job ends or is stopped |
 
-Before every Hermes job, a probe inside the box really tries to break each limit, twice in a row so the second can look for what the first left. If one gives way, there is no job and the card says which. Only files in `scope` are copied back.
+Before every Hermes job, a probe inside the box really tries to break each limit, twice in a row so the second can look for what the first left. If one gives way, there is no job and the card says which. The job's tests run in a box too, because they run code Hermes wrote. Only files in `scope` are copied back.
 
 ## Tests
 `node --test scripts/honey-badger.test.mjs` runs the real dispatcher and runner with stand-ins for the board, the tool and Ollama. `runner/test_kill_abort.py` needs Windows and something answering at `SKY_EMBED_URL`.

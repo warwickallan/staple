@@ -45,7 +45,7 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23b-hermes-box"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-23c-hermes-box"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
@@ -270,20 +270,44 @@ def safe_name(rel):
                        or p != p.rstrip(". ") or re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d|git~\d+)(\..*)?", p) for p in parts))
 
 
-def run_hermes(job_id, setup, work, d, rec, goal, model, scope, oos, accept):
-    """One job in the box. Only in-scope files it changed are copied back over the job's own copy. Returns its end state."""
+def box_files(work, hidden, changed=()):
+    """The job's copy as a tar for the box: what was committed, with the changed files as they are now."""
     raw = subprocess.run(["git", "-c", "core.autocrlf=false", "-C", work, "archive", "--format=tar", "HEAD"], capture_output=True, timeout=300, check=True).stdout
-    hidden, out = set(rec.get("secrets_removed") or []), io.BytesIO()
+    out = io.BytesIO()
     with tarfile.open(fileobj=io.BytesIO(raw)) as src, tarfile.open(fileobj=out, mode="w") as dst:
         for m in src:
-            if m.name not in hidden:
+            if m.name not in hidden and m.name not in changed:
                 dst.addfile(m, src.extractfile(m) if m.isreg() else None)
+        for rel in changed:
+            path = os.path.join(work, *rel.split("/"))
+            if os.path.isfile(path) and not os.path.islink(path):
+                dst.add(path, arcname=rel)
+    return out.getvalue()
+
+
+def accept_in_box(job_id, work, logname, d, accept, model, hidden, changed=()):
+    """A Hermes job's tests run in the box as well: they run code Hermes wrote, so outside they would undo every limit."""
+    argv = ["/usr/bin/env", *(accept if isinstance(accept, list) else shlex.split(accept, posix=True))]
+    p = open_box(hermes_setup(), {"mode": "job", "model": model, "argv": argv, "timeout": ACCEPT_TIMEOUT}, box_files(work, hidden, changed))
+    _set_proc(job_id, p)
+    try:
+        answer, _back = box_answer(p, ACCEPT_TIMEOUT + 120)
+    finally:
+        _set_proc(job_id, None)
+    with open(os.path.join(d, logname), "w", encoding="utf-8", errors="replace") as f:
+        f.write(answer.get("log") or answer.get("problem") or "")
+    return 124 if answer["state"] == "timeout" else answer.get("exit", 126), parse_counts(answer.get("log"))
+
+
+def run_hermes(job_id, setup, work, d, rec, goal, model, scope, oos, accept):
+    """One job in the box. Only in-scope files it changed are copied back over the job's own copy. Returns its end state."""
+    hidden = set(rec.get("secrets_removed") or [])
     ask = (f"{goal}\n\nThe code is in /work. Change only these files: {', '.join(scope) or 'any'}."
            + (f" Never change: {', '.join(oos)}." if oos else "")
            + (f"\nThe work is done when this passes: {accept if isinstance(accept, str) else shlex.join(accept)}" if accept else ""))
     argv = [setup["hermes"], "-z", ask, "-m", model, "--provider", "custom", "-t", "terminal,file", "--ignore-rules"]
     _abort_point(job_id)
-    p = open_box(setup, {"mode": "job", "model": model, "argv": argv, "timeout": JOB_TIMEOUT}, out.getvalue())
+    p = open_box(setup, {"mode": "job", "model": model, "argv": argv, "timeout": JOB_TIMEOUT}, box_files(work, hidden))
     _set_proc(job_id, p)
     try:
         answer, back = box_answer(p, JOB_TIMEOUT + 120)
@@ -539,9 +563,17 @@ def run_job(job_id, job):
         git(work, "remote", "remove", "origin")      # ENFORCE no push: no remote
         base_sha = git(work, "rev-parse", "HEAD").stdout.strip()
         rec["secrets_removed"] = scrub_secrets(work)
+        if tool == "hermes":
+            rec["step"] = "env"
+            limits = check_box(fresh=True)
+            if not limits.get("ok"):
+                bad = [k for k, v in (limits.get("limits") or {}).items() if v not in ("held", "works")]
+                raise RuntimeError("Hermes's box failed its check, so no job: " + (limits.get("problem") or ", ".join(bad)))
         # baseline tests BEFORE the change (counts only)
         rec["step"] = "baseline_tests"
-        if accept:
+        if accept and tool == "hermes":
+            _, rec["tests_before"] = accept_in_box(job_id, work, "accept-before.log", d, accept, model, set(rec["secrets_removed"]))
+        elif accept:
             _, rec["tests_before"] = _run_accept(accept, work, "accept-before.log", d)
         # scope files that exist, for aider to edit
         editable = []
@@ -555,11 +587,6 @@ def run_job(job_id, job):
                         editable.append(rel)
         editable = sorted(set(editable))
         if tool == "hermes":
-            rec["step"] = "env"
-            limits = check_box(fresh=True)
-            if not limits.get("ok"):
-                bad = [k for k, v in (limits.get("limits") or {}).items() if v not in ("held", "works")]
-                raise RuntimeError("Hermes's box failed its check, so no job: " + (limits.get("problem") or ", ".join(bad)))
             rec["step"] = "hermes"
             state = run_hermes(job_id, hermes_setup(), work, d, rec, goal, model, scope, oos, accept)
         # run aider, scoped + scrubbed, no auto-commit
@@ -585,7 +612,9 @@ def run_job(job_id, job):
         # acceptance command (tests AFTER the change)
         rec["step"] = "accept"
         acc = None
-        if accept:
+        if accept and tool == "hermes":
+            acc, rec["tests_after"] = accept_in_box(job_id, work, "accept.log", d, accept, model, set(rec["secrets_removed"]), files)
+        elif accept:
             acc, rec["tests_after"] = _run_accept(accept, work, "accept.log", d)
         rec["accept_exit"] = acc
         if acc is not None:
