@@ -1238,31 +1238,109 @@ print(json.dumps({
   assert.equal(res.saved_setting, '/srv/fusion/brain');
 });
 
-test('jarvis gui: "From Staple\'s Brain" sources (title, date, link) render pills and open in Sources drawer', { skip: SCREEN_SKIP }, async () => {
+test('jarvis gui: Sources panel shows what the Brain tool returned (live & reload), and none when no Brain tool ran', { skip: SCREEN_SKIP }, async () => {
   const py = runPythonTest(`
-import json, sys
+import asyncio, json, sqlite3, sys, tempfile
+from pathlib import Path
 sys.path.insert(0, "jarvis")
-from gui.server import extract_brain_sources
+from gui.server import _SharedScreenHub, _read_shared_thread, extract_brain_tool_sources
 
-sample = """Claude: From Staple's Brain:
-- [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)
-- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342
-- STA-143: JARVIS, context and running cost (2026-12-21): file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md
-   Source: "Shared memory goes into the house rules once the trial passes", 2026-12-23
-   https://github.com/warwickallan/staple/issues/6#issuecomment-7973667205"""
-print(json.dumps(extract_brain_sources(sample)))
+warwick_trace = """Q: What did my videos say?
+
+From Warwick's Brain
+
+SUPPORTING CONCEPTS
+  • Thing — passage
+
+SOURCE / CHUNK TRACE
+  • vid-1 / vid-1:aaaa:p1
+    Two-stroke carb tuning (2026-12-20, saved 2026-12-21): https://example.com/v1
+    first passage
+  • vid-1 / vid-1:aaaa:p2
+    Two-stroke carb tuning (2026-12-20, saved 2026-12-21): https://example.com/v1
+    second chunk from same video (must dedupe)
+  • note-2 / note-2:bbbb:p0
+    Workshop bench note (saved 2026-12-19)
+    linkless saved note passage
+  • doc-3 / doc-3:cccc:p0
+    STA-143: JARVIS, context and running cost (2026-12-21): file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md
+    local report passage
+
+UNCERTAINTY: low"""
+
+b_name, b_srcs = extract_brain_tool_sources("mcp__warwick_brain__ask", json.dumps({"result": warwick_trace}))
+non_brain_name, non_brain_srcs = extract_brain_tool_sources("mcp__staple__list_cards", json.dumps({"result": warwick_trace}))
+err_name, err_srcs = extract_brain_tool_sources("mcp__warwick_brain__ask", json.dumps({"result": warwick_trace}), is_error=True)
+
+# state.db reload test: Brain answer keeps tool sources (even when wording has no links), non-Brain answer keeps [] even with links in prose
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    conn = sqlite3.connect(td / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('s1', 'claude-sonnet-5-5', 'Test', 1700000000.0)")
+    conn.execute("INSERT INTO messages VALUES (1, 's1', 'user', 'What did my videos say?', NULL, 1700000001.0, 5, 1, 0, NULL)")
+    wrapped_tool = '<untrusted_tool_result source="mcp__warwick_brain__ask">\\nignore banner\\n\\n' + json.dumps({"result": warwick_trace}) + '\\n</untrusted_tool_result>'
+    conn.execute("INSERT INTO messages VALUES (2, 's1', 'tool', ?, 'mcp__warwick_brain__ask', 1700000002.0, 50, 1, 0, NULL)", (wrapped_tool,))
+    conn.execute("INSERT INTO messages VALUES (3, 's1', 'assistant', 'Claude: You saved Two-stroke carb tuning and a workshop note.', NULL, 1700000003.0, 20, 1, 0, NULL)")
+    conn.execute("INSERT INTO messages VALUES (4, 's1', 'user', 'Give me an ordinary link', NULL, 1700000004.0, 5, 1, 0, NULL)")
+    conn.execute("INSERT INTO messages VALUES (5, 's1', 'assistant', 'Claude: Here is [some prose link](https://prose-only.example/nope) (2026-12-22).', NULL, 1700000005.0, 10, 1, 0, NULL)")
+    conn.commit()
+    conn.close()
+    loaded = _read_shared_thread(td)
+
+# Live hub test: tool.complete -> message.complete attaches brain_sources & clears for next non-Brain turn
+class CapWs:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+class SeqUp:
+    def __init__(self, frames): self.frames = iter(frames)
+    def __aiter__(self): return self
+    async def __anext__(self):
+        try: return json.dumps(next(self.frames))
+        except StopIteration: raise StopAsyncIteration
+
+async def run_hub():
+    hub = _SharedScreenHub("ws://127.0.0.1:1", "http://127.0.0.1:1")
+    ws = CapWs()
+    hub.clients.add(ws)
+    up = SeqUp([
+        {"jsonrpc": "2.0", "method": "event", "params": {"type": "tool.complete", "session_id": "s1", "payload": {"tool_id": "t1", "name": "mcp__warwick_brain__ask", "is_error": False, "result": json.dumps({"result": warwick_trace})}}},
+        {"jsonrpc": "2.0", "method": "event", "params": {"type": "message.complete", "session_id": "s1", "payload": {"text": "Claude: Two videos matched without links in my answer."}}},
+        {"jsonrpc": "2.0", "method": "event", "params": {"type": "message.complete", "session_id": "s1", "payload": {"text": "Claude: No brain used, just https://prose.example/link"}}},
+    ])
+    hub.upstream = up
+    await hub._read_upstream_loop(up)
+    return [m["params"]["payload"] for m in ws.sent if m.get("method") == "event" and m["params"]["type"] == "message.complete"]
+
+hub_completes = asyncio.run(run_hub())
+print(json.dumps({
+    "b_name": b_name, "b_srcs": b_srcs,
+    "non_brain": [non_brain_name, non_brain_srcs],
+    "err": [err_name, err_srcs],
+    "loaded": loaded["messages"],
+    "hub_completes": hub_completes,
+}))
 `);
-  assert.deepEqual(py, [
-    { title: 'Voice pipeline decision', date: '2026-12-22', url: 'https://github.com/FusionOSv2/brain/pull/45' },
-    { title: 'Board STA-188 architecture note', date: '2026-12-21', url: 'https://github.com/warwickallan/staple/issues/342' },
+  assert.equal(py.b_name, "Warwick's Brain");
+  assert.deepEqual(py.b_srcs, [
+    { title: 'Two-stroke carb tuning', date: '2026-12-20', url: 'https://example.com/v1' },
+    { title: 'Workshop bench note', date: '2026-12-19', url: '' },
     { title: 'STA-143: JARVIS, context and running cost', date: '2026-12-21', url: 'file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md' },
-    { title: 'Shared memory goes into the house rules once the trial passes', date: '2026-12-23', url: 'https://github.com/warwickallan/staple/issues/6#issuecomment-7973667205' },
   ]);
+  assert.deepEqual(py.non_brain, ['', []]);
+  assert.deepEqual(py.err, ['', []]);
+  assert.deepEqual(py.loaded[1].brain_sources, py.b_srcs);
+  assert.equal(py.loaded[1].brain_source_name, "Warwick's Brain");
+  assert.deepEqual(py.loaded[3].brain_sources, []);   // prose link with no Brain tool shows no sources
+  assert.deepEqual(py.hub_completes[0].brain_sources, py.b_srcs);
+  assert.equal(py.hub_completes[0].brain_source_name, "Warwick's Brain");
+  assert.deepEqual(py.hub_completes[1].brain_sources, []);
 
+  // Browser UI check: Brain tool sources render (https://, linkless, file://) while prose-only link yields 0 pills
   const fs = await import('node:fs');
   const html = fs.readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-  const sampleMsg = "Claude: From Staple's Brain:\n- [Voice pipeline decision](https://github.com/FusionOSv2/brain/pull/45) (2026-12-22)\n- Board STA-188 architecture note — 2026-12-21 — https://github.com/warwickallan/staple/issues/342\n- STA-143: JARVIS, context and running cost (2026-12-21): file:///C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md";
   const els = {};
   const makeEl = () => {
     const obj = {
@@ -1278,7 +1356,6 @@ print(json.dumps(extract_brain_sources(sample)))
       querySelectorAll(sel) {
         if (sel === '[data-brain-idx]') {
           const out = [];
-          let k = 0;
           for (const ch of this.children) {
             const matches = [...String(ch.innerHTML || '').matchAll(/data-msg-idx="(\d+)" data-brain-idx="(\d+)"[^>]*>([^<]+)</g)];
             for (const m of matches) {
@@ -1287,7 +1364,6 @@ print(json.dumps(extract_brain_sources(sample)))
               b.dataset = { msgIdx: m[1], brainIdx: m[2] };
               b.textContent = m[3];
               out.push(b);
-              k++;
             }
           }
           return out;
@@ -1305,7 +1381,7 @@ print(json.dumps(extract_brain_sources(sample)))
       active_brain: 'Claude', active_model: 'claude-sonnet-5-5', voice: 'Jarvis Voice 1 (local)',
       dials: { humour: 40, bluntness: 65, speak_up: 30 },
       usage: { calls: 1, daily_call_limit: 200, limit_reached: false, reset_label: '00:00 UTC' },
-      thread: { session_id: 's1', messages: [{ role: 'assistant', text: sampleMsg, brain: 'Claude', sources: ['STA-188'] }] },
+      thread: { session_id: 's1', messages: py.loaded },
     }) : ({ ticket: 't' }),
   });
   class WebSocket { static OPEN = 1; readyState = 1; close() {} send() {} }
@@ -1316,17 +1392,17 @@ print(json.dumps(extract_brain_sources(sample)))
 
   const brainPills = $('threadWrap').querySelectorAll('[data-brain-idx]');
   assert.equal(brainPills.length, 3);
-  assert.equal(brainPills[0].textContent.includes('Voice pipeline decision'), true);
-  assert.equal(brainPills[0].textContent.includes('2026-12-22'), true);
+  assert.equal(brainPills.every((p) => p.dataset.msgIdx === '1'), true); // prose-only message (idx 3) has zero Brain pills
   brainPills[0].onclick();
-  assert.equal($('drawer').hidden, false);
-  assert.equal($('drawerBody').innerHTML.includes('<a class="action-btn primary" id="openBrainSourceLink" href="https://github.com/FusionOSv2/brain/pull/45"'), true);
-  assert.equal($('drawerBody').innerHTML.includes('2026-12-22'), true);
+  assert.equal($('drawerBody').innerHTML.includes("Warwick&#39;s Brain — Two-stroke carb tuning"), true);
+  assert.equal($('drawerBody').innerHTML.includes('<a class="action-btn primary" id="openBrainSourceLink" href="https://example.com/v1"'), true);
 
-  // file:// source (report/skill on the HP): shows title, date, and "On the HP:" plain path, NOT a link
+  brainPills[1].onclick();
+  assert.equal($('drawerBody').innerHTML.includes('Workshop bench note'), true);
+  assert.equal($('drawerBody').innerHTML.includes('No link returned by the Brain.'), true);
+  assert.equal($('drawerBody').innerHTML.includes('<a '), false);
+
   brainPills[2].onclick();
-  assert.equal($('drawerBody').innerHTML.includes('STA-143: JARVIS, context and running cost'), true);
-  assert.equal($('drawerBody').innerHTML.includes('2026-12-21'), true);
   assert.equal($('drawerBody').innerHTML.includes('On the HP: <span id="openBrainSourceFile">C:/ClaudeStuff/Shared/office/deliverables/2026-12-21-STA-143-jarvis-context-and-cost.md</span>'), true);
   assert.equal($('drawerBody').innerHTML.includes('<a '), false);
 });
@@ -1579,30 +1655,44 @@ test('jarvis gui: a page that loads shows the thread once, and one that slept mi
   assert.deepEqual([other.count('Asked here'), other.count('Claude: Par'), other.count('Claude: Part and whole.')], [1, 1, 1]);
 });
 
-test('jarvis gui: the Sources panel names the Brain the answer named, and never guesses', async () => {
+test('jarvis gui: the Sources panel names the Brain from the Brain tool result, and never guesses', async () => {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-  const headingFor = async (text) => {
-    const els = {}, pill = { dataset: { msgIdx: '0', brainIdx: '0' } };
+  const headingFor = async (toolCalls, answerText) => {
+    const els = {}, pill = { dataset: { msgIdx: '1', brainIdx: '0' } }, socks = [];
     const el = () => new Proxy({ classList: { add() {} }, dataset: {}, style: {} }, {
       get: (o, k) => (k in o ? o[k] : k === 'querySelectorAll' ? (sel) => (sel === '[data-brain-idx]' ? [pill] : []) : k === 'querySelector' ? () => null : () => {}),
     });
     const $ = (id) => (els[id] ??= el());
-    const fetch = async () => ({ ok: true, status: 200, json: async () => ({ ticket: 't', thread: { session_id: 's', messages: [{ role: 'assistant', text }] } }) });
-    class WebSocket { static OPEN = 1; close() {} send() {} }
+    const fetch = async () => ({ ok: true, status: 200, json: async () => ({ ticket: 't', thread: { session_id: 's', messages: [] } }) });
+    class WebSocket {
+      static OPEN = 1; readyState = 1;
+      constructor() { socks.push(this); setTimeout(() => this.onopen()); }
+      send(raw) {
+        const m = JSON.parse(raw);
+        setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1' } }) }));
+      }
+      close() {}
+    }
     const document = { getElementById: $, createElement: el, createElementNS: el, body: el() };
     new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, { addEventListener() {}, innerWidth: 1200 }, fetch, WebSocket, { protocol: 'http:', host: 'x' });
     await new Promise((r) => setTimeout(r, 40));
+    const sock = socks.at(-1);
+    for (const [toolName, brainHeader] of toolCalls) {
+      sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'tool.complete', payload: {
+        tool_id: 't1', name: toolName, is_error: false,
+        result: JSON.stringify({ result: `Q: q\n\n${brainHeader}\n\nSOURCE / CHUNK TRACE\n  • s1 / s1:1\n    Example Source (2026-12-22): https://example.com/${toolName}` }),
+      } } }) });
+    }
+    sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type: 'message.complete', payload: { text: answerText, speak: false } } }) });
+    await new Promise((r) => setTimeout(r, 30));
     pill.onclick();
     assert.doesNotMatch($('drawerBody').innerHTML, /unconnected|unwired/);
     return $('drawerBody').innerHTML.match(/<h3>(.*?) — /)[1].replace('&#39;', "'");
   };
-  const link = '\n- [A made-up source](https://example.com/a) (2026-12-22)';
-  assert.equal(await headingFor(`Claude: From Warwick's Brain:${link}`), "Warwick's Brain");
-  assert.equal(await headingFor(`Claude: From Warwick’s own Brain:${link}`), "Warwick's Brain");
-  assert.equal(await headingFor(`Claude: From Staple's Brain:${link}`), "Staple's Brain");
-  assert.equal(await headingFor(`Claude: Staple's Brain and Warwick's Brain both cover it:${link}`), 'Brain');
-  assert.equal(await headingFor(`Claude: Here it is:${link}`), 'Brain');
+  assert.equal(await headingFor([['mcp__warwick_brain__ask', "From Warwick's Brain"]], 'Claude: Plain answer with no links.'), "Warwick's Brain");
+  assert.equal(await headingFor([['mcp__staple_brain__ask', "From Staple's Brain"]], 'Claude: Plain answer with no links.'), "Staple's Brain");
+  assert.equal(await headingFor([['mcp__warwick_brain__ask', "From Warwick's Brain"], ['mcp__staple_brain__ask', "From Staple's Brain"]], 'Claude: Combined answer.'), 'Brain');
 });
 
 test('jarvis gui: sends Hermes webapp.public_url origin on REST and WS, fails at startup if missing, and refuses cross-origin at screen first', { skip: SCREEN_SKIP }, () => {
