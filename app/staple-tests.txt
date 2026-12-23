@@ -153,3 +153,8 @@ server/src/__tests__/instance-settings-service.test.ts
 
 # Entries about a private task (#360).
 server/src/__tests__/private-task-entries-routes.test.ts
+
+# Who an incoming call is treated as (#376).
+server/src/__tests__/speko-chaos.integration.test.ts
+server/src/__tests__/speko-live-progress.integration.test.ts
+ui/src/context/CompanyContext.storage.test.tsx

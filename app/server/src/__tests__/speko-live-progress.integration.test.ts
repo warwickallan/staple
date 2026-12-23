@@ -12,6 +12,7 @@ import {
   chatExternalPrincipals,
   chatMessageLinks,
   chatPublications,
+  chatVoiceCallbacks,
   chatVoicePhoneLines,
   chatVoiceSessions,
   companies,
@@ -158,6 +159,8 @@ function signWebhook(
       configuredByUserId: callerId,
       configuredByAuthority: "member",
     });
+    // The number is this person's saved callback, so the call can be tied to them (staple#376).
+    await db.insert(chatVoiceCallbacks).values({ companyId, endpointId, userId: callerId, phoneNumber: callerPhone, enabled: true });
 
     const mockProvider = {
       createBrowserSession: vi.fn(async () => ({
