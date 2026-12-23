@@ -2851,3 +2851,274 @@ print(json.dumps({
   assert.equal(res.two_last_short.endsWith('UTC'), true);
   assert.equal(res.has_divider_css, true);
 });
+
+test('jarvis gui: #384 slow shorten stays working without false timeout, blocks double-tap, survives reload, handles noop/error/unknown', { skip: SCREEN_SKIP }, async () => {
+  // 1. Server _SharedScreenHub: slow stand-in, second tap ignored, reload mid-shorten stays open & catches up, error & drop->unknown
+  const py = runPythonTest(`
+import asyncio, json, sys
+sys.path.insert(0, "jarvis")
+from gui.server import _SharedScreenHub
+
+class Client:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+
+class SlowHermes:
+    close_code = None
+    def __init__(self):
+        self.q = asyncio.Queue()
+        self.received = []
+        self.closed = False
+    def __aiter__(self): return self
+    async def __anext__(self):
+        item = await self.q.get()
+        if item is None: raise StopAsyncIteration()
+        return item
+    async def send(self, raw): self.received.append(json.loads(raw))
+    async def close(self): self.closed = True; await self.q.put(None)
+
+async def run():
+    hub = _SharedScreenHub("ws://x", "http://x")
+    up = SlowHermes()
+    hub.upstream = up; hub.live_session_id = "s1"; hub.revision = 1; hub.execution_generation = 1
+    task = asyncio.create_task(hub._read_upstream_loop(up))
+
+    c1 = Client(); hub.clients.add(c1)
+    # First tap starts compress
+    await hub.handle_client_text(c1, json.dumps({"jsonrpc": "2.0", "id": 10, "method": "session.mutate", "params": {"operation": "compress"}}))
+    in_flight_mid = getattr(hub, "compress_in_flight", False)
+    state_mid = getattr(hub, "compress_state", None)
+    # Second tap while working does NOT send another upstream RPC
+    await hub.handle_client_text(c1, json.dumps({"jsonrpc": "2.0", "id": 11, "method": "session.mutate", "params": {"operation": "compress"}}))
+    up_count_after_2 = len([m for m in up.received if m.get("method") == "session.mutate"])
+
+    # Simulate page reload mid-shorten (c1 disconnects, 0 clients temporarily!)
+    await hub.remove_client(c1)
+    closed_during_reload = up.closed
+    c2 = Client(); hub.clients.add(c2)
+
+    # Slow Hermes finally finishes compress!
+    req_id = up.received[0]["id"]
+    await up.q.put(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"status": "committed", "revision": 2, "execution_generation": 2}}))
+    await asyncio.sleep(0.05)
+
+    in_flight_after = getattr(hub, "compress_in_flight", None)
+    state_after = getattr(hub, "compress_state", None)
+    events_c2 = [m for m in c2.sent if m.get("method") == "event" and m["params"].get("type") == "session.shorten"]
+
+    # Real error case
+    await hub.handle_client_text(c2, json.dumps({"jsonrpc": "2.0", "id": 12, "method": "session.mutate", "params": {"operation": "compress"}}))
+    req_err = up.received[-1]["id"]
+    await up.q.put(json.dumps({"jsonrpc": "2.0", "id": req_err, "error": {"code": -32000, "message": "Summarizer refused"}}))
+    await asyncio.sleep(0.05)
+    state_err = getattr(hub, "compress_state", None)
+
+    # Drop mid-shorten -> state must become "unknown", never failed/error
+    await hub.handle_client_text(c2, json.dumps({"jsonrpc": "2.0", "id": 13, "method": "session.mutate", "params": {"operation": "compress"}}))
+    await up.q.put(None)
+    await asyncio.sleep(0.05)
+    state_drop = getattr(hub, "compress_state", None)
+    drop_events = [m["params"]["payload"] for m in c2.sent if m.get("method") == "event" and m["params"].get("type") == "session.shorten"]
+
+    task.cancel()
+    return {
+        "in_flight_mid": in_flight_mid,
+        "state_mid": state_mid,
+        "up_count_after_2": up_count_after_2,
+        "closed_during_reload": closed_during_reload,
+        "in_flight_after": in_flight_after,
+        "state_after": state_after,
+        "shortened_at_set": hub.shortened_at > 0,
+        "events_c2_states": [e["params"]["payload"].get("state") for e in events_c2],
+        "state_err": state_err,
+        "state_drop": state_drop,
+        "drop_event_states": [p.get("state") for p in drop_events],
+    }
+
+print(json.dumps(asyncio.run(run())))
+`);
+  assert.equal(py.in_flight_mid, true);
+  assert.equal(py.state_mid, 'working');
+  assert.equal(py.up_count_after_2, 1);
+  assert.equal(py.closed_during_reload, false);
+  assert.equal(py.in_flight_after, false);
+  assert.equal(py.state_after, 'done');
+  assert.equal(py.shortened_at_set, true);
+  assert.equal(py.events_c2_states.includes('done'), true);
+  assert.equal(py.state_err, 'error');
+  assert.equal(py.state_drop, 'unknown');
+  assert.equal(py.drop_event_states.at(-1), 'unknown');
+
+  // 2. Frontend: slow compress (>20s timer accelerated) does NOT fail, disables button & blocks 2nd tap, updates Last shortened + divider without reload; reload mid-shorten shows working; drop shows "doesn't know"
+  const { readFileSync } = await import('node:fs');
+  const html = readFileSync(resolve(REPO_ROOT, 'jarvis/gui/index.html'), 'utf8');
+  const m = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m);
+
+  const runPage = async ({ initialShorten, mutateOutcome }) => {
+    const els = new Map();
+    const notes = [];
+    let drawerHtml = '';
+    const mk = (id) => {
+      const el = {
+        id, hidden: false, textContent: '', value: '', className: '', disabled: false,
+        attrs: {}, style: {},
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k] ?? null; },
+        addEventListener() {},
+        focus() {},
+        click() {},
+        classList: { add() {}, remove() {} },
+        appendChild(c) {
+          if (id === 'threadWrap') notes.push({ cls: c.className, text: c.textContent });
+        },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+      };
+      if (id === 'drawerBody') {
+        Object.defineProperty(el, 'innerHTML', {
+          get: () => drawerHtml,
+          set: (v) => {
+            drawerHtml = String(v);
+            const bm = drawerHtml.match(/id="btnShortenChat"([^>]*)>([\s\S]*?)<\/button>/);
+            if (bm) {
+              const btn = els.get('btnShortenChat') || mk('btnShortenChat');
+              btn.disabled = /\bdisabled\b/.test(bm[1]);
+              btn.textContent = bm[2].trim();
+              els.set('btnShortenChat', btn);
+            }
+          },
+        });
+      }
+      return el;
+    };
+    const $ = (id) => {
+      if (!els.has(id)) els.set(id, mk(id));
+      return els.get(id);
+    };
+    let shortenedDone = false;
+    let mutateSent = 0;
+    const attaches = [];
+    const socks = [];
+    const fetch = async (url) => {
+      if (url.startsWith('/jarvis-api/state')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            active_brain: 'Claude', active_model: 'claude-sonnet-5-5',
+            brains: [{ key: 'claude', name: 'Claude', model: 'claude-sonnet-5-5' }],
+            dials: { humour: 50, bluntness: 65, speak_up: 30 },
+            thread: {
+              session_id: 'db-1',
+              messages: shortenedDone
+                ? [{ role: 'user', text: 'Old' }, { role: 'note', kind: 'shorten', text: "Chat shortened here. JARVIS now works from a summary of what's above." }, { role: 'user', text: 'New' }]
+                : [{ role: 'user', text: 'Old' }, { role: 'user', text: 'New' }],
+            },
+            shorten: shortenedDone ? { in_flight: false, state: 'done', message: '' } : (initialShorten || { in_flight: false, state: 'idle', message: '' }),
+            usage: {
+              calls: 1, daily_call_limit: 200, equiv_usd: 0.1, daily_equiv_usd_limit: 4.0,
+              compaction_target: 45000, chat_tokens: shortenedDone ? 900 : 1800,
+              last_shortened: shortenedDone ? '2026-12-23 20:30 UTC' : 'Not shortened yet',
+            },
+          }),
+        };
+      }
+      if (url.startsWith('/api/webapp/socket-ticket')) return { ok: true, status: 200, json: async () => ({ ticket: 't' }) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    class WebSocket {
+      static OPEN = 1; readyState = 1;
+      constructor() { socks.push(this); setTimeout(() => this.onopen(), 2); }
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session.mutate') {
+          mutateSent += 1;
+          setTimeout(() => {
+            if (mutateOutcome === 'slow_done') {
+              // Exceed 20s timeout first if any 20s timer was armed: we accelerate 20s timers below!
+              setTimeout(() => {
+                shortenedDone = true;
+                this.onmessage({ data: JSON.stringify({ id: msg.id, result: { status: 'committed', revision: 2, execution_generation: 2 } }) });
+                this.onmessage({ data: JSON.stringify({ method: 'event', params: { seq: 1, type: 'session.shorten', payload: { state: 'done', last_shortened: '2026-12-23 20:30 UTC' } } }) });
+              }, 30);
+            } else if (mutateOutcome === 'drop') {
+              this.readyState = 3;
+              this.onclose({ code: 1006, reason: '' });
+            } else if (mutateOutcome === 'error') {
+              this.onmessage({ data: JSON.stringify({ id: msg.id, error: { code: -32000, message: 'Summarizer failed' } }) });
+            }
+          }, 5);
+        } else {
+          if (msg.method === 'session.resume') attaches.push(msg.params);
+          setTimeout(() => this.onmessage({ data: JSON.stringify({ id: msg.id, result: { session_id: 'live-1' } }) }), 2);
+        }
+      }
+      close() {}
+    }
+    // Accelerate any >= 20000ms timeout to 15ms so an unhandled 20s rpcCall timeout fails immediately!
+    const fastSetTimeout = (fn, ms, ...a) => globalThis.setTimeout(fn, ms >= 15000 && ms <= 25000 ? 15 : ms, ...a);
+    const wrappedFn = new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'setTimeout', m[1]);
+    const doc = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => mk('d'), createElementNS: () => mk('s'), body: mk('body') };
+    wrappedFn(doc, { addEventListener() {}, innerWidth: 390 }, fetch, WebSocket, { protocol: 'http:', host: '127.0.0.1:8465' }, fastSetTimeout);
+    const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+    await tick(30);
+    return { $, els, notes, getDrawer: () => drawerHtml, getMutateSent: () => mutateSent, attaches, setDone: (v) => { shortenedDone = v; }, socks, tick };
+  };
+
+  // Slow summary (>20s on old code): button disabled, working text shown, 2nd tap blocked, resolves cleanly without reload
+  const pSlow = await runPage({ mutateOutcome: 'slow_done' });
+  pSlow.$('btnOpenUsage').onclick();
+  await pSlow.tick(10);
+  const clickPromise = pSlow.$('btnShortenChat').onclick();
+  await pSlow.tick(8);
+  const disabledWhileWorking = pSlow.$('btnShortenChat').disabled;
+  const workingVisible = pSlow.notes.some((n) => n.text.includes('Shortening')) || pSlow.getDrawer().includes('Shortening');
+  await pSlow.$('btnShortenChat').onclick(); // 2nd tap must be ignored
+  await clickPromise;
+  await pSlow.tick(40);
+  pSlow.$('btnOpenUsage').onclick();
+  await pSlow.tick(10);
+  assert.equal(disabledWhileWorking, true);
+  assert.equal(workingVisible, true);
+  assert.equal(pSlow.getMutateSent(), 1);
+  assert.equal(pSlow.notes.some((n) => n.text === "Chat shortened here. JARVIS now works from a summary of what's above."), true);
+  assert.equal(pSlow.getDrawer().includes('2026-12-23 20:30 UTC'), true);
+  assert.equal(pSlow.notes.some((n) => n.text.includes('Could not shorten')), false);
+
+  // Disconnect mid-shorten -> says it doesn't know yet, never that it failed
+  const pDrop = await runPage({ mutateOutcome: 'drop' });
+  pDrop.$('btnOpenUsage').onclick();
+  await pDrop.tick(10);
+  await pDrop.$('btnShortenChat').onclick();
+  await pDrop.tick(30);
+  const allTextDrop = pDrop.notes.map((n) => n.text).join(' ') + ' ' + pDrop.getDrawer();
+  assert.equal(allTextDrop.toLowerCase().includes("doesn't know") || allTextDrop.toLowerCase().includes("don't know"), true);
+  assert.equal(allTextDrop.includes('Could not shorten chat'), false);
+
+  // Reload mid-shorten -> starts in working state with button disabled, then finishes cleanly on session.shorten event
+  const pReload = await runPage({ initialShorten: { in_flight: true, state: 'working', message: 'Shortening chat…', seq: 7 } });
+  assert.equal(pReload.attaches[0].after_seq, 7);   // the page already has everything before that, so nothing is shown twice
+  pReload.$('btnOpenUsage').onclick();
+  await pReload.tick(10);
+  assert.equal(pReload.$('btnShortenChat').disabled, true);
+  pReload.setDone(true);
+  pReload.socks.at(-1).onmessage({ data: JSON.stringify({ method: 'event', params: { seq: 2, type: 'session.shorten', payload: { state: 'done', last_shortened: '2026-12-23 20:30 UTC' } } }) });
+  await pReload.tick(30);
+  assert.equal(pReload.notes.some((n) => n.text === "Chat shortened here. JARVIS now works from a summary of what's above."), true);
+  pReload.$('btnOpenUsage').onclick();
+  await pReload.tick(10);
+  assert.equal(pReload.$('btnShortenChat').disabled, false);
+  assert.equal(pReload.getDrawer().includes('2026-12-23 20:30 UTC'), true);
+
+  // A real failure, then a second try that works: the first try's failure doesn't stay on the screen
+  const pRetry = await runPage({ mutateOutcome: 'error' });
+  pRetry.$('btnOpenUsage').onclick();
+  await pRetry.tick(10);
+  await pRetry.$('btnShortenChat').onclick();
+  assert.equal(pRetry.notes.some((n) => n.cls === 'refusal-note'), true);
+  const before = pRetry.notes.length;
+  pRetry.setDone(true);
+  pRetry.socks.at(-1).onmessage({ data: JSON.stringify({ method: 'event', params: { seq: 3, type: 'session.shorten', payload: { state: 'done', last_shortened: '2026-12-23 20:31 UTC' } } }) });
+  await pRetry.tick(30);
+  assert.equal(pRetry.notes.slice(before).some((n) => n.cls === 'refusal-note'), false);
+});

@@ -564,6 +564,8 @@
     sessionRevision: null,
     pendingSubmission: null,
     pendingCompressReqId: null,
+    shortenStatus: { in_flight: false, state: "idle", message: "" },
+    shortenHandledKey: "",
     stopAsked: false,   // Stop pressed, Hermes hasn't answered yet
     lastEventSeq: 0,
     everConnected: false,
@@ -607,6 +609,24 @@
       app.voice = data.voice || "Jarvis Voice 1 (local)";
       app.dials = data.dials || app.dials;
       app.usage = data.usage || null;
+      if (data.shorten && typeof data.shorten === "object") {
+        // A page that has just loaded only needs what happens after this, not the whole chat again.
+        if (!app.everConnected && typeof data.shorten.seq === "number") app.lastEventSeq = data.shorten.seq;
+        if (data.shorten.in_flight) {
+          app.shortenStatus = {
+            in_flight: true,
+            state: "working",
+            message: data.shorten.message || "Shortening chat…",
+          };
+        } else if (app.shortenStatus && app.shortenStatus.state === "working") {
+          const st = String(data.shorten.state || "idle");
+          if (st === "done" || st === "noop" || st === "error" || st === "unknown") {
+            applyShortenOutcome({ ...data.shorten, state: st }, { skipReload: true });
+          } else {
+            app.shortenStatus = { in_flight: false, state: "idle", message: "" };
+          }
+        }
+      }
       const th = data.thread || {};
       app.dbSessionId = th.session_id || app.dbSessionId;
       if (!refreshUsageOnly) {
@@ -617,6 +637,9 @@
           app.messages = th.messages;
         } else {
           app.messages = [{ role: "note", text: "Shared JARVIS thread ready" }];
+        }
+        if (app.shortenStatus && app.shortenStatus.state === "done" && !app.messages.some((m) => m.role === "note" && (m.kind === "shorten" || m.text === "Chat shortened here. JARVIS now works from a summary of what's above."))) {
+          app.messages.push({ role: "note", kind: "shorten", text: "Chat shortened here. JARVIS now works from a summary of what's above." });
         }
         if (th.turn_in_flight && app.voiceState === "idle") app.voiceState = "thinking";
       }
@@ -633,20 +656,84 @@
     }
   }
 
-  function rpcCall(ws, method, params = {}) {
+  function ensureShortenDivider() {
+    const text = "Chat shortened here. JARVIS now works from a summary of what's above.";
+    if (!app.messages.some((m) => m.role === "note" && (m.kind === "shorten" || m.text === text))) {
+      app.messages.push({ role: "note", kind: "shorten", text });
+    }
+  }
+
+  function applyShortenOutcome(payload, { skipReload = false } = {}) {
+    const st = String((payload && payload.state) || "done");
+    if (st !== "error" && app.refusal.startsWith("Could not shorten chat:")) app.refusal = "";   // that was an earlier try
+    const key = `${st}:${(payload && payload.last_shortened) || ""}:${(payload && payload.message) || ""}`;
+    if (st !== "working" && app.shortenHandledKey === key && (!app.shortenStatus || !app.shortenStatus.in_flight)) {
+      return;
+    }
+    if (st === "working") {
+      app.shortenHandledKey = "";
+      app.shortenStatus = { in_flight: true, state: "working", message: (payload && payload.message) || "Shortening chat…" };
+      render();
+      return;
+    }
+    app.pendingCompressReqId = null;
+    app.shortenHandledKey = key;
+    if (st === "noop") {
+      app.shortenStatus = { in_flight: false, state: "noop", message: "" };
+      if (app.drawer === "usage") app.drawer = null;
+      app.messages = app.messages.filter((x) => !(x.role === "note" && x.text === "Nothing to shorten yet"));
+      app.messages.push({ role: "note", text: "Nothing to shorten yet" });
+      render();
+      if (!skipReload) loadInitialState({ refreshUsageOnly: true });
+      return;
+    }
+    if (st === "error") {
+      const msg = (payload && (payload.message || payload.error)) || "Unknown error";
+      app.shortenStatus = { in_flight: false, state: "error", message: msg };
+      app.refusal = `Could not shorten chat: ${msg}`;
+      render();
+      return;
+    }
+    if (st === "unknown") {
+      app.shortenStatus = {
+        in_flight: false,
+        state: "unknown",
+        message: (payload && payload.message) || "JARVIS doesn't know yet whether shortening finished.",
+      };
+      render();
+      return;
+    }
+    app.shortenStatus = { in_flight: false, state: "done", message: "" };
+    app.liveStats = null;
+    if (app.drawer === "usage") app.drawer = null;
+    if (payload && payload.result && typeof payload.result === "object") {
+      adoptSessionMeta(payload.result, { replace: true });
+    }
+    if (payload && payload.last_shortened && app.usage) {
+      app.usage.last_shortened = payload.last_shortened;
+    }
+    app.messages = app.messages.filter((x) => !(x.role === "note" && (x.kind === "shorten" || x.text === "Chat shortened here. JARVIS now works from a summary of what's above.")));
+    ensureShortenDivider();
+    render();
+    if (!skipReload) {
+      loadInitialState();
+    }
+  }
+
+  function rpcCall(ws, method, params = {}, timeoutMs = 20000) {
     return new Promise((resolve, reject) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         reject(new Error(`WebSocket is not open (state=${ws ? ws.readyState : "none"})`));
         return;
       }
       const id = app.rpcNextId++;
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
         app.pendingRpc.delete(id);
         reject(new Error(`Timed out waiting for ${method}`));
-      }, 20000);
+      }, timeoutMs) : null;
       app.pendingRpc.set(id, {
-        resolve: (val) => { clearTimeout(timer); resolve(val); },
-        reject: (err) => { clearTimeout(timer); reject(err); },
+        resolve: (val) => { if (timer !== null) clearTimeout(timer); resolve(val); },
+        reject: (err) => { if (timer !== null) clearTimeout(timer); reject(err); },
       });
       ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     });
@@ -828,6 +915,10 @@
       loadInitialState({ refreshUsageOnly: true });
       return;
     }
+    if (evtType === "session.shorten" && payload && typeof payload === "object") {
+      applyShortenOutcome(payload);
+      return;
+    }
     if (evtType === "session.usage" && payload && typeof payload === "object") {
       app.liveStats = { ...(app.liveStats || {}), ...payload };
       if (app.drawer === "usage") renderDrawer();
@@ -964,7 +1055,9 @@
       }
       // Attach or create the JARVIS live gateway session without letting dbSessionId overwrite it.
       // A page that has just loaded already has the thread, so only a reconnect asks for what it missed.
-      const attachParams = wasReconnect ? { profile: "jarvis", after_seq: app.lastEventSeq } : { profile: "jarvis" };
+      const attachParams = (wasReconnect || (app.shortenStatus && app.shortenStatus.in_flight))
+        ? { profile: "jarvis", after_seq: app.lastEventSeq }
+        : { profile: "jarvis" };
       const createParams = { ...attachParams, source: "gui", request_id: newClientId() };
       if (app.dbSessionId) {
         try {
@@ -1310,6 +1403,15 @@
       wrap.appendChild(r);
       $("btnDismissRefusal").onclick = () => { app.refusal = ""; render(); };
     }
+    if (app.shortenStatus && (app.shortenStatus.in_flight || app.shortenStatus.state === "unknown")) {
+      const sn = document.createElement("div");
+      sn.className = "thread-note";
+      sn.id = "shortenStatusNote";
+      sn.textContent = app.shortenStatus.in_flight
+        ? (app.shortenStatus.message || "Shortening chat…")
+        : (app.shortenStatus.message || "JARVIS doesn't know yet whether shortening finished.");
+      wrap.appendChild(sn);
+    }
     for (const m of app.messages) {
       if (m.role === "note") {
         const n = document.createElement("div");
@@ -1513,6 +1615,12 @@
         ? `${u.cache_read_tokens.toLocaleString()} / ${u.cache_write_tokens.toLocaleString()}`
         : "unknown";
       const equivText = (typeof u.equiv_usd === "number") ? `~$${u.equiv_usd.toFixed(4)}` : "unknown";
+      const shortenWorking = Boolean(app.shortenStatus && app.shortenStatus.in_flight);
+      const shortenNote = shortenWorking
+        ? "Shortening chat… this can take a moment."
+        : (app.shortenStatus && app.shortenStatus.state === "unknown"
+            ? (app.shortenStatus.message || "JARVIS doesn't know yet whether shortening finished.")
+            : "");
       body.innerHTML = `
         ${u.limit_reached ? `
           <div class="refusal-note">
@@ -1528,9 +1636,10 @@
             <span class="kv-k">Last shortened</span><span class="kv-v ${!u.last_shortened || u.last_shortened === "unknown" ? "kv-unknown" : ""}">${esc(u.last_shortened || "unknown")}</span>
           </div>
           <div style="display:flex;gap:8px;margin-top:4px;">
-            <button class="action-btn primary" id="btnShortenChat" type="button" style="flex:1;">Shorten the chat</button>
+            <button class="action-btn primary" id="btnShortenChat" type="button" ${shortenWorking ? "disabled" : ""} style="flex:1;">${shortenWorking ? "Shortening chat…" : "Shorten the chat"}</button>
             <button class="action-btn" id="btnStartFresh" type="button">Start fresh</button>
           </div>
+          ${shortenNote ? `<div id="shortenStatusText" style="font-size:12px;color:var(--ink-soft);overflow-wrap:anywhere;">${esc(shortenNote)}</div>` : ""}
         </div>
         <div class="panel-box">
           <h3>Today's allowance</h3>
@@ -1549,8 +1658,8 @@
         </div>
       `;
       $("btnShortenChat").onclick = async () => {
-        app.drawer = null;
-        render();
+        if (app.shortenStatus && app.shortenStatus.in_flight) return;
+        applyShortenOutcome({ state: "working" });
         try {
           const ws = await ensureWs();
           if (!app.liveSessionId) throw new Error("No active JARVIS session");
@@ -1566,18 +1675,13 @@
           if (typeof app.executionGeneration === "number") {
             params.expected_generation = app.executionGeneration;
           }
-          const mRes = await rpcCall(ws, "session.mutate", params);
-          app.pendingCompressReqId = null;
-          adoptSessionMeta(mRes, { replace: true });
-          if (!mRes || mRes.status !== "noop") {
-            app.liveStats = null;
-            app.messages = app.messages.filter((x) => !(x.role === "note" && (x.kind === "shorten" || x.text === "Chat shortened here. JARVIS now works from a summary of what's above.")));
-            app.messages.push({ role: "note", kind: "shorten", text: "Chat shortened here. JARVIS now works from a summary of what's above." });
-          } else {
-            app.messages.push({ role: "note", text: "Nothing to shorten yet" });
+          const mRes = await rpcCall(ws, "session.mutate", params, 0);
+          if (mRes && mRes.already_working) return;
+          if (mRes && mRes.status === "noop") {
+            applyShortenOutcome({ state: "noop", message: "Nothing to shorten yet" });
+            return;
           }
-          render();
-          if (app.dbSessionId && (!mRes || mRes.status !== "noop")) {
+          if (app.dbSessionId) {
             try {
               const rRes = await rpcCall(ws, "session.resume", { profile: "jarvis", session_id: app.dbSessionId });
               if (rRes && rRes.session_id) app.liveSessionId = rRes.session_id;
@@ -1585,10 +1689,17 @@
               adoptSessionMeta(rRes, { replace: true });
             } catch {}
           }
-          loadInitialState({ refreshUsageOnly: true });
+          applyShortenOutcome({ state: "done", result: mRes || {} });
         } catch (err) {
-          app.refusal = `Could not shorten chat: ${err.message || err}`;
-          render();
+          const msg = String((err && err.message) || err || "");
+          if (/WebSocket closed|Upstream WebSocket disconnected|WebSocket is not open/i.test(msg)) {
+            applyShortenOutcome({
+              state: "unknown",
+              message: "JARVIS doesn't know yet whether shortening finished because the connection dropped.",
+            });
+          } else {
+            applyShortenOutcome({ state: "error", message: msg });
+          }
         }
       };
       $("btnStartFresh").onclick = async () => {
