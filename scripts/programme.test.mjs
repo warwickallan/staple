@@ -3,14 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, stackProblems, whoMayCheck } from './programme.mjs';
+import { REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
@@ -302,7 +302,7 @@ test('GH-262 Done when 1: brief, pr and merge take "<owner/name>#<n>" for the al
   assert.deepEqual(parseTarget('fusionosv2/Staple-App#3'), { repo: APP, number: 3 });
   assert.deepEqual(parseTarget('brain#7'), { repo: BRAIN, number: 7 });
   for (const bad of ['other/brain#5', 'FusionOSv2/other#1', 'brain#', '#5', 'brain#5x', '../x#1', '']) assert.equal(parseTarget(bad), null, bad);
-  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, REPO].sort(), 'GH-296 adds MABEL; the list is still exact');
+  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, 'FusionOSv2/cap', REPO].sort(), 'GH-296 adds MABEL, GH-343 CAP; the list is still exact');
   // Their issues live in staple: GH-<n> or an explicit staple reference; a bare "#n" there is that repo's own issue.
   assert.equal(issueOf({ title: 'GH-259: rebuild', body: '' }, BRAIN), 259);
   assert.equal(issueOf({ title: 'x', head: { ref: 'gh-261-lens' }, body: '' }, BRAIN), 261);
@@ -1164,6 +1164,91 @@ test('GH-24: a MABEL PR is asked for in #mabel, and told it has no CI; brain is 
   const b = readyCase({ repo: BRAIN }); b.go(); assert.equal(b.asks[0], 'staple');
 });
 
+// ---- GH-343: CAP runs as MABEL does, with its own checkers and room ------------------------------------------------
+const CAP = 'FusionOSv2/cap';
+const capSays = (who, v = 'PASS', login = 'gravity-wa[bot]', sha = SHA) => say(`Cross-family check (${who}, at \`${sha}\`): **${v}**\n${v === 'FAIL' ? 'Blocks: done-when' : 'Ran: npm test, 3/3'}`, login);
+const capJob = (o = {}) => ({ pr: pr({ body: 'Built by: Antigravity (Gemini)' }), files: ['src/x.js'], issue: issue(), issuePrs: 1, siblings: null, repo: CAP, comments: [], ...o });
+
+test('GH-343 Done when 1: cap#n works wherever mabel#n does, with MABEL\'s settings', () => {
+  assert.deepEqual(parseTarget('cap#7'), { repo: CAP, number: 7 });
+  assert.deepEqual(parseTarget('fusionosv2/CAP#3'), { repo: CAP, number: 3 });
+  for (const bad of ['other/cap#5', 'cap#', 'cap#5x']) assert.equal(parseTarget(bad), null, bad);
+  for (const k of ['ci', 'released', 'ownIssues', 'base']) assert.equal(REPOS[CAP][k], REPOS[MABEL][k], k);
+  assert.deepEqual(REPOS[CAP].high.map(String), REPOS[MABEL].high.map(String));
+  assert.equal(riskOf({ files: ['src/x.js'], repo: CAP, issue: issue() }), 'normal');
+  assert.equal(riskOf({ files: ['src/auth.js'], repo: CAP, issue: issue() }), 'high');
+  assert.deepEqual(issueRef({ title: 'x', body: 'Closes #8' }, CAP), { repo: CAP, number: 8 });
+  assert.deepEqual(issueRef({ title: 'x', body: 'Part of warwickallan/staple#343' }, CAP), { repo: REPO, number: 343 });
+  has(checkProblems(capJob({ comments: [say(capSays('Kimbal').body.replace(/\nRan:.*/, ''), 'marley-wa[bot]')] })), /has no CI, so the PASS must state/);
+
+  // Each command, on CAP's own issue 9 and PR 7; the Staple client refuses to be asked for either.
+  const writes = [], full = { number: 7, html_url: PR_URL(CAP, 7), title: 'A change', body: 'Built by: Antigravity (Gemini)\nCloses #9', state: 'open', draft: false, changed_files: 1, created_at: '2026-12-23T00:00:00Z', head: { sha: SHA, ref: 'x' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+  const cap = { repo: CAP, get: p => (p === 'pulls/7' ? full : p === 'issues/9' ? issue({ title: 'Its own nine' }) : null), write: a => { writes.push(a); return ''; },
+    list: p => (p.startsWith('pulls/7/files') ? [{ filename: 'src/x.js' }] : p.startsWith('issues/7/comments') ? [capSays('Kimbal', 'PASS', 'marley-wa[bot]')] : p.startsWith('pulls?state=all&head=') ? [] : p.startsWith('pulls?state=closed') ? [] : p.startsWith('pulls?') ? [full] : []) };
+  const staple = { repo: REPO, get: p => { throw new Error(`staple asked for ${p}`); }, list: () => [], write: () => { throw new Error('staple write'); } };
+  const go = (...argv) => { const r = quietly(() => main(argv, staple, r => (r === CAP ? cap : { ...staple, repo: r }))); return { code: r.code, text: r.logs.join('\n') }; };
+  for (const [argv, re] of [[['dispatch', 'cap#9'], /DISPATCH FusionOSv2\/cap #9: Its own nine/], [['brief', 'cap#7'], /Issue FusionOSv2\/cap#9: Its own nine/], [['pr', 'cap#7'], /follows the programme/], [['ready', 'cap#7'], /already checked at this commit/], [['merge', 'cap#7'], /^FusionOSv2\/cap PR 7 merged\./m]]) {
+    const r = go(...argv); assert.equal(r.code, 0, `${argv}: ${r.text}`); assert.match(r.text, re);
+  }
+  assert.deepEqual(writes, [['pr', 'merge', '7', '-R', CAP, '--merge', '--match-head-commit', SHA]]);
+  assert.match(go('dispatch').text, /cap#n/);
+});
+
+test('GH-343 Done when 2: ready asks a Grok checker for a Gemini build, Gravity for a Claude one, and never Veritas', () => {
+  for (const risk of ['normal', 'high']) {
+    for (const built of ['Antigravity (Gemini)', 'Carbon (Gemini)', 'Gravity (Gemini 3 Pro)']) assert.equal(who(readyCase({ repo: CAP, risk, built })), 'Kimbal', `${built}, ${risk}`);
+    assert.equal(who(readyCase({ repo: CAP, risk, built: 'Percy (Claude)' })), 'Gravity');
+  }
+  const can = built => whoMayCheck(capJob({ pr: pr({ body: `Built by: ${built}` }) }));
+  assert.deepEqual(can('Antigravity (Gemini)'), ['Kimbal', 'Elon']);
+  assert.deepEqual(can('Percy (Claude)'), ['Gravity', 'Carbon', 'Kimbal', 'Elon']);
+  for (const built of ['Antigravity (Gemini)', 'Percy (Claude)', 'Rook (GPT-5)']) {
+    const x = readyCase({ repo: CAP, built }), r = x.go('--to', 'Veritas');
+    assert.equal(r.code, 1); assert.match(r.text, /Veritas's verdict wouldn't count here/); assert.deepEqual(x.asks, []);
+    // Whoever it does ask can give a PASS that merge accepts; those with no GitHub app of ours are relayed by Marley.
+    const j = capJob({ pr: pr({ body: `Built by: ${built}` }) });
+    for (const n of whoMayCheck(j)) assert.deepEqual(checkProblems({ ...j, comments: [capSays(n, 'PASS', /Kimbal|Elon/.test(n) ? 'marley-wa[bot]' : `${n.toLowerCase()}-wa[bot]`)] }), [], n);
+  }
+  // Without the Grok checkers nobody is left for a Gemini build, and it says why.
+  const none = readyPlan({ ...capJob(), pr: { ...capJob().pr, state: 'open' }, ci: { status: 'no CI', runs: [] }, checkers: ['Gravity', 'Carbon'] });
+  assert.match(none.refuse[0], /nobody can check this: it was built by gemini, and Gravity is gemini, Carbon is gemini; Veritas never checks FusionOSv2\/cap\. Ask Marley/);
+});
+
+test('GH-343 Done when 2: a Veritas verdict on CAP is passed over, PASS or FAIL, whoever posts it; elsewhere it still counts', () => {
+  for (const c of [capSays('Veritas', 'PASS', 'veritas-wa[bot]'), capSays('Veritas, Claude, fresh', 'PASS', 'marley-wa[bot]'), capSays('Claude, fresh', 'PASS', 'veritas-wa[bot]'), capSays('Veritas', 'FAIL', 'veritas-wa[bot]')]) {
+    assert.deepEqual(checkProblems(capJob({ comments: [c] })), ["no checker's verdict yet: Veritas's doesn't count on FusionOSv2/cap"]);
+    // It neither undoes a real PASS nor answers a real FAIL, before or after it.
+    const pass = capSays('Kimbal', 'PASS', 'marley-wa[bot]'), fail = capSays('Kimbal', 'FAIL', 'marley-wa[bot]');
+    for (const comments of [[pass, c], [c, pass]]) assert.deepEqual(checkProblems(capJob({ comments })), []);
+    for (const comments of [[fail, c], [c, fail]]) has(checkProblems(capJob({ comments })), /^checker failed it: done-when/);
+    assert.equal(who(readyCase({ repo: CAP, built: 'Antigravity (Gemini)', comments: [c] })), 'Kimbal');
+  }
+  assert.deepEqual(checkProblems(capJob({ repo: MABEL, comments: [capSays('Veritas', 'PASS', 'veritas-wa[bot]')] })), []);
+});
+
+test('GH-343 Done when 3: CAP\'s asks and verdicts go to #cap only; the others go where they did', () => {
+  const c = readyCase({ repo: CAP, built: 'Antigravity (Gemini)' }); assert.equal(who(c), 'Kimbal');
+  assert.deepEqual(c.asks, ['cap', 'id-of-cap']);
+  assert.match(c.room[0], /Give your verdict in #cap only\. Your own GitHub account isn't counted, so Marley copies it to the PR\./);
+  const claude = readyCase({ repo: CAP, built: 'Percy (Claude)' }); claude.go(); assert.match(claude.room[0], /verdict in #cap only, and on the PR\./);
+  const brief = o => briefText({ ...capJob(), ...o });
+  const failed = [capSays('Kimbal', 'FAIL', 'marley-wa[bot]', OLD)];
+  for (const text of [c.room[0], brief({}), brief({ comments: failed })]) assert.doesNotMatch(text, /#staple|#general/);
+  for (const comments of [[], failed]) {
+    assert.match(brief({ comments }), /@mention Marley in Buzz #cap with the verdict/);
+    for (const repo of [REPO, MABEL, BRAIN]) assert.match(brief({ comments, repo, files: ['carbon-buzz/x.mjs'] }), /@mention Marley in Buzz #staple with the verdict/);
+  }
+  const m = readyCase({ repo: MABEL, built: 'Percy (Claude)' }); m.go(); assert.doesNotMatch(m.room[0], /Give your verdict/);
+});
+
+test('GH-343 Done when 4: the rules and AGENTS.md say who leads and builds CAP, and the limit on its material stays', () => {
+  assert.match(rulesText(), /Travers leads CAP \(FusionOSv2\/cap\) and Antigravity \(Gemini\) builds it/);
+  assert.match(rulesText(), /CAP is checked by Gravity, Carbon, Kimbal, Elon, never Veritas/);
+  const agents = readFileSync(new URL('../AGENTS.md', import.meta.url), 'utf8');
+  assert.match(agents, /Travers leads CAP \(`FusionOSv2\/cap`\) and Antigravity builds it/);
+  assert.match(agents, /^- No CAP or biosafety material\./m);
+});
+
 test('GH-24: Buzz is used as the caller only, through say.mjs, and no key is shown', () => {
   const root = mkdtempSync(join(tmpdir(), 'ready-24-')), bell = join(root, 'bell'), id = a => join(root, a, 'buzz-identity.txt');
   try {
@@ -1485,7 +1570,7 @@ test('GH-314: operations and research cards marked no-issue are not reported', (
 
 test('GH-314: mismatches command prints one line when clean, lists disagreements and exits 1 otherwise, and never writes', () => {
   const MABEL = 'FusionOSv2/mabel';
-  assert.deepEqual([...ISSUE_REPOS], [REPO, MABEL]);
+  assert.deepEqual([...ISSUE_REPOS], [REPO, MABEL, 'FusionOSv2/cap']);
   let writes = 0;
   const ghFor = issuesByRepo => repo => ({
     repo,
