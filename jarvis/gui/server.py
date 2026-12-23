@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Thin private-network HTTP bridge for the JARVIS Look-1 GUI (GH #341).
+"""Thin private-network HTTP/WS bridge for the JARVIS Look-1 GUI (GH #341).
 
-Reuses Hermes Webapp (127.0.0.1:9120), jarvis-board (8461), jarvis-voice (8463),
-jarvis-ears (8464), and jarvis-guard (usage.jsonl + dials.json).
+Reuses Hermes Webapp (127.0.0.1:9120) sign-in & /api/ws, jarvis-board (8461),
+jarvis-voice (8463), jarvis-ears (8464), and jarvis-guard (usage.jsonl + dials.json).
 Zero new database/index, zero second Hermes loop, loopback/Tailnet only.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
@@ -16,14 +17,16 @@ from pathlib import Path
 import sqlite3
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 import httpx
 import uvicorn
+import websockets
 import yaml
 
 GUI_DIR = Path(__file__).resolve().parent
@@ -91,9 +94,38 @@ def is_private_bind_host(host: str) -> bool:
         return False
     if ip.is_unspecified or ip.is_multicast:
         return False
-    # Tailscale CGNAT (100.64.0.0/10) or RFC1918 private or loopback
     tailnet = ipaddress.ip_network("100.64.0.0/10")
     return ip.is_loopback or ip.is_private or (ip.version == 4 and ip in tailnet)
+
+
+def is_same_screen_origin(headers: Any, host_header: str, scheme: str) -> bool:
+    """Verify Origin (and Sec-Fetch-Site) match this screen's own Host before any proxy rewrite."""
+    fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return False
+
+    origin = (headers.get("origin") or "").strip()
+    expected_http_scheme = "https" if scheme in ("https", "wss") else "http"
+    host = (host_header or "").strip().lower()
+    if not origin:
+        referer = (headers.get("referer") or "").strip()
+        if not referer:
+            return True
+        try:
+            ref_p = urlsplit(referer)
+            return bool(ref_p.netloc and host and ref_p.netloc.lower() == host)
+        except ValueError:
+            return False
+
+    try:
+        p = urlsplit(origin)
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname or p.username is not None or p.password is not None or p.path:
+        return False
+    if not host or p.netloc.lower() != host:
+        return False
+    return p.scheme == expected_http_scheme
 
 
 def mcp_board_call(board_url: str, token: str, tool_name: str, arguments: dict[str, Any] | None = None) -> Any:
@@ -132,69 +164,385 @@ def mcp_board_call(board_url: str, token: str, tool_name: str, arguments: dict[s
         return text
 
 
+def _format_utc_ts(raw_ts: Any) -> str:
+    if raw_ts is None or raw_ts == "":
+        return "Not shortened yet"
+    try:
+        val = float(raw_ts)
+    except (TypeError, ValueError):
+        return str(raw_ts)
+    if val <= 0:
+        return "Not shortened yet"
+    return datetime.fromtimestamp(val, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _infer_brain_from_text(txt: str, default_model: str = "") -> str:
+    low = (txt or "").lstrip().lower()
+    if low.startswith("gemini:"):
+        return "Gemini"
+    if low.startswith("claude:"):
+        return "Claude"
+    return "Gemini" if "gemini" in (default_model or "").lower() else "Claude"
+
+
 def _read_shared_thread(hermes_home: Path, limit: int = 30) -> dict[str, Any]:
     """Read the latest active JARVIS thread from Hermes's existing state.db (read-only)."""
     db = hermes_home / "state.db"
     if not db.exists():
-        return {"session_id": "", "messages": [], "last_shortened": "unknown"}
+        return {"session_id": "", "messages": [], "last_shortened": "Not shortened yet", "chat_tokens": None, "db_error": ""}
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
         row = conn.execute(
-            "SELECT id, model, title, last_compacted_at FROM sessions ORDER BY started_at DESC LIMIT 1"
+            "SELECT id, model, title FROM sessions ORDER BY started_at DESC LIMIT 1"
         ).fetchone()
         if not row:
-            return {"session_id": "", "messages": [], "last_shortened": "unknown"}
-        sid, model, title, compacted_at = row
+            return {"session_id": "", "messages": [], "last_shortened": "Not shortened yet", "chat_tokens": None, "db_error": ""}
+        sid, model, title = row
         msgs = conn.execute(
             "SELECT role, content, timestamp FROM messages WHERE session_id = ? "
-            "AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT ?",
+            "AND role IN ('user', 'assistant') AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0 "
+            "ORDER BY id DESC LIMIT ?",
             (sid, limit),
         ).fetchall()
         msgs.reverse()
+        comp_row = conn.execute(
+            "SELECT MAX(timestamp) FROM messages WHERE session_id = ? "
+            "AND (COALESCE(compacted, 0) = 1 OR (typeof(_compressed_summary) = 'text' AND length(trim(_compressed_summary)) > 0))",
+            (sid,),
+        ).fetchone()
+        tok_row = conn.execute(
+            "SELECT SUM(token_count), COUNT(token_count) FROM messages "
+            "WHERE session_id = ? AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0",
+            (sid,),
+        ).fetchone()
         items = []
         for role, content, ts in msgs:
             txt = str(content or "").strip()
             if not txt:
                 continue
             sources = list(dict.fromkeys(CARD_ID_RE.findall(txt))) if role == "assistant" else []
-            items.append({"role": role, "text": txt, "ts": ts, "sources": sources})
-        last_short = "Not shortened yet" if not compacted_at else str(compacted_at)
+            item: dict[str, Any] = {"role": role, "text": txt, "ts": ts, "sources": sources}
+            if role == "assistant":
+                item["brain"] = _infer_brain_from_text(txt, str(model or ""))
+            items.append(item)
+        last_short = _format_utc_ts(comp_row[0] if comp_row else None)
+        chat_tokens = int(tok_row[0]) if (tok_row and tok_row[1] and tok_row[0] is not None) else None
         return {
             "session_id": str(sid or ""),
             "model": str(model or "claude-sonnet-5-5"),
             "title": str(title or ""),
             "last_shortened": last_short,
+            "chat_tokens": chat_tokens,
+            "db_error": "",
             "messages": items,
         }
-    except sqlite3.Error:
-        return {"session_id": "", "messages": [], "last_shortened": "unknown"}
+    except sqlite3.Error as exc:
+        return {
+            "session_id": "",
+            "messages": [],
+            "last_shortened": "unknown",
+            "chat_tokens": None,
+            "db_error": f"Could not read JARVIS chat history (state.db): {exc}",
+        }
     finally:
         conn.close()
+
+
+def _http_to_ws_url(http_url: str) -> str:
+    if http_url.startswith("https://"):
+        return "wss://" + http_url[len("https://"):]
+    if http_url.startswith("http://"):
+        return "ws://" + http_url[len("http://"):]
+    return http_url
+
+
+def _rewrite_set_cookie_for_scheme(val: str, scheme: str) -> str:
+    if scheme == "https":
+        return val
+    parts = [p for p in val.split(";") if p.strip().lower() != "secure"]
+    return "; ".join(parts)
+
+
+class _SharedScreenHub:
+    """Shares one live upstream /api/ws session across all open desktop/phone tabs."""
+
+    def __init__(self, upstream_ws_base: str, webapp_url: str) -> None:
+        self.upstream_ws_base = upstream_ws_base
+        self.webapp_url = webapp_url
+        self.clients: set[WebSocket] = set()
+        self.upstream: Any = None
+        self.upstream_task: asyncio.Task | None = None
+        self.connect_lock = asyncio.Lock()
+        self.session_lock = asyncio.Lock()
+        self.live_session_id: str = ""
+        self.stored_session_id: str = ""
+        self.pending_rpc: dict[int, tuple[WebSocket, Any]] = {}
+        self.pending_futures: dict[int, asyncio.Future] = {}
+        self.next_uid: int = 1
+
+    async def ensure_upstream(self, target: str, fwd_headers: dict[str, str], offered: list[str]) -> str | None:
+        async with self.connect_lock:
+            if self.upstream is not None and getattr(self.upstream, "close_code", None) is None:
+                return getattr(self.upstream, "subprotocol", None)
+            self.upstream = await websockets.connect(
+                target,
+                additional_headers=fwd_headers,
+                subprotocols=[websockets.Subprotocol(p) for p in offered] if offered else None,
+            )
+            self.upstream_task = asyncio.create_task(self._read_upstream_loop(self.upstream))
+            return getattr(self.upstream, "subprotocol", None)
+
+    async def _read_upstream_loop(self, upstream: Any) -> None:
+        try:
+            async for frame in upstream:
+                if isinstance(frame, bytes):
+                    for ws in list(self.clients):
+                        try:
+                            await ws.send_bytes(frame)
+                        except Exception:
+                            pass
+                    continue
+                try:
+                    msg = json.loads(frame)
+                except ValueError:
+                    await self.broadcast_raw(frame)
+                    continue
+
+                uid = msg.get("id")
+                if uid is not None and uid in self.pending_futures:
+                    fut = self.pending_futures.pop(uid)
+                    if not fut.done():
+                        fut.set_result(msg)
+                    continue
+                if uid is not None and uid in self.pending_rpc:
+                    target_ws, orig_id = self.pending_rpc.pop(uid)
+                    msg["id"] = orig_id
+                    res = msg.get("result")
+                    if isinstance(res, dict) and res.get("session_id"):
+                        self.live_session_id = str(res["session_id"])
+                        if res.get("stored_session_id"):
+                            self.stored_session_id = str(res["stored_session_id"])
+                    if target_ws in self.clients:
+                        try:
+                            await target_ws.send_text(json.dumps(msg))
+                        except Exception:
+                            pass
+                    continue
+
+                await self.broadcast_raw(frame)
+        except Exception:
+            pass
+        finally:
+            dropped = self.upstream is upstream
+            if dropped:
+                self.upstream = None
+                self.live_session_id = ""   # it died with the connection; the next resume gets a new one
+            for _, fut in list(self.pending_futures.items()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError("Upstream WebSocket closed"))
+            self.pending_futures.clear()
+            for _, (target_ws, orig_id) in list(self.pending_rpc.items()):
+                if target_ws in self.clients:
+                    try:
+                        await target_ws.send_text(json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": orig_id,
+                            "error": {"code": -32000, "message": "Upstream WebSocket disconnected"},
+                        }))
+                    except Exception:
+                        pass
+            self.pending_rpc.clear()
+            if dropped:   # each page reconnects and resumes the thread on its next message
+                for ws in list(self.clients):
+                    try:
+                        await ws.close(code=1012, reason="Hermes restarted")
+                    except Exception:
+                        pass
+
+    async def broadcast_raw(self, text: str, *, skip: WebSocket | None = None) -> None:
+        for ws in list(self.clients):
+            if ws is skip:
+                continue
+            try:
+                await ws.send_text(text)
+            except Exception:
+                pass
+
+    async def broadcast_event(self, evt_type: str, payload: dict[str, Any], *, skip: WebSocket | None = None) -> None:
+        frame = json.dumps({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {"type": evt_type, "session_id": self.live_session_id, "payload": payload},
+        })
+        await self.broadcast_raw(frame, skip=skip)
+
+    async def call_upstream(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self.upstream is None or getattr(self.upstream, "close_code", None) is not None:
+            raise RuntimeError("Upstream WebSocket is not connected")
+        uid = self.next_uid
+        self.next_uid += 1
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.pending_futures[uid] = fut
+        await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
+        return await asyncio.wait_for(fut, timeout=20.0)
+
+    async def handle_client_text(self, client_ws: WebSocket, raw: str) -> None:
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            if self.upstream is not None:
+                await self.upstream.send(raw)
+            return
+
+        method = msg.get("method")
+        orig_id = msg.get("id")
+        params = dict(msg.get("params") or {})
+
+        if method in ("session.create", "session.resume"):
+            force_new = bool(params.pop("force_new", False))
+            async with self.session_lock:
+                if self.live_session_id and not force_new:
+                    await client_ws.send_text(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": orig_id,
+                        "result": {
+                            "session_id": self.live_session_id,
+                            "stored_session_id": self.stored_session_id,
+                            "shared": True,
+                        },
+                    }))
+                    return
+                up_resp = await self.call_upstream(method, params)
+                res = up_resp.get("result")
+                if isinstance(res, dict) and res.get("session_id"):
+                    self.live_session_id = str(res["session_id"])
+                    if res.get("stored_session_id"):
+                        self.stored_session_id = str(res["stored_session_id"])
+                    elif method == "session.resume" and params.get("session_id"):
+                        self.stored_session_id = str(params["session_id"])
+                up_resp["id"] = orig_id
+                await client_ws.send_text(json.dumps(up_resp))
+                if force_new and isinstance(res, dict) and res.get("session_id"):
+                    await self.broadcast_event(
+                        "session.reset",
+                        {"session_id": self.live_session_id},
+                        skip=client_ws,
+                    )
+                return
+
+        if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress"):
+            params["session_id"] = self.live_session_id
+
+        if method == "session.interrupt":   # one Stop silences every open page
+            await self.broadcast_event("turn.stopped", {}, skip=client_ws)
+
+        if method == "prompt.submit":
+            await self.broadcast_event(
+                "user.message",
+                {"text": str(params.get("text") or ""), "session_id": self.live_session_id},
+                skip=client_ws,
+            )
+
+        if self.upstream is None or getattr(self.upstream, "close_code", None) is not None:
+            await client_ws.send_text(json.dumps({
+                "jsonrpc": "2.0",
+                "id": orig_id,
+                "error": {"code": -32000, "message": "Upstream WebSocket is not connected"},
+            }))
+            return
+
+        uid = self.next_uid
+        self.next_uid += 1
+        if orig_id is not None:
+            self.pending_rpc[uid] = (client_ws, orig_id)
+        await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
+
+    async def remove_client(self, ws: WebSocket) -> None:
+        self.clients.discard(ws)
+        for uid, (target_ws, _) in list(self.pending_rpc.items()):
+            if target_ws is ws:
+                self.pending_rpc.pop(uid, None)
+        if not self.clients:
+            async with self.connect_lock:
+                if self.clients:   # another page joined while this one was leaving
+                    return
+                up = self.upstream
+                task = self.upstream_task
+                self.upstream = None
+                self.upstream_task = None
+                self.live_session_id = ""
+                if up is not None:
+                    try:
+                        await up.close()
+                    except Exception:
+                        pass
+                if task is not None:
+                    task.cancel()
 
 
 def create_app(
     *,
     hermes_home: Path | None = None,
     webapp_url: str = "http://127.0.0.1:9120",
+    ws_upstream_url: str | None = None,
     board_url: str = "http://127.0.0.1:8461/mcp",
     voice_url: str = "http://127.0.0.1:8463/v1",
     ears_url: str = "http://127.0.0.1:8464/v1",
     board_caller: Callable[[str, dict[str, Any]], Any] | None = None,
+    auth_checker: Callable[[Request], bool | Awaitable[bool]] | None = None,
 ) -> FastAPI:
-    home = Path(hermes_home or os.environ.get("HERMES_HOME") or (Path.home() / ".hermes" / "profiles" / "jarvis"))
+    home = Path(hermes_home or os.environ.get("JARVIS_HERMES_HOME") or (Path.home() / ".hermes" / "profiles" / "jarvis"))
     env_map = _load_env_map(home)
     board_token = env_map.get("STAPLE_READ_TOKEN") or os.environ.get("STAPLE_READ_TOKEN", "")
     dials_path = home / "plugin-data" / "jarvis-guard" / "dials.json"
+    upstream_ws_base = (ws_upstream_url or _http_to_ws_url(webapp_url)).rstrip("/")
+    hub = _SharedScreenHub(upstream_ws_base, webapp_url)
 
     def call_board(tool_name: str, args: dict[str, Any] | None = None) -> Any:
         if board_caller is not None:
             return board_caller(tool_name, args or {})
         return mcp_board_call(board_url, board_token, tool_name, args)
 
+    def require_same_origin_http(req: Request) -> None:
+        if req.method == "POST":
+            if not is_same_screen_origin(req.headers, req.headers.get("host", ""), req.url.scheme):
+                raise HTTPException(status_code=403, detail="Cross-origin POST refused")
+
+    async def is_authenticated(req: Request) -> bool:
+        if auth_checker is not None:
+            res = auth_checker(req)
+            if asyncio.iscoroutine(res):
+                return bool(await res)
+            return bool(res)
+        fwd: dict[str, str] = {}
+        for h in ("cookie", "authorization", "x-hermes-session-token"):
+            val = req.headers.get(h)
+            if val:
+                fwd[h] = val
+        if not fwd:
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r = await client.get(f"{webapp_url}/api/sessions?profile=jarvis", headers=fwd)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    async def require_api_auth(req: Request) -> None:
+        require_same_origin_http(req)
+        if not await is_authenticated(req):
+            raise HTTPException(
+                status_code=401,
+                detail="Sign in through Hermes first",
+                headers={"X-Hermes-Login-Url": "/login"},
+            )
+
     app = FastAPI(title="JARVIS GUI", docs_url=None, redoc_url=None)
 
-    @app.get("/", response_class=HTMLResponse)
-    def serve_index() -> HTMLResponse:
+    @app.get("/", response_model=None)
+    async def serve_index(req: Request) -> Response:
+        if not await is_authenticated(req):
+            return RedirectResponse(url="/login?next=/", status_code=302)
         html = (GUI_DIR / "index.html").read_text(encoding="utf-8")
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
@@ -225,7 +573,8 @@ def create_app(
         })
 
     @app.get("/jarvis-api/state")
-    def gui_state() -> JSONResponse:
+    async def gui_state(req: Request) -> JSONResponse:
+        await require_api_auth(req)
         rep = build_daily_report(home)
         dials_state = load_character_state(dials_path)
         thread = _read_shared_thread(home)
@@ -240,7 +589,6 @@ def create_app(
                 f"Daily limit reached ({calls_today} of {daily_call_limit} calls today). "
                 f"JARVIS stopped instead of moving to a paid route. Resets at {reset_label}."
             )
-        # Never invent allowance numbers when the provider doesn't report them.
         return JSONResponse({
             "active_brain": "Gemini" if "gemini" in thread.get("model", "").lower() else "Claude",
             "active_model": thread.get("model") or "claude-sonnet-5-5",
@@ -269,6 +617,7 @@ def create_app(
                 "equiv_usd": equiv_today,
                 "billed_extra_usd": 0.0,
                 "compaction_target": 40000,
+                "chat_tokens": thread.get("chat_tokens"),
                 "last_shortened": thread.get("last_shortened") or "unknown",
                 "claude_allowance_left": "unknown",
                 "gemini_reset_time": "unknown",
@@ -279,14 +628,18 @@ def create_app(
 
     @app.post("/jarvis-api/dials")
     async def update_dials(req: Request) -> JSONResponse:
+        await require_api_auth(req)
         body = await req.json()
         dial = str(body.get("dial") or "").strip()
         value = body.get("value")
         ok, dials, msg = set_dial(dials_path, dial, value)
+        if ok:
+            await hub.broadcast_event("dials.updated", {"dials": dials})
         return JSONResponse({"ok": ok, "dials": dials, "honesty": "fixed", "message": msg}, status_code=200 if ok else 400)
 
     @app.post("/jarvis-api/check-switch")
     async def check_switch(req: Request) -> JSONResponse:
+        await require_api_auth(req)
         body = await req.json()
         text = str(body.get("text") or "")
         intent = parse_switch_intent(text)
@@ -308,7 +661,8 @@ def create_app(
         })
 
     @app.get("/jarvis-api/board")
-    def board_summary() -> JSONResponse:
+    async def board_summary(req: Request) -> JSONResponse:
+        await require_api_auth(req)
         try:
             waiting = call_board("waiting_approvals", {})
             in_prog = call_board("list_cards", {"status": "in_progress"})
@@ -324,7 +678,8 @@ def create_app(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
     @app.get("/jarvis-api/card/{card_id}")
-    def read_board_card(card_id: str) -> JSONResponse:
+    async def read_board_card(req: Request, card_id: str) -> JSONResponse:
+        await require_api_auth(req)
         clean = card_id.strip().upper()
         if not CARD_ID_RE.fullmatch(clean):
             raise HTTPException(400, "Invalid card ID")
@@ -335,7 +690,8 @@ def create_app(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
     @app.get("/jarvis-api/brain")
-    def brain_status() -> JSONResponse:
+    async def brain_status(req: Request) -> JSONResponse:
+        await require_api_auth(req)
         return JSONResponse({
             "connected": False,
             "local_index": False,
@@ -344,6 +700,7 @@ def create_app(
 
     @app.post("/jarvis-api/voice/stt")
     async def voice_stt(req: Request) -> JSONResponse:
+        await require_api_auth(req)
         t0 = time.monotonic()
         form = await req.form()
         file = form.get("file")
@@ -366,6 +723,7 @@ def create_app(
 
     @app.post("/jarvis-api/voice/tts-plan")
     async def voice_tts_plan(req: Request) -> JSONResponse:
+        await require_api_auth(req)
         body = await req.json()
         text = str(body.get("text") or "").strip()
         if not text:
@@ -375,6 +733,7 @@ def create_app(
 
     @app.post("/jarvis-api/voice/tts")
     async def voice_tts(req: Request) -> StreamingResponse:
+        await require_api_auth(req)
         body = await req.json()
         text = str(body.get("text") or "").strip()
         if not text:
@@ -405,16 +764,110 @@ def create_app(
             },
         )
 
+    @app.websocket("/api/ws")
+    async def proxy_hermes_ws(ws: WebSocket) -> None:
+        """Shared bidirectional WebSocket hub to Hermes Webapp's /api/ws."""
+        if not is_same_screen_origin(ws.headers, ws.headers.get("host", ""), ws.url.scheme):
+            await ws.close(code=4403, reason="Cross-origin WebSocket refused")
+            return
+
+        qs = ws.url.query
+        target = f"{upstream_ws_base}/api/ws" + (f"?{qs}" if qs else "")
+        dummy_req = Request({**ws.scope, "type": "http", "method": "GET"})
+        if not await is_authenticated(dummy_req):
+            await ws.close(code=4401, reason="Unauthenticated")
+            return
+
+        offered = list(ws.scope.get("subprotocols") or [])
+        accepted_sub = "hermes-gateway-v1" if "hermes-gateway-v1" in offered else (offered[0] if offered else None)
+
+        fwd_headers: dict[str, str] = {"Origin": webapp_url}
+        for h in ("cookie", "authorization", "x-hermes-session-token"):
+            val = ws.headers.get(h)
+            if val:
+                fwd_headers[h] = val
+
+        try:
+            hub.clients.add(ws)   # before connecting, so a page that is leaving doesn't close the shared connection
+            sub = await hub.ensure_upstream(target, fwd_headers, offered)
+            await ws.accept(subprotocol=sub or accepted_sub)
+            while True:
+                msg = await ws.receive()
+                mtype = msg.get("type")
+                if mtype == "websocket.disconnect":
+                    break
+                if msg.get("text") is not None:
+                    await hub.handle_client_text(ws, msg["text"])
+                elif msg.get("bytes") is not None and hub.upstream is not None:
+                    await hub.upstream.send(msg["bytes"])
+        except websockets.InvalidStatus as exc:
+            code = 4401 if getattr(exc.response, "status_code", 0) in (401, 403) else 1011
+            await ws.close(code=code, reason=f"Upstream rejected WS ({getattr(exc.response, 'status_code', '')})")
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            try:
+                await ws.close(code=1011, reason=str(exc)[:100])
+            except Exception:
+                pass
+        finally:
+            await hub.remove_client(ws)
+
+    async def _forward_http(req: Request, target: str, *, rewrite_origin: bool = False) -> Response:
+        require_same_origin_http(req)
+        headers: dict[str, str] = {}
+        for k, v in req.headers.items():
+            kl = k.lower()
+            if kl in ("host", "content-length"):
+                continue
+            if rewrite_origin and kl in ("origin", "referer", "sec-fetch-site"):
+                continue
+            headers[k] = v
+        if rewrite_origin:
+            headers["origin"] = webapp_url
+            headers["referer"] = f"{webapp_url}/login"
+        body = await req.body()
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
+            r = await client.request(req.method, target, headers=headers, content=body)
+        resp = Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
+        for k, v in r.headers.multi_items():
+            kl = k.lower()
+            if kl == "set-cookie":
+                resp.headers.append("set-cookie", _rewrite_set_cookie_for_scheme(v, req.url.scheme))
+            elif kl in ("location", "cache-control"):
+                resp.headers[k] = v
+        return resp
+
+    @app.api_route("/login", methods=["GET", "POST"])
+    async def proxy_login(req: Request) -> Response:
+        qs = req.url.query
+        return await _forward_http(req, f"{webapp_url}/login" + (f"?{qs}" if qs else ""), rewrite_origin=True)
+
+    @app.api_route("/auth/{path:path}", methods=["GET", "POST"])
+    async def proxy_auth(req: Request, path: str) -> Response:
+        qs = req.url.query
+        return await _forward_http(req, f"{webapp_url}/auth/{path}" + (f"?{qs}" if qs else ""), rewrite_origin=True)
+
+    @app.api_route("/assets/{path:path}", methods=["GET"])
+    async def proxy_assets(req: Request, path: str) -> Response:
+        qs = req.url.query
+        return await _forward_http(req, f"{webapp_url}/assets/{path}" + (f"?{qs}" if qs else ""))
+
+    @app.api_route("/ds-assets/{path:path}", methods=["GET"])
+    async def proxy_ds_assets(req: Request, path: str) -> Response:
+        qs = req.url.query
+        return await _forward_http(req, f"{webapp_url}/ds-assets/{path}" + (f"?{qs}" if qs else ""))
+
     @app.api_route("/api/{path:path}", methods=["GET", "POST"])
     async def proxy_hermes_webapp(req: Request, path: str) -> Response:
         """Forward authenticated REST calls to Hermes's own Webapp (127.0.0.1:9120)."""
+        await require_api_auth(req)
         qs = req.url.query
-        target = f"{webapp_url}/api/{path}" + (f"?{qs}" if qs else "")
-        headers = {k: v for k, v in req.headers.items() if k.lower() not in ("host", "content-length")}
-        body = await req.body()
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.request(req.method, target, headers=headers, content=body)
-        return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
+        return await _forward_http(
+            req,
+            f"{webapp_url}/api/{path}" + (f"?{qs}" if qs else ""),
+            rewrite_origin=True,
+        )
 
     return app
 

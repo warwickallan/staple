@@ -42,20 +42,25 @@ def summarize_for_speech(
 
     chosen: list[str] = []
     total_len = 0
+    single_long_cut = ""
     for s in sentences[:max_sentences]:
         added = len(s) + (1 if chosen else 0)
         if chosen and total_len + added > max_chars:
             break
         if not chosen and len(s) > max_chars:
             cut = s[:max_chars].rsplit(" ", 1)[0].rstrip(",;:")
-            chosen.append((cut or s[:max_chars]) + ".")
+            single_long_cut = cut or s[:max_chars]
+            chosen.append(single_long_cut + ".")
             break
         chosen.append(s)
         total_len += added
 
     spoken_head = " ".join(chosen).strip()
-    consumed = len(" ".join(sentences[:len(chosen)]))
-    remaining = cleaned[consumed:].strip()
+    if single_long_cut:
+        remaining = cleaned[len(single_long_cut):].lstrip(" ,;:-").strip()
+    else:
+        consumed = len(" ".join(sentences[:len(chosen)]))
+        remaining = cleaned[consumed:].strip()
     if not remaining and len(cleaned) > len(spoken_head):
         remaining = cleaned[len(spoken_head):].strip()
     if follow_up_prompt and not spoken_head.lower().endswith(follow_up_prompt.lower()):
@@ -238,6 +243,21 @@ def run_spoken_turn(
             return
         buf += delta
         ready, buf = split_ready_sentences(buf, min_len=12)
+        if not interrupt_after_first_audio and not ready and not queued_chunks and len(_clean_for_speech(buf)) > max_spoken_chars:
+            cleaned_buf = _clean_for_speech(buf)
+            head_part, _ = summarize_for_speech(
+                cleaned_buf,
+                max_sentences=max_spoken_sentences,
+                max_chars=max_spoken_chars,
+                follow_up_prompt="",
+            )
+            if head_part:
+                queued_chunks.append(head_part)
+                queued_chars += len(head_part)
+                tts_q.put(head_part)
+            spoken_capped = True
+            buf = ""
+            return
         for chunk in ready:
             if not interrupt_after_first_audio and (
                 len(queued_chunks) >= max_spoken_sentences
@@ -247,9 +267,19 @@ def run_spoken_turn(
                 break
             clean_chunk = _clean_for_speech(chunk)
             if clean_chunk:
+                if len(clean_chunk) > max_spoken_chars and not queued_chunks:
+                    clean_chunk, _ = summarize_for_speech(
+                        clean_chunk,
+                        max_sentences=max_spoken_sentences,
+                        max_chars=max_spoken_chars,
+                        follow_up_prompt="",
+                    )
+                    spoken_capped = True
                 queued_chunks.append(clean_chunk)
                 queued_chars += len(clean_chunk)
                 tts_q.put(clean_chunk)
+                if spoken_capped:
+                    break
 
     result = agent.run_conversation(
         transcript,

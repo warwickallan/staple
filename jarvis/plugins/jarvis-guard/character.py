@@ -138,7 +138,7 @@ def is_serious_context(text: str) -> bool:
 
 
 def pick_fresh_line(path: Path, *, day: str | None = None) -> str:
-    """Pick a dry line not yet used today; resets cleanly when all lines are used."""
+    """Pick a dry line not yet used today; returns '' once all 12 lines are used."""
     today = day or _utc_day()
     state = load_character_state(path)
     if state.get("day_utc") != today:
@@ -147,8 +147,7 @@ def pick_fresh_line(path: Path, *, day: str | None = None) -> str:
     used = set(state.get("used_lines") or [])
     available = [line for line in FRESH_LINES if line not in used]
     if not available:
-        state["used_lines"] = []
-        available = list(FRESH_LINES)
+        return ""
     chosen = available[0]
     state["used_lines"].append(chosen)
     save_character_state(path, state)

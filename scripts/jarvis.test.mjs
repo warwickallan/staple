@@ -17,10 +17,10 @@ function runPythonTest(script) {
 // The screen's server needs fastapi, which GitHub's test machine doesn't have: those tests say they were skipped.
 const SCREEN_SKIP = (() => {
   try {
-    execFileSync('python3', ['-c', 'import fastapi, httpx, yaml, uvicorn, multipart'], { stdio: 'ignore' });
+    execFileSync('python3', ['-c', 'import fastapi, httpx, yaml, uvicorn, multipart, websockets'], { stdio: 'ignore' });
     return false;
   } catch {
-    return 'needs fastapi, httpx, pyyaml, uvicorn and python-multipart';
+    return 'needs fastapi, httpx, pyyaml, uvicorn, python-multipart and websockets';
   }
 })();
 
@@ -367,7 +367,7 @@ with tempfile.TemporaryDirectory() as d:
         if tool == "read_card": return {"identifier": args["card"], "title": "JARVIS GUI", "description": "Read-only test"}
         return {}
 
-    app = create_app(hermes_home=td, board_caller=fake_board)
+    app = create_app(hermes_home=td, board_caller=fake_board, auth_checker=lambda req: True)
     client = TestClient(app)
     r_idx = client.get("/")
     r_state = client.get("/jarvis-api/state").json()
@@ -500,7 +500,7 @@ with tempfile.TemporaryDirectory() as d:
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [json.dumps({"day_utc": day, "model": "claude-sonnet-5-5", "input_tokens": 10, "output_tokens": 5}) for _ in range(200)]
     p.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
-    app = create_app(hermes_home=td)
+    app = create_app(hermes_home=td, auth_checker=lambda req: True)
     client = TestClient(app)
     st = client.get("/jarvis-api/state").json()
     plan = client.post("/jarvis-api/voice/tts-plan", json={"text": long_answer}).json()
@@ -532,4 +532,433 @@ def seen(text):
 print(json.dumps([seen(t) for t in ["Switch brain to Gemini", "use GPT-5", "Switch to GPT-5", "switch model to gpt-5", "use sta-143", "Switch to STA-143"]]))
 `);
   assert.deepEqual(res, [[true, 'gemini'], [true, null], [true, null], [true, null], [false, null], [false, null]]);
+});
+
+test('jarvis character & speech: 12 fresh lines do not repeat and cap 13th; single huge sentence is capped cleanly', () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+sys.path.insert(0, "jarvis")
+from character import FRESH_LINES, pick_fresh_line
+from voice_client import summarize_for_speech
+
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d) / "dials.json"
+    lines = [pick_fresh_line(p, day="2026-12-23") for _ in range(len(FRESH_LINES))]
+    extra = pick_fresh_line(p, day="2026-12-23")
+    next_day = pick_fresh_line(p, day="2026-12-24")
+
+huge = " ".join(["word"] * 80) + "."
+spoken, rem = summarize_for_speech(huge, max_sentences=3, max_chars=240)
+print(json.dumps({
+    "unique_count": len(set(lines)),
+    "expected_count": len(FRESH_LINES),
+    "extra_empty": extra == "",
+    "next_day_ok": bool(next_day),
+    "huge_spoken_len": len(spoken),
+    "huge_go_on": spoken.endswith("Shall I go on?"),
+    "huge_has_rem": bool(rem),
+}))
+`);
+  assert.equal(res.unique_count, res.expected_count);
+  assert.equal(res.extra_empty, true);
+  assert.equal(res.next_day_ok, true);
+  assert.equal(res.huge_spoken_len <= 265, true);
+  assert.equal(res.huge_go_on, true);
+  assert.equal(res.huge_has_rem, true);
+});
+
+test('jarvis gui: signed-out refused across page, WS, /api/, and /jarvis-api except health; state.db schema & errors surfaced', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sqlite3, sys, tempfile, threading
+from pathlib import Path
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+async def _echo_ws(ws):
+    async for msg in ws:
+        data = json.loads(msg)
+        if data.get("method") == "session.create":
+            await ws.send(json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": {"session_id": "s-real-1"}}))
+        elif data.get("method") == "prompt.submit":
+            await ws.send(json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": {"accepted": True}}))
+            await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.complete", "session_id": "s-real-1",
+                "payload": {"text": "Claude: Proxy OK."}
+            }}))
+
+port_holder = {}
+ready_ev = threading.Event()
+def run_ws_srv():
+    async def runner():
+        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0)
+        port_holder["port"] = srv.sockets[0].getsockname()[1]
+        ready_ev.set()
+        await asyncio.Future()
+    asyncio.run(runner())
+
+threading.Thread(target=run_ws_srv, daemon=True).start()
+ready_ev.wait(timeout=5)
+ws_base = f"ws://127.0.0.1:{port_holder['port']}"
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    # Build a state.db matching real Hermes schema (no sessions.last_compacted_at!)
+    db = td / "state.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('s1', 'claude-sonnet-5-5', 'Test', 1700000000.0)")
+    conn.execute("INSERT INTO messages VALUES (1, 's1', 'user', 'Check board', 1700000010.0, NULL, 1, 0, NULL)")
+    conn.execute("INSERT INTO messages VALUES (2, 's1', 'assistant', 'Gemini: All clear.', 1700000020.0, NULL, 1, 0, NULL)")
+    conn.execute("INSERT INTO messages VALUES (3, 's1', 'assistant', 'Earlier summary', 1700000005.0, 50, 0, 1, 'summary')")
+    conn.commit()
+    conn.close()
+
+    app_out = create_app(
+        hermes_home=td,
+        ws_upstream_url=ws_base,
+        auth_checker=lambda req: req.headers.get("authorization") == "Bearer valid-test-token",
+    )
+    client = TestClient(app_out)
+    r_idx_out = client.get("/", follow_redirects=False)
+    r_health_out = client.get("/jarvis-api/health")
+    unauth_statuses = {
+        "state": client.get("/jarvis-api/state").status_code,
+        "dials": client.post("/jarvis-api/dials", json={"dial": "humour", "value": 50}).status_code,
+        "check_switch": client.post("/jarvis-api/check-switch", json={"text": "hi"}).status_code,
+        "board": client.get("/jarvis-api/board").status_code,
+        "card": client.get("/jarvis-api/card/STA-174").status_code,
+        "brain": client.get("/jarvis-api/brain").status_code,
+        "stt": client.post("/jarvis-api/voice/stt").status_code,
+        "tts_plan": client.post("/jarvis-api/voice/tts-plan", json={"text": "hi"}).status_code,
+        "tts": client.post("/jarvis-api/voice/tts", json={"text": "hi"}).status_code,
+        "api_sessions": client.get("/api/sessions").status_code,
+        "api_ticket": client.post("/api/webapp/socket-ticket").status_code,
+    }
+    ws_out_code = None
+    try:
+        with client.websocket_connect("/api/ws?profile=jarvis"):
+            pass
+    except WebSocketDisconnect as exc:
+        ws_out_code = exc.code
+
+    hdrs = {"Authorization": "Bearer valid-test-token"}
+    r_idx_in = client.get("/", headers=hdrs)
+    st = client.get("/jarvis-api/state", headers=hdrs).json()
+
+    ws_replies = []
+    with client.websocket_connect("/api/ws?profile=jarvis", headers=hdrs) as ws:
+        ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {"profile": "jarvis"}}))
+        ws_replies.append(json.loads(ws.receive_text()))
+        ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": {"session_id": "s-real-1", "text": "ping"}}))
+        ws_replies.append(json.loads(ws.receive_text()))
+        ws_replies.append(json.loads(ws.receive_text()))
+
+    # Broken state.db -> surfaced cleanly via db_error, not silent empty chat
+    db.write_text("not a sqlite database", encoding="utf-8")
+    st_err = client.get("/jarvis-api/state", headers=hdrs).json()
+
+html = Path("jarvis/gui/index.html").read_text(encoding="utf-8")
+print(json.dumps({
+    "idx_out_status": r_idx_out.status_code,
+    "idx_out_loc": r_idx_out.headers.get("location", ""),
+    "health_out_status": r_health_out.status_code,
+    "health_has_thread": "thread" in r_health_out.json(),
+    "unauth_statuses": unauth_statuses,
+    "ws_out_code": ws_out_code,
+    "idx_in_status": r_idx_in.status_code,
+    "msg_count": len(st["thread"]["messages"]),
+    "msg1_brain": st["thread"]["messages"][1].get("brain"),
+    "last_shortened": st["usage"]["last_shortened"],
+    "chat_tokens": st["usage"]["chat_tokens"],
+    "db_error_nonempty": bool(st_err["thread"]["db_error"]),
+    "ws_sess_id": ws_replies[0]["result"]["session_id"],
+    "ws_event_text": ws_replies[2]["params"]["payload"]["text"],
+    "html_calls_tts": "/jarvis-api/voice/tts" in html,
+    "html_awaits_ws_open": "sock.onopen" in html and "session.create" in html,
+    "html_shows_db_error": "th.db_error" in html,
+}))
+`);
+  assert.equal(res.idx_out_status, 302);
+  assert.equal(res.idx_out_loc, '/login?next=/');
+  assert.equal(res.health_out_status, 200);
+  assert.equal(res.health_has_thread, false);
+  for (const [k, code] of Object.entries(res.unauth_statuses)) {
+    assert.equal(code, 401, `expected 401 when signed out for ${k}, got ${code}`);
+  }
+  assert.equal(res.ws_out_code, 4401);
+  assert.equal(res.idx_in_status, 200);
+  assert.equal(res.msg_count, 2);
+  assert.equal(res.msg1_brain, 'Gemini');
+  assert.equal(res.last_shortened.endsWith('UTC'), true);
+  assert.equal(res.chat_tokens, null);
+  assert.equal(res.db_error_nonempty, true);
+  assert.equal(res.ws_sess_id, 's-real-1');
+  assert.equal(res.ws_event_text, 'Claude: Proxy OK.');
+  assert.equal(res.html_calls_tts, true);
+  assert.equal(res.html_awaits_ws_open, true);
+  assert.equal(res.html_shows_db_error, true);
+});
+
+test('jarvis gui: two messages in a row keep liveSessionId apart from dbSessionId, shared desktop+phone thread, and Origin check', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sqlite3, sys, tempfile, threading
+from pathlib import Path
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+seen_submits = []
+async def _echo_ws(ws):
+    async for msg in ws:
+        data = json.loads(msg)
+        m = data.get("method")
+        if m in ("session.create", "session.resume"):
+            await ws.send(json.dumps({
+                "jsonrpc": "2.0", "id": data["id"],
+                "result": {"session_id": "gw-live-8a", "stored_session_id": "local-db-1"},
+            }))
+        elif m == "prompt.submit":
+            p = data.get("params") or {}
+            seen_submits.append({"session_id": p.get("session_id"), "text": p.get("text")})
+            await ws.send(json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": {"accepted": True}}))
+            await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.complete", "session_id": p.get("session_id"),
+                "payload": {"text": f"Claude: Echo {p.get('text')}"}
+            }}))
+
+port_holder = {}
+ready_ev = threading.Event()
+def run_ws_srv():
+    async def runner():
+        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0)
+        port_holder["port"] = srv.sockets[0].getsockname()[1]
+        ready_ev.set()
+        await asyncio.Future()
+    asyncio.run(runner())
+
+threading.Thread(target=run_ws_srv, daemon=True).start()
+ready_ev.wait(timeout=5)
+ws_base = f"ws://127.0.0.1:{port_holder['port']}"
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    db = td / "state.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('local-db-1', 'claude-sonnet-5-5', 'Shared', 1700000000.0)")
+    conn.commit()
+    conn.close()
+
+    app = create_app(
+        hermes_home=td,
+        ws_upstream_url=ws_base,
+        auth_checker=lambda req: True,
+    )
+    client = TestClient(app)
+
+    # 1. Cross-origin POST & WS refused BEFORE rewrite
+    bad_post_dial = client.post("/jarvis-api/dials", json={"dial": "humour", "value": 50}, headers={"Origin": "https://evil.example"}).status_code
+    bad_post_api = client.post("/api/webapp/socket-ticket", headers={"Origin": "http://127.0.0.1:9999"}).status_code
+    bad_post_login = client.post("/auth/password-login", headers={"Origin": "https://evil.example"}).status_code
+    bad_ws_code = None
+    try:
+        with client.websocket_connect("/api/ws?profile=jarvis", headers={"Origin": "https://evil.example"}):
+            pass
+    except WebSocketDisconnect as exc:
+        bad_ws_code = exc.code
+
+    good_post_dial = client.post("/jarvis-api/dials", json={"dial": "humour", "value": 45}, headers={"Origin": "http://testserver"}).status_code
+
+    # 2. Desktop + Phone open simultaneously; desktop sends 2 messages in a row -> phone sees both live
+    same_hdrs = {"Origin": "http://testserver"}
+    phone_events = []
+    with client.websocket_connect("/api/ws?profile=jarvis", headers=same_hdrs) as desktop:
+        with client.websocket_connect("/api/ws?profile=jarvis", headers=same_hdrs) as phone:
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.resume", "params": {"session_id": "local-db-1", "profile": "jarvis"}}))
+            d_sess = json.loads(desktop.receive_text())
+            phone.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.resume", "params": {"session_id": "local-db-1", "profile": "jarvis"}}))
+            p_sess = json.loads(phone.receive_text())
+
+            # Turn 1 from desktop
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": {"session_id": d_sess["result"]["session_id"], "text": "first"}}))
+            desktop.receive_text()
+            d_evt1 = json.loads(desktop.receive_text())
+            phone_events.append(json.loads(phone.receive_text()))
+            phone_events.append(json.loads(phone.receive_text()))
+
+            # Turn 2 from desktop (simulating state reload NOT touching liveSessionId)
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "prompt.submit", "params": {"session_id": d_sess["result"]["session_id"], "text": "second"}}))
+            desktop.receive_text()
+            d_evt2 = json.loads(desktop.receive_text())
+            phone_events.append(json.loads(phone.receive_text()))
+            phone_events.append(json.loads(phone.receive_text()))
+
+html = Path("jarvis/gui/index.html").read_text(encoding="utf-8")
+print(json.dumps({
+    "bad_post_dial": bad_post_dial,
+    "bad_post_api": bad_post_api,
+    "bad_post_login": bad_post_login,
+    "bad_ws_code": bad_ws_code,
+    "good_post_dial": good_post_dial,
+    "d_live_sid": d_sess["result"]["session_id"],
+    "p_live_sid": p_sess["result"]["session_id"],
+    "submits": seen_submits,
+    "d_evt1": d_evt1["params"]["payload"]["text"],
+    "d_evt2": d_evt2["params"]["payload"]["text"],
+    "phone_evt_types": [e["params"]["type"] for e in phone_events],
+    "phone_evt_texts": [e["params"]["payload"]["text"] for e in phone_events],
+    "html_splits_session_ids": "dbSessionId" in html and "liveSessionId" in html and "refreshUsageOnly" in html,
+}))
+`);
+  assert.equal(res.bad_post_dial, 403);
+  assert.equal(res.bad_post_api, 403);
+  assert.equal(res.bad_post_login, 403);
+  assert.equal(res.bad_ws_code, 4403);
+  assert.equal(res.good_post_dial, 200);
+  assert.equal(res.d_live_sid, 'gw-live-8a');
+  assert.equal(res.p_live_sid, 'gw-live-8a');
+  assert.deepEqual(res.submits, [
+    { session_id: 'gw-live-8a', text: 'first' },
+    { session_id: 'gw-live-8a', text: 'second' },
+  ]);
+  assert.equal(res.d_evt1, 'Claude: Echo first');
+  assert.equal(res.d_evt2, 'Claude: Echo second');
+  assert.deepEqual(res.phone_evt_types, ['user.message', 'message.complete', 'user.message', 'message.complete']);
+  assert.deepEqual(res.phone_evt_texts, ['first', 'Claude: Echo first', 'second', 'Claude: Echo second']);
+  assert.equal(res.html_splits_session_ids, true);
+});
+
+test('jarvis-guard policy: allows mcp__staple_brain__ask question-only and blocks extra args or other brain tools', () => {
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from policy import check_tool_allowed
+
+ok_q = check_tool_allowed("mcp__staple_brain__ask", {"question": "What did we decide about voice?"})
+bad_extra = check_tool_allowed("mcp__staple_brain__ask", {"question": "hi", "write": True})
+bad_empty = check_tool_allowed("mcp__staple_brain__ask", {"question": "  "})
+bad_other = check_tool_allowed("mcp__staple_brain__ingest", {"text": "secret"})
+print(json.dumps({"ok_q": ok_q[0], "bad_extra": bad_extra[0], "bad_empty": bad_empty[0], "bad_other": bad_other[0]}))
+`);
+  assert.equal(res.ok_q, true);
+  assert.equal(res.bad_extra, false);
+  assert.equal(res.bad_empty, false);
+  assert.equal(res.bad_other, false);
+});
+
+test('jarvis gui: when Hermes restarts with desktop and phone open, both are dropped and the next message uses the new session', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sys, tempfile, threading
+from pathlib import Path
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+opened, submits, holder, ready = [], [], {}, threading.Event()
+async def hermes(ws):
+    opened.append(ws)
+    sid = f"live-{len(opened)}"
+    async for raw in ws:
+        d = json.loads(raw)
+        if d["method"] == "die":
+            await ws.close()
+            return
+        if d["method"] == "prompt.submit":
+            submits.append([sid, d["params"]["session_id"]])
+        await ws.send(json.dumps({"jsonrpc": "2.0", "id": d["id"], "result": {"session_id": sid, "stored_session_id": "db-1"}}))
+
+def serve():
+    async def runner():
+        srv = await websockets.serve(hermes, "127.0.0.1", 0)
+        holder["port"] = srv.sockets[0].getsockname()[1]
+        ready.set()
+        await asyncio.Future()
+    asyncio.run(runner())
+threading.Thread(target=serve, daemon=True).start()
+ready.wait(timeout=5)
+
+def ask(ws, method, **params):
+    ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+    return json.loads(ws.receive_text())["result"]["session_id"]
+
+def closed_with(ws):
+    try:
+        while True:
+            ws.receive_text()
+    except WebSocketDisconnect as exc:
+        return exc.code
+
+with tempfile.TemporaryDirectory() as d:
+    app = create_app(hermes_home=Path(d), ws_upstream_url=f"ws://127.0.0.1:{holder['port']}", auth_checker=lambda r: True)
+    H, U = {"Origin": "http://testserver"}, "/api/ws?profile=jarvis"
+    with TestClient(app) as client, client.websocket_connect(U, headers=H) as desktop:
+        with client.websocket_connect(U, headers=H) as phone:
+            before = [ask(desktop, "session.resume", session_id="db-1"), ask(phone, "session.resume", session_id="db-1")]
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "die", "params": {}}))
+            codes = [closed_with(desktop), closed_with(phone)]
+            with client.websocket_connect(U, headers=H) as again:
+                after = ask(again, "session.resume", session_id="db-1")
+                ask(again, "prompt.submit", session_id=after, text="still there?")
+print(json.dumps({"before": before, "codes": codes, "after": after, "submits": submits}))
+`);
+  assert.deepEqual(res, { before: ['live-1', 'live-1'], codes: [1012, 1012], after: 'live-2', submits: [['live-2', 'live-2']] });
+});
+
+test('jarvis gui: Stop during an answer is not followed by that answer being read out, on either page', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  const openPage = async () => {
+    const els = {}, spoken = [], sent = [];
+    const el = () => new Proxy({ classList: { add() {} }, dataset: {}, style: {} }, {
+      get: (o, k) => (k in o ? o[k] : k === 'querySelectorAll' ? () => [] : k === 'querySelector' ? () => null : () => {}),
+    });
+    const $ = (id) => (els[id] ??= el());
+    let sock;
+    class WebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { sock = this; setTimeout(() => this.onopen()); }
+      send(raw) {
+        const m = JSON.parse(raw);
+        sent.push(m.method);
+        setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, result: { session_id: 'live-1' } }) }));
+      }
+    }
+    const fetch = async (url, opts) => {
+      if (url.endsWith('/voice/tts')) spoken.push(JSON.parse(opts.body).text);
+      return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => ({ ticket: 't', thread: {} }) };
+    };
+    const document = { getElementById: $, createElement: el, createElementNS: el, body: el() };
+    const window = { addEventListener() {}, innerWidth: 1200 };
+    new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, window, fetch, WebSocket, { protocol: 'http:', host: 'x' });
+    await tick();
+    await tick();
+    const event = async (type, payload = {}) => { sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) }); await tick(); };
+    return { spoken, sent, event, stop: async () => { await $('btnTalkStop').onclick(); await tick(); } };
+  };
+  const desktop = await openPage(), phone = await openPage();
+  for (const p of [desktop, phone]) {
+    await p.event('message.start');
+    await p.event('message.delta', { text: 'Claude: A long ans' });
+  }
+  await desktop.stop();
+  await phone.event('turn.stopped');
+  for (const p of [desktop, phone]) await p.event('message.complete', { text: 'Claude: A long ans' });
+  assert.equal(desktop.sent.includes('session.interrupt'), true);
+  assert.deepEqual([desktop.spoken, phone.spoken], [[], []]);
+  await desktop.event('message.start');
+  await desktop.event('message.complete', { text: 'Claude: The next answer.' });
+  assert.deepEqual(desktop.spoken, ['Claude: The next answer.']);
 });

@@ -515,19 +515,39 @@
     selectedCard: null,
     drawer: null,
     refusal: "",
-    sessionId: "",
+    dbSessionId: "",
+    liveSessionId: "",
     ws: null,
+    wsReadyPromise: null,
+    rpcNextId: 1,
+    pendingRpc: new Map(),
     messages: [],
     mediaRecorder: null,
     audioAbort: null,
+    audioCtx: null,
+    activeAudioSources: [],
   };
 
   async function apiJson(url, opts) {
     const res = await fetch(url, opts);
-    return { status: res.status, data: await res.json() };
+    if (res.status === 401) {
+      location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+      throw new Error("Sign in required (HTTP 401)");
+    }
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = { detail: await res.text().catch(() => "") };
+    }
+    if (!res.ok) {
+      const msg = (data && (data.detail || data.error || data.message)) || `HTTP ${res.status}`;
+      throw new Error(String(msg));
+    }
+    return { status: res.status, data };
   }
 
-  async function loadInitialState() {
+  async function loadInitialState({ refreshUsageOnly = false } = {}) {
     try {
       const { data } = await apiJson("/jarvis-api/state");
       app.brain = data.active_brain || "Claude";
@@ -536,62 +556,356 @@
       app.dials = data.dials || app.dials;
       app.usage = data.usage || null;
       const th = data.thread || {};
-      app.sessionId = th.session_id || "";
-      if (Array.isArray(th.messages) && th.messages.length) {
-        app.messages = th.messages;
-      } else {
-        app.messages = [{ role: "note", text: "Shared JARVIS thread ready" }];
+      app.dbSessionId = th.session_id || app.dbSessionId;
+      if (!refreshUsageOnly) {
+        if (th.db_error) {
+          app.refusal = th.db_error;
+          app.messages = [{ role: "note", text: th.db_error }];
+        } else if (Array.isArray(th.messages) && th.messages.length) {
+          app.messages = th.messages;
+        } else {
+          app.messages = [{ role: "note", text: "Shared JARVIS thread ready" }];
+        }
       }
       render();
-    } catch {
-      app.messages = [{ role: "note", text: "Waiting for JARVIS gateway connection" }];
+      if (!refreshUsageOnly && !th.db_error) {
+        ensureWs().catch(() => {});
+      }
+    } catch (err) {
+      if (!refreshUsageOnly) {
+        app.refusal = `Could not load JARVIS state: ${err.message || err}`;
+        app.messages = [{ role: "note", text: "Waiting for JARVIS gateway connection" }];
+      }
+      render();
+    }
+  }
+
+  function rpcCall(ws, method, params = {}) {
+    return new Promise((resolve, reject) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        reject(new Error(`WebSocket is not open (state=${ws ? ws.readyState : "none"})`));
+        return;
+      }
+      const id = app.rpcNextId++;
+      const timer = setTimeout(() => {
+        app.pendingRpc.delete(id);
+        reject(new Error(`Timed out waiting for ${method}`));
+      }, 20000);
+      app.pendingRpc.set(id, {
+        resolve: (val) => { clearTimeout(timer); resolve(val); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
+      });
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    });
+  }
+
+  function handleWsEvent(evtType, payload) {
+    if (evtType === "user.message") {
+      const txt = String((payload && payload.text) || "").trim();
+      if (txt) {
+        app.messages.push({ role: "user", text: txt });
+        app.voiceState = "thinking";
+        render();
+      }
+      return;
+    }
+    if (evtType === "dials.updated" && payload && payload.dials) {
+      app.dials = payload.dials;
+      render();
+      return;
+    }
+    if (evtType === "session.reset") {
+      if (payload && payload.session_id) app.liveSessionId = String(payload.session_id);
+      app.messages = [{ role: "note", text: "Started a fresh thread" }];
+      app.voiceState = "idle";
+      render();
+      return;
+    }
+    if (evtType === "turn.stopped") {   // Stop was pressed on another open page
+      stopSpeechHere();
+      return;
+    }
+    if (evtType === "message.start") {
+      app.stoppedTurn = false;
+      app.voiceState = "thinking";
+      const last = app.messages[app.messages.length - 1];
+      if (!last || last.role !== "assistant" || !last.streaming) {
+        app.messages.push({ role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] });
+      }
+      render();
+      return;
+    }
+    if (evtType === "message.delta") {
+      const delta = (payload && (payload.text || payload.delta)) || "";
+      if (!delta) return;
+      let last = app.messages[app.messages.length - 1];
+      if (!last || last.role !== "assistant" || !last.streaming) {
+        last = { role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] };
+        app.messages.push(last);
+      }
+      last.text += delta;
+      if (last.text.startsWith("Gemini:")) last.brain = "Gemini";
+      else if (last.text.startsWith("Claude:")) last.brain = "Claude";
+      render();
+      return;
+    }
+    if (evtType === "message.interim") {
+      if (payload && !payload.already_streamed && payload.text) {
+        let last = app.messages[app.messages.length - 1];
+        if (!last || last.role !== "assistant" || !last.streaming) {
+          last = { role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] };
+          app.messages.push(last);
+        }
+        last.text = String(payload.text);
+        render();
+      }
+      return;
+    }
+    if (evtType === "message.complete") {
+      const finalText = String((payload && payload.text) || "").trim();
+      const modelStr = String((payload && payload.model) || "").toLowerCase();
+      let last = app.messages[app.messages.length - 1];
+      if (!last || last.role !== "assistant" || !last.streaming) {
+        last = { role: "assistant", text: finalText, brain: app.brain, streaming: false, sources: [] };
+        app.messages.push(last);
+      } else {
+        if (finalText) last.text = finalText;
+        last.streaming = false;
+      }
+      const matches = (last.text || "").match(/\b([A-Z]{2,6}-\d+)\b/g) || [];
+      last.sources = [...new Set(matches)];
+      if (last.text.startsWith("Gemini:") || modelStr.includes("gemini")) {
+        last.brain = "Gemini";
+        app.brain = "Gemini";
+      } else if (last.text.startsWith("Claude:") || modelStr.includes("claude")) {
+        last.brain = "Claude";
+        app.brain = "Claude";
+      } else {
+        last.brain = last.brain || app.brain;
+      }
+      render();
+      // A stopped answer still ends with message.complete: that must not be read out.
+      const stopped = app.stoppedTurn || (payload && payload.status === "interrupted");
+      app.stoppedTurn = false;
+      if (last.text && !stopped) {
+        speakReply(last.text, { msgRef: last, full: false });
+      } else {
+        app.voiceState = "idle";
+        render();
+      }
+      loadInitialState({ refreshUsageOnly: true });
+      return;
+    }
+    if (evtType === "turn.error" || evtType === "error") {
+      app.refusal = (payload && (payload.message || payload.error)) || "Turn failed";
+      app.voiceState = "idle";
       render();
     }
   }
 
   async function ensureWs() {
-    if (app.ws && app.ws.readyState === WebSocket.OPEN) return app.ws;
-    try {
-      const tRes = await fetch("/api/webapp/socket-ticket?socket=gateway", { method: "POST" });
-      if (!tRes.ok) return null;
+    if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) return app.ws;
+    if (app.wsReadyPromise) return app.wsReadyPromise;
+
+    app.wsReadyPromise = (async () => {
+      const tRes = await fetch("/api/webapp/socket-ticket?socket=gateway&profile=jarvis", { method: "POST" });
+      if (tRes.status === 401) {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        throw new Error("Sign in required to open JARVIS socket (HTTP 401)");
+      }
+      if (!tRes.ok) {
+        const bodyTxt = await tRes.text().catch(() => "");
+        throw new Error(`Could not obtain WebSocket ticket (HTTP ${tRes.status}${bodyTxt ? `: ${bodyTxt.slice(0, 140)}` : ""})`);
+      }
       const { ticket } = await tRes.json();
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${location.host}/api/ws?profile=jarvis&ticket=${encodeURIComponent(ticket)}`);
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.type === "delta" || msg.type === "text") {
-            app.voiceState = "speaking";
-            const last = app.messages[app.messages.length - 1];
-            if (last && last.role === "assistant" && last.streaming) {
-              last.text += msg.text || msg.delta || "";
-            } else {
-              app.messages.push({ role: "assistant", text: msg.text || msg.delta || "", streaming: true, sources: [] });
-            }
-            render();
-          } else if (msg.type === "done" || msg.type === "final") {
-            const last = app.messages[app.messages.length - 1];
-            if (last) last.streaming = false;
-            app.voiceState = "idle";
-            render();
-            loadInitialState();
+      const wsUrl = `${proto}//${location.host}/api/ws?profile=jarvis&ticket=${encodeURIComponent(ticket)}`;
+
+      const ws = await new Promise((resolve, reject) => {
+        const sock = new WebSocket(wsUrl);
+        let settled = false;
+        sock.onopen = () => {
+          settled = true;
+          resolve(sock);
+        };
+        sock.onerror = () => {
+          if (!settled) {
+            settled = true;
+            reject(new Error("WebSocket connection error before opening"));
           }
-        } catch {}
-      };
+        };
+        sock.onclose = (ev) => {
+          for (const [, pending] of app.pendingRpc.entries()) {
+            pending.reject(new Error(`WebSocket closed (${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`));
+          }
+          app.pendingRpc.clear();
+          if (app.ws === sock) {
+            app.ws = null;
+            app.liveSessionId = "";
+          }
+          if (!settled) {
+            settled = true;
+            reject(new Error(`WebSocket closed before open (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`));
+          }
+        };
+        sock.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.id !== undefined && app.pendingRpc.has(msg.id)) {
+              const p = app.pendingRpc.get(msg.id);
+              app.pendingRpc.delete(msg.id);
+              if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+              else p.resolve(msg.result);
+              return;
+            }
+            if (msg.method === "event" && msg.params) {
+              handleWsEvent(msg.params.type, msg.params.payload || {});
+            } else if (msg.type) {
+              handleWsEvent(msg.type, msg.payload || msg);
+            }
+          } catch {}
+        };
+      });
+
       app.ws = ws;
+      // Attach or create the JARVIS live gateway session without letting dbSessionId overwrite it.
+      if (app.dbSessionId) {
+        try {
+          const res = await rpcCall(ws, "session.resume", { session_id: app.dbSessionId, profile: "jarvis" });
+          if (res && res.session_id) app.liveSessionId = res.session_id;
+          if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+        } catch {
+          const created = await rpcCall(ws, "session.create", { profile: "jarvis" });
+          app.liveSessionId = (created && created.session_id) || "";
+          if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+        }
+      } else {
+        const created = await rpcCall(ws, "session.create", { profile: "jarvis" });
+        app.liveSessionId = (created && created.session_id) || "";
+        if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
+      }
       return ws;
-    } catch {
-      return null;
+    })();
+
+    try {
+      return await app.wsReadyPromise;
+    } finally {
+      app.wsReadyPromise = null;
     }
   }
 
-  async function stopSpeechNow() {
+  function stopAudioNodes() {
+    for (const src of app.activeAudioSources) {
+      try { src.stop(); } catch {}
+    }
+    app.activeAudioSources = [];
+  }
+
+  async function speakReply(text, { msgRef = null, full = false } = {}) {
+    if (!text) return;
+    stopAudioNodes();
     if (app.audioAbort) {
       app.audioAbort.abort();
       app.audioAbort = null;
     }
-    if (app.ws && app.ws.readyState === WebSocket.OPEN) {
-      app.ws.send(JSON.stringify({ method: "session.interrupt", params: { session_id: app.sessionId } }));
+    const abort = new AbortController();
+    app.audioAbort = abort;
+    app.voiceState = "speaking";
+    render();
+
+    try {
+      const res = await fetch("/jarvis-api/voice/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, full }),
+        signal: abort.signal,
+      });
+      if (!res.ok) {
+        const msg = await res.text().catch(() => "");
+        throw new Error(`Voice output failed (HTTP ${res.status}${msg ? `: ${msg.slice(0, 120)}` : ""})`);
+      }
+      const hasMore = res.headers.get("X-Jarvis-Has-More") === "true";
+      if (msgRef) {
+        msgRef.hasMoreSpoken = hasMore;
+        render();
+      }
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) {
+        app.voiceState = "idle";
+        render();
+        return;
+      }
+      if (!app.audioCtx) app.audioCtx = new AudioCtx({ sampleRate: 24000 });
+      if (app.audioCtx.state === "suspended") await app.audioCtx.resume();
+
+      const reader = res.body.getReader();
+      let leftover = new Uint8Array(0);
+      let nextTime = app.audioCtx.currentTime + 0.03;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done || abort.signal.aborted) break;
+        if (!value || !value.length) continue;
+
+        const merged = new Uint8Array(leftover.length + value.length);
+        merged.set(leftover, 0);
+        merged.set(value, leftover.length);
+        const usableLen = merged.length - (merged.length % 2);
+        leftover = merged.slice(usableLen);
+        if (usableLen === 0) continue;
+
+        const samples = usableLen / 2;
+        const buf = app.audioCtx.createBuffer(1, samples, 24000);
+        const ch = buf.getChannelData(0);
+        const view = new DataView(merged.buffer, merged.byteOffset, usableLen);
+        for (let i = 0; i < samples; i++) {
+          ch[i] = view.getInt16(i * 2, true) / 32768;
+        }
+        const src = app.audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(app.audioCtx.destination);
+        const startAt = Math.max(app.audioCtx.currentTime, nextTime);
+        src.start(startAt);
+        nextTime = startAt + buf.duration;
+        app.activeAudioSources.push(src);
+        src.onended = () => {
+          app.activeAudioSources = app.activeAudioSources.filter((s) => s !== src);
+          if (!app.activeAudioSources.length && app.voiceState === "speaking" && !abort.signal.aborted) {
+            app.voiceState = "idle";
+            render();
+          }
+        };
+      }
+      if (!app.activeAudioSources.length && !abort.signal.aborted) {
+        app.voiceState = "idle";
+        render();
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      app.refusal = `Could not play JARVIS voice: ${err.message || err}`;
+      app.voiceState = "idle";
+      render();
+    }
+  }
+
+  function stopSpeechHere() {
+    if (app.voiceState === "thinking") app.stoppedTurn = true;
+    stopAudioNodes();
+    if (app.audioAbort) {
+      app.audioAbort.abort();
+      app.audioAbort = null;
+    }
+    app.voiceState = "interrupted";
+    render();
+  }
+
+  async function stopSpeechNow() {
+    stopSpeechHere();
+    if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) {
+      try {
+        await rpcCall(app.ws, "session.interrupt", { session_id: app.liveSessionId });
+      } catch {}
     }
     app.voiceState = "interrupted";
     app.messages.push({ role: "note", text: "Stopped mid-reply" });
@@ -602,32 +916,29 @@
     const text = raw.trim();
     if (!text) return;
     app.refusal = "";
-    const sw = await apiJson("/jarvis-api/check-switch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, current: app.brain }),
-    });
-    if (sw.data.switch_requested && !sw.data.allowed) {
-      app.refusal = sw.data.message;
+    try {
+      const sw = await apiJson("/jarvis-api/check-switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, current: app.brain }),
+      });
+      if (sw.data.switch_requested && !sw.data.allowed) {
+        app.refusal = sw.data.message;
+        app.messages.push({ role: "user", text });
+        app.messages.push({ role: "assistant", text: sw.data.message, sources: [] });
+        app.voiceState = "idle";
+        render();
+        return;
+      }
+
       app.messages.push({ role: "user", text });
-      app.messages.push({ role: "assistant", text: sw.data.message, sources: [] });
-      app.voiceState = "idle";
+      app.voiceState = "thinking";
       render();
-      return;
-    }
 
-    app.messages.push({ role: "user", text });
-    app.voiceState = "thinking";
-    render();
-
-    const ws = await ensureWs();
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        method: "prompt.submit",
-        params: { session_id: app.sessionId, text },
-      }));
-    } else {
-      app.refusal = "Sign in to Hermes Webapp on this device to send live turns to JARVIS.";
+      const ws = await ensureWs();
+      await rpcCall(ws, "prompt.submit", { session_id: app.liveSessionId, text });
+    } catch (err) {
+      app.refusal = `Could not send message: ${err.message || err}`;
       app.voiceState = "idle";
       render();
     }
@@ -667,7 +978,7 @@
 
     const talkBtn = $("btnTalkStop");
     talkBtn.className = "talk-btn";
-    if (app.voiceState === "speaking") {
+    if (app.voiceState === "speaking" || app.voiceState === "thinking") {
       talkBtn.classList.add("is-speaking");
       talkBtn.textContent = "Stop";
     } else if (app.voiceState === "listening") {
@@ -707,15 +1018,20 @@
       if (m.role === "user") {
         el.innerHTML = `<div class="msg-text">${esc(m.text)}</div>`;
       } else {
+        const msgBrain = m.brain || app.brain;
+        const msgIsGem = msgBrain.toLowerCase().includes("gemini");
         const pills = (m.sources || []).map((cid) => `<button class="src-pill" type="button" data-card-id="${esc(cid)}">${esc(cid)}</button>`).join("");
+        const moreBtn = m.hasMoreSpoken ? `<button class="src-pill" type="button" data-read-more="1">Read the rest</button>` : "";
         el.innerHTML = `
           <div class="msg-who">
-            <span class="brain-dot ${isGem ? "dot-gemini" : "dot-claude"}"></span>
-            <span>${esc(app.brain)} · ${esc(app.voice)}</span>
+            <span class="brain-dot ${msgIsGem ? "dot-gemini" : "dot-claude"}"></span>
+            <span>${esc(msgBrain)} · ${esc(app.voice)}</span>
           </div>
           <div class="msg-text">${esc(m.text)}</div>
-          ${pills ? `<div class="msg-sources">${pills}</div>` : ""}
+          ${(pills || moreBtn) ? `<div class="msg-sources">${pills}${moreBtn}</div>` : ""}
         `;
+        const rm = el.querySelector("[data-read-more]");
+        if (rm) rm.onclick = () => speakReply(m.text, { msgRef: m, full: true });
       }
       wrap.appendChild(el);
     }
@@ -826,8 +1142,9 @@
         <div class="panel-box">
           <h3>How full this chat is</h3>
           <div class="kv-grid">
+            <span class="kv-k">Current fullness</span><span class="kv-v ${typeof u.chat_tokens === "number" ? "" : "kv-unknown"}">${typeof u.chat_tokens === "number" ? `${u.chat_tokens.toLocaleString()} / ${Number(u.compaction_target || 40000).toLocaleString()} (${Math.round(u.chat_tokens / (u.compaction_target || 40000) * 100)}%)` : "unknown"}</span>
             <span class="kv-k">Shortening target</span><span class="kv-v">${Number(u.compaction_target || 40000).toLocaleString()}</span>
-            <span class="kv-k">Last shortened</span><span class="kv-v">${esc(u.last_shortened)}</span>
+            <span class="kv-k">Last shortened</span><span class="kv-v ${u.last_shortened === "unknown" ? "kv-unknown" : ""}">${esc(u.last_shortened)}</span>
           </div>
           <div style="display:flex;gap:8px;margin-top:4px;">
             <button class="action-btn primary" id="btnShortenChat" type="button" style="flex:1;">Shorten the chat</button>
@@ -850,13 +1167,38 @@
           </div>
         </div>
       `;
-      $("btnShortenChat").onclick = () => sendChatText("/compress");
-      $("btnStartFresh").onclick = () => sendChatText("/new");
+      $("btnShortenChat").onclick = async () => {
+        app.drawer = null;
+        render();
+        try {
+          const ws = await ensureWs();
+          await rpcCall(ws, "session.compress", { session_id: app.liveSessionId });
+          loadInitialState({ refreshUsageOnly: true });
+        } catch (err) {
+          app.refusal = `Could not shorten chat: ${err.message || err}`;
+          render();
+        }
+      };
+      $("btnStartFresh").onclick = async () => {
+        app.drawer = null;
+        try {
+          const ws = await ensureWs();
+          const res = await rpcCall(ws, "session.create", { profile: "jarvis", force_new: true });
+          if (res && res.session_id) app.liveSessionId = res.session_id;
+          if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+          app.messages = [{ role: "note", text: "Started a fresh thread" }];
+        } catch (err) {
+          app.refusal = `Could not start fresh thread: ${err.message || err}`;
+        }
+        render();
+      };
     }
   }
 
   $("btnTalkStop").onclick = async () => {
     if (app.voiceState === "speaking") {
+      await stopSpeechNow();
+    } else if (app.voiceState === "thinking") {
       await stopSpeechNow();
     } else if (app.voiceState === "listening") {
       if (app.mediaRecorder && app.mediaRecorder.state !== "inactive") app.mediaRecorder.stop();
@@ -864,8 +1206,12 @@
       render();
     } else {
       app.voiceState = "listening";
+      $("liveSpeechText").textContent = "Listening…";
       render();
       try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx && !app.audioCtx) app.audioCtx = new AudioCtx({ sampleRate: 24000 });
+        if (app.audioCtx && app.audioCtx.state === "suspended") app.audioCtx.resume().catch(() => {});
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         const chunks = [];
         const mr = new MediaRecorder(stream);
@@ -874,16 +1220,31 @@
           stream.getTracks().forEach((t) => t.stop());
           const fd = new FormData();
           fd.append("file", new Blob(chunks, { type: "audio/webm" }), "turn.webm");
-          const res = await fetch("/jarvis-api/voice/stt", { method: "POST", body: fd });
-          if (res.ok) {
+          try {
+            const res = await fetch("/jarvis-api/voice/stt", { method: "POST", body: fd });
+            if (!res.ok) {
+              const txt = await res.text().catch(() => "");
+              throw new Error(`Speech-to-text failed (HTTP ${res.status}${txt ? `: ${txt.slice(0, 120)}` : ""})`);
+            }
             const { transcript } = await res.json();
             if (transcript) await sendChatText(transcript);
+            else {
+              app.refusal = "Heard nothing clear — try speaking again.";
+              app.voiceState = "idle";
+              render();
+            }
+          } catch (err) {
+            app.refusal = err.message || String(err);
+            app.voiceState = "idle";
+            render();
           }
         };
         app.mediaRecorder = mr;
         mr.start();
-      } catch {
-        $("liveSpeechText").textContent = "Microphone unavailable in this browser.";
+      } catch (err) {
+        app.refusal = `Microphone unavailable: ${err.message || err}`;
+        app.voiceState = "idle";
+        render();
       }
     }
   };
