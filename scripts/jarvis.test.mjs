@@ -1703,10 +1703,10 @@ with tempfile.TemporaryDirectory() as d:
     r_login = client.post("/login", headers=hdrs).status_code
     r_auth = client.post("/auth/password-login", headers=hdrs).status_code
     r_ticket = client.post("/api/webapp/socket-ticket", headers=hdrs)
-    # Tailscale Serve shape: https page Origin + Sec-Fetch-Site: same-origin behind http loopback listener
+    # Tailscale Serve shape: it keeps the page's Host and says https in X-Forwarded-Proto, which uvicorn reads as the scheme
     r_ts_ticket = client.post(
-        "/api/webapp/socket-ticket",
-        headers={"Origin": "https://beast.example.ts.net:8465", "Sec-Fetch-Site": "same-origin", "Host": "127.0.0.1:8465", "Authorization": "Bearer ok"},
+        "https://beast.example.ts.net:8465/api/webapp/socket-ticket",
+        headers={"Origin": "https://beast.example.ts.net:8465", "Sec-Fetch-Site": "same-origin", "Host": "beast.example.ts.net:8465", "Authorization": "Bearer ok"},
     )
     with client.websocket_connect("/api/ws?profile=jarvis", headers=hdrs) as ws:
         ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {"profile": "jarvis"}}))
@@ -1732,7 +1732,8 @@ print(json.dumps({
     "r_ws_reply": r_ws_reply["params"]["payload"]["text"],
     "seen_ws_origins": seen_ws,
     "seen_post_origins": [x["origin"] for x in seen_http if x["method"] == "POST"],
-    "ts_same_origin_ok": is_same_screen_origin({"origin": "https://beast.example.ts.net:8465", "sec-fetch-site": "same-origin"}, "127.0.0.1:8465", "http"),
+    "ts_same_origin_ok": is_same_screen_origin({"origin": "https://beast.example.ts.net:8465", "sec-fetch-site": "same-origin"}, "beast.example.ts.net:8465", "https"),
+    "other_host_ok": is_same_screen_origin({"origin": "https://evil.example", "sec-fetch-site": "same-origin"}, "beast.example.ts.net:8465", "https"),
 }))
 `);
   assert.equal(res.missing_err.includes('webapp.public_url'), true);
@@ -1751,4 +1752,5 @@ print(json.dumps({
   assert.equal(res.seen_post_origins.length, 4);
   assert.equal(res.seen_post_origins.every((o) => o === 'https://beast.example.ts.net:8452'), true);
   assert.equal(res.ts_same_origin_ok, true);
+  assert.equal(res.other_host_ok, false);
 });

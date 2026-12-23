@@ -234,8 +234,6 @@ def is_same_screen_origin(headers: Any, host_header: str, scheme: str) -> bool:
         return False
     if p.scheme not in ("http", "https") or not p.hostname or p.username is not None or p.password is not None or p.path:
         return False
-    if fetch_site == "same-origin":
-        return True
     if not host or p.netloc.lower() != host:
         return False
     return p.scheme == expected_http_scheme
