@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url";
 import { parseSync } from "oxc-parser";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, createDb, documentRevisions, documents, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
@@ -214,6 +214,122 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
       .toMatchObject([{ id: event!.id }]);
     expect((await db.select().from(issueRecoveryActions)).filter(action => action.ownerType === "board")
       .map(action => action.id)).toEqual([boardActions[0]!.id]);
+  });
+
+  // staple#379: an agent that keeps ending its runs without finishing the task is stopped, and a person is told.
+  type Fixture = Awaited<ReturnType<typeof fixture>>;
+  const SWEEP = "issue.assigned_work_invariant";
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+  async function endedRun(f: Fixture, minutes: number, contextSnapshot: Record<string, unknown> = {},
+    values: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+      status: "succeeded", runtimeMode: "legacy", createdAt: ago(minutes), startedAt: ago(minutes), finishedAt: ago(minutes),
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, ...contextSnapshot }, ...values }).returning();
+    return run!;
+  }
+  const sweepRun = (f: Fixture, minutes: number, values: Partial<typeof heartbeatRuns.$inferInsert> = {}) =>
+    endedRun(f, minutes, { wakeReason: "issue_continuation_needed", source: SWEEP }, values);
+  async function saveDocument(f: Fixture, runId: string, key: string) {
+    const documentId = randomUUID();
+    await db.insert(documents).values({ id: documentId, companyId: f.companyId, title: key, latestBody: "Part two" });
+    await db.insert(issueDocuments).values({ companyId: f.companyId, issueId: f.issueId, documentId, key });
+    await db.insert(documentRevisions).values({ companyId: f.companyId, documentId, revisionNumber: 1, body: "Part two", createdByRunId: runId });
+  }
+  const check = (f: Fixture) => f.recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId: f.issueId });
+  const card = async (f: Fixture) => (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!;
+  const sweepWakes = async () => (await db.select().from(heartbeatRuns)).filter(run => run.status === "queued"
+    && (run.contextSnapshot as Record<string, unknown> | null)?.source === SWEEP);
+
+  it.each([["says nothing", false], ["comments each time", true]] as const)(
+    "stops after two automatic runs in a row and tells a person when the agent %s", async (_name, comments) => {
+      const f = await fixture();
+      await endedRun(f, 60, { wakeReason: "issue_assigned" });
+      const say = async (runId: string, minutes: number) => {
+        if (!comments) return;
+        await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId,
+          authorType: "agent", createdByRunId: runId, body: "Still working on it.", createdAt: ago(minutes) });
+      };
+      // The silent agent's first automatic run is the request for a comment; the other's is the sweep's.
+      const first = comments ? await sweepRun(f, 50)
+        : await endedRun(f, 50, { wakeReason: "missing_issue_comment", retryReason: "missing_issue_comment" }, { issueCommentStatus: "retry_exhausted" });
+      await saveDocument(f, first.id, "continuation-summary");
+      await say(first.id, 50);
+      // One automatic run so far: the second one still starts.
+      expect(await check(f)).toMatchObject({ outcome: "repaired" });
+      const [second] = await sweepWakes();
+      await db.update(heartbeatRuns).set({ status: "succeeded", createdAt: ago(40), startedAt: ago(40), finishedAt: ago(40) })
+        .where(eq(heartbeatRuns.id, second!.id));
+      await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, second!.wakeupRequestId!));
+      await say(second!.id, 40);
+      await db.update(activityLog).set({ createdAt: ago(45) }).where(eq(activityLog.entityId, f.issueId));
+
+      expect(await check(f)).toMatchObject({ outcome: "handed_to_person", retryAt: null });
+      expect(await sweepWakes()).toHaveLength(0);
+      expect(await card(f)).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId, assigneeUserId: null });
+      const notices = (await db.select().from(issueComments)).filter(comment => comment.authorType === "system");
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.body).toContain("Mark the task done");
+      expect(notices[0]!.body).toContain("Retry");
+      expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active"))
+        .toMatchObject([{ ownerType: "board" }]);
+
+      // It stays stopped: neither the sweep nor the recovery passes start another run or clear the flag.
+      await check(f);
+      await f.recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+      await f.recovery.reconcileActiveRecoveryActions({ companyId: f.companyId });
+      expect((await db.select().from(heartbeatRuns)).filter(run => run.status === "queued")).toHaveLength(0);
+      expect((await card(f)).status).toBe("blocked");
+      expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active")).toHaveLength(1);
+    });
+
+  it.each([
+    ["the task's status changes", async (f: Fixture) => { await db.update(issues)
+      .set({ statusVersion: sql`${issues.statusVersion} + 1` }).where(eq(issues.id, f.issueId)); }],
+    ["a later run is cut off", async (f: Fixture) => { await endedRun(f, 30, { wakeReason: "issue_commented" },
+      { status: "interrupted", errorCode: "server_shutdown_interrupted" }); }],
+  ] as Array<[string, (f: Fixture) => Promise<void>]>)("starts no automatic run while a notice waits for a person, until %s", async (_name, act) => {
+    const f = await fixture();
+    const original = await endedRun(f, 60, { wakeReason: "issue_commented" });
+    expect(await f.recovery.reconcileLegacyContinuation(original.id)).toBe("queued");
+    const [repair] = (await db.select().from(heartbeatRuns)).filter(run => run.id !== original.id);
+    await db.update(heartbeatRuns).set({ status: "succeeded", createdAt: ago(50), finishedAt: ago(50) }).where(eq(heartbeatRuns.id, repair!.id));
+    await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, repair!.wakeupRequestId!));
+    expect(await f.recovery.reconcileLegacyContinuation(repair!.id)).toBe("escalated");
+
+    expect(await check(f)).toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "board_confirmation" } });
+    await f.recovery.reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect(await sweepWakes()).toHaveLength(0);
+    const flagged = async () => (await db.select().from(issueRecoveryActions)).filter(action => action.status === "active" && action.ownerType === "board");
+    expect(await flagged()).toHaveLength(1);
+
+    await act(f);
+    expect(await check(f)).toMatchObject({ outcome: "repaired" });
+  });
+
+  it.each([
+    ["a person comments", async (f: Fixture) => { await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: "fixture-owner", authorType: "user", body: "Carry on.", createdAt: ago(35) }); }],
+    ["a person changes the status", async (f: Fixture) => { await db.insert(activityLog).values({ companyId: f.companyId, actorType: "user",
+      actorId: "fixture-owner", action: "issue.updated", entityType: "issue", entityId: f.issueId, createdAt: ago(35),
+      details: { status: "in_progress", _previous: { status: "blocked" } } }); }],
+    ["a person presses Retry", async (f: Fixture) => { await endedRun(f, 35, { wakeReason: "task_retry" }); }],
+    ["the last run was cut off", async (f: Fixture) => { await sweepRun(f, 35, { status: "interrupted", errorCode: "server_shutdown_interrupted" }); }],
+  ] as Array<[string, (f: Fixture) => Promise<void>]>)("starts the count again when %s", async (_name, act) => {
+    const f = await fixture();
+    await sweepRun(f, 50);
+    await sweepRun(f, 40);
+    await act(f);
+    expect(await check(f)).toMatchObject({ outcome: "repaired" });
+    expect((await card(f)).status).toBe("in_progress");
+  });
+
+  it("still continues an agent whose automatic runs save work", async () => {
+    const f = await fixture();
+    await sweepRun(f, 50);
+    const latest = await sweepRun(f, 40);
+    await saveDocument(f, latest.id, "draft");
+    expect(await check(f)).toMatchObject({ outcome: "repaired" });
+    expect((await card(f)).status).toBe("in_progress");
   });
 
   it("does not give a follow-up its own comment or failure retry", async () => {
