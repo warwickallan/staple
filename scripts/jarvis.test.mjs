@@ -17,10 +17,10 @@ function runPythonTest(script) {
 // The screen's server needs fastapi, which GitHub's test machine doesn't have: those tests say they were skipped.
 const SCREEN_SKIP = (() => {
   try {
-    execFileSync('python3', ['-c', 'import fastapi, httpx, yaml, uvicorn, multipart'], { stdio: 'ignore' });
+    execFileSync('python3', ['-c', 'import fastapi, httpx, yaml, uvicorn, multipart, websockets'], { stdio: 'ignore' });
     return false;
   } catch {
-    return 'needs fastapi, httpx, pyyaml, uvicorn and python-multipart';
+    return 'needs fastapi, httpx, pyyaml, uvicorn, python-multipart and websockets';
   }
 })();
 
@@ -703,4 +703,154 @@ print(json.dumps({
   assert.equal(res.html_calls_tts, true);
   assert.equal(res.html_awaits_ws_open, true);
   assert.equal(res.html_shows_db_error, true);
+});
+
+test('jarvis gui: two messages in a row keep liveSessionId apart from dbSessionId, shared desktop+phone thread, and Origin check', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sqlite3, sys, tempfile, threading
+from pathlib import Path
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import websockets
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+seen_submits = []
+async def _echo_ws(ws):
+    async for msg in ws:
+        data = json.loads(msg)
+        m = data.get("method")
+        if m in ("session.create", "session.resume"):
+            await ws.send(json.dumps({
+                "jsonrpc": "2.0", "id": data["id"],
+                "result": {"session_id": "gw-live-8a", "stored_session_id": "local-db-1"},
+            }))
+        elif m == "prompt.submit":
+            p = data.get("params") or {}
+            seen_submits.append({"session_id": p.get("session_id"), "text": p.get("text")})
+            await ws.send(json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": {"accepted": True}}))
+            await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.complete", "session_id": p.get("session_id"),
+                "payload": {"text": f"Claude: Echo {p.get('text')}"}
+            }}))
+
+port_holder = {}
+ready_ev = threading.Event()
+def run_ws_srv():
+    async def runner():
+        srv = await websockets.serve(_echo_ws, "127.0.0.1", 0)
+        port_holder["port"] = srv.sockets[0].getsockname()[1]
+        ready_ev.set()
+        await asyncio.Future()
+    asyncio.run(runner())
+
+threading.Thread(target=run_ws_srv, daemon=True).start()
+ready_ev.wait(timeout=5)
+ws_base = f"ws://127.0.0.1:{port_holder['port']}"
+
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    db = td / "state.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+    conn.execute("INSERT INTO sessions VALUES ('local-db-1', 'claude-sonnet-5-5', 'Shared', 1700000000.0)")
+    conn.commit()
+    conn.close()
+
+    app = create_app(
+        hermes_home=td,
+        ws_upstream_url=ws_base,
+        auth_checker=lambda req: True,
+    )
+    client = TestClient(app)
+
+    # 1. Cross-origin POST & WS refused BEFORE rewrite
+    bad_post_dial = client.post("/jarvis-api/dials", json={"dial": "humour", "value": 50}, headers={"Origin": "https://evil.example"}).status_code
+    bad_post_api = client.post("/api/webapp/socket-ticket", headers={"Origin": "http://127.0.0.1:9999"}).status_code
+    bad_post_login = client.post("/auth/password-login", headers={"Origin": "https://evil.example"}).status_code
+    bad_ws_code = None
+    try:
+        with client.websocket_connect("/api/ws?profile=jarvis", headers={"Origin": "https://evil.example"}):
+            pass
+    except WebSocketDisconnect as exc:
+        bad_ws_code = exc.code
+
+    good_post_dial = client.post("/jarvis-api/dials", json={"dial": "humour", "value": 45}, headers={"Origin": "http://testserver"}).status_code
+
+    # 2. Desktop + Phone open simultaneously; desktop sends 2 messages in a row -> phone sees both live
+    same_hdrs = {"Origin": "http://testserver"}
+    phone_events = []
+    with client.websocket_connect("/api/ws?profile=jarvis", headers=same_hdrs) as desktop:
+        with client.websocket_connect("/api/ws?profile=jarvis", headers=same_hdrs) as phone:
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.resume", "params": {"session_id": "local-db-1", "profile": "jarvis"}}))
+            d_sess = json.loads(desktop.receive_text())
+            phone.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.resume", "params": {"session_id": "local-db-1", "profile": "jarvis"}}))
+            p_sess = json.loads(phone.receive_text())
+
+            # Turn 1 from desktop
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prompt.submit", "params": {"session_id": d_sess["result"]["session_id"], "text": "first"}}))
+            desktop.receive_text()
+            d_evt1 = json.loads(desktop.receive_text())
+            phone_events.append(json.loads(phone.receive_text()))
+            phone_events.append(json.loads(phone.receive_text()))
+
+            # Turn 2 from desktop (simulating state reload NOT touching liveSessionId)
+            desktop.send_text(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "prompt.submit", "params": {"session_id": d_sess["result"]["session_id"], "text": "second"}}))
+            desktop.receive_text()
+            d_evt2 = json.loads(desktop.receive_text())
+            phone_events.append(json.loads(phone.receive_text()))
+            phone_events.append(json.loads(phone.receive_text()))
+
+html = Path("jarvis/gui/index.html").read_text(encoding="utf-8")
+print(json.dumps({
+    "bad_post_dial": bad_post_dial,
+    "bad_post_api": bad_post_api,
+    "bad_post_login": bad_post_login,
+    "bad_ws_code": bad_ws_code,
+    "good_post_dial": good_post_dial,
+    "d_live_sid": d_sess["result"]["session_id"],
+    "p_live_sid": p_sess["result"]["session_id"],
+    "submits": seen_submits,
+    "d_evt1": d_evt1["params"]["payload"]["text"],
+    "d_evt2": d_evt2["params"]["payload"]["text"],
+    "phone_evt_types": [e["params"]["type"] for e in phone_events],
+    "phone_evt_texts": [e["params"]["payload"]["text"] for e in phone_events],
+    "html_splits_session_ids": "dbSessionId" in html and "liveSessionId" in html and "refreshUsageOnly" in html,
+}))
+`);
+  assert.equal(res.bad_post_dial, 403);
+  assert.equal(res.bad_post_api, 403);
+  assert.equal(res.bad_post_login, 403);
+  assert.equal(res.bad_ws_code, 4403);
+  assert.equal(res.good_post_dial, 200);
+  assert.equal(res.d_live_sid, 'gw-live-8a');
+  assert.equal(res.p_live_sid, 'gw-live-8a');
+  assert.deepEqual(res.submits, [
+    { session_id: 'gw-live-8a', text: 'first' },
+    { session_id: 'gw-live-8a', text: 'second' },
+  ]);
+  assert.equal(res.d_evt1, 'Claude: Echo first');
+  assert.equal(res.d_evt2, 'Claude: Echo second');
+  assert.deepEqual(res.phone_evt_types, ['user.message', 'message.complete', 'user.message', 'message.complete']);
+  assert.deepEqual(res.phone_evt_texts, ['first', 'Claude: Echo first', 'second', 'Claude: Echo second']);
+  assert.equal(res.html_splits_session_ids, true);
+});
+
+test('jarvis-guard policy: allows mcp__staple_brain__ask question-only and blocks extra args or other brain tools', () => {
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from policy import check_tool_allowed
+
+ok_q = check_tool_allowed("mcp__staple_brain__ask", {"question": "What did we decide about voice?"})
+bad_extra = check_tool_allowed("mcp__staple_brain__ask", {"question": "hi", "write": True})
+bad_empty = check_tool_allowed("mcp__staple_brain__ask", {"question": "  "})
+bad_other = check_tool_allowed("mcp__staple_brain__ingest", {"text": "secret"})
+print(json.dumps({"ok_q": ok_q[0], "bad_extra": bad_extra[0], "bad_empty": bad_empty[0], "bad_other": bad_other[0]}))
+`);
+  assert.equal(res.ok_q, true);
+  assert.equal(res.bad_extra, false);
+  assert.equal(res.bad_empty, false);
+  assert.equal(res.bad_other, false);
 });

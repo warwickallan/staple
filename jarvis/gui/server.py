@@ -20,6 +20,7 @@ import time
 from typing import Any, Awaitable, Callable
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -95,6 +96,36 @@ def is_private_bind_host(host: str) -> bool:
         return False
     tailnet = ipaddress.ip_network("100.64.0.0/10")
     return ip.is_loopback or ip.is_private or (ip.version == 4 and ip in tailnet)
+
+
+def is_same_screen_origin(headers: Any, host_header: str, scheme: str) -> bool:
+    """Verify Origin (and Sec-Fetch-Site) match this screen's own Host before any proxy rewrite."""
+    fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return False
+
+    origin = (headers.get("origin") or "").strip()
+    expected_http_scheme = "https" if scheme in ("https", "wss") else "http"
+    host = (host_header or "").strip().lower()
+    if not origin:
+        referer = (headers.get("referer") or "").strip()
+        if not referer:
+            return True
+        try:
+            ref_p = urlsplit(referer)
+            return bool(ref_p.netloc and host and ref_p.netloc.lower() == host)
+        except ValueError:
+            return False
+
+    try:
+        p = urlsplit(origin)
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname or p.username is not None or p.password is not None or p.path:
+        return False
+    if not host or p.netloc.lower() != host:
+        return False
+    return p.scheme == expected_http_scheme
 
 
 def mcp_board_call(board_url: str, token: str, tool_name: str, arguments: dict[str, Any] | None = None) -> Any:
@@ -232,6 +263,210 @@ def _rewrite_set_cookie_for_scheme(val: str, scheme: str) -> str:
     return "; ".join(parts)
 
 
+class _SharedScreenHub:
+    """Shares one live upstream /api/ws session across all open desktop/phone tabs."""
+
+    def __init__(self, upstream_ws_base: str, webapp_url: str) -> None:
+        self.upstream_ws_base = upstream_ws_base
+        self.webapp_url = webapp_url
+        self.clients: set[WebSocket] = set()
+        self.upstream: Any = None
+        self.upstream_task: asyncio.Task | None = None
+        self.connect_lock = asyncio.Lock()
+        self.session_lock = asyncio.Lock()
+        self.live_session_id: str = ""
+        self.stored_session_id: str = ""
+        self.pending_rpc: dict[int, tuple[WebSocket, Any]] = {}
+        self.pending_futures: dict[int, asyncio.Future] = {}
+        self.next_uid: int = 1
+
+    async def ensure_upstream(self, target: str, fwd_headers: dict[str, str], offered: list[str]) -> str | None:
+        async with self.connect_lock:
+            if self.upstream is not None and getattr(self.upstream, "close_code", None) is None:
+                return getattr(self.upstream, "subprotocol", None)
+            self.upstream = await websockets.connect(
+                target,
+                additional_headers=fwd_headers,
+                subprotocols=[websockets.Subprotocol(p) for p in offered] if offered else None,
+            )
+            self.upstream_task = asyncio.create_task(self._read_upstream_loop(self.upstream))
+            return getattr(self.upstream, "subprotocol", None)
+
+    async def _read_upstream_loop(self, upstream: Any) -> None:
+        try:
+            async for frame in upstream:
+                if isinstance(frame, bytes):
+                    for ws in list(self.clients):
+                        try:
+                            await ws.send_bytes(frame)
+                        except Exception:
+                            pass
+                    continue
+                try:
+                    msg = json.loads(frame)
+                except ValueError:
+                    await self.broadcast_raw(frame)
+                    continue
+
+                uid = msg.get("id")
+                if uid is not None and uid in self.pending_futures:
+                    fut = self.pending_futures.pop(uid)
+                    if not fut.done():
+                        fut.set_result(msg)
+                    continue
+                if uid is not None and uid in self.pending_rpc:
+                    target_ws, orig_id = self.pending_rpc.pop(uid)
+                    msg["id"] = orig_id
+                    res = msg.get("result")
+                    if isinstance(res, dict) and res.get("session_id"):
+                        self.live_session_id = str(res["session_id"])
+                        if res.get("stored_session_id"):
+                            self.stored_session_id = str(res["stored_session_id"])
+                    if target_ws in self.clients:
+                        try:
+                            await target_ws.send_text(json.dumps(msg))
+                        except Exception:
+                            pass
+                    continue
+
+                await self.broadcast_raw(frame)
+        except Exception:
+            pass
+        finally:
+            if self.upstream is upstream:
+                self.upstream = None
+            for _, fut in list(self.pending_futures.items()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError("Upstream WebSocket closed"))
+            self.pending_futures.clear()
+            for _, (target_ws, orig_id) in list(self.pending_rpc.items()):
+                if target_ws in self.clients:
+                    try:
+                        await target_ws.send_text(json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": orig_id,
+                            "error": {"code": -32000, "message": "Upstream WebSocket disconnected"},
+                        }))
+                    except Exception:
+                        pass
+            self.pending_rpc.clear()
+
+    async def broadcast_raw(self, text: str, *, skip: WebSocket | None = None) -> None:
+        for ws in list(self.clients):
+            if ws is skip:
+                continue
+            try:
+                await ws.send_text(text)
+            except Exception:
+                pass
+
+    async def broadcast_event(self, evt_type: str, payload: dict[str, Any], *, skip: WebSocket | None = None) -> None:
+        frame = json.dumps({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {"type": evt_type, "session_id": self.live_session_id, "payload": payload},
+        })
+        await self.broadcast_raw(frame, skip=skip)
+
+    async def call_upstream(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self.upstream is None or getattr(self.upstream, "close_code", None) is not None:
+            raise RuntimeError("Upstream WebSocket is not connected")
+        uid = self.next_uid
+        self.next_uid += 1
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.pending_futures[uid] = fut
+        await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
+        return await asyncio.wait_for(fut, timeout=20.0)
+
+    async def handle_client_text(self, client_ws: WebSocket, raw: str) -> None:
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            if self.upstream is not None:
+                await self.upstream.send(raw)
+            return
+
+        method = msg.get("method")
+        orig_id = msg.get("id")
+        params = dict(msg.get("params") or {})
+
+        if method in ("session.create", "session.resume"):
+            force_new = bool(params.pop("force_new", False))
+            async with self.session_lock:
+                if self.live_session_id and not force_new:
+                    await client_ws.send_text(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": orig_id,
+                        "result": {
+                            "session_id": self.live_session_id,
+                            "stored_session_id": self.stored_session_id,
+                            "shared": True,
+                        },
+                    }))
+                    return
+                up_resp = await self.call_upstream(method, params)
+                res = up_resp.get("result")
+                if isinstance(res, dict) and res.get("session_id"):
+                    self.live_session_id = str(res["session_id"])
+                    if res.get("stored_session_id"):
+                        self.stored_session_id = str(res["stored_session_id"])
+                    elif method == "session.resume" and params.get("session_id"):
+                        self.stored_session_id = str(params["session_id"])
+                up_resp["id"] = orig_id
+                await client_ws.send_text(json.dumps(up_resp))
+                if force_new and isinstance(res, dict) and res.get("session_id"):
+                    await self.broadcast_event(
+                        "session.reset",
+                        {"session_id": self.live_session_id},
+                        skip=client_ws,
+                    )
+                return
+
+        if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress"):
+            params["session_id"] = self.live_session_id
+
+        if method == "prompt.submit":
+            await self.broadcast_event(
+                "user.message",
+                {"text": str(params.get("text") or ""), "session_id": self.live_session_id},
+                skip=client_ws,
+            )
+
+        if self.upstream is None or getattr(self.upstream, "close_code", None) is not None:
+            await client_ws.send_text(json.dumps({
+                "jsonrpc": "2.0",
+                "id": orig_id,
+                "error": {"code": -32000, "message": "Upstream WebSocket is not connected"},
+            }))
+            return
+
+        uid = self.next_uid
+        self.next_uid += 1
+        if orig_id is not None:
+            self.pending_rpc[uid] = (client_ws, orig_id)
+        await self.upstream.send(json.dumps({"jsonrpc": "2.0", "id": uid, "method": method, "params": params}))
+
+    async def remove_client(self, ws: WebSocket) -> None:
+        self.clients.discard(ws)
+        for uid, (target_ws, _) in list(self.pending_rpc.items()):
+            if target_ws is ws:
+                self.pending_rpc.pop(uid, None)
+        if not self.clients:
+            async with self.connect_lock:
+                up = self.upstream
+                task = self.upstream_task
+                self.upstream = None
+                self.upstream_task = None
+                self.live_session_id = ""
+                if up is not None:
+                    try:
+                        await up.close()
+                    except Exception:
+                        pass
+                if task is not None:
+                    task.cancel()
+
+
 def create_app(
     *,
     hermes_home: Path | None = None,
@@ -248,11 +483,17 @@ def create_app(
     board_token = env_map.get("STAPLE_READ_TOKEN") or os.environ.get("STAPLE_READ_TOKEN", "")
     dials_path = home / "plugin-data" / "jarvis-guard" / "dials.json"
     upstream_ws_base = (ws_upstream_url or _http_to_ws_url(webapp_url)).rstrip("/")
+    hub = _SharedScreenHub(upstream_ws_base, webapp_url)
 
     def call_board(tool_name: str, args: dict[str, Any] | None = None) -> Any:
         if board_caller is not None:
             return board_caller(tool_name, args or {})
         return mcp_board_call(board_url, board_token, tool_name, args)
+
+    def require_same_origin_http(req: Request) -> None:
+        if req.method == "POST":
+            if not is_same_screen_origin(req.headers, req.headers.get("host", ""), req.url.scheme):
+                raise HTTPException(status_code=403, detail="Cross-origin POST refused")
 
     async def is_authenticated(req: Request) -> bool:
         if auth_checker is not None:
@@ -275,6 +516,7 @@ def create_app(
             return False
 
     async def require_api_auth(req: Request) -> None:
+        require_same_origin_http(req)
         if not await is_authenticated(req):
             raise HTTPException(
                 status_code=401,
@@ -378,6 +620,8 @@ def create_app(
         dial = str(body.get("dial") or "").strip()
         value = body.get("value")
         ok, dials, msg = set_dial(dials_path, dial, value)
+        if ok:
+            await hub.broadcast_event("dials.updated", {"dials": dials})
         return JSONResponse({"ok": ok, "dials": dials, "honesty": "fixed", "message": msg}, status_code=200 if ok else 400)
 
     @app.post("/jarvis-api/check-switch")
@@ -509,7 +753,11 @@ def create_app(
 
     @app.websocket("/api/ws")
     async def proxy_hermes_ws(ws: WebSocket) -> None:
-        """Bidirectional WebSocket proxy to Hermes Webapp's /api/ws."""
+        """Shared bidirectional WebSocket hub to Hermes Webapp's /api/ws."""
+        if not is_same_screen_origin(ws.headers, ws.headers.get("host", ""), ws.url.scheme):
+            await ws.close(code=4403, reason="Cross-origin WebSocket refused")
+            return
+
         qs = ws.url.query
         target = f"{upstream_ws_base}/api/ws" + (f"?{qs}" if qs else "")
         dummy_req = Request({**ws.scope, "type": "http", "method": "GET"})
@@ -527,43 +775,18 @@ def create_app(
                 fwd_headers[h] = val
 
         try:
-            async with websockets.connect(
-                target,
-                additional_headers=fwd_headers,
-                subprotocols=[websockets.Subprotocol(p) for p in offered] if offered else None,
-            ) as upstream:
-                await ws.accept(subprotocol=upstream.subprotocol or accepted_sub)
-
-                async def client_to_upstream() -> None:
-                    while True:
-                        msg = await ws.receive()
-                        mtype = msg.get("type")
-                        if mtype == "websocket.disconnect":
-                            await upstream.close()
-                            return
-                        if msg.get("text") is not None:
-                            await upstream.send(msg["text"])
-                        elif msg.get("bytes") is not None:
-                            await upstream.send(msg["bytes"])
-
-                async def upstream_to_client() -> None:
-                    async for frame in upstream:
-                        if isinstance(frame, bytes):
-                            await ws.send_bytes(frame)
-                        else:
-                            await ws.send_text(frame)
-
-                tasks = [
-                    asyncio.create_task(client_to_upstream()),
-                    asyncio.create_task(upstream_to_client()),
-                ]
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for p in pending:
-                    p.cancel()
-                for d in done:
-                    exc = d.exception()
-                    if exc and not isinstance(exc, (WebSocketDisconnect, websockets.ConnectionClosed)):
-                        raise exc
+            sub = await hub.ensure_upstream(target, fwd_headers, offered)
+            await ws.accept(subprotocol=sub or accepted_sub)
+            hub.clients.add(ws)
+            while True:
+                msg = await ws.receive()
+                mtype = msg.get("type")
+                if mtype == "websocket.disconnect":
+                    break
+                if msg.get("text") is not None:
+                    await hub.handle_client_text(ws, msg["text"])
+                elif msg.get("bytes") is not None and hub.upstream is not None:
+                    await hub.upstream.send(msg["bytes"])
         except websockets.InvalidStatus as exc:
             code = 4401 if getattr(exc.response, "status_code", 0) in (401, 403) else 1011
             await ws.close(code=code, reason=f"Upstream rejected WS ({getattr(exc.response, 'status_code', '')})")
@@ -574,8 +797,11 @@ def create_app(
                 await ws.close(code=1011, reason=str(exc)[:100])
             except Exception:
                 pass
+        finally:
+            await hub.remove_client(ws)
 
     async def _forward_http(req: Request, target: str, *, rewrite_origin: bool = False) -> Response:
+        require_same_origin_http(req)
         headers: dict[str, str] = {}
         for k, v in req.headers.items():
             kl = k.lower()

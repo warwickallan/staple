@@ -515,7 +515,8 @@
     selectedCard: null,
     drawer: null,
     refusal: "",
-    sessionId: "",
+    dbSessionId: "",
+    liveSessionId: "",
     ws: null,
     wsReadyPromise: null,
     rpcNextId: 1,
@@ -546,7 +547,7 @@
     return { status: res.status, data };
   }
 
-  async function loadInitialState() {
+  async function loadInitialState({ refreshUsageOnly = false } = {}) {
     try {
       const { data } = await apiJson("/jarvis-api/state");
       app.brain = data.active_brain || "Claude";
@@ -555,19 +556,26 @@
       app.dials = data.dials || app.dials;
       app.usage = data.usage || null;
       const th = data.thread || {};
-      app.sessionId = th.session_id || "";
-      if (th.db_error) {
-        app.refusal = th.db_error;
-        app.messages = [{ role: "note", text: th.db_error }];
-      } else if (Array.isArray(th.messages) && th.messages.length) {
-        app.messages = th.messages;
-      } else {
-        app.messages = [{ role: "note", text: "Shared JARVIS thread ready" }];
+      app.dbSessionId = th.session_id || app.dbSessionId;
+      if (!refreshUsageOnly) {
+        if (th.db_error) {
+          app.refusal = th.db_error;
+          app.messages = [{ role: "note", text: th.db_error }];
+        } else if (Array.isArray(th.messages) && th.messages.length) {
+          app.messages = th.messages;
+        } else {
+          app.messages = [{ role: "note", text: "Shared JARVIS thread ready" }];
+        }
       }
       render();
+      if (!refreshUsageOnly && !th.db_error) {
+        ensureWs().catch(() => {});
+      }
     } catch (err) {
-      app.refusal = `Could not load JARVIS state: ${err.message || err}`;
-      app.messages = [{ role: "note", text: "Waiting for JARVIS gateway connection" }];
+      if (!refreshUsageOnly) {
+        app.refusal = `Could not load JARVIS state: ${err.message || err}`;
+        app.messages = [{ role: "note", text: "Waiting for JARVIS gateway connection" }];
+      }
       render();
     }
   }
@@ -592,6 +600,27 @@
   }
 
   function handleWsEvent(evtType, payload) {
+    if (evtType === "user.message") {
+      const txt = String((payload && payload.text) || "").trim();
+      if (txt) {
+        app.messages.push({ role: "user", text: txt });
+        app.voiceState = "thinking";
+        render();
+      }
+      return;
+    }
+    if (evtType === "dials.updated" && payload && payload.dials) {
+      app.dials = payload.dials;
+      render();
+      return;
+    }
+    if (evtType === "session.reset") {
+      if (payload && payload.session_id) app.liveSessionId = String(payload.session_id);
+      app.messages = [{ role: "note", text: "Started a fresh thread" }];
+      app.voiceState = "idle";
+      render();
+      return;
+    }
     if (evtType === "message.start") {
       app.voiceState = "thinking";
       const last = app.messages[app.messages.length - 1];
@@ -656,7 +685,7 @@
         app.voiceState = "idle";
         render();
       }
-      loadInitialState();
+      loadInitialState({ refreshUsageOnly: true });
       return;
     }
     if (evtType === "turn.error" || evtType === "error") {
@@ -667,7 +696,7 @@
   }
 
   async function ensureWs() {
-    if (app.ws && app.ws.readyState === WebSocket.OPEN && app.sessionId) return app.ws;
+    if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) return app.ws;
     if (app.wsReadyPromise) return app.wsReadyPromise;
 
     app.wsReadyPromise = (async () => {
@@ -702,7 +731,10 @@
             pending.reject(new Error(`WebSocket closed (${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`));
           }
           app.pendingRpc.clear();
-          if (app.ws === sock) app.ws = null;
+          if (app.ws === sock) {
+            app.ws = null;
+            app.liveSessionId = "";
+          }
           if (!settled) {
             settled = true;
             reject(new Error(`WebSocket closed before open (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`));
@@ -728,18 +760,21 @@
       });
 
       app.ws = ws;
-      // Attach or create the JARVIS session before submitting any prompt.
-      if (app.sessionId) {
+      // Attach or create the JARVIS live gateway session without letting dbSessionId overwrite it.
+      if (app.dbSessionId) {
         try {
-          const res = await rpcCall(ws, "session.resume", { session_id: app.sessionId, profile: "jarvis" });
-          if (res && res.session_id) app.sessionId = res.session_id;
+          const res = await rpcCall(ws, "session.resume", { session_id: app.dbSessionId, profile: "jarvis" });
+          if (res && res.session_id) app.liveSessionId = res.session_id;
+          if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
         } catch {
           const created = await rpcCall(ws, "session.create", { profile: "jarvis" });
-          app.sessionId = (created && created.session_id) || "";
+          app.liveSessionId = (created && created.session_id) || "";
+          if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
         }
       } else {
         const created = await rpcCall(ws, "session.create", { profile: "jarvis" });
-        app.sessionId = (created && created.session_id) || "";
+        app.liveSessionId = (created && created.session_id) || "";
+        if (created && created.stored_session_id) app.dbSessionId = created.stored_session_id;
       }
       return ws;
     })();
@@ -852,9 +887,9 @@
       app.audioAbort.abort();
       app.audioAbort = null;
     }
-    if (app.ws && app.ws.readyState === WebSocket.OPEN && app.sessionId) {
+    if (app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) {
       try {
-        await rpcCall(app.ws, "session.interrupt", { session_id: app.sessionId });
+        await rpcCall(app.ws, "session.interrupt", { session_id: app.liveSessionId });
       } catch {}
     }
     app.voiceState = "interrupted";
@@ -886,7 +921,7 @@
       render();
 
       const ws = await ensureWs();
-      await rpcCall(ws, "prompt.submit", { session_id: app.sessionId, text });
+      await rpcCall(ws, "prompt.submit", { session_id: app.liveSessionId, text });
     } catch (err) {
       app.refusal = `Could not send message: ${err.message || err}`;
       app.voiceState = "idle";
@@ -1117,8 +1152,31 @@
           </div>
         </div>
       `;
-      $("btnShortenChat").onclick = () => sendChatText("/compress");
-      $("btnStartFresh").onclick = () => sendChatText("/new");
+      $("btnShortenChat").onclick = async () => {
+        app.drawer = null;
+        render();
+        try {
+          const ws = await ensureWs();
+          await rpcCall(ws, "session.compress", { session_id: app.liveSessionId });
+          loadInitialState({ refreshUsageOnly: true });
+        } catch (err) {
+          app.refusal = `Could not shorten chat: ${err.message || err}`;
+          render();
+        }
+      };
+      $("btnStartFresh").onclick = async () => {
+        app.drawer = null;
+        try {
+          const ws = await ensureWs();
+          const res = await rpcCall(ws, "session.create", { profile: "jarvis", force_new: true });
+          if (res && res.session_id) app.liveSessionId = res.session_id;
+          if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
+          app.messages = [{ role: "note", text: "Started a fresh thread" }];
+        } catch (err) {
+          app.refusal = `Could not start fresh thread: ${err.message || err}`;
+        }
+        render();
+      };
     }
   }
 
