@@ -1289,3 +1289,95 @@ print(json.dumps(extract_brain_sources(sample)))
   assert.equal($('drawerBody').innerHTML.includes('https://github.com/FusionOSv2/brain/pull/45'), true);
   assert.equal($('drawerBody').innerHTML.includes('2026-12-22'), true);
 });
+
+test('jarvis gui: snapshots open clients at upstream drop and resets waiting page from thinking to idle on drop', { skip: SCREEN_SKIP }, async () => {
+  // 1. Server test: snapshot self.clients at upstream drop so a page joining mid-RPC-flush is not closed with 1012
+  const py = runPythonTest(`
+import asyncio, json, sys
+sys.path.insert(0, "jarvis")
+from gui.server import _SharedScreenHub
+
+class FakeWs:
+    def __init__(self, name, on_send=None):
+        self.name = name
+        self.on_send = on_send
+        self.closed = []
+    async def send_text(self, txt):
+        if self.on_send:
+            await self.on_send(txt)
+    async def close(self, code=1000, reason=""):
+        self.closed.append((code, reason))
+
+class EmptyUpstream:
+    def __aiter__(self): return self
+    async def __anext__(self): raise StopAsyncIteration
+
+async def main():
+    hub = _SharedScreenHub("ws://127.0.0.1:1", "http://127.0.0.1:1")
+    up = EmptyUpstream()
+    hub.upstream = up
+    late_ws = FakeWs("late")
+    async def inject_late(_txt):
+        hub.clients.add(late_ws)
+    early_ws = FakeWs("early", on_send=inject_late)
+    hub.clients.add(early_ws)
+    hub.pending_rpc[1] = (early_ws, 99)
+    await hub._read_upstream_loop(up)
+    print(json.dumps({
+        "early_closed": early_ws.closed,
+        "late_closed": late_ws.closed,
+    }))
+
+asyncio.run(main())
+`);
+  assert.deepEqual(py.early_closed, [[1012, 'Hermes restarted']]);
+  assert.deepEqual(py.late_closed, []);
+
+  // 2. Browser test: a waiting page in "thinking" resets to "idle" when WebSocket drops
+  const fs = await import('node:fs');
+  const html = fs.readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const els = {};
+  const makeEl = () => ({
+    children: [], classList: { add() {} }, dataset: {}, attrs: {}, style: {}, innerHTML: '',
+    textContent: '', value: '', disabled: false,
+    appendChild(c) { this.children.push(c); }, addEventListener() {}, setAttribute(k, v) { this.attrs[k] = v; },
+    querySelectorAll() { return []; }, querySelector() { return null; },
+  });
+  const $ = (id) => (els[id] ??= makeEl());
+  const sockets = [];
+  class FakeWS {
+    static OPEN = 1;
+    constructor() { this.readyState = 1; sockets.push(this); setTimeout(() => this.onopen?.(), 0); }
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (m.method === 'session.resume') {
+        setTimeout(() => this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { session_id: 'live-1' } }) }), 0);
+      }
+    }
+    close() { this.readyState = 3; }
+  }
+  const fetch = async (u) => ({
+    ok: true, status: 200,
+    json: async () => String(u).includes('/state') ? ({
+      active_brain: 'Claude', active_model: 'claude-sonnet-5-5', voice: 'Jarvis Voice 1 (local)',
+      dials: { humour: 40, bluntness: 65, speak_up: 30 },
+      usage: { calls: 1, daily_call_limit: 200, limit_reached: false, reset_label: '00:00 UTC' },
+      thread: { session_id: 's1', messages: [] },
+    }) : ({ ticket: 't' }),
+  });
+  const bodyEl = makeEl();
+  const document = { getElementById: $, createElement: makeEl, createElementNS: makeEl, body: bodyEl };
+  const window = { addEventListener() {}, innerWidth: 1200 };
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', script)(document, window, fetch, FakeWS, { protocol: 'http:', host: '127.0.0.1:8465' });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Page enters "thinking" on a remote user.message while waiting for reply
+  sockets[0].onmessage({ data: JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'user.message', payload: { text: 'hello' } } }) });
+  assert.equal(bodyEl.attrs['data-voice-state'], 'thinking');
+
+  // Upstream drops -> socket closes -> waiting page resets from thinking to idle
+  sockets[0].readyState = 3;
+  sockets[0].onclose({ code: 1012, reason: 'Hermes restarted' });
+  assert.equal(bodyEl.attrs['data-voice-state'], 'idle');
+});

@@ -452,6 +452,7 @@ class _SharedScreenHub:
             pass
         finally:
             dropped = self.upstream is upstream
+            drop_clients = list(self.clients) if dropped else []
             if dropped:
                 self.upstream = None
                 self.live_session_id = ""   # it died with the connection; the next resume gets a new one
@@ -471,7 +472,7 @@ class _SharedScreenHub:
                         pass
             self.pending_rpc.clear()
             if dropped:   # each page reconnects and resumes the thread on its next message
-                for ws in list(self.clients):
+                for ws in drop_clients:
                     try:
                         await ws.close(code=1012, reason="Hermes restarted")
                     except Exception:

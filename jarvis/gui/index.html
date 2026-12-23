@@ -842,6 +842,10 @@
           if (app.ws === sock) {
             app.ws = null;
             app.liveSessionId = "";
+            if (app.voiceState === "thinking") {
+              app.voiceState = "idle";
+              render();
+            }
             if (app.everConnected) scheduleReconnect();
           }
           if (!settled) {
