@@ -269,7 +269,8 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
       const notices = (await db.select().from(issueComments)).filter(comment => comment.authorType === "system");
       expect(notices).toHaveLength(1);
       expect(notices[0]!.body).toContain("Mark the task done");
-      expect(notices[0]!.body).toContain("Retry");
+      expect(notices[0]!.body).toContain("changed files in its workspace");
+      expect(notices[0]!.body).toContain("Retry carries on from them");
       expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active"))
         .toMatchObject([{ ownerType: "board" }]);
 
