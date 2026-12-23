@@ -150,3 +150,6 @@ packages/db/src/migration-deadlock-retry.test.ts
 server/src/__tests__/secrets-connection-oauth-binding.test.ts
 server/src/__tests__/paperclip-1221-rules.test.ts
 server/src/__tests__/instance-settings-service.test.ts
+
+# Entries about a private task (#360).
+server/src/__tests__/private-task-entries-routes.test.ts
