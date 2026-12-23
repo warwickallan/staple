@@ -158,6 +158,57 @@ def is_private_bind_host(host: str) -> bool:
     return ip.is_loopback or ip.is_private or (ip.version == 4 and ip in tailnet)
 
 
+def _parse_http_origin(raw: str) -> str:
+    """Return canonical ``scheme://netloc`` for a valid HTTP(S) origin/URL, else ``""``."""
+    val = (raw or "").strip()
+    if not val or any(ord(c) <= 32 or ord(c) >= 127 or c in "\\,?#%" for c in val):
+        return ""
+    try:
+        p = urlsplit(val)
+    except ValueError:
+        return ""
+    if p.scheme not in ("http", "https") or not p.hostname or p.username is not None or p.password is not None or p.netloc.endswith(":"):
+        return ""
+    if p.path not in ("", "/") or p.query or p.fragment:
+        return ""
+    return f"{p.scheme}://{p.netloc}"
+
+
+def resolve_hermes_public_origin(hermes_home: Path, explicit: str | None = None) -> str:
+    """Return Hermes's own public origin from ``webapp.public_url`` (never guessing loopback)."""
+    if explicit is not None:
+        origin = _parse_http_origin(explicit)
+        if not origin:
+            raise ValueError(f"Invalid Hermes public origin {explicit!r}; expected http(s)://host[:port]")
+        return origin
+
+    candidates = [hermes_home / "config.yaml"]
+    if hermes_home.parent.name == "profiles":
+        candidates.append(hermes_home.parent.parent / "config.yaml")
+
+    for cfg_path in candidates:
+        if not cfg_path.exists():
+            continue
+        try:
+            raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        except Exception as exc:
+            raise ValueError(f"Could not read Hermes config {cfg_path}: {exc}") from exc
+        if not isinstance(raw_cfg, dict):
+            continue
+        webapp_cfg = raw_cfg.get("webapp")
+        if isinstance(webapp_cfg, dict) and webapp_cfg.get("public_url") is not None:
+            raw_url = str(webapp_cfg.get("public_url") or "").strip()
+            origin = _parse_http_origin(raw_url)
+            if not origin:
+                raise ValueError(f"Invalid webapp.public_url {raw_url!r} in {cfg_path}")
+            return origin
+
+    raise ValueError(
+        "Missing Hermes public origin: set webapp.public_url in Hermes config.yaml "
+        "(or pass --hermes-public-origin)."
+    )
+
+
 def is_same_screen_origin(headers: Any, host_header: str, scheme: str) -> bool:
     """Verify Origin (and Sec-Fetch-Site) match this screen's own Host before any proxy rewrite."""
     fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
@@ -665,6 +716,7 @@ def create_app(
     *,
     hermes_home: Path | None = None,
     webapp_url: str = "http://127.0.0.1:9120",
+    hermes_public_origin: str | None = None,
     ws_upstream_url: str | None = None,
     board_url: str = "http://127.0.0.1:8461/mcp",
     voice_url: str = "http://127.0.0.1:8463/v1",
@@ -673,6 +725,7 @@ def create_app(
     auth_checker: Callable[[Request], bool | Awaitable[bool]] | None = None,
 ) -> FastAPI:
     home = Path(hermes_home or os.environ.get("JARVIS_HERMES_HOME") or (Path.home() / ".hermes" / "profiles" / "jarvis"))
+    hermes_origin = resolve_hermes_public_origin(home, explicit=hermes_public_origin)
     env_map = _load_env_map(home)
     board_token = env_map.get("STAPLE_READ_TOKEN") or os.environ.get("STAPLE_READ_TOKEN", "")
     dials_path = home / "plugin-data" / "jarvis-guard" / "dials.json"
@@ -989,7 +1042,7 @@ def create_app(
         offered = list(ws.scope.get("subprotocols") or [])
         accepted_sub = "hermes-gateway-v1" if "hermes-gateway-v1" in offered else (offered[0] if offered else None)
 
-        fwd_headers: dict[str, str] = {"Origin": webapp_url}
+        fwd_headers: dict[str, str] = {"Origin": hermes_origin}
         for h in ("cookie", "authorization", "x-hermes-session-token"):
             val = ws.headers.get(h)
             if val:
@@ -1032,8 +1085,8 @@ def create_app(
                 continue
             headers[k] = v
         if rewrite_origin:
-            headers["origin"] = webapp_url
-            headers["referer"] = f"{webapp_url}/login"
+            headers["origin"] = hermes_origin
+            headers["referer"] = f"{hermes_origin}{req.url.path}"
         body = await req.body()
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
             r = await client.request(req.method, target, headers=headers, content=body)
@@ -1085,12 +1138,19 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1", help="Private bind host (127.0.0.1 or Tailnet IP)")
     ap.add_argument("--port", type=int, default=8465)
     ap.add_argument("--hermes-home", default=None)
+    ap.add_argument("--hermes-public-origin", default=None, help="Hermes webapp.public_url origin override")
     args = ap.parse_args()
 
     if not is_private_bind_host(args.host):
         raise SystemExit(f"Refusing non-private bind host {args.host!r}; private network only.")
 
-    app = create_app(hermes_home=Path(args.hermes_home) if args.hermes_home else None)
+    try:
+        app = create_app(
+            hermes_home=Path(args.hermes_home) if args.hermes_home else None,
+            hermes_public_origin=args.hermes_public_origin,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
 
