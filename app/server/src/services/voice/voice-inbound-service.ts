@@ -151,14 +151,13 @@ export function voiceInboundService(db: Db, options: {
           .select({ userId: chatVoiceCallbacks.userId })
           .from(chatVoiceCallbacks)
           .where(and(eq(chatVoiceCallbacks.companyId, row.companyId), eq(chatVoiceCallbacks.endpointId, row.id), eq(chatVoiceCallbacks.phoneNumber, callerNumber)));
+        // Staple: only a number that is exactly one person's saved callback says who is calling (#376).
         if (callbackMatches.length === 1) {
           const matchedUserId = callbackMatches[0]!.userId;
           allowlistedCaller = {
             id: matchedUserId,
             authority: line.configuredByUserId === matchedUserId && line.configuredByAuthority ? line.configuredByAuthority : "member",
           };
-        } else if (line.configuredByUserId && line.configuredByAuthority) {
-          allowlistedCaller = { id: line.configuredByUserId, authority: line.configuredByAuthority };
         }
       }
       let existing = await db.transaction(async tx => {
