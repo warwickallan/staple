@@ -2665,7 +2665,7 @@ handoff_u_standalone = (
     "## Historical Task Snapshot\\nOld turn 2.\\n\\n"
     "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
 )
-handoff_u_merged = handoff_u_standalone + "\\n\\nKeep talking about the lighthouse."
+handoff_u_merged = handoff_u_standalone + "\\n\\nKeep talking about the lighthouse. What does --- END OF CONTEXT SUMMARY --- mean?"
 real_quote = "[CONTEXT COMPACTION — REFERENCE ONLY] Please explain what --- END OF CONTEXT SUMMARY --- means."
 
 with tempfile.TemporaryDirectory() as d:
@@ -2699,6 +2699,7 @@ with tempfile.TemporaryDirectory() as d:
 html = Path("jarvis/gui/index.html").read_text(encoding="utf-8")
 msg_text_css = re.search(r"\\.msg-text\\s*\\{([^}]*)\\}", html)
 msg_css = re.search(r"\\.msg\\s*\\{([^}]*)\\}", html)
+panel_css = re.search(r"\\.panel-box\\s*\\{([^}]*)\\}", html)
 thread_wrap_css = re.search(r"\\.thread-wrap\\s*\\{([^}]*)\\}", html)
 
 print(json.dumps({
@@ -2706,18 +2707,20 @@ print(json.dumps({
     "roles": [m["role"] for m in st["thread"]["messages"]],
     "last_shortened": st["usage"]["last_shortened"],
     "msg_text_wraps": bool(msg_text_css and ("overflow-wrap" in msg_text_css.group(1) or "word-break" in msg_text_css.group(1))),
+    "panel_wraps": bool(panel_css and "overflow-wrap: anywhere" in panel_css.group(1)),
     "msg_min_width_0": bool(msg_css and "min-width: 0" in msg_css.group(1)),
     "thread_overflow_x_hidden": bool(thread_wrap_css and "overflow-x: hidden" in thread_wrap_css.group(1)),
 }))
 `);
   assert.deepEqual(res.roles, ['user', 'assistant', 'user']);
   assert.deepEqual(res.texts, [
-    'Keep talking about the lighthouse.',
+    'Keep talking about the lighthouse. What does --- END OF CONTEXT SUMMARY --- mean?',   // the same words in a real message cut nothing
     'Claude: Continuing on the lighthouse.',
     '[CONTEXT COMPACTION — REFERENCE ONLY] Please explain what --- END OF CONTEXT SUMMARY --- means.',
   ]);
   assert.equal(res.last_shortened.endsWith('UTC'), true);
   assert.equal(res.msg_text_wraps, true);
   assert.equal(res.msg_min_width_0, true);
+  assert.equal(res.panel_wraps, true);   // a passage's long link must not push the Sources panel sideways
   assert.equal(res.thread_overflow_x_hidden, true);
 });

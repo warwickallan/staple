@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -504,6 +505,7 @@ def _infer_brain_from_text(txt: str, default_model: str = "") -> str:
 
 _MERGED_PRIOR_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
 _MERGED_SUMMARY_DELIM = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+_COMPACTION_NOTE_HEADER = "[CONTEXT COMPACTION"
 _SUMMARY_END_MARKERS = (
     "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---",
     "--- END OF CONTEXT SUMMARY ---",
@@ -523,24 +525,22 @@ def _unwrap_compressed_summary_text(txt: str, compressed_summary: Any) -> str:
     """Hide Hermes's own hand-over note (_compressed_summary truthy), keeping any real prior/live ask inside a merged carrier."""
     if not _is_compressed_summary_flag(compressed_summary):
         return txt
+    # Hermes gives its marker a line to itself. The same words inside Warwick's own sentence are just text.
+    def split_at(text: str, markers: tuple[str, ...]) -> tuple[str, str] | None:
+        marker = "(?:" + "|".join(map(re.escape, markers)) + ")"
+        found = re.search(rf"^[ \t]*{marker}[ \t]*\r?$", text, re.M) or re.search(marker, text)
+        return (text[:found.start()].strip(), text[found.end():].strip()) if found else None
+
     cur = txt.strip()
-    stripped = False
     for _ in range(8):
-        if not cur:
-            return ""
-        if _MERGED_SUMMARY_DELIM in cur:
-            prior = cur.split(_MERGED_SUMMARY_DELIM, 1)[0].strip()
-            if prior.startswith(_MERGED_PRIOR_HEADER):
-                prior = prior[len(_MERGED_PRIOR_HEADER):].strip()
-            cur = prior
-            stripped = True
-            continue
-        matched_end = next((m for m in _SUMMARY_END_MARKERS if m in cur), None)
-        if matched_end is not None:
-            cur = cur.split(matched_end, 1)[1].strip()
-            stripped = True
-            continue
-        return cur if stripped else ""
+        merged = split_at(cur, (_MERGED_SUMMARY_DELIM,))
+        if merged is not None and cur.startswith(_MERGED_PRIOR_HEADER):
+            cur = merged[0][len(_MERGED_PRIOR_HEADER):].strip()
+        else:
+            note = split_at(cur, _SUMMARY_END_MARKERS)
+            cur = note[1] if note is not None else ""
+        if not cur.startswith((_MERGED_PRIOR_HEADER, _COMPACTION_NOTE_HEADER)):
+            break   # what's left is what was really said; go round again only for an older note inside this one
     return cur
 
 
