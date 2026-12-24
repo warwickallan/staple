@@ -369,6 +369,13 @@ describeDb("GH-409 questions for the owner, both ways", () => {
     expect((await waiting())[0]!.why).toContain("finished");
   });
 
+  it("tells the asker when the question was put aside on the board", async () => {
+    const id = (await ask()).body.id;
+    await db.update(issueThreadInteractions).set({ dismissedAt: new Date() }).where(eq(issueThreadInteractions.id, id));
+    expect(await (await phone()).feed()).toEqual([]);
+    expect(await waiting()).toMatchObject([{ id, state: "closed", answer: null, why: "It was put aside without an answer." }]);
+  });
+
   it("refuses to mark an open question as acted on", async () => {
     const id = (await ask()).body.id;
     expect((await request(as(f.asker)).post(`/api/issues/${f.card}/owner-questions/${id}/acted-on`).send({ did: "Went ahead" })).status).toBe(409);
