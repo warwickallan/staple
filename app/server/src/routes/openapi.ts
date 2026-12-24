@@ -6889,7 +6889,7 @@ registry.registerPath({
   method: "get",
   path: "/api/phone/feed",
   tags: ["approvals"],
-  summary: "Fetch needs-you items and build/check/release info for a paired phone",
+  summary: "Fetch needs-you items and the cards, builds, checks and releases that moved in the last week for a paired phone",
   description:
     "Private network only. Requires X-Staple-Device, X-Staple-Time (±60 s), and X-Staple-Signature signed with the device's publicKey (SHA256withECDSA DER over METHOD\\nPATH\\nTIME\\nsha256(body)).",
   request: {
@@ -6911,7 +6911,7 @@ registry.registerPath({
         info: z.array(
           z.object({
             id: z.string(),
-            kind: z.enum(["build", "release", "check"]),
+            kind: z.enum(["card", "build", "release", "check"]),
             title: z.string(),
             status: z.string(),
             at: z.string(),

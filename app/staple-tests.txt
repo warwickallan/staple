@@ -122,6 +122,8 @@ ui/src/lib/inbox.test.ts
 # Staple App server side: phone pairing, feed, signed decide, and revocation (GH-241).
 server/src/__tests__/phone-crypto.test.ts
 server/src/__tests__/phone-routes.test.ts
+# "What's happening" on the phone: the cards that moved this week (GH-418).
+server/src/__tests__/phone-happening.test.ts
 # Questions for the owner, both ways: asked by an agent, answered from the phone, handed back (GH-409).
 server/src/__tests__/owner-questions.test.ts
 # GH-31: document writes (row lock on update and restore).

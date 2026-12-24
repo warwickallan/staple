@@ -735,16 +735,17 @@ describeEmbeddedPostgres("GH-241 phone pairing, feed, signed decide, and revocat
       })
       .returning();
 
-    // Finished build runs: create 55 to confirm info caps at 50 newest first.
-    const runRows = Array.from({ length: 55 }, (_, i) => ({
+    // Finished cards: create 55 to confirm info caps at 50 newest first.
+    const cardRows = Array.from({ length: 55 }, (_, i) => ({
       companyId,
-      agentId: agent!.id,
-      scopeKind: "issue" as const,
-      issueId: issue!.id,
-      status: i === 54 ? "failed" : "succeeded",
-      finishedAt: new Date(nowMs - (60_000 - i * 1_000)),
+      title: `Finished card ${i}`,
+      identifier: `STA-${300 + i}`,
+      status: "done",
+      assigneeAgentId: agent!.id,
+      completedAt: new Date(nowMs - (60_000 - i * 1_000)),
+      updatedAt: new Date(nowMs - (60_000 - i * 1_000)),
     }));
-    await db.insert(heartbeatRuns).values(runRows);
+    await db.insert(issues).values(cardRows);
 
     // Other company approval must never appear.
     await db.insert(approvals).values({
@@ -776,7 +777,7 @@ describeEmbeddedPostgres("GH-241 phone pairing, feed, signed decide, and revocat
     expect(JSON.stringify(res.body)).not.toContain("should-be-redacted");
 
     expect(info).toHaveLength(50);
-    expect(info.some((item) => item.kind === "build")).toBe(true);
+    expect(info.some((item) => item.kind === "card")).toBe(true);
     expect(info.some((item) => item.id === checkObj!.id && item.kind === "check" && item.status === "passed")).toBe(true);
     expect(info.some((item) => item.id === resolvedRelease!.id && item.kind === "release" && item.status === "approved")).toBe(true);
 
