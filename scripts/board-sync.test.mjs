@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { aheadAt, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, pass, planAll, staysAsleep, takeLock, wantsCard } from './board-sync.mjs';
+import { CHECKING, aheadAt, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, pass, planAll, staysAsleep, takeLock, wantsCard } from './board-sync.mjs';
 
 const S = 'warwickallan/staple', M = 'FusionOSv2/mabel', C = 'FusionOSv2/cap', repos = [S, M, C];
 const link = (repo, n) => `https://github.com/${repo}/issues/${n}`;
@@ -15,7 +15,7 @@ const ASLEEP = { id: 'keel', name: 'Keel', status: 'idle', runtimeConfig: { hear
 const moved = (from, to, createdAt) => ({ action: 'issue.updated', createdAt, details: { status: to, _previous: { status: from } } });
 
 // A board that behaves like the real one: it keeps what it's given, pages by 100 and refuses a wrong key.
-function world(issues, cards, { failOn, branches = {}, activity = {}, agents = [ASLEEP] } = {}) {
+function world(issues, cards, { failOn, branches = {}, activity = {}, agents = [ASLEEP], prs = {}, asks = [], comments = {}, labels = [], buzzDown = false } = {}) {
   const writes = [], all = { [S]: [issue(900)], [M]: [issue(901)], [C]: [issue(902)] };
   for (const r of repos) all[r].push(...(issues[r] ?? []));
   cards.push(card('X1', S, 900), card('X2', M, 901), card('X3', C, 902));
@@ -25,19 +25,21 @@ function world(issues, cards, { failOn, branches = {}, activity = {}, agents = [
     if (method !== 'GET') writes.push({ method, path, body: JSON.parse(init.body) });
     const fail = failOn?.(method, path); if (fail) return reply(fail === true ? 500 : fail, {});
     if (path === '/companies/co/agents') return reply(200, agents);
+    if (path === '/companies/co/labels') { if (method === 'POST') labels.push({ id: `L${labels.length}`, ...JSON.parse(init.body) }); return reply(method === 'POST' ? 201 : 200, method === 'POST' ? labels.at(-1) : labels); }
     const history = /^\/issues\/(.+)\/activity$/.exec(path); if (history) return reply(200, activity[history[1]] ?? []);
     if (path === '/companies/co/projects') return reply(200, [{ id: 'p1', name: 'Staple Platform' }, { id: 'p2', name: 'MABEL' }, { id: 'p3', name: 'CAP' }]);
     if (path === '/companies/co/issues' && method === 'GET') { const o = Number(u.searchParams.get('offset')); return reply(200, cards.slice(o, o + 100).map(c => (c.full ? { ...c, description: c.description, descriptionTruncated: true, full: undefined } : c))); }
     if (path === '/companies/co/issues') { const c = { id: `N${cards.length}`, identifier: `N${cards.length}`, parentId: null, ...JSON.parse(init.body) }; cards.push(c); return reply(201, c); }
     const c = cards.find(x => path === `/issues/${x.id}`);
     if (!c) return reply(404, {});
-    if (method === 'PATCH') Object.assign(c, JSON.parse(init.body));
+    if (method === 'PATCH') { const { labelIds, ...body } = JSON.parse(init.body); Object.assign(c, body, labelIds ? { labels: labelIds.map(id => labels.find(l => l.id === id)) } : {}); }
     return reply(200, c.full ? { ...c, description: c.full } : c);
   };
   const board = boardClient({ base: 'http://board', company: 'co', token: 'k', fetchImpl });
   // branches: { repo: { name: when its newest work that isn't on main was done, or null when main has it all } }
-  const github = { branches: r => Object.keys(branches[r] ?? {}).map(name => ({ name, commit: { sha: name } })), ahead: (r, sha) => branches[r][sha] };
-  return { cards, writes, all, agents, branches, activity, run: (apply = true) => pass({ board, github, repos, apply, readIssues: r => all[r], log: () => {} }) };
+  const github = { branches: r => Object.keys(branches[r] ?? {}).map(name => ({ name, commit: { sha: name } })), ahead: (r, sha) => branches[r]?.[sha] ?? null,
+    prs: r => prs[r] ?? [], asks: (r, pr) => { if (buzzDown) throw new Error('Buzz did not finish answering'); return asks.filter(m => m.includes(pr.head.sha)); }, checks: (r, pr) => ({ files: ['scripts/x.mjs'], comments: comments[pr.number] ?? [] }) };
+  return { cards, writes, all, agents, branches, activity, prs, asks, comments, labels, run: (apply = true) => pass({ board, github, repos, apply, readIssues: r => all[r], log: () => {} }) };
 }
 
 test('an open issue in any of the three repos gets one card, with no label needed, and a second pass makes nothing', async () => {
@@ -240,4 +242,55 @@ test('a commit on main is asked about once; work that isn\'t is asked about ever
   const first = branchReader(open); assert.deepEqual([first.ahead(S, 'done'), first.ahead(S, 'new')], [null, T2]); assert.deepEqual(first.onMain(), ['done']);
   asked.length = 0; const next = branchReader(open, ['done', 'gone']); next.ahead(S, 'done'); next.ahead(S, 'new'); assert.deepEqual(asked, ['compare/HEAD...new']); assert.deepEqual(next.onMain(), ['done']);
   assert.equal(aheadAt({ ahead_by: 0, commits: [] }), null);
+});
+
+// GH-425: a card says "Being checked" while a checker has been asked about its PR's newest commit.
+const SHA = 'a'.repeat(40), SHA2 = 'b'.repeat(40);
+const pull = (repo, n, issueNo, extra = {}) => ({ number: n, title: `GH-${issueNo}: a change`, body: 'Built by: Keel (Opus)', state: 'open', draft: false, created_at: T1, html_url: `https://github.com/${repo}/pull/${n}`, head: { ref: `gh-${issueNo}-x`, sha: SHA }, ...extra });
+const ask = (repo, n, sha = SHA, who = 'Gravity') => `@${who} ready to check: https://github.com/${repo}/pull/${n} at \`${sha}\`. Risk NORMAL.`;
+const verdict = (word, sha = SHA) => ({ user: { login: 'gravity-wa[bot]' }, created_at: T2, body: `Cross-family check (Gravity, at \`${sha}\`): **${word}**\nBlocks: done-when` });
+const asked = (extra = {}, o = {}, repo = S) => world({ [repo]: [issue(5, { labels: [{ name: 'risk:normal' }] })] }, [card('A', repo, 5, { status: 'in_progress', assigneeAgentId: 'keel', labels: [], ...extra })], { prs: { [repo]: [pull(repo, 50, 5)] }, asks: [ask(repo, 50)], labels: [{ id: 'keep', name: 'Mine' }], ...o });
+const labelsOf = w => (w.cards[0].labels ?? []).map(l => l.name);
+
+test('a PR whose newest commit a checker was asked about labels its card, in every repo, once, and changes nothing else', async () => {
+  for (const repo of repos) {
+    const w = asked({ labels: [{ id: 'keep', name: 'Mine' }] }, {}, repo), r = await w.run();
+    assert.deepEqual([r.labelled, r.moved, r.left, r.lines], [['+A'], [], [], []]); assert.deepEqual(labelsOf(w), ['Mine', CHECKING]); assert.equal(w.cards[0].status, 'in_progress');
+    assert.deepEqual(w.writes.map(x => [x.method, Object.keys(x.body)]), [['POST', ['name', 'color']], ['PATCH', ['labelIds']]]);
+    assert.deepEqual((await w.run()).labelled, []); assert.equal(w.writes.length, 2);
+  }
+});
+
+test('a FAIL, a new commit after the ask, the merge, or going back to draft takes the label off and leaves the others', async () => {
+  for (const change of [w => { w.comments[50] = [verdict('FAIL')]; }, w => { w.prs[S][0].head.sha = SHA2; }, w => { w.prs[S].length = 0; }, w => { w.prs[S][0].draft = true; }, w => { w.prs[S].length = 0; Object.assign(w.all[S].find(i => i.number === 5), { state: 'closed' }); }]) {
+    const w = asked({ labels: [{ id: 'keep', name: 'Mine' }] }); await w.run(); change(w);
+    assert.deepEqual((await w.run()).labelled, ['-A']); assert.deepEqual(labelsOf(w), ['Mine']);
+  }
+  const again = asked(); again.comments[50] = [verdict('FAIL')]; again.prs[S][0].head.sha = SHA2; again.asks.push(ask(S, 50, SHA2)); assert.deepEqual((await again.run()).labelled, ['+A'], 'asked again after the fix');
+});
+
+test('a PASS keeps the label until the merge; a FAIL from somebody who isn\'t trusted counts for nothing', async () => {
+  for (const c of [verdict('PASS'), { ...verdict('FAIL'), user: { login: 'stranger' } }, verdict('FAIL', SHA2)]) assert.equal(beingChecked({ pr: pull(S, 50, 5), repo: S, asks: [ask(S, 50)], files: ['scripts/x.mjs'], issue: issue(5), comments: [c] }), true);
+});
+
+test('no ask, an ask about another PR, or talk that only mentions the commit adds no label', async () => {
+  for (const asks of [[], [ask(S, 51)], [ask(M, 50)], [`I pushed ${SHA}`], [`He said: ${ask(S, 50)}`]]) { const w = asked({}, { asks }); assert.deepEqual((await w.run()).labelled, []); assert.deepEqual(w.writes, []); }
+  const other = asked({}, { prs: { [S]: [pull(S, 50, 7)] } }); assert.deepEqual((await other.run()).labelled, []);
+});
+
+test('a card that is blocked, held by a person, or put back since the work changed gets no label and keeps the one it has', async () => {
+  const on = [{ id: 'L1', name: CHECKING }];
+  for (const extra of [{ status: 'blocked' }, { assigneeAgentId: null, assigneeUserId: 'w' }]) { const w = asked(extra); await w.run(); assert.deepEqual(w.writes, []); const had = asked({ ...extra, labels: on }, { asks: [] }); await had.run(); assert.deepEqual(had.writes, []); }
+  const put = T => asked({ status: 'backlog', assigneeAgentId: null }, { branches: { [S]: { [SHA]: T2 } }, activity: { A: [moved('in_progress', 'backlog', T)] } });
+  assert.deepEqual((await put(T3).run()).labelled, []); assert.deepEqual((await put(T1).run()).labelled, ['+A']);
+});
+
+test('if Buzz can\'t be read no label changes and the rest of the pass still counts', async () => {
+  const w = asked({ labels: [{ id: 'L1', name: CHECKING }] }, { buzzDown: true }); w.all[S].push(issue(8));
+  const r = await w.run(); assert.deepEqual([r.labelled, r.made.length, r.lines], [[], 1, []]); assert.deepEqual(labelsOf(w), [CHECKING]);
+});
+
+test('without --apply a label is listed, on and off, and nothing is written', async () => {
+  const w = asked(); assert.deepEqual((await w.run(false)).left, [`staple#5 (A, in progress): it's being checked, but the card has no "${CHECKING}" label yet`]); assert.deepEqual(w.writes, []);
+  const off = asked({ labels: [{ id: 'L1', name: CHECKING }] }, { asks: [] }); assert.deepEqual((await off.run(false)).left, [`staple#5 (A, in progress): it isn't being checked now, but the card still has the "${CHECKING}" label`]); assert.deepEqual(off.writes, []);
 });

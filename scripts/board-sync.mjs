@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // GH-405: every open issue in the repos that hold issues has exactly one card on the Staple board. Code only, no AI.
-// GH-425: and that card shows by itself that work has started, from the issue's branches.
+// GH-425: and that card shows by itself that work has started (from the issue's branches) and that it is being checked (a label,
+// from its open PR and the ask `programme.mjs ready` posts; the server doesn't let an agent's key set "in review").
 //
 //   node scripts/board-sync.mjs            show what a pass would do
 //   node scripts/board-sync.mjs --apply    do it, read the board again, and say whether the two now agree
@@ -11,7 +12,7 @@
 import { mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ISSUE_REPOS, REPO, buzz, github, names } from './programme.mjs';
+import { ISSUE_REPOS, REPO, askStart, buzz, github, issueRef, names, roomFor, standingFail } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 
 export const PROJECTS = Object.freeze({ [REPO]: 'Staple Platform', 'FusionOSv2/mabel': 'MABEL', 'FusionOSv2/cap': 'CAP' });
@@ -128,7 +129,9 @@ const LAG = {
   refused: 'work has started, but the board refused the move',
   move: 'work has started, but the card doesn\'t say in progress yet',
 };
-export const lagLine = x => `${refOf(x.repo, x.number)} (${x.identifier}, ${x.status === 'todo' ? 'to do' : x.status}): ${LAG[x.kind]}`;
+export const CHECKING = 'Being checked';
+Object.assign(LAG, { label: `it's being checked, but the card has no "${CHECKING}" label yet`, unlabel: `it isn't being checked now, but the card still has the "${CHECKING}" label` });
+export const lagLine = x => `${refOf(x.repo, x.number)} (${x.identifier}, ${x.status === 'todo' ? 'to do' : x.status.replace('_', ' ')}): ${LAG[x.kind]}`;
 
 /** Moves each card whose issue has a branch with work that isn't on main yet. Returns what it moved and what it left for a person. */
 export async function syncStarted({ board, github: gh, issuesByRepo, cards, repos = ISSUE_REPOS, apply = false, log = console.log }) {
@@ -155,6 +158,52 @@ export async function syncStarted({ board, github: gh, issuesByRepo, cards, repo
   return { moved, left: left.map(lagLine).sort() };
 }
 
+/** Is this PR waiting on a checker? `asks` are the messages in the checkers' room that hold its newest commit, so a commit
+ *  pushed after the ask answers no by itself, and so does a FAIL at that commit. After a PASS it is yes until the merge. */
+export function beingChecked({ pr, asks, files, issue, comments, repo }) {
+  if (pr.state !== 'open' || pr.draft) return false;
+  const ask = askStart('', pr).slice(1);
+  if (!asks.some(m => /^@\S+/.test(m) && m.replace(/^@\S+/, '').startsWith(ask))) return false;
+  return standingFail({ pr, files, issue, comments, repo })?.stale !== false;
+}
+
+/** The "Being checked" label, on and off. It changes no status, wakes nobody, and keeps every other label. */
+export async function syncChecking({ board, github: gh, issuesByRepo, cards, repos = ISSUE_REPOS, apply = false, log = console.log }) {
+  const open = openCards({ issuesByRepo, cards, repos }), checking = new Set(), changed = [], left = [];
+  try {
+    for (const repo of repos) for (const pr of gh.prs(repo)) {
+      const ref = issueRef(pr, repo), x = ref && open.find(o => o.repo === ref.repo && o.number === ref.number);
+      if (!x || checking.has(x.card.id) || pr.draft) continue;
+      const asks = gh.asks(repo, pr);
+      if (asks.length && beingChecked({ pr, repo, asks, issue: issuesByRepo[ref.repo].find(i => i.number === ref.number), ...gh.checks(repo, pr) })) checking.add(x.card.id);
+    }
+  } catch (e) {
+    // "Couldn't look" is never "nobody asked", so no label is touched; the rest of the pass still counts.
+    log(`Couldn't tell what is being checked, so no label was changed: ${String(e.message).split('\n')[0].slice(0, 160)}`);
+    return { labelled: [], left: [], couldNotLook: true };
+  }
+  const has = c => (c.labels ?? []).some(l => l.name === CHECKING), where = new Map(open.map(x => [x.card.id, x]));
+  let label = null;
+  for (const listed of cards.filter(c => has(c) !== checking.has(c.id))) {
+    const on = checking.has(listed.id), at = where.get(listed.id) ?? { ...homeOf(listed.description, repos) };
+    if (!at.repo) continue;
+    const card = await board.card(listed.id);
+    if (has(card) === on || card.assigneeUserId || card.status === 'blocked') continue;
+    // Somebody put it back since the work last changed, so it isn't shown as being checked over their head.
+    if (on && ['backlog', 'todo'].includes(card.status)) {
+      const pr = gh.prs(at.repo).find(p => issueRef(p, at.repo)?.number === at.number), when = pr && gh.ahead(at.repo, pr.head.sha);
+      if (!when || movedAt(await board.activity(card.id)) >= Date.parse(when)) continue;
+    }
+    log(`${apply ? '' : 'would '}${on ? 'add' : 'take off'} "${CHECKING}": ${card.identifier}, ${refOf(at.repo, at.number)}`);
+    if (!apply) { left.push({ repo: at.repo, number: at.number, identifier: card.identifier, status: card.status, kind: on ? 'label' : 'unlabel' }); continue; }
+    if (on) label ??= (await board.labels()).find(l => l.name === CHECKING) ?? await board.makeLabel(CHECKING);
+    const others = card.labels.filter(l => l.name !== CHECKING).map(l => l.id);
+    await board.label(card.id, on ? [...others, label.id] : others);
+    changed.push(`${on ? '+' : '-'}${card.identifier}`);
+  }
+  return { labelled: changed, left: left.map(lagLine).sort() };
+}
+
 /** What is still out of step after a pass. An agent finishing its run is normal, so that alone is never an alarm. */
 export function outOfStep(plan) {
   return [...plan.problems.filter(p => p.kind !== 'agent-running'),
@@ -162,9 +211,9 @@ export function outOfStep(plan) {
 }
 
 /** Says something once when it changes: a new disagreement, the third failure in a row, or all clear after either. */
-export function nextStatus(before, { now, error = null, lines = [], made = [], finished: done = [], moved = [], left, onMain }) {
+export function nextStatus(before, { now, error = null, lines = [], made = [], finished: done = [], moved = [], labelled = [], left, onMain }) {
   const failures = error ? (before?.failures ?? 0) + 1 : 0;
-  const status = { at: now, agreedAt: !error && !lines.length ? now : before?.agreedAt ?? null, failures, error, outOfStep: error ? before?.outOfStep ?? [] : lines, made, finished: done, moved, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], told: before?.told ?? '' };
+  const status = { at: now, agreedAt: !error && !lines.length ? now : before?.agreedAt ?? null, failures, error, outOfStep: error ? before?.outOfStep ?? [] : lines, made, finished: done, moved, labelled, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], told: before?.told ?? '' };
   const key = error ? (failures >= 3 ? 'failing' : status.told) : lines.join('\n');
   let post = null;
   if (key !== status.told) {
@@ -197,6 +246,9 @@ export function boardClient({ base, company, token, fetchImpl = fetch }) {
     start: id => call('PATCH', `/issues/${id}`, { status: 'in_progress' }),
     activity: id => call('GET', `/issues/${id}/activity`),
     agents: () => call('GET', `/companies/${company}/agents`),
+    labels: () => call('GET', `/companies/${company}/labels`),
+    makeLabel: name => call('POST', `/companies/${company}/labels`, { name, color: '#7c3aed' }),
+    label: (id, labelIds) => call('PATCH', `/issues/${id}`, { labelIds }),
   };
 }
 
@@ -208,7 +260,11 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
   if (!cards.length) throw new Error('the board listed no cards at all');
   const plan = planAll({ issuesByRepo, cards, repos }), create = plan.actions.filter(a => a.type === 'create'), finish = plan.actions.filter(a => a.type === 'finish');
   for (const a of plan.actions) log(`${apply ? '' : 'would '}${a.type === 'create' ? `make a card for ${refOf(a.repo, a.number)} in ${a.project}` : `finish ${a.identifier} (${a.status}): ${refOf(a.repo, a.number)} is closed`}`);
-  const started = now => (gh ? syncStarted({ board, github: gh, issuesByRepo, cards: now, repos, apply, log }) : { moved: [], left: [] });
+  const started = async now => {
+    if (!gh) return { moved: [], labelled: [], left: [] };
+    const all = { board, github: gh, issuesByRepo, cards: now, repos, apply, log }, a = await syncStarted(all), b = await syncChecking(all);
+    return { moved: a.moved, labelled: b.labelled, left: [...a.left, ...b.left].sort() };
+  };
   if (!apply) return { lines: outOfStep(plan), made: [], finished: [], ...await started(cards) };
   if (create.length > MAX_NEW) throw new Error(`${create.length} new cards in one pass is more than ${MAX_NEW}, so none were made`);
   const projects = create.length ? await board.projects() : [], made = [], done = [];
@@ -231,10 +287,13 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
 /** When the newest work on a branch that isn't on main was done, or null when main has it all. */
 export const aheadAt = compared => (compared.ahead_by > 0 ? compared.commits.at(-1)?.commit.committer.date ?? null : null);
 
-/** Reads branches. A commit that is on main stays on main, so it's never asked about twice; only branches that still exist are kept. */
-export function branchReader(open, known = []) {
-  const before = new Set(known), seen = new Set();
+/** Reads branches and pull requests. A commit that is on main stays on main, so it's never asked about twice; only branches that still exist are kept. */
+export function branchReader(open, known = [], room = null) {
+  const before = new Set(known), seen = new Set(), prs = new Map();
   return {
+    prs(repo) { if (!prs.has(repo)) prs.set(repo, open(repo).list('pulls?state=open')); return prs.get(repo); },
+    asks: (repo, pr) => room.find(roomFor(repo), Math.floor(Date.parse(pr.created_at) / 1000), pr.head.sha).messages,
+    checks: (repo, pr) => ({ files: open(repo).list(`pulls/${pr.number}/files`).map(f => f.filename), comments: open(repo).list(`issues/${pr.number}/comments`) }),
     branches: repo => open(repo).list('branches'),
     ahead(repo, sha) {
       if (before.has(sha)) { seen.add(sha); return null; }
@@ -285,7 +344,7 @@ async function main(argv) {
     let result;
     try {
       const board = boardClient({ base: parseBoardUrl(process.env.STAPLE_URL ?? 'https://warwick-engine.tailbc1fe3.ts.net:3100'), company: process.env.STAPLE_COMPANY_ID ?? 'e77fd69d-582d-4f49-9d45-6561b1b704a6', token: readToken({ keyFile: `${home}/claim-response.json` }) });
-      const gh = branchReader(repo => github(env, undefined, repo), readJson(file)?.onMain);
+      const gh = branchReader(repo => github(env, undefined, repo), readJson(file)?.onMain, buzz(env));
       result = { ...await pass({ board, github: gh, apply, readIssues: repo => github(env, undefined, repo).list('issues?state=all').filter(i => !i.pull_request) }), onMain: gh.onMain() };
     } catch (e) { result = { error: String(e.message).split('\n')[0].slice(0, 200) }; }
     console.log(result.error ? `FAILED: ${result.error}` : result.lines.length ? `Out of step:\n${result.lines.join('\n')}` : 'GitHub and the board agree.');
