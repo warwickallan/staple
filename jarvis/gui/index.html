@@ -11,37 +11,7 @@
   button, input { font: inherit; color: inherit; }
   button { cursor: pointer; }
 
-  /* Look 1: Presence First ("The Study") — chosen as default, alterable later */
-  :root {
-    --bg: #f6f0e5;
-    --bg-card: #fcf9f2;
-    --bg-soft: #ebe2d2;
-    --bg-overlay: rgba(28, 24, 19, 0.30);
-    --ink: #1d1915;
-    --ink-soft: #595045;
-    --ink-faint: #786d5f;
-    --line: #d9cebc;
-    --line-strong: #b9a68a;
-    --accent: #a85c16;
-    --accent-soft: rgba(168, 92, 22, 0.12);
-    --accent-ink: #fcf9f2;
-    --listen: #236e4d;
-    --listen-soft: rgba(35, 110, 77, 0.15);
-    --think: #63479c;
-    --think-soft: rgba(99, 71, 156, 0.15);
-    --speak: #b86614;
-    --speak-soft: rgba(184, 102, 20, 0.16);
-    --stop: #b63d28;
-    --stop-soft: rgba(182, 61, 40, 0.15);
-    --claude: #9c5116;
-    --gemini: #1f6782;
-    --font-display: Georgia, "Times New Roman", serif;
-    --font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    --radius: 18px;
-    --radius-sm: 11px;
-    --shadow: 0 8px 24px rgba(34, 24, 12, 0.07);
-  }
+  :root { --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
 
   body {
     background: var(--bg);
@@ -514,6 +484,12 @@
   .drawer { background: #0a1726; }
   .drawer-title, .panel-box h3 { font-weight: 500; }
   .panel-box { background: rgba(70, 160, 210, 0.06); }
+  .chat-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13.5px; color: var(--ink-soft); }
+  .chat-bar[hidden] { display: none; }
+  .chat-bar > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-bar > button { flex-shrink: 0; min-height: 38px; color: var(--ink); }
+  .chat-row { min-height: 52px; flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; width: 100%; flex-shrink: 0; color: var(--ink); font-size: 14.5px; overflow-wrap: anywhere; }
+  .chat-row > span { font-size: 12.5px; color: var(--ink-soft); }
   .map-overlay { background: #050b14; }
   .map-bar, .map-float { background: #0a1726; border-color: var(--line); }
   .map-edge.lit, .map-node.lit .map-node-circle { stroke: var(--accent); }
@@ -535,6 +511,16 @@
     .quiet-pill { font-size: 12.5px; padding: 4px 7px; }
     .drawer { border-radius: 10px 10px 0 0; }
   }
+  @media (max-width: 480px) {   /* five buttons and the name on one line */
+    .brand-name { font-size: 15px; letter-spacing: 0.08em; }
+    .top-actions { gap: 0; }
+    .top-actions .quiet-pill { padding: 4px 5px; }
+  }
+  @media (max-width: 380px) {
+    .brand-name { font-size: 13px; letter-spacing: 0; }
+    .top-strip { padding: 0 8px; }
+    .top-actions .quiet-pill { font-size: 12px; padding: 4px; }
+  }
 </style>
 </head>
 <body data-voice-state="idle">
@@ -543,6 +529,7 @@
       <h1 class="brand-name">JARVIS</h1>
     </div>
     <div class="top-actions">
+      <button class="quiet-pill" id="btnOpenChats" type="button" aria-expanded="false">Chats</button>
       <button class="quiet-pill" id="btnOpenBrain" type="button" aria-expanded="false">
         <span class="brain-dot dot-claude" id="topBrainDot"></span>
         <span id="topBrainLabel">Claude</span>
@@ -640,6 +627,10 @@
     <div class="thread-wrap" id="threadWrap"></div>
 
     <div class="talk-dock">
+      <div class="chat-bar" id="chatBar" hidden>
+        <span id="chatBarText"></span>
+        <button class="action-btn" id="btnBackToCurrent" type="button">Back to current chat</button>
+      </div>
       <div class="refusal-note" id="limitBanner" hidden></div>
       <div class="live-transcript" id="liveTranscript" hidden>
         <span id="liveSpeechText">Listening…</span>
@@ -723,7 +714,11 @@
     wsReadyPromise: null,
     rpcNextId: 1,
     pendingRpc: new Map(),
-    messages: [],
+    messages: [],     // the current chat, which goes on whatever is being looked at
+    viewing: null,    // an older chat being looked at, on this device only
+    carrying: false,  // an older chat is being made the current one
+    chats: null,
+    step: "",         // what JARVIS is doing, until it answers
     mediaRecorder: null,
     audioAbort: null,
     audioCtx: null,
@@ -910,6 +905,97 @@
     }
   }
 
+  const brainOf = (text) => ((/^\s*\**(claude|gemini):/i.exec(text) || [])[1] || "").toLowerCase().replace(/^./, (c) => c.toUpperCase());
+  const chatDate = (at) => {
+    if (!at) return "date not known";
+    const d = new Date(at * 1000);
+    const year = d.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" };
+    return d.toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", ...year, hour: "2-digit", minute: "2-digit" });
+  };
+
+  // Looking at an older chat only reads it, on this device. The current chat stays as it is, and stays connected.
+  async function lookAt(id) {
+    const v = app.viewing = { id, title: "", at: null, messages: [{ role: "note", text: "Opening…" }], ready: false };
+    app.drawer = null;
+    app.refusal = "";
+    noteAddress();
+    render();
+    try {
+      const { data } = await apiJson(`/jarvis-api/chats/${encodeURIComponent(id)}`);
+      Object.assign(v, data, { ready: true });
+    } catch (err) {
+      v.messages = [{ role: "note", text: `Could not open that chat: ${err.message || err}` }];
+    }
+    if (app.viewing === v) render();
+  }
+
+  function backToCurrent() {
+    app.viewing = null;
+    app.refusal = "";
+    noteAddress();
+    render();
+  }
+
+  function noteAddress() {   // so a reload comes back to the chat being looked at
+    if (typeof history === "undefined") return;
+    history.replaceState(null, "", location.pathname + location.search + (app.viewing ? `#chat=${encodeURIComponent(app.viewing.id)}` : ""));
+  }
+
+  // Another chat is now the current one, on every device. Nothing known about the last one belongs to it.
+  function takeUpChat(res) {
+    app.freshChats += 1;
+    if (res.session_id) app.liveSessionId = String(res.session_id);
+    if (res.stored_session_id) app.dbSessionId = String(res.stored_session_id);
+    app.executionGeneration = null;
+    app.sessionRevision = null;
+    adoptSessionMeta(res, { replace: true });
+    app.pendingSubmission = null;
+    app.pendingCompressReqId = null;
+    app.liveStats = null;
+    app.step = "";
+    if (!app.viewing) app.refusal = "";   // it was about the last chat
+    if (app.usage) Object.assign(app.usage, { chat_tokens: null, thread_tokens: null, last_shortened: "unknown" });   // those were the old chat's
+    const th = res.thread;
+    app.messages = th ? th.messages : [{ role: "note", text: "Started a fresh thread" }];
+    if (th && th.brain) app.brain = th.brain;
+    if (th && app.viewing && (app.viewing.id === th.id || (th.ids || []).includes(app.viewing.id))) {
+      app.viewing = null;
+      noteAddress();
+    }
+  }
+
+  // The first thing sent from an older chat makes it the current one. The one before it is left as it is, in the list.
+  async function carryOn(text) {
+    const v = app.viewing;
+    const giveBack = (why) => {
+      app.refusal = why;
+      $("typeInput").value = [text, $("typeInput").value].filter(Boolean).join(" ");
+      if (app.voiceState === "listening") app.voiceState = "idle";
+      render();
+    };
+    if (app.carrying || !v.ready) {
+      giveBack(app.carrying ? "Still opening this chat. Send again in a moment." : "This chat hasn't opened, so nothing was sent.");
+      return false;
+    }
+    app.carrying = true;
+    app.refusal = "";
+    try {
+      const ws = await ensureWs();
+      const res = await rpcCall(ws, "session.resume", { profile: "jarvis", session_id: v.id, force_new: true }, 0);   // the server gives up by itself, and says so
+      if (!res || !res.session_id || !res.thread) throw new Error("JARVIS did not open it");
+      takeUpChat(res);
+      app.viewing = null;
+      noteAddress();
+      loadInitialState({ refreshUsageOnly: true });
+      return true;
+    } catch (err) {
+      giveBack(`Not sent. ${(err && err.message) || err}`);
+      return false;
+    } finally {
+      app.carrying = false;
+    }
+  }
+
   // The answer still being written. Another message or a note may already sit below it.
   function openAnswer() {
     return app.messages.filter((m) => m.role === "assistant" && m.streaming).pop() || null;
@@ -952,12 +1038,14 @@
       return;
     }
     if (evtType === "session.reset") {
-      if (payload && payload.session_id) app.liveSessionId = String(payload.session_id);
-      app.executionGeneration = null;
-      app.sessionRevision = null;
-      adoptSessionMeta(payload, { replace: true });
-      app.messages = [{ role: "note", text: "Started a fresh thread" }];
+      takeUpChat(payload || {});
       app.voiceState = "idle";
+      render();
+      return;
+    }
+    if (evtType === "jarvis.step") {   // the server's plain words for it
+      if (app.voiceState !== "thinking" || app.stoppedTurn || app.stopAsked) return;
+      app.step = payload.failed ? payload.text : `${payload.text}…`;
       render();
       return;
     }
@@ -975,13 +1063,14 @@
     if (evtType === "message.start") {
       app.stoppedTurn = false;
       app.stoppedAnswer = null;
+      app.step = "";
       app.voiceState = "thinking";
       const last = app.messages[app.messages.length - 1];
       if (!last || last.role !== "assistant" || !last.streaming) {
         dropEmptyAnswers();
         const unfinished = openAnswer();   // its end never reached this page
         if (unfinished) unfinished.streaming = false;
-        app.messages.push({ role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] });
+        app.messages.push({ role: "assistant", text: "", brain: "", streaming: true, sources: [] });
       }
       render();
       return;
@@ -991,12 +1080,12 @@
       if (!delta || app.stoppedTurn) return;   // words still on their way when Stop landed: message.complete brings the kept text
       let last = openAnswer();
       if (!last) {
-        last = { role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] };
+        last = { role: "assistant", text: "", brain: "", streaming: true, sources: [] };
         app.messages.push(last);
       }
       last.text += delta;
-      if (last.text.startsWith("Gemini:")) last.brain = "Gemini";
-      else if (last.text.startsWith("Claude:")) last.brain = "Claude";
+      last.brain = brainOf(last.text) || last.brain;
+      if (answerText(last.text, true)) app.step = "";
       render();
       return;
     }
@@ -1004,7 +1093,7 @@
       if (payload && !payload.already_streamed && payload.text && !app.stoppedTurn) {
         let last = openAnswer();
         if (!last) {
-          last = { role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] };
+          last = { role: "assistant", text: "", brain: "", streaming: true, sources: [] };
           app.messages.push(last);
         }
         last.text = String(payload.text);
@@ -1030,7 +1119,7 @@
           if (stopped) last.stopped = true;
         }
       } else if (!last) {
-        last = { role: "assistant", text: finalText, brain: app.brain, streaming: false, stopped, sources: [] };
+        last = { role: "assistant", text: finalText, brain: "", streaming: false, stopped, sources: [] };
         app.messages.push(last);
       } else {
         last.text = finalText;
@@ -1042,15 +1131,8 @@
         last.sources = [...new Set(matches)];
         last.brain_sources = (payload && Array.isArray(payload.brain_sources)) ? payload.brain_sources : [];
         last.brain_source_name = (payload && payload.brain_source_name) ? String(payload.brain_source_name) : "";
-        if (last.text.startsWith("Gemini:") || modelStr.includes("gemini")) {
-          last.brain = "Gemini";
-          app.brain = "Gemini";
-        } else if (last.text.startsWith("Claude:") || modelStr.includes("claude")) {
-          last.brain = "Claude";
-          app.brain = "Claude";
-        } else {
-          last.brain = last.brain || app.brain;
-        }
+        const by = brainOf(last.text) || (modelStr.includes("gemini") ? "Gemini" : modelStr.includes("claude") ? "Claude" : "");
+        if (by) last.brain = app.brain = by;
       }
       const asked = app.messages.filter((m) => m.role === "user").pop();
       if (app.pendingSubmission && asked && asked.text === app.pendingSubmission.text) app.pendingSubmission = null;   // answered: the same words again are a new message
@@ -1096,9 +1178,11 @@
     }, delay);
   }
 
-  async function syncAfterReconnect(tries = 20) {
+  async function syncAfterReconnect(tries = 20, moved = false) {
+    const chat = app.freshChats;
     try {
       const { data } = await apiJson("/jarvis-api/state");
+      if (chat !== app.freshChats) return;
       app.brain = data.active_brain || app.brain;
       app.model = data.active_model || app.model;
       app.dials = data.dials || app.dials;
@@ -1109,12 +1193,12 @@
         const cur = app.messages.filter((m) => m.role !== "note");
         const lastUser = (list) => (list.filter((m) => m.role === "user").pop() || {}).text;
         const answered = th.messages[th.messages.length - 1].role === "assistant" && lastUser(th.messages) === lastUser(cur);
-        if (answered || th.messages.filter((m) => m.role !== "note").length > cur.length) {
+        if (moved || answered || th.messages.filter((m) => m.role !== "note").length > cur.length) {
           app.messages = th.messages;
           if (answered) app.pendingSubmission = null;
           if (answered && app.voiceState === "thinking") app.voiceState = "idle";
         } else if (tries > 0 && cur.length && (cur[cur.length - 1].streaming || cur[cur.length - 1].role === "user")) {
-          setTimeout(() => syncAfterReconnect(tries - 1), 3000);   // still being answered: look again
+          setTimeout(() => chat === app.freshChats && syncAfterReconnect(tries - 1), 3000);   // still being answered: look again
         }
       }
       render();
@@ -1213,6 +1297,7 @@
         ? { profile: "jarvis", after_seq: app.lastEventSeq }
         : { profile: "jarvis" };
       const createParams = { ...attachParams, source: "gui", request_id: newClientId() };
+      const had = app.dbSessionId;
       if (app.dbSessionId) {
         try {
           const res = await rpcCall(ws, "session.resume", { ...attachParams, session_id: app.dbSessionId });
@@ -1234,7 +1319,7 @@
         adoptSessionMeta(created, { replace: true });
         if (created && typeof created.seq === "number" && !wasReconnect && created.seq > app.lastEventSeq) app.lastEventSeq = created.seq;
       }
-      if (wasReconnect) syncAfterReconnect();
+      if (wasReconnect) syncAfterReconnect(20, Boolean(had) && app.dbSessionId !== had);
       refreshLiveUsage(ws).catch(() => {});
       return ws;
     })();
@@ -1432,6 +1517,8 @@
   async function sendChatText(raw, opts = {}) {
     const text = String(raw || "").trim();
     if (!text) return;
+    if (app.viewing && !(await carryOn(text))) return;
+    const chat = app.freshChats;
     let submissionId = typeof opts.submissionId === "string" && opts.submissionId.trim()
       ? opts.submissionId.trim()
       : "";
@@ -1484,6 +1571,7 @@
       }
     } catch (err) {
       app.refusal = `Could not send message: ${err.message || err}`;
+      if (chat !== app.freshChats) $("typeInput").value ||= text;   // another chat took its place meanwhile: the words weren't for that one
       app.voiceState = "idle";
       render();
     }
@@ -1528,11 +1616,15 @@
     const captions = {
       idle: "Ready · tap Talk or type below",
       listening: "Listening… speak naturally",
-      thinking: "Thinking… checking your sources",
+      thinking: app.step || (answerText((openAnswer() || {}).text, true) ? "Answering…" : "Thinking…"),
       speaking: `Speaking · ${app.voice}`,
       interrupted: "Stopped · waiting for you",
     };
-    $("presenceLabel").textContent = captions[app.voiceState] || captions.idle;
+    const busy = app.voiceState === "thinking" || app.voiceState === "speaking";
+    $("presenceLabel").textContent = (app.viewing && busy ? "Current chat: " : "") + (captions[app.voiceState] || captions.idle);
+    $("chatBar").hidden = !app.viewing;
+    if (app.viewing) $("chatBarText").textContent = app.viewing.ready ? `${app.viewing.title} · ${chatDate(app.viewing.at)}` : "Older chat";
+    $("typeInput").placeholder = app.viewing ? "Carry on this chat…" : "Message JARVIS…";
     $("presenceBrainLabel").textContent = `${app.brain} answering`;
 
     const talkBtn = $("btnTalkStop");
@@ -1555,9 +1647,24 @@
       limitBanner.hidden = true;
     }
 
+    $("btnOpenChats").setAttribute("aria-expanded", String(app.drawer === "chats"));
+    $("btnOpenBrain").setAttribute("aria-expanded", String(app.drawer === "brain"));
+    $("btnOpenSources").setAttribute("aria-expanded", String(app.drawer === "sources"));
+    $("btnOpenUsage").setAttribute("aria-expanded", String(app.drawer === "usage"));
+    renderDrawer();
+
+    // An older chat doesn't change, so it's drawn once: words arriving in the current one don't move Warwick's place in it.
+    const drawn = app.viewing ? `${app.refusal}\n` : null;
+    if (drawn !== null && app.drawnMessages === app.viewing.messages && app.drawnNote === drawn) return;
+    app.drawnMessages = app.viewing ? app.viewing.messages : null;
+    app.drawnNote = drawn;
+    drawThread(app.viewing ? app.viewing.messages : app.messages);
+  }
+
+  function drawThread(messages) {
     const wrap = $("threadWrap");
     wrap.innerHTML = "";
-    if (app.shortenStatus && (app.shortenStatus.in_flight || app.shortenStatus.state === "unknown")) {
+    if (!app.viewing && app.shortenStatus && (app.shortenStatus.in_flight || app.shortenStatus.state === "unknown")) {
       const sn = document.createElement("div");
       sn.className = "thread-note";
       sn.id = "shortenStatusNote";
@@ -1566,7 +1673,7 @@
         : (app.shortenStatus.message || "JARVIS doesn't know yet whether shortening finished.");
       wrap.appendChild(sn);
     }
-    for (const m of app.messages) {
+    for (const m of messages) {
       if (m.role === "note") {
         const n = document.createElement("div");
         const isShortenLine = m.kind === "shorten" || m.text === "Chat shortened here. JARVIS now works from a summary of what's above.";
@@ -1581,19 +1688,17 @@
         el.innerHTML = `<div class="msg-text">${esc(m.text)}</div>`;
       } else {
         if (!String(m.text || "").trim() && !m.streaming) continue;
-        const msgBrain = m.brain || app.brain;
-        const msgIsGem = msgBrain.toLowerCase().includes("gemini");
         const pills = (m.sources || []).map((cid) => `<button class="src-pill" type="button" data-card-id="${esc(cid)}">${esc(cid)}</button>`).join("");
         const bSrcs = Array.isArray(m.brain_sources) ? m.brain_sources : [];
         const bPills = bSrcs.map((bs, idx) => {
           const label = bs.date ? `${bs.title} · ${bs.date}` : bs.title;
-          return `<button class="src-pill" type="button" data-msg-idx="${app.messages.indexOf(m)}" data-brain-idx="${idx}">${esc(label)}</button>`;
+          return `<button class="src-pill" type="button" data-msg-idx="${messages.indexOf(m)}" data-brain-idx="${idx}">${esc(label)}</button>`;
         }).join("");
         const moreBtn = m.hasMoreSpoken ? `<button class="src-pill" type="button" data-read-more="1">Read the rest</button>` : "";
         el.innerHTML = `
           <details class="msg-who">
             <summary>JARVIS${m.stopped ? " (Stopped)" : ""}</summary>
-            <span>answered by ${esc(msgBrain)}</span>
+            <span>${m.brain ? `answered by ${esc(m.brain)}` : m.streaming ? "still answering" : "which brain answered isn't recorded"}</span>
           </details>
           <div class="msg-text">${esc(answerText(m.text, m.streaming)).replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")}</div>
           ${(pills || bPills || moreBtn) ? `<div class="msg-sources">${pills}${bPills}${moreBtn}</div>` : ""}
@@ -1616,26 +1721,51 @@
     });
     wrap.querySelectorAll("[data-brain-idx]").forEach((btn) => {
       btn.onclick = () => {
-        const msg = app.messages[Number(btn.dataset.msgIdx)];
+        const msg = messages[Number(btn.dataset.msgIdx)];
         const list = (msg && Array.isArray(msg.brain_sources) ? msg.brain_sources : []) || [];
         const src = list[Number(btn.dataset.brainIdx)];
         if (src) openBrainSource({ ...src, brain: (msg && msg.brain_source_name) || "Brain" });
       };
     });
     wrap.scrollTop = wrap.scrollHeight;
-
-    $("btnOpenBrain").setAttribute("aria-expanded", String(app.drawer === "brain"));
-    $("btnOpenSources").setAttribute("aria-expanded", String(app.drawer === "sources"));
-    $("btnOpenUsage").setAttribute("aria-expanded", String(app.drawer === "usage"));
-    renderDrawer();
   }
 
   function renderDrawer() {
     const open = app.drawer !== null;
     $("drawerBackdrop").hidden = !open;
     $("drawer").hidden = !open;
-    if (!open) return;
+    if (!open) { app.chatsDrawn = undefined; return; }
     const body = $("drawerBody");
+
+    if (app.drawer === "chats") {
+      $("drawerTitle").textContent = "Chats";
+      if (app.chatsDrawn === app.chats) return;   // not at every word: his place in the list would be lost
+      app.chatsDrawn = app.chats;
+      body.innerHTML = "";
+      const note = !app.chats ? "Reading your chats…" : app.chats.error || (app.chats.chats.length ? "" : "No chats yet");
+      if (note) {
+        const n = document.createElement("div");
+        n.className = "thread-note";
+        n.textContent = note;
+        body.appendChild(n);
+      }
+      for (const c of (app.chats && app.chats.chats) || []) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "brain-choice chat-row";
+        row.dataset.chat = c.id;
+        row.setAttribute("aria-pressed", String(app.viewing ? app.viewing.id === c.id : c.current));
+        const name = document.createElement("strong");
+        name.textContent = c.title;
+        const when = document.createElement("span");
+        when.textContent = c.current ? `Current chat · ${chatDate(c.at)}` : chatDate(c.at);
+        row.append(name, when);
+        row.onclick = () => { if (!c.current) return lookAt(c.id); app.drawer = null; backToCurrent(); };
+        body.appendChild(row);
+      }
+      return;
+    }
+    app.chatsDrawn = undefined;
 
     if (app.drawer === "brain") {
       $("drawerTitle").textContent = "Brain & Character";
@@ -1691,7 +1821,7 @@
       }).join("");
       const threadBrainSources = [];
       const seenSrcKey = new Set();
-      for (const m of app.messages) {
+      for (const m of app.viewing ? app.viewing.messages : app.messages) {
         if (m.role !== "assistant") continue;
         const arr = Array.isArray(m.brain_sources) ? m.brain_sources : [];
         for (const s of arr) {
@@ -1788,7 +1918,7 @@
           </div>
         ` : ""}
         <div class="panel-box">
-          <h3>How full this chat is</h3>
+          <h3>How full ${app.viewing ? "the current" : "this"} chat is</h3>
           <div class="kv-grid">
             <span class="kv-k">Current fullness</span><span class="kv-v ${curCtx === null ? "kv-unknown" : ""}">${esc(fullnessText)}</span>
             <span class="kv-k">Tokens used (every turn added up)</span><span class="kv-v ${convTok === null ? "kv-unknown" : ""}">${esc(convTokText)}</span>
@@ -1866,23 +1996,15 @@
         app.drawer = null;
         try {
           const ws = await ensureWs();
-          app.executionGeneration = null;
-          app.sessionRevision = null;
-          app.pendingSubmission = null;
-          app.pendingCompressReqId = null;
-          app.liveStats = null;
           const res = await rpcCall(ws, "session.create", {
             profile: "jarvis",
             source: "gui",
             request_id: newClientId(),
             force_new: true,
           });
-          if (res && res.session_id) app.liveSessionId = res.session_id;
-          if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
-          adoptSessionMeta(res, { replace: true });
-          app.freshChats += 1;
-          app.messages = [{ role: "note", text: "Started a fresh thread" }];
-          if (app.usage) Object.assign(app.usage, { chat_tokens: null, thread_tokens: null, last_shortened: "unknown" });   // those were the old chat's
+          takeUpChat(res || {});
+          app.viewing = null;
+          noteAddress();
         } catch (err) {
           app.refusal = `Could not start fresh thread: ${err.message || err}`;
         }
@@ -2112,6 +2234,21 @@
   });
 
   $("btnOpenBrain").onclick = () => { app.drawer = app.drawer === "brain" ? null : "brain"; render(); };
+  $("btnOpenChats").onclick = async () => {
+    app.drawer = app.drawer === "chats" ? null : "chats";
+    app.chats = null;
+    render();
+    if (!app.drawer) return;
+    let got;
+    try {
+      got = (await apiJson("/jarvis-api/chats")).data;
+    } catch (err) {
+      got = { chats: [], error: `Could not read your chats: ${err.message || err}` };
+    }
+    app.chats = got;
+    renderDrawer();
+  };
+  $("btnBackToCurrent").onclick = backToCurrent;
   $("btnOpenSources").onclick = openSourcesDrawer;
   $("btnOpenUsage").onclick = () => {
     app.drawer = app.drawer === "usage" ? null : "usage";
@@ -2124,6 +2261,8 @@
   $("drawerBackdrop").onclick = () => { app.drawer = null; render(); };
 
   loadInitialState();
+  const lookedAt = /^#chat=(.+)$/.exec(location.hash || "");
+  if (lookedAt) lookAt(decodeURIComponent(lookedAt[1]));
 })();
 </script>
 </body>

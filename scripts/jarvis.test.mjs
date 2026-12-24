@@ -3420,3 +3420,426 @@ test('jarvis gui: #394 an answer neither shows nor says "Claude:" or "Gemini:", 
   assert.equal('**Two** things**'.replace(new Function(`return ${bold[1]}`)(), bold[2]), '<strong>Two</strong> things**');
   assert.match(html, /\.thread-wrap \{ align-self: stretch; \}/);   // without it a long chat ran off the screen at 801px and wider
 });
+
+// Made-up chats with the columns Hermes really keeps. `at` is when it was last used.
+const CHATS_DB_393 = `
+import asyncio, json, sqlite3, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+def make_db(home):
+    Path(home, "config.yaml").write_text("webapp:\\n  public_url: http://127.0.0.1:9999\\n")
+    c = sqlite3.connect(Path(home) / "state.db")
+    c.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, created_source TEXT, model TEXT, title TEXT, parent_session_id TEXT, started_at REAL, last_activity_at REAL, end_reason TEXT, archived INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0)")
+    c.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, finish_reason TEXT, _compressed_summary INTEGER, active INTEGER DEFAULT 1, compacted INTEGER DEFAULT 0, message_uid TEXT)")
+    return c
+def chat(c, sid, at, title=None, created="desktop", parent=None, end="ws_orphan_reap", hidden=0, archived=0, said=(("user", "Hello"), ("assistant", "Claude: Hello."))):
+    c.execute("INSERT INTO sessions VALUES (?, 'gui', ?, 'claude-sonnet-5-5', ?, ?, ?, ?, ?, ?, ?)", (sid, created, title, parent, at - 50, at, end, archived, hidden))
+    for role, text, *note in said:
+        c.execute("INSERT INTO messages(session_id, role, content, timestamp, _compressed_summary) VALUES (?, ?, ?, ?, ?)", (sid, role, text, at - 10, int(bool(note))))
+    c.commit()
+`;
+
+test('jarvis gui: #393 the list of chats is only the screen\'s own, newest first, once each, with a plain title and date', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+${CHATS_DB_393}
+from fastapi.testclient import TestClient
+import gui.server as server
+from gui.server import create_app, _read_shared_thread
+hubs = []
+class Hub(server._SharedScreenHub):
+    def __init__(self, *a): super().__init__(*a); hubs.append(self)
+server._SharedScreenHub = Hub
+NOTE = "[CONTEXT COMPACTION - hand-over] secret summary\\n--- END OF CONTEXT SUMMARY ---"
+OFF = "http://127.0.0.1:9"
+with tempfile.TemporaryDirectory() as d:
+    c = make_db(d)
+    chat(c, "garden", 1000, "Planning the garden")
+    chat(c, "long-1", 1100, "Boiler service", end="compression")
+    chat(c, "long-2", 3000, None, parent="long-1", said=(("user", NOTE, 1), ("user", "And the filter?"), ("assistant", "Gemini: Yes."), ("assistant", "No label here.")))
+    chat(c, "untitled", 2000, "")
+    chat(c, "note-title", 1500, "[CONTEXT COMPACTION - hand-over] secret")
+    chat(c, "empty", 9000, "Nothing said", said=())
+    chat(c, "note-only", 9001, "Only a note", said=(("user", NOTE, 1),))
+    chat(c, "hidden", 9002, "Test chat", hidden=1)
+    chat(c, "archived", 9003, "Put away", archived=1)
+    chat(c, "hid-1", 9004, "Test chat", end="compression", hidden=1)
+    chat(c, "hid-2", 9005, "Test chat", parent="hid-1")
+    chat(c, "helper", 9006, "A helper's own chat", parent="garden")
+    for i, src in enumerate(("cli", "oneshot", "tool", "subagent", None)):
+        chat(c, f"other-{src}", 9100 + i, "Another agent", created=src)
+    before = Path(d, "state.db").read_bytes()
+    app = create_app(hermes_home=Path(d), webapp_url=OFF, ws_upstream_url="ws://127.0.0.1:9", board_url=OFF, voice_url=OFF, ears_url=OFF, auth_checker=lambda req: req.headers.get("x-in") == "1")
+    client = TestClient(app)
+    get = lambda p: client.get(p, headers={"x-in": "1"})
+    out = {
+        "signed_out": [client.get("/jarvis-api/chats").status_code, client.get("/jarvis-api/chats/garden").status_code],
+        "listed": get("/jarvis-api/chats").json(), "opened": get("/jarvis-api/chats/long-2").json(),
+        "by_old_id": get("/jarvis-api/chats/long-1").json(),
+        "refused": [get("/jarvis-api/chats/" + s).status_code for s in ("hidden", "archived", "hid-2", "helper", "other-cli", "other-tool", "empty", "nope")],
+        "carry_on": [(hubs[0].open_chat(s) or {}).get("id") for s in ("garden", "long-1", "hidden")],
+        "current": _read_shared_thread(Path(d))["session_id"],
+        "untouched": Path(d, "state.db").read_bytes() == before,
+    }
+    c.execute("DELETE FROM sessions WHERE hidden = 0 AND archived = 0 AND created_source = 'desktop'"); c.commit(); c.close()
+    out["none_left"] = _read_shared_thread(Path(d))["session_id"]
+    Path(d, "state.db").write_text("not a database")
+    out["broken"] = get("/jarvis-api/chats").json()
+print(json.dumps(out))
+`);
+  assert.deepEqual(res.signed_out, [401, 401]);
+  assert.deepEqual(res.listed.chats.map((c) => [c.id, c.title, c.at]), [
+    ['long-2', 'Boiler service', 3000], ['untitled', 'Chat with no title', 2000], ['note-title', 'Chat with no title', 1500], ['garden', 'Planning the garden', 1000],
+  ]);
+  assert.deepEqual([res.opened.id, res.opened.title, res.by_old_id.id], ['long-2', 'Boiler service', 'long-2']);
+  assert.deepEqual(res.opened.messages.map((m) => [m.role, m.text, m.brain]), [
+    ['user', 'And the filter?', undefined],
+    ['assistant', 'Gemini: Yes.', 'Gemini'],   // the label still reaches the server, which is how it knows
+    ['assistant', 'No label here.', ''],       // nothing proves who answered, so it doesn't say
+  ]);
+  assert.deepEqual(res.refused, [404, 404, 404, 404, 404, 404, 404, 404]);
+  assert.deepEqual(res.carry_on, ['garden', 'long-2', null]);   // the same list decides what can be carried on
+  assert.equal(res.current, 'long-2');   // opens on the chat used last, never a hidden, test or helper's one
+  assert.equal(res.none_left, '');
+  assert.equal(res.untouched, true);
+  assert.deepEqual(res.broken.chats, []);
+  assert.match(res.broken.error, /Could not read/);
+});
+
+// A stand-in Hermes the hub talks to: it keeps every call and answers when told to.
+const HUB_393 = `
+${CHATS_DB_393}
+from gui.server import _SharedScreenHub, _open_own_chat
+class Page:
+    def __init__(self): self.got = []
+    async def send_text(self, t): self.got.append(json.loads(t))
+    def events(self, kind): return [m["params"] for m in self.got if m.get("method") == "event" and m["params"]["type"] == kind]
+    def reply(self, i): return next((m for m in self.got if m.get("id") == i), None)
+class Hermes:
+    close_code = None
+    def __init__(self): self.q, self.calls, self.hold = asyncio.Queue(), [], set()
+    def __aiter__(self): return self
+    async def __anext__(self): return json.dumps(await self.q.get())
+    async def send(self, t):
+        m = json.loads(t); self.calls.append(m)
+        if m["method"] not in self.hold: await self.answer(m)
+    async def answer(self, m, **extra):
+        sid = m["params"].get("session_id")
+        res = {"session.resume": {"session_id": "live-" + str(sid), "stored_session_id": sid, "execution_generation": 1, "revision": 3}, "session.create": {"session_id": "live-new", "stored_session_id": "new"}}.get(m["method"], {"ok": True})
+        await self.q.put({"jsonrpc": "2.0", "id": m["id"], "result": {**res, **extra}})
+    async def say(self, kind, sid, **payload):
+        await self.q.put({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "session_id": sid, "payload": payload}})
+        await asyncio.sleep(0.01)
+def start(d):
+    hub, up, a, b = _SharedScreenHub("ws://x", "http://x"), Hermes(), Page(), Page()
+    hub.upstream = up; hub.clients = {a, b}
+    hub.live_session_id, hub.stored_session_id, hub.execution_generation, hub.revision = "live-now", "now", 7, 40
+    hub.open_chat = lambda i: _open_own_chat(Path(d), i)
+    hub.upstream_task = asyncio.create_task(hub._read_upstream_loop(up))
+    return hub, up, a, b
+async def call(hub, page, i, method, **params):
+    await hub.handle_client_text(page, json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}))
+    await asyncio.sleep(0.01)
+`;
+
+test('jarvis gui: #393 carrying on moves both devices to the older chat, never mid-answer or mid-shortening, and late words never cross chats', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+${HUB_393}
+async def main(d):
+    c = make_db(d)
+    chat(c, "old", 1000, "Garden"); chat(c, "now", 2000, "Today"); chat(c, "test", 1500, "Hidden", hidden=1); c.close()
+    out = {}
+    hub, up, a, b = start(d)
+    move = lambda page, i, sid: call(hub, page, i, "session.resume", session_id=sid, force_new=True)
+    # mid-answer, mid-shortening and a chat that isn't his: refused, and nothing at all is sent to Hermes
+    await up.say("message.start", "live-now")
+    await move(a, 1, "old")
+    await up.say("message.complete", "live-now", text="Claude: done")
+    hub.compress_in_flight = True; await move(a, 2, "old"); hub.compress_in_flight = False
+    await move(a, 3, "test")
+    out["refused"] = [bool(a.reply(i).get("error")) for i in (1, 2, 3)]
+    out["why"] = a.reply(1)["error"]["message"]
+    out["sent_when_refused"] = [m["method"] for m in up.calls]
+    out["still"] = [hub.live_session_id, hub.execution_generation, hub.revision]
+    # Hermes says no: the current chat is as it was
+    up.hold = {"session.resume"}
+    task = asyncio.create_task(move(a, 4, "old")); await asyncio.sleep(0.05)
+    await up.q.put({"jsonrpc": "2.0", "id": up.calls[-1]["id"], "error": {"code": 4130, "message": "too large"}}); await task
+    out["after_no"] = [hub.live_session_id, hub.stored_session_id, hub.execution_generation, hub.revision, len(b.events("session.reset"))]
+    # a figure asked for in the old chat comes back late; meanwhile the phone speaks while the move is under way
+    up.hold = {"session.resume", "session.stats"}
+    await call(hub, b, 5, "session.stats", session_id="live-now"); stats = up.calls[-1]
+    task = asyncio.create_task(move(a, 6, "old")); await asyncio.sleep(0.05)
+    resume = up.calls[-1]
+    late = asyncio.create_task(call(hub, b, 7, "prompt.submit", session_id="live-now", text="for today's chat")); await asyncio.sleep(0.02)
+    await up.answer(resume); await task; await late
+    await up.answer(stats, session_id="live-now", revision=99); await asyncio.sleep(0.02)
+    out["moved"] = [hub.live_session_id, hub.stored_session_id, hub.execution_generation, hub.revision]
+    out["asker"] = [m["text"] for m in a.reply(6)["result"]["thread"]["messages"]]
+    reset = b.events("session.reset")[-1]["payload"]
+    out["other"] = [reset["thread"]["id"], [m["text"] for m in reset["thread"]["messages"]], len(a.events("session.reset"))]
+    out["phone_words"] = [bool(b.reply(7).get("error")), [m["params"].get("text") for m in up.calls if m["method"] == "prompt.submit"]]
+    # late events from the chat that was left
+    n = len(b.got)
+    await up.say("message.delta", "live-now", text="stray"); await up.say("message.complete", "live-now", text="stray")
+    out["stray"] = [len(b.got) - n, hub.turn_in_flight]
+    # and going back again hears that chat once more
+    up.hold = set()
+    await move(b, 8, "now"); await up.say("message.delta", "live-now", text="hello"); await up.say("message.complete", "live-now", text="hello")
+    out["back"] = [hub.stored_session_id, len(a.events("message.delta")), len(a.events("session.reset"))]
+    # already the current chat: nothing moves
+    k = len(up.calls); await move(a, 9, "now")
+    out["same"] = [len(up.calls) - k, a.reply(9)["result"]["session_id"], [m["text"] for m in a.reply(9)["result"]["thread"]["messages"]]]
+    # a phone that slept through a move asks for the chat it last had, after the connection to Hermes was dropped: it gets the one now in use
+    hub.live_session_id = ""; await call(hub, b, 11, "session.resume", session_id="old", after_seq=0)
+    out["woke"] = [up.calls[-1]["params"]["session_id"], hub.stored_session_id]
+    # Start fresh while an answer runs: its late words don't land in the new chat
+    await up.say("message.start", "live-now"); await call(hub, a, 10, "session.create", force_new=True)
+    n = len(b.got); await up.say("message.complete", "live-now", text="stray")
+    out["fresh"] = [hub.live_session_id, len(b.got) - n, hub.turn_in_flight]
+    hub.upstream_task.cancel()
+    return out
+with tempfile.TemporaryDirectory() as d:
+    print(json.dumps(asyncio.run(main(d))))
+`);
+  assert.deepEqual(res.refused, [true, true, true]);
+  assert.match(res.why, /still answering/);
+  assert.deepEqual(res.sent_when_refused, []);
+  assert.deepEqual(res.still, ['live-now', 7, 40]);
+  assert.deepEqual(res.after_no, ['live-now', 'now', 7, 40, 0]);
+  assert.deepEqual(res.moved, ['live-old', 'old', 1, 3]);
+  assert.deepEqual(res.asker, ['Hello', 'Claude: Hello.']);
+  assert.deepEqual(res.other, ['old', ['Hello', 'Claude: Hello.'], 0]);
+  assert.deepEqual(res.phone_words, [true, []]);   // said for the chat that was open then, so not put into another one
+  assert.deepEqual(res.stray, [0, false]);
+  assert.deepEqual(res.back, ['now', 1, 1]);
+  assert.deepEqual(res.same, [0, 'live-now', ['Hello', 'Claude: Hello.']]);
+  assert.deepEqual(res.woke, ['now', 'now']);
+  assert.deepEqual(res.fresh, ['live-new', 0, false]);
+});
+
+test('jarvis gui: #393 each step JARVIS takes gets one plain line, and a failed one says so', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+${HUB_393}
+async def main(d):
+    hub, up, a, b = start(d)
+    steps = []
+    async def step(name, result=None, **more):
+        heard = []
+        for kind, extra in (("tool.start", {}), ("tool.complete", {"result": result, **more})):
+            n = len(a.events("jarvis.step"))
+            await up.say(kind, "live-now", tool_id="t", name=name, args={"question": "private words"}, **extra)
+            heard.append(next((e["payload"] for e in a.events("jarvis.step")[n:]), None))
+        steps.append([name, *heard])
+    fine = {"result": "Three cards. An error in the heating card."}
+    await step("mcp__staple__list_cards", fine); await step("mcp__staple__waiting_approvals", json.dumps(fine)); await step("mcp__warwick_brain__ask", fine)
+    await step("mcp__staple_brain__ask", fine); await step("memory", {"success": True}); await step("tool_search", {"matches": []}); await step("mcp__else__odd_thing", "ok")
+    await step("mcp__staple__read_card", {"error": "secret path"}); await step("mcp__warwick_brain__ask", '<untrusted_tool_result source="x">\\n{"error": "refused"}\\n</untrusted_tool_result>')
+    await step("mcp__warwick_brain__ask", {"result": "No answer: nothing found"}); await step("mcp__else__odd_thing", {"success": False}); await step("mcp__staple__read_card", None, is_error=True)
+    calls = len(up.calls)
+    await call(hub, a, 1, "session.interrupt", session_id="live-now")
+    await step("memory", {"error": "x"})
+    hub.upstream_task.cancel()
+    return {"steps": steps, "calls": calls}
+with tempfile.TemporaryDirectory() as d:
+    print(json.dumps(asyncio.run(main(d))))
+`);
+  const said = res.steps.map(([, on, done]) => [on?.text, done?.text, done?.failed]);
+  assert.deepEqual(said, [
+    ['Looking at the board', undefined, undefined],
+    ['Looking at the board', undefined, undefined],
+    ['Searching your Brain', undefined, undefined],
+    ["Searching Staple's Brain", undefined, undefined],
+    ['Checking its memory', undefined, undefined],
+    ['Choosing how to find out', undefined, undefined],
+    ['Working on it', undefined, undefined],
+    ['Looking at the board', "Couldn't read the board", true],
+    ['Searching your Brain', "Couldn't search your Brain", true],
+    ['Searching your Brain', 'Your Brain had no answer', true],
+    ['Working on it', "One step didn't work", true],
+    ['Looking at the board', "Couldn't read the board", true],
+    [undefined, undefined, undefined],   // stopped: a late step doesn't bring the line back
+  ]);
+  assert.equal(res.calls, 0);   // it only listens
+});
+
+// The real page's script on a small made-up document, with a made-up server behind it.
+async function openPage393({ hash = '', refuse = '' } = {}) {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const els = {}, calls = [], fetched = [], socks = [];
+  class El {
+    constructor() { Object.assign(this, { children: [], dataset: {}, style: {}, attrs: {}, value: '', _html: '', classList: { add() {} } }); }
+    set innerHTML(v) { this._html = String(v); this.children = []; }
+    get innerHTML() { return this._html; }
+    set textContent(v) { this._html = String(v); this.children = []; }
+    get textContent() { return (this._html + this.children.map((c) => c.textContent).join(' ')).replace(/<[^>]*>/g, ' ').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim(); }
+    appendChild(c) { this.children.push(c); return c; }
+    append(...c) { this.children.push(...c); }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    querySelectorAll() { return []; }
+    querySelector() { return null; }
+    addEventListener() {}
+    focus() {}
+  }
+  const $ = (id) => (els[id] ??= new El());
+  const at = Date.UTC(2026, 11, 20, 10, 5) / 1000;
+  const chats = [
+    { id: 'now', title: 'Today', at, current: true },
+    { id: 'garden', title: 'Garden <plans>', at: at - 86400 },
+    { id: 'boat', title: 'Chat with no title', at: at - 2 * 86400 },
+  ];
+  const threads = {
+    garden: [{ role: 'user', text: 'When do I plant beans?' }, { role: 'assistant', text: 'Gemini: In **May**.', brain: 'Gemini' }],
+    boat: [{ role: 'user', text: 'Boat words' }, { role: 'assistant', text: 'Unsigned words.', brain: '' }],
+  };
+  const chatOf = (id) => ({ ...chats.find((c) => c.id === id), brain: id === 'garden' ? 'Gemini' : 'Claude', messages: threads[id].map((m) => ({ ...m })) });
+  let moved = '';   // the chat now in use, once one has been carried on
+  const fetch = async (url) => {
+    fetched.push(url);
+    const id = (url.match(/^\/jarvis-api\/chats\/(.+)$/) || [])[1];
+    const body = url === '/jarvis-api/chats' ? { chats, error: '' } : id ? chatOf(id)
+      : url === '/jarvis-api/state' ? moved ? { active_brain: chatOf(moved).brain, thread: { session_id: moved, messages: chatOf(moved).messages } } : { active_brain: 'Claude', thread: { session_id: 'now', messages: [{ role: 'user', text: 'Question today' }, { role: 'assistant', text: 'Claude: Answer today.', brain: 'Claude' }] } }
+      : { ticket: 't' };
+    return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => body };
+  };
+  class WebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socks.push(this); setTimeout(() => this.onopen()); }
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (!/stats|account_usage/.test(m.method)) calls.push([m.method, m.params.session_id, m.params.force_new || m.params.text || '']);
+      const move = m.method === 'session.resume' && m.params.force_new;
+      const answer = move && refuse ? { error: { code: 4090, message: refuse } }
+        : { result: { session_id: `live-${m.params.session_id}`, stored_session_id: m.params.session_id, ...(move ? { thread: chatOf(m.params.session_id) } : {}) } };
+      if (answer.result?.thread) moved = m.params.session_id;
+      setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, ...answer }) }));
+    }
+  }
+  const location = { protocol: 'http:', host: 'x', pathname: '/', search: '', hash };
+  const history = { replaceState: (a, b, url) => { location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; } };
+  const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => new El(), createElementNS: () => new El(), body: new El() };
+  const window = { addEventListener() {}, innerWidth: 1200 };
+  const wait = () => new Promise((r) => setTimeout(r, 40));
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', script)(document, window, fetch, WebSocket, location, history);
+  await wait(); await wait();
+  const rows = () => $('drawerBody').children.flatMap((c) => [c, ...c.children]).filter((c) => c.dataset.chat);
+  return {
+    $, calls, fetched, location, rows, wait,
+    thread: () => $('threadWrap').textContent,
+    label: () => $('presenceLabel').textContent,
+    event: (type, payload = {}) => socks.at(-1).onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) }),
+    list: async () => { $('btnOpenChats').onclick(); await wait(); },
+    open: async (id) => { $('btnOpenChats').onclick(); await wait(); rows().find((r) => r.dataset.chat === id).onclick(); await wait(); },
+    say: async (text) => { $('typeInput').value = text; $('typeForm').onsubmit({ preventDefault() {} }); await wait(); await wait(); },
+  };
+}
+
+test('jarvis gui: #393 looking at an older chat leaves the current one running, and it is one press away', async () => {
+  const page = await openPage393();
+  assert.equal(page.fetched.some((u) => u.includes('/chats')), false);   // the list is only read when it's asked for
+  assert.equal(page.$('chatBar').hidden, true);
+  await page.list();
+  assert.deepEqual(page.rows().map((r) => r.textContent.replace(/,? \d\d:\d\d$/, '').replace(/^(.*) \w{3},? (\d)/, '$1 $2')), ['Today Current chat · 20 Dec', 'Garden 19 Dec', 'Chat with no title 18 Dec']);
+
+  page.event('message.start');
+  const sent = page.calls.length;
+  page.rows()[1].onclick();
+  await page.wait();
+  assert.match(page.thread(), /plant beans\?.*In May \./);
+  assert.doesNotMatch(page.thread(), /Gemini: |today/);
+  assert.match(page.thread(), /answered by Gemini/);
+  assert.equal(page.$('chatBar').hidden, false);
+  assert.equal(page.location.hash, '#chat=garden');
+  assert.match(page.label(), /^Current chat: Thinking/);
+  const drawn = page.$('threadWrap').children[0];
+  page.event('message.delta', { text: 'Claude: Still ' });
+  page.event('message.complete', { text: 'Claude: Still going.', speak: false });
+  await page.wait();
+  assert.doesNotMatch(page.thread(), /Still/);
+  assert.equal(page.$('threadWrap').children[0], drawn);   // not drawn again, so his place in it isn't lost
+  assert.equal(page.calls.length, sent);   // Hermes was told nothing
+
+  page.$('btnBackToCurrent').onclick();
+  assert.match(page.thread(), /Question today.*Answer today\..*Still going\./);
+  assert.equal(page.$('chatBar').hidden, true);
+  assert.equal(page.location.hash, '');
+
+  await page.open('boat');
+  assert.match(page.thread(), /isn't recorded/);   // no signature: it doesn't guess which brain it was
+  assert.doesNotMatch(page.thread(), /answered by (Claude|Gemini)/);
+  await page.open('now');
+  assert.match(page.thread(), /Question today/);   // the current chat in the list is the way back, not a copy
+  assert.equal(page.$('chatBar').hidden, true);
+
+  const again = await openPage393({ hash: '#chat=garden' });
+  assert.match(again.thread(), /plant beans/);
+  assert.equal(again.$('chatBar').hidden, false);
+  again.$('btnBackToCurrent').onclick();
+  assert.match(again.thread(), /Question today/);
+});
+
+test('jarvis gui: #393 sending from an older chat carries it on, and a refusal gives the words back', async () => {
+  const page = await openPage393();
+  await page.open('garden');
+  const before = page.calls.length;
+  await page.say('And peas?');
+  assert.deepEqual(page.calls.slice(before), [['session.resume', 'garden', true], ['prompt.submit', 'live-garden', 'And peas?']]);
+  assert.match(page.thread(), /plant beans\?.*In May \..*And peas\?/);
+  assert.equal(page.$('chatBar').hidden, true);   // it is the current chat now
+  assert.equal(page.$('topBrainLabel').textContent, 'Gemini');
+
+  const busy = await openPage393({ refuse: 'JARVIS is still answering in the current chat.' });
+  await busy.open('garden');
+  await busy.say('And peas?');
+  assert.equal(busy.calls.some(([m]) => m === 'prompt.submit'), false);
+  assert.equal(busy.$('typeInput').value, 'And peas?');
+  assert.match(busy.thread(), /plant beans.*still answering/);
+  assert.equal(busy.$('chatBar').hidden, false);
+  busy.$('btnBackToCurrent').onclick();
+  assert.match(busy.thread(), /Question today/);
+  assert.doesNotMatch(busy.thread(), /peas/);
+
+  // the other device: it shows the chat that was carried on, but an older chat it has open stays open
+  const phone = await openPage393();
+  const thread = { id: 'garden', brain: 'Gemini', messages: [{ role: 'user', text: 'When do I plant beans?' }] };
+  await phone.open('boat');
+  phone.event('session.reset', { session_id: 'live-garden', stored_session_id: 'garden', thread });
+  assert.match(phone.thread(), /Boat words/);
+  phone.$('btnBackToCurrent').onclick();
+  assert.match(phone.thread(), /plant beans/);
+  assert.doesNotMatch(phone.thread(), /today|fresh/);
+  await phone.say('More');
+  assert.deepEqual(phone.calls.at(-1), ['prompt.submit', 'live-garden', 'More']);
+  phone.event('session.reset', { session_id: 'live-new', stored_session_id: 'new' });
+  assert.equal(phone.thread(), 'Started a fresh thread');
+});
+
+test('jarvis gui: #393 one plain line says what JARVIS is doing, and goes when it should', async () => {
+  const page = await openPage393();
+  const work = (text = 'Looking at the board', failed = false) => page.event('jarvis.step', { text, failed });
+  const begin = () => { page.event('message.start'); work(); assert.equal(page.label(), 'Looking at the board…'); };
+  begin();
+  page.event('tool.complete', { name: 'mcp__staple__list_cards', result: 'private' });
+  assert.equal(page.label(), 'Looking at the board…');   // no flicker between steps
+  work('Searching your Brain');
+  assert.equal(page.label(), 'Searching your Brain…');
+  work("Couldn't search your Brain", true);
+  assert.equal(page.label(), "Couldn't search your Brain");
+  page.event('message.delta', { text: 'Claude:' });
+  assert.equal(page.label(), "Couldn't search your Brain");   // only its name so far, no words yet
+  page.event('message.delta', { text: ' Three cards' });
+  assert.equal(page.label(), 'Answering…');
+  page.event('message.complete', { text: 'Claude: Three cards.', speak: false });
+  assert.match(page.label(), /^Ready/);
+  work();
+  assert.match(page.label(), /^Ready/);   // a late one means nothing once the answer is in
+
+  begin(); page.event('error', { message: 'No' }); page.event('message.start');
+  assert.equal(page.label(), 'Thinking…');
+  begin(); page.event('turn.stopped'); work();
+  assert.match(page.label(), /^Stopped/);
+  begin(); page.event('session.reset', { session_id: 'live-new' }); page.event('message.start');
+  assert.equal(page.label(), 'Thinking…');
+  assert.doesNotMatch(page.thread() + page.label(), /mcp__|private/);
+});
