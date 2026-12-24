@@ -10,10 +10,11 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck } from './programme.mjs';
+import { clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
+clock.now = () => Date.parse('2027-01-10T12:00:00Z');   // past every dated exception; a test that needs another day sets it
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
 const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
 const issue = (o = {}) => ({ number: 9, state: 'open', title: 'T', labels: ['type:tool', 'risk:normal', 'ready-to-build'], body: '## Done when\n1. a\n2. b', milestone: null, ...o });
@@ -1717,4 +1718,21 @@ test('GH-314: --repo ignores cards linked to another governed repo, and a card b
     findMismatches({ repos: [REPO, MABEL], issuesByRepo, cards: [stapleCard, mabelCard] }),
     [{ kind: 'closed-issue', repo: REPO, number: 10, desired: 'done', assigned: false, card: 'STA-10', status: 'todo', title: 'Staple work' }],
   );
+});
+
+test('GH-407: until Gemini is back, a fresh Veritas verdict counts at any risk; after that, and on CAP, the old rule holds', t => {
+  const at = '2026-12-25T09:00:00Z', before = '2026-12-24T14:44:59Z', after = '2026-12-27T10:40:00Z', by = (who, created_at, rest = 'Ran: x', login = 'veritas-wa[bot]') => ({ ...say(`Cross-family check (${who}, at \`${SHA}\`): **PASS**\n${rest}`, login), created_at });
+  const job7 = { pr: pr({ body: 'Built by: Keel (Opus)\nWay back: revert' }), files: ['scripts/programme.mjs'], issue: issue({ labels: ['type:tool', 'risk:high', 'ready-to-build'] }) }, c = (comment, repo = REPO) => checkProblems({ ...job7, repo, comments: [comment] });
+  for (const repo of [REPO, MABEL]) assert.deepEqual(c(by('Veritas, fresh', at), repo), [], repo);
+  for (const when of [before, after, undefined]) has(c(by('Veritas, fresh', when)), /high risk needs a checker from another provider/);
+  has(c(by('Veritas', at)), /says "fresh"/); has(c(by('Veritas, fresh', at, 'All good.')), /Ran:/);
+  has(c(by('Keel, fresh', at, 'Ran: x', 'keel-wa[bot]')), /another provider/); has(c(by('Pax, fresh', at, 'Ran: x', 'pax-wa[bot]')), /another provider/);
+  assert.ok(c(by('Veritas, fresh', at), CAP).length, 'never on CAP');
+  const was = clock.now; t.after(() => { clock.now = was; });
+  const may = repo => whoMayCheck({ ...job7, comments: [], repo });
+  assert.ok(!may(REPO).includes('Veritas'));
+  clock.now = () => Date.parse(at);
+  assert.deepEqual(may(REPO), ['Gravity', 'Veritas', 'Carbon']); assert.deepEqual(may(MABEL), ['Gravity', 'Veritas', 'Carbon']); assert.ok(!may(CAP).includes('Veritas'));
+  const x = readyCase({ risk: 'high' }); assert.equal(x.go('--to', 'Veritas').code, 0); assert.match(x.room[0], /^@Veritas ready/); assert.match(x.room[0], /use a new chat and say "fresh"/);
+  assert.match(rulesText(), /Until 2026-12-27 10:40Z, .*a fresh Veritas chat may check any risk/);
 });

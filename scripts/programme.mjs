@@ -39,7 +39,13 @@ export const RULES = Object.freeze({
   maxPrs: 3,                     // PRs per issue
   checksBeforeRuling: 2,         // one check and one re-check, then Marley rules
   sameProviderReview: '2027-01-18', // STA-111: compare same-provider and other-provider checks; status flags it from then
+  // GH-407, Warwick, 24 Dec 2026: "temporarily relax the checks by another provider rule - route all checks to veritas once
+  // Gemini runs out. Do not stop building." It ends by itself when Gemini's weekly allowance resets. CAP keeps its own checkers.
+  relief: Object.freeze({ checker: 'veritas', from: '2026-12-24T14:45:00Z', until: '2026-12-27T10:40:00Z' }),
 });
+export const clock = { now: () => Date.now() };   // tests set it, so none of them depends on today's date
+const relieved = (repo, who, at) => !rulesFor(repo).checkers && agentsNamed(who).join() === RULES.relief.checker
+  && Date.parse(at) >= Date.parse(RULES.relief.from) && Date.parse(at) < Date.parse(RULES.relief.until);
 export const TYPES = ['type:feature', 'type:upgrade', 'type:tool', 'type:hotfix'];
 export const RISKS = ['risk:low', 'risk:normal', 'risk:high'];
 export const LABELS = Object.freeze({
@@ -504,7 +510,7 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     const who = /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(c.body)?.[1] ?? '', poster = agentOf(c.user.login);
     const barred = passedOver(repo, who, poster, pr);
     if (barred) { over = barred; continue; }
-    verdicts.push({ ...v, at, body: c.body, poster, who, blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
+    verdicts.push({ ...v, at, given: c.created_at, body: c.body, poster, who, blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
   }
   const last = verdicts.at(-1);
   if (!last) return [over ? `no checker's verdict yet: ${named(over)}'s doesn't count on ${repo}${rulesFor(repo).never.includes(over) ? '' : ', because it built this'}` : 'no checker\'s verdict yet'];
@@ -528,7 +534,7 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   if (beside?.length && !/\bfresh\b/i.test(last.who) && (unnamed.length || !RAN.test(last.body ?? '')))
     return [`the change since the FAIL is the checker's patch plus tests, so the verdict must name them (${beside.join(', ')}) and say what it ran on a "Ran:" line`];
   if (builder === checker) {
-    if (risk === 'high') return [`high risk needs a checker from another provider; builder and checker are both ${builder}`];
+    if (risk === 'high' && !relieved(repo, last.who, last.given)) return [`high risk needs a checker from another provider; builder and checker are both ${builder}`];
     if (!fresh) return [`builder and checker are both ${builder}: use another provider, or a fresh checker whose verdict says "fresh"`];
     if (!recheck && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return ['a fresh checker lists the tests it ran, and any it couldn\'t, on a "Ran:" line'];
     if (last.poster === /[a-z]+/i.exec(built)?.[0].toLowerCase()) return ['a fresh checker is started and posted by someone other than the builder'];
@@ -770,12 +776,12 @@ const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim
 // Who could give a PASS that counts? Each checker's PASS is tried against checkProblems itself, so the asking and the
 // merging can't disagree. A checker of the builder's own provider is never asked, even at normal risk: that verdict needs
 // a fresh chat somebody else starts, and a mention in Buzz only reaches the chat that is already open. A repo with its own
-// checkers is the exception (GH-370): there the ask itself tells them to start a new chat.
+// checkers is the exception (GH-370), and so is Veritas while Gemini is out (GH-407): there the ask itself says to start a new chat.
 export function whoMayCheck(x, checkers = checkersFor(x.repo ?? REPO)) {
   const builder = family(builtBy(x.pr)), failed = standingFail(x), recheck = Boolean(failed);
-  const own = Boolean(rulesFor(x.repo ?? REPO).checkers), same = name => family(name) === builder;
-  const pass = name => ({ user: { login: hasGitHub(name) ? `${name.toLowerCase()}-wa[bot]` : 'marley-wa[bot]' }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : same(name) ? ', fresh' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
-  const can = checkers.filter(n => builder && (own || !same(n)) && !passedOver(x.repo ?? REPO, n, null, x.pr) && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
+  const own = Boolean(rulesFor(x.repo ?? REPO).checkers), now = new Date(clock.now()).toISOString(), same = name => family(name) === builder;
+  const pass = name => ({ created_at: now, user: { login: hasGitHub(name) ? `${name.toLowerCase()}-wa[bot]` : 'marley-wa[bot]' }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : same(name) ? ', fresh' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
+  const can = checkers.filter(n => builder && (own || !same(n) || relieved(x.repo ?? REPO, n, now)) && !passedOver(x.repo ?? REPO, n, null, x.pr) && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
   const before = recheck ? agentsNamed(failed.who)[0] : null;   // whoever failed it knows the blocker: ask them first
   return can.sort((a, b) => (b.toLowerCase() === before) - (a.toLowerCase() === before));
 }
@@ -877,6 +883,8 @@ export function rulesText() {
    that the builder didn't start or post. It gets only "programme.mjs brief <PR>"
    and the code, and lists what it ran on a "Ran:" line.
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
+   Until ${R.relief.until.slice(0, 16).replace('T', ' ')}Z, while Gemini is short, a fresh Veritas chat may check any risk, whoever built it, except on
+   CAP (Warwick, 24 Dec 2026). Ask with "--to Veritas" once Gravity is out.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
    own instructions, not here. A fresh one says "fresh": Marley asks the usual checker to start a new chat, never a
    one-off run. The builder asks with "programme.mjs ready <PR> --as <you>": it picks a checker whose verdict will count and
