@@ -104,7 +104,7 @@ export type PhoneQuestionItem = {
   because: string | null;
   choices: { id: string; label: string; detail: string | null; pick: boolean }[];
   ownWords: boolean;
-  /** False when it needs the board: several questions in one, or more than one choice. */
+  /** False when it needs the board: several questions in one, several choices allowed, or too long or odd to read on a phone. */
   canAnswer: boolean;
   neededBy: string | null;
   askedAt: string;
@@ -680,6 +680,8 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     needsYou.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     info.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 
+    // One that can be answered here is never cut: what is shown is what the answer is saved against.
+    const clip = (text: string) => (text.length > 2000 ? `${text.slice(0, 400)}…` : text);
     return {
       needsYou,
       questions: ownerQuestions.map((item) => ({
@@ -687,9 +689,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
         card: item.row.card,
         cardTitle: item.row.cardTitle,
         askedBy: item.row.askedBy,
-        question: item.question,
-        because: item.because,
-        choices: item.choices,
+        question: clip(item.question),
+        because: item.because && clip(item.because),
+        choices: item.canAnswer ? item.choices : [],
         ownWords: item.ownWords,
         canAnswer: item.canAnswer,
         neededBy: item.neededBy,

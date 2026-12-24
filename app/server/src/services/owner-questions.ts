@@ -93,8 +93,24 @@ const isOwnerQuestion = sql<boolean>`${issueThreadInteractions.payload}->'ownerQ
 const cardIsOpen = sql<boolean>`${issues.status} not in ('done', 'cancelled')`;
 const cardClosed = (row: Row) => row.cardStatus === "done" || row.cardStatus === "cancelled";
 
+/** More than this can't be read properly on a phone. An agent's own question to the owner is always well inside it. */
+const PHONE_TEXT = 2000;
+const PHONE_CHOICES = 8;
+
+/** One card that can't be read must not hide the rest, so it is still listed, for the board. */
+function shown(row: Row): ReturnType<typeof read> {
+  try {
+    return read(row);
+  } catch {
+    const question = row.interaction.title ?? "";
+    const wording = createHash("sha256").update(JSON.stringify([row.interaction.id, question])).digest("hex");
+    const payload = row.interaction.payload as AskUserQuestionsPayload;
+    return { payload, questionId: "", question, because: null, neededBy: null, choices: [], wording, canAnswer: false, ownWords: false };
+  }
+}
+
 /** What a person is shown, and a fingerprint of exactly that. */
-function shown(row: Row) {
+function read(row: Row) {
   const payload = pendingReviewQuestionPayload(
     row.interaction.payload as AskUserQuestionsPayload,
     row.interaction.idempotencyKey,
@@ -118,7 +134,12 @@ function shown(row: Row) {
     .digest("hex");
   // The phone answers one question with one choice or the person's own words. Anything else opens on the board.
   const canAnswer =
-    payload.questions.length === 1 && question!.selectionMode === "single" && !presented?.textValidation;
+    payload.questions.length === 1 &&
+    question!.selectionMode === "single" &&
+    !presented?.textValidation &&
+    text.trim() !== "" &&
+    choices.length <= PHONE_CHOICES &&
+    [text, because ?? "", ...choices.flatMap((c) => [c.label, c.detail ?? ""])].every((part) => part.length <= PHONE_TEXT);
   return { payload, questionId: question?.id ?? "", question: text, because, neededBy, choices, wording, canAnswer, ownWords: question?.allowOther !== false };
 }
 

@@ -5,11 +5,14 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   authUsers,
   companies,
   companyMemberships,
   createDb,
+  heartbeatRuns,
+  issueComments,
   issueQuestionResponseDeliveries,
   issueThreadInteractions,
   issues,
@@ -190,6 +193,52 @@ describeDb("GH-409 questions for the owner, both ways", () => {
     expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, f.companyId))).toEqual([]);
   });
 
+  it("can't ask on a card the agent can't see, and doesn't say it exists", async () => {
+    const res = await ask(ASK, f.secret);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "Issue not found" });
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.secret))).toEqual([]);
+  });
+
+  it.each(["askedBy", "agentId", "createdByAgentId", "addresseeAgentId"])("can't ask in another agent's name with %s", async (field) => {
+    expect((await ask({ ...ASK, [field]: f.other })).status).toBe(400);
+    const mine = (await ask()).body;
+    expect(mine.askedBy).toEqual({ id: f.asker, name: "Asker" });
+  });
+
+  it("wakes nobody and changes nothing else on the card, when asking or when withdrawing", async () => {
+    const card = async () => {
+      const [{ updatedAt: _touched, ...rest }] = (await db.select().from(issues).where(eq(issues.id, f.card))) as [typeof issues.$inferSelect];
+      return rest;
+    };
+    const before = await card();
+    const id = (await ask()).body.id;
+    expect(await card()).toEqual(before);
+    expect((await request(as(f.asker)).post(`/api/issues/${f.card}/owner-questions/${id}/withdraw`).send({ reason: "Settled" })).status).toBe(200);
+    expect(await card()).toEqual(before);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toEqual([]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toEqual([]);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.card))).toEqual([]);
+  });
+
+  it("still lists a question too long or too odd for the phone, for the board, and takes no answer to it", async () => {
+    const ids: string[] = [];
+    for (const question of ["Is the first one readable?", "Which disk should backups use?", "Who leads phone testing next week?"]) {
+      ids.push((await ask({ ...ASK, question })).body.id);
+    }
+    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, ids[1]!));
+    const long = structuredClone(row!.payload) as any;
+    long.questions[0].prompt = long.questionSet.questions[0].prompt = "Long. ".repeat(2000);
+    await db.update(issueThreadInteractions).set({ payload: long }).where(eq(issueThreadInteractions.id, ids[1]!));
+    await db.update(issueThreadInteractions).set({ payload: { version: 1 } as any }).where(eq(issueThreadInteractions.id, ids[2]!));
+    const p = await phone();
+    const feed = await p.feed();
+    expect(feed.map((q) => [q.id, q.canAnswer])).toEqual([[ids[0], true], [ids[1], false], [ids[2], false]]);
+    expect(feed[1]!.question.length).toBeLessThan(500);
+    expect(feed.every((q) => q.url.startsWith("https://staple.example.test/"))).toBe(true);
+    expect((await p.answer({ id: ids[1], wording: feed[1]!.wording, words: "Yes" })).status).toBe(422);
+  });
+
   it("shows a question like it before adding another, and then the first answer", async () => {
     const first = (await ask()).body;
     const again = await ask({ ...ASK, question: "Can Release 11 go live tonight, please?" }, f.second, f.other);
@@ -286,6 +335,11 @@ describeDb("GH-409 questions for the owner, both ways", () => {
 
   it("an agent can never answer, even with a run", async () => {
     const id = (await ask()).body.id;
+    // Its own key opens no way in: the answer address takes only the phone's signature, and these addresses take no answer.
+    const wording = "0".repeat(64);
+    expect((await request(as(f.asker)).post("/api/phone/answer").send({ id, wording, choice: "choice_1" })).status).toBeGreaterThanOrEqual(400);
+    expect((await request(as(f.asker)).post(`/api/issues/${f.card}/owner-questions/${id}/answer`).send({ choice: "choice_1" })).status).toBe(404);
+    expect((await request(as(f.asker)).post(`/api/issues/${f.card}/owner-questions/${id}/acted-on`).send({ did: "Yes", answer: "choice_1" })).status).toBe(400);
     await expect(
       issueThreadInteractionService(db).answerQuestions(
         { id: f.card, companyId: f.companyId },
