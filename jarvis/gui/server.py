@@ -563,16 +563,39 @@ def _remember_shortened(hermes_home: Path, active_session_id: str, at: float) ->
         pass   # the page then says the time isn't known
 
 
-def _last_shortened_label(hermes_home: Path, session_id: str, summary_id: int | None, not_before: Any, carried_on_at: Any) -> str:
+def _recorded_shortened_at(hermes_home: Path, session_id: str, summary_id: int | None) -> float | None:
+    """When the newest shortening finished, if this screen saw it. A later summary means Hermes has shortened the chat again since."""
+    try:
+        rec = json.loads(_shorten_record_path(hermes_home).read_text(encoding="utf-8"))
+        if summary_id is not None and rec["session_id"] == session_id and rec["summary_id"] == summary_id:
+            return float(rec["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _size_known_from(conn: sqlite3.Connection, session_id: str, summary_id: int | None, not_before: Any, recorded_at: float | None) -> float:
+    """The time after which a call certainly measured the shortened chat. Infinity until there has been such a call."""
+    if summary_id is None or not_before is None:   # not shortened, or carried on in a new session with only its own calls
+        return 0.0
+    if recorded_at is not None:
+        return recorded_at
+    # Hermes shortened it by itself, so no time was kept. The first message later than all the earlier ones came after it.
+    row = conn.execute(
+        "SELECT role, timestamp FROM messages WHERE session_id = ? AND id > ? AND timestamp > ? ORDER BY id LIMIT 1",
+        (session_id, summary_id, not_before),
+    ).fetchone()
+    if row is None:
+        return float("inf")
+    return float(row[1]) - (0 if row[0] == "user" else 1)   # an answer is saved a few milliseconds after its own call
+
+
+def _last_shortened_label(summary_id: int | None, recorded_at: float | None, not_before: Any, carried_on_at: Any) -> str:
     """The time the chat was shortened if anyone recorded it, else that it isn't known. A message's own time is never it."""
     if summary_id is None:
         return _format_utc_ts(carried_on_at)
-    try:
-        rec = json.loads(_shorten_record_path(hermes_home).read_text(encoding="utf-8"))
-        if rec["session_id"] == session_id and rec["summary_id"] == summary_id:   # a later summary means Hermes has shortened it again since
-            return _format_utc_ts(float(rec["at"]))
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+    if recorded_at is not None:
+        return _format_utc_ts(recorded_at)
     if not_before is None:
         return _format_utc_ts(carried_on_at) if carried_on_at else "unknown"
     return f"Time not known, after {_format_utc_ts(not_before)}"
@@ -633,9 +656,10 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
         active_col = "COALESCE(active, 1)" if "active" in msg_cols else "1"
         compacted_col = "COALESCE(compacted, 0)" if "compacted" in msg_cols else "0"
         uid_col = "message_uid" if "message_uid" in msg_cols else "NULL AS message_uid"
+        finish_col = "finish_reason" if "finish_reason" in msg_cols else "NULL AS finish_reason"
         fetch_limit = max(int(limit) * 12, 400)
         msgs = conn.execute(
-            f"SELECT role, content, timestamp, {tool_col}, {comp_col}, {active_col}, {compacted_col}, {uid_col} FROM messages WHERE session_id = ? "
+            f"SELECT role, content, timestamp, {tool_col}, {comp_col}, {active_col}, {compacted_col}, {uid_col}, {finish_col} FROM messages WHERE session_id = ? "
             "AND role IN ('user', 'assistant', 'tool') AND (COALESCE(active, 1) = 1 OR COALESCE(compacted, 0) = 1) "
             "ORDER BY id DESC LIMIT ?",
             (sid, fetch_limit),
@@ -656,7 +680,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
         ).fetchone()
         live_uids: set[str] = set()
         live_fallback_keys: set[tuple[str, str, Any]] = set()
-        for role, content, ts, _tool_name, compressed_summary, act, cmp, uid in msgs:
+        for role, content, ts, _tool_name, compressed_summary, act, cmp, uid, _finish in msgs:
             if role not in ("user", "assistant"):
                 continue
             if int(act or 0) == 1 and int(cmp or 0) == 0:
@@ -675,7 +699,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
         pending_brain_sources: list[dict[str, str]] = []
         pending_brain_names: list[str] = []
         turn_answer: dict[str, Any] | None = None   # as on the live screen, a turn's sources go with its last words
-        for role, content, ts, tool_name, compressed_summary, act, cmp, uid in msgs:
+        for role, content, ts, tool_name, compressed_summary, act, cmp, uid, finish in msgs:
             raw_txt = str(content or "").strip()
             uid_str = str(uid or "").strip()
             if role == "tool":
@@ -720,6 +744,8 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 item["brain_source_name"] = brain_source_name
             if role == "assistant":
                 item["brain"] = _infer_brain_from_text(txt, str(model or ""))
+                if finish == "interrupted":
+                    item["stopped"] = True
                 turn_answer = item
             items.append(item)
         if line_at:
@@ -728,14 +754,16 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
             items = items[-limit:]
             if items and items[0].get("kind") == "shorten":
                 items = items[1:]
-        last_short = _last_shortened_label(hermes_home, str(sid or ""), summary_id, not_before, started_at if parent_sid else None)
-        jsonl_ctx, jsonl_total = _session_usage_from_jsonl(hermes_home, str(sid or ""), shortened_at)
+        recorded_at = _recorded_shortened_at(hermes_home, str(sid or ""), summary_id)
+        last_short = _last_shortened_label(summary_id, recorded_at, not_before, started_at if parent_sid else None)
+        size_from = max(shortened_at or 0.0, _size_known_from(conn, str(sid or ""), summary_id, not_before, recorded_at))
+        jsonl_ctx, jsonl_total = _session_usage_from_jsonl(hermes_home, str(sid or ""), size_from)
         db_msg_tokens = int(tok_row[0]) if (tok_row and tok_row[1] and tok_row[0] is not None) else None
         chat_tokens = db_msg_tokens if db_msg_tokens is not None else jsonl_ctx
         db_sess_tokens = int(sess_tok_sum) if (sess_tok_sum is not None and int(sess_tok_sum) > 0) else None
         thread_tokens = db_sess_tokens if db_sess_tokens is not None else jsonl_total   # the live messages' size is another measure
         if active_session_id and not found_active:   # a fresh chat not saved yet: these figures would be the old chat's
-            last_short, thread_tokens = "unknown", None
+            last_short, chat_tokens, thread_tokens = "unknown", None, None
         return {
             "session_id": str(sid or ""),
             "model": str(model or "claude-sonnet-5-5"),

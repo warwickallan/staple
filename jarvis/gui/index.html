@@ -569,6 +569,7 @@
     stopAsked: false,   // Stop pressed, Hermes hasn't answered yet
     lastEventSeq: 0,
     everConnected: false,
+    freshChats: 0,
     reconnectDelayMs: 800,
     reconnectTimer: null,
     ws: null,
@@ -602,8 +603,10 @@
   }
 
   async function loadInitialState({ refreshUsageOnly = false } = {}) {
+    const chat = app.freshChats;
     try {
       const { data } = await apiJson("/jarvis-api/state");
+      if (chat !== app.freshChats) return;   // asked before Start fresh: this is the old chat
       app.brain = data.active_brain || "Claude";
       app.model = data.active_model || "claude-sonnet-5-5";
       app.voice = data.voice || "Jarvis Voice 1 (local)";
@@ -760,21 +763,25 @@
     }
   }
 
+  // The answer still being written. Another message or a note may already sit below it.
+  function openAnswer() {
+    return app.messages.filter((m) => m.role === "assistant" && m.streaming).pop() || null;
+  }
+
+  function dropEmptyAnswers() {
+    app.messages = app.messages.filter((m) => m.role !== "assistant" || String(m.text || "").trim());
+  }
+
   function finalizeStoppedMessages() {
-    while (app.messages.length) {
-      const last = app.messages[app.messages.length - 1];
-      if (!last || last.role !== "assistant") break;
-      if (!String(last.text || "").trim()) {
-        app.messages.pop();
-        continue;
-      }
-      if (last.streaming) {
-        last.streaming = false;
-        last.stopped = true;
-      } else if (app.voiceState === "speaking" || app.stoppedTurn) {
-        last.stopped = true;
-      }
-      break;
+    dropEmptyAnswers();
+    const open = openAnswer();
+    const last = app.messages[app.messages.length - 1];
+    if (open) {
+      open.streaming = false;
+      open.stopped = true;
+      app.stoppedAnswer = open;
+    } else if (last && last.role === "assistant" && (app.voiceState === "speaking" || app.stoppedTurn)) {
+      last.stopped = true;
     }
   }
 
@@ -820,9 +827,13 @@
     }
     if (evtType === "message.start") {
       app.stoppedTurn = false;
+      app.stoppedAnswer = null;
       app.voiceState = "thinking";
       const last = app.messages[app.messages.length - 1];
       if (!last || last.role !== "assistant" || !last.streaming) {
+        dropEmptyAnswers();
+        const unfinished = openAnswer();   // its end never reached this page
+        if (unfinished) unfinished.streaming = false;
         app.messages.push({ role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] });
       }
       render();
@@ -831,8 +842,8 @@
     if (evtType === "message.delta") {
       const delta = (payload && (payload.text || payload.delta)) || "";
       if (!delta || app.stoppedTurn) return;   // words still on their way when Stop landed: message.complete brings the kept text
-      let last = app.messages[app.messages.length - 1];
-      if (!last || last.role !== "assistant" || !last.streaming) {
+      let last = openAnswer();
+      if (!last) {
         last = { role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] };
         app.messages.push(last);
       }
@@ -844,8 +855,8 @@
     }
     if (evtType === "message.interim") {
       if (payload && !payload.already_streamed && payload.text && !app.stoppedTurn) {
-        let last = app.messages[app.messages.length - 1];
-        if (!last || last.role !== "assistant" || !last.streaming) {
+        let last = openAnswer();
+        if (!last) {
           last = { role: "assistant", text: "", brain: app.brain, streaming: true, sources: [] };
           app.messages.push(last);
         }
@@ -860,23 +871,18 @@
       const stopped = Boolean(app.stoppedTurn || (payload && (payload.status === "interrupted" || payload.interrupted)));
       const quiet = stopped || app.stopAsked;   // Stop was pressed, so don't read it out even if Hermes hasn't answered yet
       app.stopAsked = false;
-      let last = app.messages[app.messages.length - 1];
+      let last = openAnswer();
       // The stopped answer is already shown above its "Stopped" note: finish that bubble, don't add another.
-      const kept = stopped && !(last && last.streaming) ? app.messages.slice(app.messages.map((m) => m.role).lastIndexOf("user") + 1).filter((m) => m.role === "assistant" && m.stopped).pop() : null;
-      if (kept && finalText) last = kept;
+      if (!last && stopped && finalText && app.messages.includes(app.stoppedAnswer)) last = app.stoppedAnswer;
+      app.stoppedAnswer = null;
       if (!finalText) {
-        if (last && last.role === "assistant" && last.streaming) {
-          if (!String(last.text || "").trim()) {
-            app.messages.pop();
-            last = null;
-          } else {
-            last.streaming = false;
-            if (stopped) last.stopped = true;
-          }
-        } else {
-          last = null;
+        dropEmptyAnswers();
+        if (last && !app.messages.includes(last)) last = null;
+        if (last) {
+          last.streaming = false;
+          if (stopped) last.stopped = true;
         }
-      } else if (!kept && (!last || last.role !== "assistant" || !last.streaming)) {
+      } else if (!last) {
         last = { role: "assistant", text: finalText, brain: app.brain, streaming: false, stopped, sources: [] };
         app.messages.push(last);
       } else {
@@ -927,6 +933,7 @@
     if (evtType === "turn.error" || evtType === "error") {
       app.stopAsked = false;
       app.refusal = (payload && (payload.message || payload.error)) || "Turn failed";
+      dropEmptyAnswers();
       app.voiceState = "idle";
       render();
     }
@@ -1334,10 +1341,17 @@
     }
   }
 
+  async function loadBoard() {
+    const { data } = await apiJson("/jarvis-api/board");
+    app.board = data;
+    renderDrawer();
+  }
+
   async function openCardSource(cardId) {
     app.selectedBrainSource = null;
     app.drawer = "sources";
     render();
+    if (!app.board) loadBoard().catch(() => {});   // the panel lists the board's cards too
     const { data } = await apiJson(`/jarvis-api/card/${encodeURIComponent(cardId)}`);
     app.selectedCard = data.ok ? data.card : { id: cardId, error: data.error || "Could not read card" };
     renderDrawer();
@@ -1348,14 +1362,13 @@
     app.selectedBrainSource = src;
     app.drawer = "sources";
     render();
+    if (!app.board) loadBoard().catch(() => {});
   }
 
   async function openSourcesDrawer() {
     app.drawer = "sources";
     render();
-    const { data } = await apiJson("/jarvis-api/board");
-    app.board = data;
-    renderDrawer();
+    await loadBoard();
   }
 
   function render() {
@@ -1396,13 +1409,6 @@
 
     const wrap = $("threadWrap");
     wrap.innerHTML = "";
-    if (app.refusal) {
-      const r = document.createElement("div");
-      r.className = "refusal-note";
-      r.innerHTML = `<span>${esc(app.refusal)}</span><button class="quiet-pill" type="button" id="btnDismissRefusal">OK</button>`;
-      wrap.appendChild(r);
-      $("btnDismissRefusal").onclick = () => { app.refusal = ""; render(); };
-    }
     if (app.shortenStatus && (app.shortenStatus.in_flight || app.shortenStatus.state === "unknown")) {
       const sn = document.createElement("div");
       sn.className = "thread-note";
@@ -1448,6 +1454,14 @@
         if (rm) rm.onclick = () => speakReply(m.text, { msgRef: m, full: true });
       }
       wrap.appendChild(el);
+    }
+    // Last, where the thread is scrolled to: at the top of a long chat nobody sees it.
+    if (app.refusal) {
+      const r = document.createElement("div");
+      r.className = "refusal-note";
+      r.innerHTML = `<span>${esc(app.refusal)}</span><button class="quiet-pill" type="button" id="btnDismissRefusal">OK</button>`;
+      wrap.appendChild(r);
+      $("btnDismissRefusal").onclick = () => { app.refusal = ""; render(); };
     }
     wrap.querySelectorAll("[data-card-id]").forEach((btn) => {
       btn.onclick = () => openCardSource(btn.dataset.cardId);
@@ -1718,8 +1732,9 @@
           if (res && res.session_id) app.liveSessionId = res.session_id;
           if (res && res.stored_session_id) app.dbSessionId = res.stored_session_id;
           adoptSessionMeta(res, { replace: true });
+          app.freshChats += 1;
           app.messages = [{ role: "note", text: "Started a fresh thread" }];
-          if (app.usage) Object.assign(app.usage, { thread_tokens: null, last_shortened: "unknown" });   // those were the old chat's
+          if (app.usage) Object.assign(app.usage, { chat_tokens: null, thread_tokens: null, last_shortened: "unknown" });   // those were the old chat's
         } catch (err) {
           app.refusal = `Could not start fresh thread: ${err.message || err}`;
         }

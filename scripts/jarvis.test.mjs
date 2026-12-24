@@ -539,6 +539,7 @@ print(json.dumps([seen(t) for t in ["Switch brain to Gemini", "use GPT-5", "Swit
 test('jarvis character & speech: 12 fresh lines do not repeat and cap 13th; single huge sentence is capped cleanly', () => {
   const res = runPythonTest(`
 import json, sys, tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 sys.path.insert(0, "jarvis/plugins/jarvis-guard")
 sys.path.insert(0, "jarvis")
@@ -547,9 +548,11 @@ from voice_client import summarize_for_speech
 
 with tempfile.TemporaryDirectory() as d:
     p = Path(d) / "dials.json"
-    lines = [pick_fresh_line(p, day="2026-12-23") for _ in range(len(FRESH_LINES))]
-    extra = pick_fresh_line(p, day="2026-12-23")
-    next_day = pick_fresh_line(p, day="2026-12-24")
+    now = datetime.now(timezone.utc)   # saved lines only count on the real day, so a fixed date passes for one day only
+    today, tomorrow = f"{now:%Y-%m-%d}", f"{now + timedelta(days=1):%Y-%m-%d}"
+    lines = [pick_fresh_line(p, day=today) for _ in range(len(FRESH_LINES))]
+    extra = pick_fresh_line(p, day=today)
+    next_day = pick_fresh_line(p, day=tomorrow)
 
 huge = " ".join(["word"] * 80) + "."
 spoken, rem = summarize_for_speech(huge, max_sentences=3, max_chars=240)
@@ -2286,6 +2289,7 @@ asyncio.run(main())
 
   const runWidthSuite = async (innerWidth) => {
     const els = {}, items = [], socks = [];
+    const cardPill = { dataset: { cardId: 'DEMO-1' } };
     let mutateMode = 'noop', refuseInterrupt = false, drawerHtml = '', spoken = 0;
     const mk = (id) => {
       const o = {
@@ -2297,7 +2301,7 @@ asyncio.run(main())
         appendChild(ch) {
           if (id === 'threadWrap' && ch) items.push({ cls: String(ch.className || ''), html: String(ch.innerHTML || ''), text: String(ch.textContent || '') });
         },
-        querySelectorAll: () => [], querySelector: () => null,
+        querySelectorAll: (sel) => (id === 'threadWrap' && sel === '[data-card-id]' ? [cardPill] : []), querySelector: () => null,
       };
       if (id === 'threadWrap') {
         let h = '';
@@ -2309,12 +2313,18 @@ asyncio.run(main())
       return o;
     };
     const $ = (id) => (els[id] ??= mk(id));
-    const fetch = async (u) => (String(u).includes('/tts') ? (spoken++, new Promise(() => {})) : {
+    let holdState = null;
+    const fetch = async (u) => {
+      const reply = await answer(u);
+      if (holdState && String(u).includes('/state')) await holdState;
+      return reply;
+    };
+    const answer = async (u) => (String(u).includes('/tts') ? (spoken++, new Promise(() => {})) : {
       ok: true, status: 200,
-      json: async () => String(u).includes('/state') ? ({
+      json: async () => String(u).endsWith('/board') ? ({ ok: true, waiting_approvals: [], in_progress: [{ card: 'DEMO-2', title: 'Made-up card' }], in_review: [] }) : String(u).includes('/state') ? ({
         active_brain: 'Claude', active_model: 'claude-sonnet-5-5', voice: 'Jarvis Voice 1 (local)',
         dials: { humour: 40, bluntness: 65, speak_up: 30 },
-        usage: { calls: 1, daily_call_limit: 200, limit_reached: false, reset_label: '00:00 UTC' },
+        usage: { calls: 1, daily_call_limit: 200, limit_reached: false, reset_label: '00:00 UTC', chat_tokens: 8050, compaction_target: 40000 },
         thread: { session_id: 's1', messages: [] },
       }) : ({ ticket: 't' }),
     });
@@ -2424,6 +2434,60 @@ asyncio.run(main())
     await stopping; await tick(20);
     assert.equal(refused(), false);
     assert.equal(items.at(-1).text, 'Stopped');
+
+    // Another message sent before the first is answered sits below the waiting answer: that answer must still be tidied up
+    const blank = () => items.filter((x) => x.cls.includes('msg-jarvis') && x.html.includes('<div class="msg-text"></div>')).length;
+    for (const [q, stop] of [['two-here', () => $('btnTalkStop').onclick()], ['two-elsewhere', () => send('turn.stopped')]]) {
+      await ask(q);
+      send('user.message', { text: `${q}-again` });
+      await stop();
+      send('message.complete', { text: '', status: 'interrupted' });
+      await tick(20);
+      assert.equal(blank(), 0, `${q}: empty bubble left after Stop`);
+      await ask(`${q}-part`);
+      send('message.delta', { text: 'Claude: Half' });
+      send('user.message', { text: `${q}-more` });
+      await stop();
+      send('message.complete', { text: 'Claude: Half of it', status: 'interrupted' });
+      await tick(20);
+      assert.equal(since(`${q}-part`).length, 1, `${q}: stopped answer shown twice`);
+    }
+    await ask('two-answered');                   // nobody pressed Stop
+    send('user.message', { text: 'and-another' });
+    send('message.delta', { text: 'Claude: One' });
+    send('message.complete', { text: 'Claude: One answer', speak: false });
+    assert.equal(blank(), 0, 'empty bubble left beside a finished answer');
+    assert.equal(since('two-answered').length, 1);
+    send('message.start');                       // the second one gets its own answer, below it
+    send('message.complete', { text: 'Claude: Two answer', speak: false });
+    assert.equal(since('and-another').length, 1);
+    await ask('goes-wrong');
+    send('turn.error', { message: 'made-up fault' });
+    assert.equal(blank(), 0, 'empty bubble left after an error');
+    // The thread is scrolled to its end, so anywhere else the reason is out of sight in a long chat
+    assert.match(items.at(-1).html, /made-up fault/, 'the error is not where the thread is scrolled to');
+
+    await cardPill.onclick();                    // a card opened from an answer, before the Sources button was ever used
+    await tick(20);
+    assert.match(drawerHtml, /Made-up card/, 'Sources says no cards are loaded under an open card');
+
+    els.btnOpenUsage.onclick();
+    await tick(20);
+    assert.match(drawerHtml, /8,050 \/ 40,000/);
+    await els.btnStartFresh.onclick();
+    els.btnOpenUsage.onclick();
+    assert.equal(drawerHtml.includes('8,050'), false, "a fresh chat shows the old chat's fullness");
+
+    let letGo;                                   // the same, when the old chat's figures arrive after Start fresh
+    holdState = new Promise((r) => { letGo = r; });
+    await ask('figures-still-coming');
+    send('message.complete', { text: 'Claude: Done', speak: false });
+    els.btnOpenUsage.onclick();
+    await els.btnStartFresh.onclick();
+    letGo();
+    await tick(20);
+    els.btnOpenUsage.onclick();
+    assert.equal(drawerHtml.includes('8,050'), false, "late figures put the old chat's fullness on a fresh chat");
   };
 
   await runWidthSuite(1200);   // desktop
@@ -2592,6 +2656,75 @@ with tempfile.TemporaryDirectory() as d:
   await checkUi(1200, true);
   await checkUi(390, true);
   await checkUi(1200, false);
+});
+
+test('jarvis gui: after a restart, "Current fullness" never shows the size from before the last shortening', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sqlite3, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from gui.server import _read_shared_thread
+T = 1700000000.0
+def size(rows, calls, *, saved=None, hub=0.0, active="s"):
+    """rows: (role, time, is_summary) in the order Hermes wrote them. A new hub, as after a restart, knows no shortening time."""
+    with tempfile.TemporaryDirectory() as d:
+        c = sqlite3.connect(Path(d) / "state.db")
+        c.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL, parent_session_id TEXT)")
+        c.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT, message_uid TEXT)")
+        c.execute("INSERT INTO sessions VALUES ('s', 'claude', 'T', ?, NULL)", (T,))
+        last = max((i for i, r in enumerate(rows) if r[2]), default=-1)
+        for i, (role, at, summary) in enumerate(rows):
+            c.execute("INSERT INTO messages(session_id, role, content, timestamp, active, compacted, _compressed_summary) VALUES ('s', ?, ?, ?, ?, ?, ?)", (role, f"made up {i}", T + at, int(i >= last), int(i < last), "1" if summary else None))
+        c.commit(); c.close()
+        log = Path(d) / "plugin-data" / "jarvis-guard"; log.mkdir(parents=True)
+        (log / "usage.jsonl").write_text("".join(json.dumps({"session_id": sid, "ts": T + at, "input_tokens": n}) + "\\n" for sid, at, n in calls), encoding="utf-8")
+        if saved:
+            rec = Path(d) / "plugin-data" / "jarvis-screen"; rec.mkdir(parents=True)
+            (rec / "last-shortened.json").write_text(json.dumps({"session_id": "s", "summary_id": saved[0], "at": T + saved[1]}), encoding="utf-8")
+        return _read_shared_thread(Path(d), active_session_id=active, shortened_at=hub)["chat_tokens"]
+said = [("user", 10, 0), ("assistant", 20, 0)]
+short = said + [("user", 10, 1), ("assistant", 20, 0)]       # the summary, then a kept message copied in with its old time
+calls = [("s", 19.998, 20862), ("", 60, 11000)]              # the summary's own call has no chat id
+ask = [("user", 100, 0), ("assistant", 110, 0)]
+print(json.dumps({
+    "never_shortened": size(said, calls),
+    "screen_shortened": size(short, calls, saved=(3, 61)),
+    "hermes_shortened": size(short, calls),
+    "late_old_call": size(short, [("s", 23.8, 20862)]),
+    "again_since_the_saved_one": size(short + ask + [("user", 100, 1), ("assistant", 110, 0)], calls + [("s", 109.998, 21000)], saved=(3, 61)),
+    "again_since_the_hub_saw_one": size(short + ask + [("user", 100, 1), ("assistant", 110, 0)], calls + [("s", 109.998, 21000)], hub=T + 61),
+    "asked_after_screen": size(short + ask, calls + [("s", 109.998, 9000)], saved=(3, 61)),
+    "asked_after_hermes": size(short + ask, calls + [("s", 109.998, 9000)]),
+    "asked_not_answered": size(short + ask[:1], calls),
+    "fresh_chat_not_saved_yet": size(said, calls, active="new"),
+    "shortened_mid_turn": size(short + [("assistant", 110, 0)], calls + [("s", 109.998, 9000)]),
+}))
+`);
+  const unknown = ['screen_shortened', 'hermes_shortened', 'late_old_call', 'again_since_the_saved_one', 'again_since_the_hub_saw_one', 'asked_not_answered', 'fresh_chat_not_saved_yet'];
+  assert.deepEqual(res, {
+    never_shortened: 20862,
+    ...Object.fromEntries(unknown.map((k) => [k, null])),
+    asked_after_screen: 9000, asked_after_hermes: 9000, shortened_mid_turn: 9000,
+  });
+});
+
+test('jarvis gui: an answer that was stopped still says so after a reload', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sqlite3, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from gui.server import _read_shared_thread
+with tempfile.TemporaryDirectory() as d:
+    c = sqlite3.connect(Path(d) / "state.db")
+    c.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+    c.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL, token_count INTEGER, finish_reason TEXT, active INTEGER, compacted INTEGER)")
+    c.execute("INSERT INTO sessions VALUES ('s', 'claude', 'T', 1)")
+    for i, (role, text, why) in enumerate([("user", "one", None), ("assistant", "Half an", "interrupted"), ("user", "two", None), ("assistant", "All of it", "stop")]):
+        c.execute("INSERT INTO messages(session_id, role, content, timestamp, finish_reason, active, compacted) VALUES ('s', ?, ?, ?, ?, 1, 0)", (role, text, 1700000000 + i, why))
+    c.commit(); c.close()
+    print(json.dumps([bool(m.get("stopped")) for m in _read_shared_thread(Path(d))["messages"]]))
+`);
+  assert.deepEqual(res, [false, true, false, false]);
 });
 
 test('jarvis gui: a shortened chat still loads its newest messages and its own size, and a source keeps every passage', { skip: SCREEN_SKIP }, () => {
