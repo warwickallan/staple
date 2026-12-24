@@ -434,18 +434,118 @@
       border-top-right-radius: 18px;
     }
   }
+
+  /* The JARVIS look (Warwick, 24 Dec 2026: "make Jarvis look like Jarvis and not Claude"). Every colour below comes from --live, which follows what JARVIS is doing. */
+  :root {
+    color-scheme: dark;
+    --bg: #050b14; --bg-card: rgba(12, 28, 46, 0.72); --bg-soft: rgba(70, 160, 210, 0.13); --bg-overlay: rgba(2, 6, 12, 0.66);
+    --ink: #e6f4fb; --ink-soft: #9dbdcf; --ink-faint: #7f9fb2; --line: rgba(110, 190, 230, 0.22); --line-strong: rgba(120, 205, 245, 0.42);
+    --accent: #6fdcf5; --accent-soft: rgba(85, 208, 255, 0.14); --accent-ink: #03141f;
+    --listen: #4df0b4; --listen-soft: rgba(77, 240, 180, 0.13); --think: #7cc4ff; --think-soft: rgba(124, 196, 255, 0.13);
+    --speak: #8ff0ff; --speak-soft: rgba(143, 240, 255, 0.13); --stop: #ff7466; --stop-soft: rgba(255, 116, 102, 0.14);
+    --claude: #6fdcf5; --gemini: #a9b8ff; --live: var(--accent);
+    --font-display: Bahnschrift, "DIN Alternate", "Roboto Condensed", sans-serif-condensed, "Segoe UI", system-ui, sans-serif;
+    --font-body: "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui, sans-serif;
+    --radius: 6px; --radius-sm: 5px; --shadow: none;
+  }
+  body[data-voice-state="listening"] { --live: var(--listen); }
+  body[data-voice-state="thinking"] { --live: var(--think); }
+  body[data-voice-state="speaking"] { --live: var(--speak); }
+  body[data-voice-state="interrupted"] { --live: var(--stop); }
+  body { background: radial-gradient(80vmax 65vmax at 38% 42%, rgba(24, 78, 104, 0.55), rgba(5, 11, 20, 0) 70%), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='480' fill='none' stroke='%2378c8e6' stroke-width='1'%3E%3Cg opacity='.13'%3E%3Cpath d='M0 80h220v60h90M420 0v110h140v70h80M60 480V330h110v-50M640 380H500v60H390v40M0 240h40v30h90M330 480v-90h-60'/%3E%3Ccircle cx='220' cy='80' r='4'/%3E%3Ccircle cx='420' cy='110' r='4'/%3E%3Ccircle cx='170' cy='280' r='4'/%3E%3Ccircle cx='520' cy='300' r='34'/%3E%3Ccircle cx='520' cy='300' r='26' stroke-dasharray='3 4'/%3E%3Ccircle cx='100' cy='160' r='22' stroke-dasharray='6 4'/%3E%3Cpath d='M486 300h68M520 266v68M330 200h70v44h-70zM336 210h40M336 220h52M336 230h30M30 400h90M30 410h60M30 420h76'/%3E%3C/g%3E%3Cpath opacity='.05' d='M0 0h640M0 120h640M0 240h640M0 360h640M0 0v480M160 0v480M320 0v480M480 0v480'/%3E%3C/svg%3E"), #040a11; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .top-strip { background: none; border-bottom: 1px solid var(--line); }
+  .brand-name { font-size: 20px; font-weight: 400; letter-spacing: 0.34em; }
+  .quiet-pill { background: none; border-color: transparent; border-radius: var(--radius-sm); color: var(--ink-soft); font-weight: 500; font-size: 13px; min-height: 34px; }
+  .quiet-pill:hover { background: var(--accent-soft); border-color: transparent; }
+  .brain-dot { width: 7px; height: 7px; }
+
+  .presence-orb { width: 280px; height: 280px; overflow: visible; }
+  .presence-svg { overflow: visible; }
+  body .p-halo { fill: url(#jHalo) !important; }
+  .j-stop { stop-color: var(--live); transition: stop-color 0.35s ease; }
+  .j-l, .j-tick, .j-gold, .j-band, .j-cut, .j-cutline { fill: none; }
+  .j-l, .j-tick { stroke: var(--live); transition: stroke 0.35s ease; }
+  .w1 { stroke-width: 0.9; } .w2 { stroke-width: 2.4; } .w3 { stroke-width: 3; } .w6 { stroke-width: 6; } .w8 { stroke-width: 8; }
+  .dim { opacity: 0.5; } .dimmer { opacity: 0.18; }
+  .j-tick { stroke-width: 1.1; opacity: 0.72; }
+  .j-cut, .j-cutline { stroke: #071320; } .j-cutline { stroke-width: 0.8; opacity: 0.7; }
+  .j-band { stroke: #64b2f2; stroke-width: 17; opacity: 0.62; }
+  .j-gold { stroke: #ffb52e; stroke-linecap: round; } .j-y { fill: #ffe14d; } .j-dot { fill: var(--live); }
+  .j-spin { transform-origin: 120px 120px; animation: spinCW 80s linear infinite; }
+  .j-b { animation-duration: 160s; animation-direction: reverse; } .j-c { animation-duration: 46s; animation-direction: reverse; } .j-d { animation-duration: 30s; } .j-e { animation-duration: 20s; animation-direction: reverse; }
+  /* The glow is on the still ring only: a blur on a turning part would be redrawn every frame on the phone. */
+  body .j-glow .p-orbit-outer { filter: drop-shadow(0 0 5px var(--live)); }
+  body .p-orbit-outer { stroke: var(--live) !important; stroke-width: 2; stroke-dasharray: none !important; opacity: 0.9 !important; animation: none !important; }
+  body .p-orbit-mid { stroke: color-mix(in srgb, var(--live) 70%, #ffffff) !important; fill: none; stroke-width: 6; stroke-linecap: butt; stroke-dasharray: none !important; opacity: 1 !important; animation: none !important; }
+  body .p-core { fill: rgba(3, 10, 18, 0.88) !important; transform: none !important; }
+  .j-name { fill: #ffffff; font-family: var(--font-display); font-size: 15px; font-weight: 700; filter: drop-shadow(0 0 3px var(--live)); }
+  /* The state sign sits small under the name. */
+  .glyph-listen, .glyph-think, .glyph-speak, .glyph-stop { transform: translate(120px, 148px) scale(0.5) translate(-120px, -120px) !important; transform-origin: 0 0 !important; }
+  body[data-voice-state="thinking"] .glyph-think { animation: none; }
+  body[data-voice-state="thinking"] .j-a { animation-duration: 14s; } body[data-voice-state="thinking"] .j-c { animation-duration: 6s; } body[data-voice-state="thinking"] .j-d { animation-duration: 4s; } body[data-voice-state="thinking"] .j-e { animation-duration: 2.6s; }
+  body[data-voice-state="speaking"] .j-band { animation: jPulse 0.6s ease-in-out infinite alternate; }
+  body[data-voice-state="listening"] .j-band { animation: jPulse 1.7s ease-in-out infinite alternate; }
+  body[data-voice-state="interrupted"] .j-spin { animation-play-state: paused; }
+  @keyframes jPulse { from { opacity: 0.35; } to { opacity: 0.95; } }
+  .presence-caption { font-family: var(--font-display); font-size: 15px; color: var(--ink); }
+
+  .thread-wrap { scrollbar-color: var(--line-strong) transparent; }
+  .msg-user { background: var(--bg-soft); border: 0; border-radius: var(--radius); font-size: 15px; }
+  .msg-jarvis { background: none; border: 0; border-left: 2px solid var(--accent); border-radius: 0; padding: 2px 0 4px 16px; }
+  .msg-who { font-family: var(--font-display); font-size: 13px; font-weight: 400; color: var(--accent); }
+  .msg-text { font-size: 16px; line-height: 1.55; }
+  .src-pill { background: none; border-radius: var(--radius-sm); font-weight: 500; font-size: 12.5px; }
+  .thread-note { background: none; border: 0; }
+  .talk-btn { border-radius: var(--radius); background: var(--accent); font-family: var(--font-display); font-weight: 600; font-size: 16px; min-height: 46px; min-width: 84px; }
+  .talk-btn.is-listening, .talk-btn.is-speaking { color: var(--accent-ink); }
+  .type-form { background: rgba(9, 22, 36, 0.8); border-radius: var(--radius); min-height: 46px; align-items: center; }
+  .type-form:focus-within { border-color: var(--accent); }
+  .type-input { font-size: 16px; }
+  /* Press the name to see which brain answered (#341) */
+  details.msg-who, details.msg-who[open] { display: flex; align-items: baseline; gap: 10px; }
+  .msg-who summary { list-style: none; cursor: pointer; padding: 4px 0; }
+  .msg-who summary::-webkit-details-marker { display: none; }
+  .msg-who summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .msg-who summary ~ span { font-weight: 400; letter-spacing: 0; text-transform: none; opacity: 0.75; }
+  .type-input::placeholder { color: var(--ink-faint); }
+  .send-btn { border-radius: var(--radius-sm); }
+  .drawer { background: #0a1726; }
+  .drawer-title, .panel-box h3 { font-weight: 500; }
+  .panel-box { background: rgba(70, 160, 210, 0.06); }
+  .map-overlay { background: #050b14; }
+  .map-bar, .map-float { background: #0a1726; border-color: var(--line); }
+  .map-edge.lit, .map-node.lit .map-node-circle { stroke: var(--accent); }
+
+  /* Room for it on a desktop or an open Fold: the reactor on the left, the conversation on the right. */
+  @media (min-width: 801px) {
+    .stage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); grid-template-rows: minmax(0, 1fr) auto; gap: 14px 28px; padding: 20px max(28px, 4vw) 24px; }
+    .presence-hero { grid-row: 1 / 3; align-self: center; justify-self: center; width: 100%; gap: 18px; }
+    .presence-orb { width: min(100%, 62vh, 540px); height: auto; aspect-ratio: 1; }
+    .presence-caption { font-size: 19px; }
+    .thread-wrap, .talk-dock { max-width: 720px; justify-self: stretch; }
+    .thread-wrap > :first-child { margin-top: auto; }
+  }
+  @media (max-width: 800px) {
+    .brand-name { font-size: 17px; letter-spacing: 0.26em; }
+    .top-strip { padding: 0 12px; }
+    .presence-orb { width: min(58vw, 30vh); height: min(58vw, 30vh); }
+    .quiet-pill { font-size: 12.5px; padding: 4px 7px; }
+    .drawer { border-radius: 10px 10px 0 0; }
+  }
 </style>
 </head>
 <body data-voice-state="idle">
   <header class="top-strip">
     <div class="brand-lockup">
       <h1 class="brand-name">JARVIS</h1>
+    </div>
+    <div class="top-actions">
       <button class="quiet-pill" id="btnOpenBrain" type="button" aria-expanded="false">
         <span class="brain-dot dot-claude" id="topBrainDot"></span>
         <span id="topBrainLabel">Claude</span>
       </button>
-    </div>
-    <div class="top-actions">
       <button class="quiet-pill" id="btnOpenMap" type="button" aria-expanded="false">Brain map</button>
       <button class="quiet-pill" id="btnOpenSources" type="button" aria-expanded="false">Sources</button>
       <button class="quiet-pill" id="btnOpenUsage" type="button" aria-expanded="false">Usage</button>
@@ -456,14 +556,54 @@
     <div class="presence-hero">
       <div class="presence-orb" aria-label="JARVIS presence">
         <svg class="presence-svg" viewBox="0 0 240 240">
-          <circle class="p-halo" cx="120" cy="120" r="96" />
-          <circle class="p-orbit-outer" cx="120" cy="120" r="84" />
-          <circle class="p-orbit-mid" cx="120" cy="120" r="68" />
-          <circle class="p-core" cx="120" cy="120" r="42" />
-          <g class="glyph-idle">
-            <circle cx="120" cy="120" r="20" fill="none" stroke="#fcf9f2" stroke-width="2" opacity="0.55" />
-            <circle cx="120" cy="120" r="7" fill="#fcf9f2" />
+          <defs><radialGradient id="jHalo"><stop class="j-stop" offset="0.35" stop-opacity="0.20" /><stop class="j-stop" offset="0.75" stop-opacity="0.07" /><stop class="j-stop" offset="1" stop-opacity="0" /></radialGradient></defs>
+          <circle class="p-halo" cx="120" cy="120" r="118" />
+          <g class="j-spin j-a">
+          <path class="j-l w2" d="M187.72,33.32 A110,110 0 0 1 193.60,201.75" />
+          <path class="j-l w2" d="M181.51,211.19 A110,110 0 0 1 52.28,206.68" />
+          <path class="j-l w2" d="M43.59,199.13 A110,110 0 0 1 38.25,46.40" />
+          <path class="j-l w2" d="M46.40,38.25 A110,110 0 0 1 175.00,24.74" />
+          <path class="j-l w6" d="M39.37,47.40 A108.5,108.5 0 0 1 79.36,19.40" />
+          <path class="j-l w1" d="M30.17,49.81 A114,114 0 0 1 63.00,21.27" />
+          <path class="j-l w8" d="M221.06,79.17 A109,109 0 0 1 225.76,146.37" />
+          <path class="j-cut w3" d="M222.43,82.72 A109,109 0 0 1 227.34,138.93" />
+          <path class="j-l w1" d="M221.4,87.1L225.9,85.6M222.6,91.0L227.2,89.7M223.6,94.9L228.3,93.8M224.5,98.9L229.2,98.0M225.2,103.0L230.0,102.2M225.8,107.0L230.6,106.4M226.2,111.1L231.0,110.7M226.5,115.2L231.3,114.9M226.6,119.3L231.4,119.2M226.5,123.3L231.3,123.5M226.3,127.4L231.1,127.8M226.0,131.5L230.7,132.0M225.5,135.6L230.2,136.3"/>
+          <path class="j-l w1" d="M208.10,46.08 A115,115 0 0 1 231.58,92.18" />
+          <path class="j-l w6" d="M177.50,212.01 A108.5,108.5 0 0 1 131.34,227.91" />
+          <path class="j-l w1" d="M116.02,233.93 A114,114 0 0 1 59.59,216.68" />
+          <circle class="j-dot" cx="13.3" cy="127.5" r="1.6"/><circle class="j-dot" cx="13.0" cy="120.0" r="1.6"/><circle class="j-dot" cx="13.3" cy="112.5" r="1.6"/><circle class="j-dot" cx="14.0" cy="105.1" r="1.6"/>
+          <path class="j-l w1" d="M29.07,172.50 A105,105 0 0 1 16.02,134.61" />
           </g>
+          <g class="j-spin j-b">
+          <path class="j-tick" d="M208.0,120.0L217.0,120.0M207.5,129.2L216.5,130.1M206.1,138.3L214.9,140.2M203.7,147.2L212.3,150.0M200.4,155.8L208.6,159.5M196.2,164.0L204.0,168.5M191.2,171.7L198.5,177.0M185.4,178.9L192.1,184.9M178.9,185.4L184.9,192.1M171.7,191.2L177.0,198.5M164.0,196.2L168.5,204.0M155.8,200.4L159.5,208.6M147.2,203.7L150.0,212.3M138.3,206.1L140.2,214.9M129.2,207.5L130.1,216.5M120.0,208.0L120.0,217.0M110.8,207.5L109.9,216.5M101.7,206.1L99.8,214.9M92.8,203.7L90.0,212.3M84.2,200.4L80.5,208.6M76.0,196.2L71.5,204.0M68.3,191.2L63.0,198.5M61.1,185.4L55.1,192.1M54.6,178.9L47.9,184.9M48.8,171.7L41.5,177.0M43.8,164.0L36.0,168.5M39.6,155.8L31.4,159.5M36.3,147.2L27.7,150.0M33.9,138.3L25.1,140.2M32.5,129.2L23.5,130.1M32.0,120.0L23.0,120.0M32.5,110.8L23.5,109.9M33.9,101.7L25.1,99.8M36.3,92.8L27.7,90.0M39.6,84.2L31.4,80.5M43.8,76.0L36.0,71.5M48.8,68.3L41.5,63.0M54.6,61.1L47.9,55.1M61.1,54.6L55.1,47.9M68.3,48.8L63.0,41.5M76.0,43.8L71.5,36.0M84.2,39.6L80.5,31.4M92.8,36.3L90.0,27.7M101.7,33.9L99.8,25.1M110.8,32.5L109.9,23.5M120.0,32.0L120.0,23.0M129.2,32.5L130.1,23.5M138.3,33.9L140.2,25.1M147.2,36.3L150.0,27.7M155.8,39.6L159.5,31.4M164.0,43.8L168.5,36.0M171.7,48.8L177.0,41.5M178.9,54.6L184.9,47.9M185.4,61.1L192.1,55.1M191.2,68.3L198.5,63.0M196.2,76.0L204.0,71.5M200.4,84.2L208.6,80.5M203.7,92.8L212.3,90.0M206.1,101.7L214.9,99.8M207.5,110.8L216.5,109.9"/>
+          </g>
+          <g class="j-spin j-c">
+          <path class="j-band" d="M44.05,122.65 A76,76 0 1 1 170.85,176.48" />
+          <path class="j-l w1 dim" d="M35.45,122.95 A84.6,84.6 0 1 1 176.61,182.87" />
+          <path class="j-cutline" d="M52.9,112.9L36.0,111.2M55.8,99.1L39.6,93.9M61.5,86.2L46.8,77.8M69.8,74.8L57.2,63.5M80.3,65.4L70.3,51.6M92.5,58.3L85.6,42.8M106.0,54.0L102.4,37.3M120.0,52.5L120.0,35.5M134.0,54.0L137.6,37.3M147.5,58.3L154.4,42.8M159.7,65.4L169.7,51.6M170.2,74.8L182.8,63.5M178.5,86.2L193.2,77.7M184.2,99.1L200.4,93.9M187.1,112.9L204.0,111.2M187.1,127.1L204.0,128.8M184.2,140.9L200.4,146.1M178.5,153.8L193.2,162.2M170.2,165.2L182.8,176.5"/>
+          <path class="j-l w1 dim" d="M162.30,193.27 A84.6,84.6 0 0 1 36.69,134.69" />
+          </g>
+          <g class="j-spin j-d">
+          <path class="j-gold w2" d="M56.91,133.41 A64.5,64.5 0 0 1 75.19,73.60" />
+          <path class="j-gold w1" d="M64.79,157.24 A66.6,66.6 0 0 1 55.38,136.11" />
+          <path class="j-gold w1" d="M68.27,154.89 A62.4,62.4 0 0 1 59.45,135.10" />
+          <circle class="j-y" cx="95.8" cy="60.2" r="1.5"/><circle class="j-y" cx="106.6" cy="56.9" r="1.5"/><circle class="j-y" cx="117.7" cy="55.5" r="1.5"/><circle class="j-y" cx="129.0" cy="56.1" r="1.5"/><circle class="j-y" cx="139.9" cy="58.7" r="1.5"/>
+          <path class="j-l w1 dim" d="M147.0,64.7L149.2,60.2M149.3,65.9L151.6,61.5M151.5,67.2L154.1,62.9M153.7,68.5L156.4,64.4M155.8,70.0L158.7,65.9M157.9,71.5L160.9,67.6M159.9,73.2L163.1,69.4M161.8,74.9L165.2,71.2M163.6,76.7L167.2,73.1M165.4,78.5L169.1,75.2M167.1,80.5L170.9,77.3M168.7,82.5L172.7,79.4M170.3,84.5L174.3,81.7M171.7,86.7L175.9,84.0M173.0,88.9L177.4,86.3M174.3,91.1L178.7,88.8M175.5,93.4L180.0,91.3M176.5,95.8L181.1,93.8M177.5,98.2L182.2,96.4M178.4,100.6L183.1,99.0M179.1,103.0L183.9,101.7M179.8,105.5L184.6,104.4M180.3,108.1L185.2,107.1M180.8,110.6L185.7,109.8M181.1,113.1L186.1,112.6M181.4,115.7L186.3,115.4M181.5,118.3L186.5,118.1M181.5,120.9L186.5,120.9"/>
+          <path class="j-l w1 dim" d="M177.8,141.0L182.5,142.7M176.9,143.4L181.5,145.3M175.8,145.8L180.4,147.9M174.7,148.1L179.1,150.4M173.5,150.4L177.8,152.8M172.2,152.6L176.4,155.2M170.7,154.7L174.9,157.6M169.2,156.8L173.2,159.8M167.7,158.9L171.5,162.0M166.0,160.8L169.7,164.2M164.2,162.7L167.8,166.2M162.4,164.5L165.9,168.2M160.5,166.3L163.8,170.0M158.5,167.9L161.7,171.8M156.5,169.5L159.5,173.5M154.4,171.0L157.2,175.1M152.2,172.4L154.8,176.6M150.0,173.7L152.4,178.0M147.7,174.9L150.0,179.4M145.4,176.0L147.5,180.6M143.0,177.0L144.9,181.7M140.6,177.9L142.3,182.6M138.2,178.7L139.7,183.5M135.7,179.5L137.0,184.3M133.2,180.1L134.3,184.9M130.7,180.6L131.5,185.5M128.1,181.0L128.8,185.9M125.6,181.2L126.0,186.2M123.0,181.4L123.2,186.4M120.4,181.5L120.5,186.5M117.9,181.5L117.7,186.5M115.3,181.3L114.9,186.3M112.7,181.1L112.1,186.0M110.2,180.7L109.4,185.6M107.6,180.2L106.6,185.1M105.1,179.7L103.9,184.5M102.6,179.0L101.2,183.8M100.2,178.2L98.6,183.0M97.8,177.3L96.0,182.0M95.4,176.4L93.4,180.9M93.0,175.3L90.8,179.8M90.7,174.1L88.4,178.5M88.5,172.8L85.9,177.1M86.3,171.5L83.6,175.6M84.2,170.0L81.3,174.1M82.1,168.5L79.1,172.4M80.1,166.8L76.9,170.6M78.2,165.1L74.8,168.8M76.4,163.3L72.8,166.9M74.6,161.5L70.9,164.8M72.9,159.5L69.1,162.7"/>
+          </g>
+          <circle class="p-core" cx="120" cy="120" r="55" />
+          <circle class="j-l w1 dim" cx="120" cy="120" r="38" stroke-dasharray="5 3" />
+          <circle class="j-l w1 dimmer" cx="120" cy="120" r="30" stroke-width="7" stroke-dasharray="4 4" />
+          <circle class="j-l w1 dimmer" cx="120" cy="120" r="47" />
+          <g class="j-glow">
+          <circle class="p-orbit-outer" cx="120" cy="120" r="56" />
+          <g class="j-spin j-e">
+          <path class="p-orbit-mid" d="M141.17,67.61 A56.5,56.5 0 0 1 149.94,167.91" />
+          <path class="p-orbit-mid" d="M70.11,146.53 A56.5,56.5 0 0 1 69.22,95.23" />
+          </g>
+          </g>
+          <text class="j-name" x="120" y="125.6" text-anchor="middle" textLength="92" lengthAdjust="spacingAndGlyphs">J.A.R.V.I.S.</text>
+          <g class="glyph-idle"></g>
           <g class="glyph-listen">
             <path d="M84,96 A44,44 0 0,0 84,144" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" />
             <path d="M156,96 A44,44 0 0,1 156,144" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" />
@@ -492,8 +632,7 @@
       </div>
       <div class="presence-caption">
         <span id="presenceLabel">Ready · tap Talk or type below</span>
-        <span>·</span>
-        <span id="presenceBrainLabel">Claude answering</span>
+        <span id="presenceBrainLabel" hidden>Claude answering</span>
       </div>
     </div>
 
@@ -1443,10 +1582,10 @@
         }).join("");
         const moreBtn = m.hasMoreSpoken ? `<button class="src-pill" type="button" data-read-more="1">Read the rest</button>` : "";
         el.innerHTML = `
-          <div class="msg-who">
-            <span class="brain-dot ${msgIsGem ? "dot-gemini" : "dot-claude"}"></span>
-            <span>${esc(msgBrain)} · ${esc(app.voice)}${m.stopped ? " · Stopped" : ""}</span>
-          </div>
+          <details class="msg-who">
+            <summary>JARVIS${m.stopped ? " (Stopped)" : ""}</summary>
+            <span>answered by ${esc(msgBrain)}</span>
+          </details>
           <div class="msg-text">${esc(m.text)}</div>
           ${(pills || bPills || moreBtn) ? `<div class="msg-sources">${pills}${bPills}${moreBtn}</div>` : ""}
         `;
