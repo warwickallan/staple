@@ -79,6 +79,8 @@ function world(t) {
 const cards = [
   { id: 'p', identifier: 'STA-1', title: 'Shed', status: 'blocked', updatedAt: ago(HOUR), unblockDescriptor: { owner: { agentId: 'x' }, action: 'More nails' } },
   { id: 'q', identifier: 'STA-2', title: 'Gate', status: 'blocked', updatedAt: ago(HOUR), unblockDescriptor: { owner: { userId: 'w' }, action: 'Pick a colour' } },
+  { id: 's', identifier: 'STA-4', title: 'Fence', status: 'blocked', updatedAt: ago(HOUR), unblockDescriptor: { owner: { agentId: 'x' }, action: 'Waiting on Warwick: high or low' } },
+  { id: 'u', identifier: 'STA-5', title: 'Path', status: 'blocked', updatedAt: ago(HOUR), unblockDescriptor: null },
   { id: 'r', identifier: 'STA-7', title: 'Zebra house', visibility: 'private', status: 'in_progress', updatedAt: ago(5 * DAY) },
 ];
 const board = async (url) => ({ ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify(/agents\/me/.test(url) ? { companyId: 'c' } : cards), json: async () => [] });
@@ -91,7 +93,7 @@ test('the list goes to the one folder, the screen shows counts, and private word
   assert.match(text, /Alfie: \(private chat, words left out\)/);
   assert.match(text, /Travers: \(private chat, words left out\)/);
   assert.match(text, /Warwick typed in the last 24 hours: 5\. A card was named after 1, 1 were only a few words, and 3 are listed/);
-  assert.match(text, /STA-2 Gate \| waits on WARWICK: Pick a colour\n- STA-1 Shed \| waits on an agent: More nails/);
+  assert.match(text, /STA-2 Gate \| waits on WARWICK: Pick a colour\n- STA-4 Fence \| waits on WARWICK: high or low\n- STA-1 Shed \| waits on an agent: More nails\n- STA-5 Path \| who it waits on is not filled in: read the card/);
   assert.match(text, /STA-7 \(private\) \(last moved/);
   assert.match(text, /- Moss: \d\d:\d\dZ STA-3/);
   assert.doesNotMatch(text, /Zebra|Secret|CAP questions|move the bins/);

@@ -104,9 +104,9 @@ const clip = (s) => s.length > SHOWN ? `${s.slice(0, SHOWN)}… (${s.length} cha
 export function report({ chats, unread, board, boardError, now, hours }) {
   const missed = chats.flatMap(c => c.asks.filter(a => !a.card && enough(a.words)).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
   const all = chats.flatMap(c => c.asks), short = all.filter(a => !a.card && !enough(a.words)).length, named = all.filter(a => a.card).length;
-  // The board says who a blocked card waits on, when whoever blocked it filled that in.
-  const onPerson = (c) => c.unblockDescriptor?.owner === 'board' || Boolean(c.unblockDescriptor?.owner?.userId);
-  const on = (c) => c.unblockDescriptor?.action ? ` | waits on ${onPerson(c) ? 'WARWICK' : 'an agent'}: ${hides(c) ? '(private)' : c.unblockDescriptor.action.replace(/\s+/g, ' ')}` : ' | the card does not say who or what it waits on';
+  // A card waiting on Warwick says so at the start of its action, though its owner is the agent who will ask.
+  const onPerson = (c) => /^\s*waiting on warwick\b/i.test(c.unblockDescriptor?.action ?? '') || c.unblockDescriptor?.owner === 'board' || Boolean(c.unblockDescriptor?.owner?.userId);
+  const on = (c) => c.unblockDescriptor?.action ? ` | waits on ${onPerson(c) ? 'WARWICK' : 'an agent'}: ${hides(c) ? '(private)' : c.unblockDescriptor.action.replace(/\s+/g, ' ').replace(/^ ?waiting on warwick: ?/i, '')}` : ' | who it waits on is not filled in: read the card';
   const hides = (c) => c.visibility === 'private' || PRIVATE.test(c.title);
   const card = (c, more = '') => `- ${c.identifier} ${hides(c) ? '(private)' : c.title}${more}`;
   const part = (title, list, none) => ['', `## ${title}`, ...(list.length ? list : [none])];
