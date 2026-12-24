@@ -1,15 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  agents,
   approvals,
   chatGitHubReviews,
   companies,
   companyMemberships,
   externalObjects,
-  heartbeatRuns,
-  issues,
   phoneDevices,
   phoneRequestReplays,
 } from "@paperclipai/db";
@@ -27,6 +24,7 @@ import { redactEventPayload } from "../redaction.js";
 import { approvalService } from "./approvals.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { ownerQuestionService } from "./owner-questions.js";
+import { cardsThatMoved, HAPPENING_DAYS } from "./phone-happening.js";
 import {
   PHONE_REPLAY_RETENTION_SECONDS,
   computePhoneReplayKey,
@@ -39,14 +37,6 @@ import {
 const MAX_DEVICE_NAME_LENGTH = 100;
 const MAX_PENDING_PAIR_APPROVALS = 10;
 const FEED_INFO_LIMIT = 50;
-
-const FINISHED_RUN_STATUSES = [
-  "succeeded",
-  "failed",
-  "timed_out",
-  "cancelled",
-  "interrupted",
-] as const;
 
 const FINISHED_REVIEW_STATES = [
   "completed",
@@ -87,7 +77,7 @@ export type PhoneNeedsYouItem = {
 
 export type PhoneInfoItem = {
   id: string;
-  kind: "build" | "release" | "check";
+  kind: "card" | "build" | "release" | "check";
   title: string;
   status: string;
   at: string;
@@ -490,7 +480,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     const prefix = company?.issuePrefix?.trim() || "STA";
     const baseUrl = sanitizeHttpUrl(options.baseUrl ?? null);
 
-    const [ownerQuestions, pendingApprovals, resolvedReleaseApprovals, finishedRuns, finishedReviews, extObjects] =
+    const since = new Date(now() - HAPPENING_DAYS * 24 * 60 * 60 * 1000);
+
+    const [ownerQuestions, pendingApprovals, resolvedReleaseApprovals, movedCards, finishedReviews, extObjects] =
       await Promise.all([
         questionsSvc.forOwner(device.companyId, ownerActor(device.companyId, options.ownerUserId)),
         db
@@ -522,27 +514,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
           )
           .orderBy(desc(approvals.updatedAt))
           .limit(FEED_INFO_LIMIT),
-        db
-          .select({
-            id: heartbeatRuns.id,
-            status: heartbeatRuns.status,
-            finishedAt: heartbeatRuns.finishedAt,
-            issueIdentifier: issues.identifier,
-            issueTitle: issues.title,
-            agentName: agents.name,
-          })
-          .from(heartbeatRuns)
-          .leftJoin(issues, eq(heartbeatRuns.issueId, issues.id))
-          .leftJoin(agents, eq(heartbeatRuns.agentId, agents.id))
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, device.companyId),
-              inArray(heartbeatRuns.status, [...FINISHED_RUN_STATUSES]),
-              isNotNull(heartbeatRuns.finishedAt),
-            ),
-          )
-          .orderBy(desc(heartbeatRuns.finishedAt))
-          .limit(FEED_INFO_LIMIT),
+        cardsThatMoved(db, device.companyId, ownerActor(device.companyId, options.ownerUserId), since),
         db
           .select({
             id: chatGitHubReviews.id,
@@ -560,6 +532,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
             and(
               eq(chatGitHubReviews.companyId, device.companyId),
               inArray(chatGitHubReviews.state, [...FINISHED_REVIEW_STATES]),
+              gte(chatGitHubReviews.updatedAt, since),
             ),
           )
           .orderBy(desc(chatGitHubReviews.updatedAt))
@@ -633,23 +606,14 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
       }
     }
 
-    for (const run of finishedRuns) {
-      if (!run.finishedAt) continue;
-      const title = run.issueIdentifier
-        ? `${run.issueIdentifier}${run.issueTitle ? `: ${run.issueTitle}` : ""}`
-        : run.agentName
-          ? `${run.agentName} run`
-          : "Agent run";
-      const url = run.issueIdentifier
-        ? buildBoardUrl(baseUrl, prefix, `/issues/${encodeURIComponent(run.issueIdentifier)}`)
-        : buildBoardUrl(baseUrl, prefix, "/activity");
+    for (const card of movedCards) {
       info.push({
-        id: run.id,
-        kind: "build",
-        title,
-        status: run.status,
-        at: run.finishedAt.toISOString(),
-        url,
+        id: card.id,
+        kind: "card",
+        title: card.title,
+        status: card.status,
+        at: card.at.toISOString(),
+        url: buildBoardUrl(baseUrl, prefix, `/issues/${encodeURIComponent(card.card ?? card.id)}`),
       });
     }
 
@@ -699,7 +663,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
         wording: item.wording,
         url: buildBoardUrl(baseUrl, prefix, `/issues/${encodeURIComponent(item.row.card ?? item.row.interaction.issueId)}`),
       })),
-      info: info.slice(0, FEED_INFO_LIMIT),
+      info: info.filter((item) => Date.parse(item.at) >= since.getTime()).slice(0, FEED_INFO_LIMIT),
     };
   }
 
