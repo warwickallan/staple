@@ -1498,6 +1498,8 @@ export interface AskUserQuestionsPayload {
   questionSet?: PaperclipQuestionSetPayload;
   /** Correlates a recovered interaction with the live runtime request it replaces. */
   runtimeRequestId?: string | null;
+  /** Set by the server on a question an agent asks the owner outside a run (GH-409). */
+  ownerQuestion?: { because: string; neededBy?: string | null };
 }
 
 export interface AskUserQuestionsAnswer {

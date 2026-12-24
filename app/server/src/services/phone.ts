@@ -25,6 +25,8 @@ import {
 } from "../errors.js";
 import { redactEventPayload } from "../redaction.js";
 import { approvalService } from "./approvals.js";
+import type { AuthorizationActor } from "./authorization.js";
+import { ownerQuestionService } from "./owner-questions.js";
 import {
   PHONE_REPLAY_RETENTION_SECONDS,
   computePhoneReplayKey,
@@ -92,8 +94,27 @@ export type PhoneInfoItem = {
   url: string;
 };
 
+/** GH-409: a question an agent is waiting on, most urgent first. */
+export type PhoneQuestionItem = {
+  id: string;
+  card: string | null;
+  cardTitle: string;
+  askedBy: string | null;
+  question: string;
+  because: string | null;
+  choices: { id: string; label: string; detail: string | null; pick: boolean }[];
+  ownWords: boolean;
+  /** False when it needs the board: several questions in one, or more than one choice. */
+  canAnswer: boolean;
+  neededBy: string | null;
+  askedAt: string;
+  wording: string;
+  url: string;
+};
+
 export type PhoneFeedResponse = {
   needsYou: PhoneNeedsYouItem[];
+  questions: PhoneQuestionItem[];
   info: PhoneInfoItem[];
 };
 
@@ -168,6 +189,7 @@ function buildBoardUrl(baseUrl: string | null, prefix: string, relativePath: str
 
 export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
   const approvalsSvc = approvalService(db);
+  const questionsSvc = ownerQuestionService(db);
   const now = opts.now ?? (() => Date.now());
   const deploymentMode: DeploymentMode = opts.deploymentMode ?? "local_trusted";
 
@@ -425,6 +447,16 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     };
   }
 
+  /** The person the phone belongs to, so the phone shows only cards that person can open. */
+  function ownerActor(companyId: string, userId: string): AuthorizationActor & { userId: string } {
+    return {
+      type: "board",
+      userId,
+      companyIds: [companyId],
+      source: deploymentMode === "local_trusted" && userId === "local-board" ? "local_implicit" : "session",
+    };
+  }
+
   async function assertOwnerCanDecide(companyId: string, ownerUserId: string): Promise<void> {
     if (deploymentMode === "local_trusted" && ownerUserId === "local-board") {
       return;
@@ -449,7 +481,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
 
   async function getFeed(
     device: typeof phoneDevices.$inferSelect,
-    options: { baseUrl?: string | null } = {},
+    options: { baseUrl?: string | null; ownerUserId: string },
   ): Promise<PhoneFeedResponse> {
     const [company] = await db
       .select({ issuePrefix: companies.issuePrefix })
@@ -458,8 +490,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     const prefix = company?.issuePrefix?.trim() || "STA";
     const baseUrl = sanitizeHttpUrl(options.baseUrl ?? null);
 
-    const [pendingApprovals, resolvedReleaseApprovals, finishedRuns, finishedReviews, extObjects] =
+    const [ownerQuestions, pendingApprovals, resolvedReleaseApprovals, finishedRuns, finishedReviews, extObjects] =
       await Promise.all([
+        questionsSvc.forOwner(device.companyId, ownerActor(device.companyId, options.ownerUserId)),
         db
           .select({
             id: approvals.id,
@@ -649,6 +682,21 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
 
     return {
       needsYou,
+      questions: ownerQuestions.map((item) => ({
+        id: item.row.interaction.id,
+        card: item.row.card,
+        cardTitle: item.row.cardTitle,
+        askedBy: item.row.askedBy,
+        question: item.question,
+        because: item.because,
+        choices: item.choices,
+        ownWords: item.ownWords,
+        canAnswer: item.canAnswer,
+        neededBy: item.neededBy,
+        askedAt: item.row.interaction.createdAt.toISOString(),
+        wording: item.wording,
+        url: buildBoardUrl(baseUrl, prefix, `/issues/${encodeURIComponent(item.row.card ?? item.row.interaction.issueId)}`),
+      })),
       info: info.slice(0, FEED_INFO_LIMIT),
     };
   }
@@ -714,6 +762,15 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     };
   }
 
+  async function answerQuestion(input: {
+    device: typeof phoneDevices.$inferSelect;
+    ownerUserId: string;
+    answer: { id: string; wording: string; choice?: string; words?: string };
+  }) {
+    await assertOwnerCanDecide(input.device.companyId, input.ownerUserId);
+    return questionsSvc.answer(input.device.companyId, ownerActor(input.device.companyId, input.ownerUserId), input.answer);
+  }
+
   async function getDeviceById(deviceId: string) {
     if (!isUuidLike(deviceId)) return null;
     const [device] = await db
@@ -745,6 +802,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     authenticateRequest,
     getFeed,
     decide,
+    answerQuestion,
     getDeviceById,
     revokeDevice,
   };

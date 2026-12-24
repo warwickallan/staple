@@ -5769,6 +5769,8 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.status, "pending"),
             ne(issueThreadInteractions.id, row.id),
             sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
+            // A question the owner still has to answer is never replaced by a later one (GH-409).
+            sql`${issueThreadInteractions.payload}->'ownerQuestion' IS NULL`,
             sql`not coalesce(${issueThreadInteractions.payload}->'target'->>'type' = 'custom'
               and ${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review', false)`,
           );
@@ -7194,8 +7196,9 @@ export function issueThreadInteractionService(
       );
       const normalizedAnswers = normalizeQuestionAnswers({
         questions: payload.questions,
+        // The owner's own words go back to the asker exactly as typed (GH-409).
         textQuestionIds: new Set((payload.questionSet?.questions ?? [])
-          .filter((question) => question.answerMode === "text")
+          .filter((question) => question.answerMode === "text" || payload.ownerQuestion !== undefined)
           .map((question) => question.id)),
         answers: input.answers,
       });
@@ -7274,10 +7277,14 @@ export function issueThreadInteractionService(
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.
         if (!historicalAnswer) {
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
-          await tx
-            .insert(issueQuestionResponseDeliveries)
-            .values(questionResponseDeliveryValues(answered));
+          // The asker of an owner question has no run to resume, and the card's
+          // assignee didn't ask it, so nobody is woken for it (GH-409).
+          if (!payload.ownerQuestion) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+            await tx
+              .insert(issueQuestionResponseDeliveries)
+              .values(questionResponseDeliveryValues(answered));
+          }
           const answeredBoardEvent = await appendInteractionResolvedBoardEvent(
             tx as unknown as Db,
             {

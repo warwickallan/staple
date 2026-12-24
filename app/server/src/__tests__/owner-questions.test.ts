@@ -1,0 +1,322 @@
+import { createHash, generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agents,
+  authUsers,
+  companies,
+  companyMemberships,
+  createDb,
+  issueQuestionResponseDeliveries,
+  issueThreadInteractions,
+  issues,
+  phoneDevices,
+} from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { ownerQuestionRoutes, phoneBodyParser, phoneClientRoutes } from "../routes/phone.js";
+import { approvalService } from "../services/approvals.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { looksAlike } from "../services/owner-questions.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+describe("GH-409 which questions look the same", () => {
+  it("sees the same question in other words' order, case and punctuation", () => {
+    expect(looksAlike("Can Release 11 go live tonight?", "can release 11 go live tonight")).toBe(true);
+    expect(looksAlike("Should the nightly backup move to the new disk?", "Move the nightly backup to the new disk now?")).toBe(true);
+  });
+  it("keeps different questions apart", () => {
+    expect(looksAlike("Can Release 11 go live tonight?", "Which colour should the widget be?")).toBe(false);
+    expect(looksAlike("Can Release 11 go live?", "Should the nightly backup move to the new disk?")).toBe(false);
+  });
+});
+
+const support = await getEmbeddedPostgresTestSupport();
+const describeDb = support.supported ? describe : describe.skip;
+type Db = ReturnType<typeof createDb>;
+const NOW = Date.now();
+
+function keyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  return { privateKey, spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+}
+
+const ASK = {
+  question: "Can Release 11 go live tonight?",
+  choices: [{ label: "Yes, tonight", detail: "Staple is down for about two minutes." }, { label: "Wait until Monday" }],
+  pick: 1,
+  because: "Every check has passed and the way back is ready.",
+};
+
+describeDb("GH-409 questions for the owner, both ways", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: Db;
+  let f: Awaited<ReturnType<typeof seed>>;
+  let clock = NOW;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("staple-gh409-questions-");
+    db = createDb(database.connectionString);
+  }, 120_000);
+  afterAll(async () => {
+    await db?.$client.end();
+    await database?.cleanup();
+  });
+  beforeEach(async () => {
+    f = await seed();
+  });
+
+  function app(actor: Express.Request["actor"]) {
+    const server = express();
+    server.use("/api/phone", phoneBodyParser);
+    server.use((req, res, next) => (req.path.startsWith("/api/phone/") ? next() : express.json()(req, res, next)));
+    server.use((req, _res, next) => {
+      req.actor = actor;
+      next();
+    });
+    server.use(
+      "/api",
+      phoneClientRoutes(db, {
+        companyId: f?.companyId,
+        deploymentMode: "authenticated",
+        deploymentExposure: "private",
+        publicBaseUrl: "https://staple.example.test",
+        now: () => clock,
+      }),
+    );
+    server.use("/api", ownerQuestionRoutes(db));
+    server.use(errorHandler);
+    return server;
+  }
+  const none = { type: "none", source: "none" } as Express.Request["actor"];
+  const as = (agentId: string, more: object = {}) =>
+    app({ type: "agent", agentId, companyId: f.companyId, source: "agent_key", ...more } as Express.Request["actor"]);
+
+  async function seed() {
+    const companyId = randomUUID();
+    const [asker, other, assignee] = [randomUUID(), randomUUID(), randomUUID()];
+    const [card, second, secret] = [randomUUID(), randomUUID(), randomUUID()];
+    const owner = `user-${randomUUID()}`;
+    const prefix = `Q${companyId.slice(0, 5).toUpperCase()}`;
+    await db.insert(companies).values({ id: companyId, name: "Questions", issuePrefix: prefix, requireBoardApprovalForNewAgents: false });
+    await db.insert(agents).values(
+      [["Asker", asker], ["Other", other], ["Assignee", assignee]].map(([name, id]) => ({
+        id: id!, companyId, name: name!, adapterType: "process", status: "idle" as const, permissions: {},
+      })),
+    );
+    await db.insert(issues).values([
+      { id: card, companyId, identifier: `${prefix}-1`, issueNumber: 1, title: "Release 11", status: "todo", assigneeAgentId: assignee },
+      { id: second, companyId, identifier: `${prefix}-2`, issueNumber: 2, title: "Backups", status: "todo" },
+      { id: secret, companyId, identifier: `${prefix}-3`, issueNumber: 3, title: "Private card", status: "todo", visibility: "private", createdByUserId: owner },
+    ]);
+    const now = new Date();
+    await db.insert(authUsers).values({ id: owner, name: "The Owner", email: `${owner}@example.test`, emailVerified: true, createdAt: now, updatedAt: now });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
+    return { companyId, asker, other, assignee, card, second, secret, owner };
+  }
+
+  async function phone() {
+    const feedKey = keyPair();
+    const decideKey = keyPair();
+    const server = app(none);
+    const paired = await request(server).post("/api/phone/pair").send({ deviceName: "Fold", publicKey: feedKey.spki, decideKey: decideKey.spki });
+    expect(paired.status).toBe(201);
+    const deviceId = paired.body.deviceId as string;
+    const [row] = await db.select().from(phoneDevices).where(eq(phoneDevices.id, deviceId));
+    await approvalService(db).approve(row!.approvalId!, f.owner, "Mine");
+    const signed = (key: KeyObject, method: string, path: string, body = "") => {
+      const time = String(Math.floor(clock / 1000));
+      const hash = createHash("sha256").update(body).digest("hex");
+      return {
+        "X-Staple-Device": deviceId,
+        "X-Staple-Time": time,
+        "X-Staple-Signature": sign("sha256", Buffer.from(`${method}\n${path}\n${time}\n${hash}`), key).toString("base64"),
+      };
+    };
+    return {
+      async feed() {
+        clock += 1000;
+        const res = await request(server).get("/api/phone/feed").set(signed(feedKey.privateKey, "GET", "/api/phone/feed"));
+        expect(res.status).toBe(200);
+        return res.body.questions as Array<Record<string, any>>;
+      },
+      answer(body: object, key: "decide" | "feed" = "decide") {
+        clock += 1000;
+        const text = JSON.stringify(body);
+        return request(server)
+          .post("/api/phone/answer")
+          .set("Content-Type", "application/json")
+          .set(signed((key === "decide" ? decideKey : feedKey).privateKey, "POST", "/api/phone/answer", text))
+          .send(text);
+      },
+    };
+  }
+  const ask = (body: object = ASK, card = f.card, agentId = f.asker) => request(as(agentId)).post(`/api/issues/${card}/owner-questions`).send(body);
+  const waiting = async (agentId = f.asker) =>
+    (await request(as(agentId)).get(`/api/companies/${f.companyId}/owner-questions`)).body.questions as Array<Record<string, any>>;
+
+  it("puts a question on a card with the choices, the pick, the reason and who asked", async () => {
+    const neededBy = new Date(Date.now() + 3_600_000).toISOString();
+    const res = await ask({ ...ASK, neededBy });
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ state: "open", question: ASK.question, because: ASK.because, neededBy, askedBy: { id: f.asker, name: "Asker" }, private: false });
+    expect(res.body.choices.map((c: { label: string; pick: boolean }) => [c.label, c.pick])).toEqual([["Yes, tonight", true], ["Wait until Monday", false]]);
+    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, res.body.id));
+    expect(row).toMatchObject({ kind: "ask_user_questions", status: "pending", effectiveResolverPolicy: "human_only", sourceRunId: null, createdByAgentId: f.asker });
+  });
+
+  it.each([
+    ["one choice", { choices: [ASK.choices[0]] }],
+    ["five choices", { choices: ["a", "b", "c", "d", "e"].map((label) => ({ label })) }],
+    ["no pick", { pick: undefined }],
+    ["a pick that isn't there", { pick: 3 }],
+    ["no reason", { because: undefined }],
+    ["two choices the same", { choices: [{ label: "Yes" }, { label: "yes" }] }],
+    ["a deadline already gone", { neededBy: "2020-01-01T00:00:00Z" }],
+    ["a name to ask as", { askedBy: "Someone else" }],
+  ])("refuses a question with %s, and saves nothing", async (_name, change) => {
+    expect((await ask({ ...ASK, ...change })).status).toBe(400);
+    expect(await waiting()).toEqual([]);
+  });
+
+  it("only takes a question from an agent's own key outside a run", async () => {
+    const url = `/api/issues/${f.card}/owner-questions`;
+    expect((await request(as(f.asker, { source: "agent_jwt" })).post(url).send(ASK)).status).toBe(403);
+    expect((await request(as(f.asker, { runId: randomUUID() })).post(url).send(ASK)).status).toBe(403);
+    expect((await request(app({ type: "board", userId: f.owner, companyIds: [f.companyId], source: "session" } as Express.Request["actor"])).post(url).send(ASK)).status).toBe(403);
+    expect((await request(as(f.asker, { companyId: randomUUID() })).post(url).send(ASK)).status).toBe(404);
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, f.companyId))).toEqual([]);
+  });
+
+  it("shows a question like it before adding another, and then the first answer", async () => {
+    const first = (await ask()).body;
+    const again = await ask({ ...ASK, question: "Can Release 11 go live tonight, please?" }, f.second, f.other);
+    expect(again.status).toBe(409);
+    expect(again.body.alike).toMatchObject([{ id: first.id, state: "open", askedBy: { name: "Asker" } }]);
+    const p = await phone();
+    const [shown] = await p.feed();
+    expect((await p.answer({ id: first.id, wording: shown!.wording, choice: "choice_2" })).status).toBe(200);
+    const later = await ask({ ...ASK, question: "Can Release 11 go live tonight, please?" }, f.second, f.other);
+    expect(later.status).toBe(409);
+    expect(later.body.alike).toMatchObject([{ id: first.id, state: "answered", answer: { words: "Wait until Monday", by: "The Owner" } }]);
+    expect((await ask({ ...ASK, question: "Can Release 11 go live tonight, please?", seen: [first.id] }, f.second, f.other)).status).toBe(201);
+  });
+
+  it("keeps two open questions from one agent on one card, whoever asks next and however", async () => {
+    const one = (await ask()).body;
+    const two = (await ask({ ...ASK, question: "Which disk should the nightly backup use?" })).body;
+    await issueThreadInteractionService(db).create(
+      { id: f.card, companyId: f.companyId },
+      { kind: "ask_user_questions", payload: { version: 1, questions: [{ id: "q", prompt: "Something ordinary?", selectionMode: "single", options: [{ id: "y", label: "Yes" }] }] } },
+      { agentId: f.asker },
+    );
+    expect((await waiting()).filter((q) => q.state === "open").map((q) => q.id).sort()).toEqual([one.id, two.id].sort());
+  });
+
+  it("lists every open question on the phone, the soonest deadline first, then the longest waiting", async () => {
+    const plain = (await ask()).body.id;
+    const later = (await ask({ ...ASK, question: "Which disk should the nightly backup use?", neededBy: new Date(Date.now() + 9e6).toISOString() })).body.id;
+    const soon = (await ask({ ...ASK, question: "Who should lead the phone testing?", neededBy: new Date(Date.now() + 3e6).toISOString() })).body.id;
+    const feed = await (await phone()).feed();
+    expect(feed.map((q) => q.id)).toEqual([soon, later, plain]);
+    expect(feed[0]).toMatchObject({ askedBy: "Asker", canAnswer: true, ownWords: true, cardTitle: "Release 11" });
+    expect(feed[0]!.url).toContain("https://staple.example.test/");
+  });
+
+  it("saves the owner's own words exactly, wakes nobody, and hands them to the asker until they act", async () => {
+    const id = (await ask()).body.id;
+    const p = await phone();
+    const words = "  Not tonight.\nUse C:\\new\\table first, then ask me again\n";
+    expect((await p.answer({ id, wording: (await p.feed())[0]!.wording, words })).status).toBe(200);
+    expect(await p.feed()).toEqual([]);
+    expect(await waiting()).toMatchObject([{ id, state: "answered", actedOn: null, answer: { choice: null, words, by: "The Owner" } }]);
+    // The card's assignee didn't ask, so the answer must not start a run for them.
+    expect(await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, id))).toEqual([]);
+
+    const acted = `/api/issues/${f.card}/owner-questions/${id}/acted-on`;
+    expect((await request(as(f.other)).post(acted).send({ did: "Not mine" })).status).toBe(403);
+    expect(await waiting()).toHaveLength(1);
+    for (const _ of [1, 2]) expect((await request(as(f.asker)).post(acted).send({ did: "Moved the table first" })).status).toBe(200);
+    expect(await waiting()).toEqual([]);
+    const log = await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId));
+    expect(log.filter((row) => row.action === "issue.owner_question_acted_on")).toHaveLength(1);
+    expect(log.find((row) => row.action === "issue.thread_interaction_answered")?.details).toMatchObject({ via: "phone", interactionId: id });
+  });
+
+  it("saves one answer only: a resend is the same answer, a different one is refused", async () => {
+    const id = (await ask()).body.id;
+    const p = await phone();
+    const wording = (await p.feed())[0]!.wording;
+    expect((await p.answer({ id, wording, choice: "choice_1" })).status).toBe(200);
+    expect((await p.answer({ id, wording, choice: "choice_1" })).status).toBe(200);
+    const other = await p.answer({ id, wording, choice: "choice_2" });
+    expect(other.status).toBe(409);
+    expect(other.body.error).toContain("already answered");
+    expect((await waiting())[0]!.answer.words).toBe("Yes, tonight");
+  });
+
+  it("two answers at the same moment save one", async () => {
+    const id = (await ask()).body.id;
+    const p = await phone();
+    const wording = (await p.feed())[0]!.wording;
+    const sent = await Promise.all([p.answer({ id, wording, choice: "choice_1" }), p.answer({ id, wording, choice: "choice_2" })]);
+    expect(sent.map((r) => r.status).sort()).toEqual([200, 409]);
+  });
+
+  it("saves nothing when the wording changed, the choice isn't one, or the wrong key signed", async () => {
+    const id = (await ask()).body.id;
+    const p = await phone();
+    const wording = (await p.feed())[0]!.wording;
+    expect((await p.answer({ id, wording, choice: "choice_9" })).status).toBe(400);
+    expect((await p.answer({ id, wording })).status).toBe(400);
+    expect((await p.answer({ id, wording, words: "  \n" })).status).toBe(400);
+    expect((await p.answer({ id, wording, choice: "choice_1", words: "Both" })).status).toBe(400);
+    expect((await p.answer({ id, wording, choice: "choice_1" }, "feed")).status).toBe(401);
+    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id));
+    const payload = structuredClone(row!.payload) as any;
+    payload.questions[0].prompt = payload.questionSet.questions[0].prompt = "Can Release 11 go live and delete the old one?";
+    await db.update(issueThreadInteractions).set({ payload }).where(eq(issueThreadInteractions.id, id));
+    const res = await p.answer({ id, wording, choice: "choice_1" });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toContain("changed");
+    expect((await waiting())[0]!.state).toBe("open");
+  });
+
+  it("an agent can never answer, even with a run", async () => {
+    const id = (await ask()).body.id;
+    await expect(
+      issueThreadInteractionService(db).answerQuestions(
+        { id: f.card, companyId: f.companyId },
+        id,
+        { answers: [{ questionId: "owner_question", optionIds: ["choice_1"] }] },
+        { agentId: f.other, runId: randomUUID() },
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+    expect((await waiting())[0]!.state).toBe("open");
+  });
+
+  it("a withdrawn question leaves the phone; only its asker can withdraw it", async () => {
+    const id = (await ask()).body.id;
+    const url = `/api/issues/${f.card}/owner-questions/${id}/withdraw`;
+    expect((await request(as(f.other)).post(url).send({ reason: "Not mine" })).status).toBe(403);
+    expect((await request(as(f.asker)).post(url).send({ reason: "Settled another way" })).status).toBe(200);
+    const p = await phone();
+    expect(await p.feed()).toEqual([]);
+    expect(await waiting()).toEqual([]);
+  });
+
+  it("tells the asker when the card was finished before anyone answered", async () => {
+    const id = (await ask()).body.id;
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.card));
+    expect(await (await phone()).feed()).toEqual([]);
+    expect(await waiting()).toMatchObject([{ id, state: "closed", answer: null }]);
+    expect((await waiting())[0]!.why).toContain("finished");
+  });
+
+  it("refuses to mark an open question as acted on", async () => {
+    const id = (await ask()).body.id;
+    expect((await request(as(f.asker)).post(`/api/issues/${f.card}/owner-questions/${id}/acted-on`).send({ did: "Went ahead" })).status).toBe(409);
+  });
+});

@@ -400,6 +400,7 @@ import {
   replaceChatEndpointResourcesSchema,
   updateChatEndpointSchema,
 } from "@paperclipai/shared";
+import { actedOnSchema, askOwnerSchema, withdrawOwnerQuestionSchema } from "../services/owner-questions.js";
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
 import { composioAppsSyncSchema, composioAppsRefreshSchema, composioAppSetupSchema, composioAppAccountSchema } from "@paperclipai/shared/composio-app-setup";
 import {
@@ -1468,6 +1469,7 @@ const PUBLIC_OPERATIONS = new Set([
   "POST /api/phone/pair",
   "GET /api/phone/feed",
   "POST /api/phone/decide",
+  "POST /api/phone/answer",
   "GET /mcp/gateways/{gatewayPublicId}",
   "POST /mcp/gateways/{gatewayPublicId}",
   "GET /api/tool-gateway/gateways/{gatewayId}/mcp",
@@ -6944,6 +6946,75 @@ registry.registerPath({
     415: r.unsupportedMediaType,
     422: r.unprocessable,
   },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/phone/answer",
+  tags: ["approvals"],
+  summary: "Answer an agent's question from a paired phone",
+  description:
+    "Private network only. Signed with the device's decideKey, like /api/phone/decide. Send one choice or the person's own words, and the wording fingerprint from the feed. If the question changed, closed or was already answered, nothing is saved and the answer is 409.",
+  request: {
+    headers: phoneSignatureHeadersSchema,
+    body: jsonBody(
+      z.object({
+        id: z.string(),
+        wording: z.string().regex(/^[a-f0-9]{64}$/),
+        choice: z.string().min(1).max(160).optional(),
+        words: z.string().max(10_000).optional(),
+      }).strict(),
+    ),
+  },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    413: r.payloadTooLarge,
+    415: r.unsupportedMediaType,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/owner-questions",
+  tags: ["issues"],
+  summary: "List questions waiting for the owner, and answers their askers haven't acted on yet",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/owner-questions",
+  tags: ["issues"],
+  summary: "Ask the owner a question on a card, with an agent's own key and no run",
+  description:
+    "Creates an ask_user_questions card that only a person can answer. It needs two to four choices, the asker's pick and the reason. A question like one already open or answered gets 409 with that one shown; naming its id in seen asks anyway.",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(askOwnerSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/owner-questions/{questionId}/acted-on",
+  tags: ["issues"],
+  summary: "Say what was done with the owner's answer (only the agent who asked)",
+  request: { params: z.object({ id: z.string(), questionId: z.string() }), body: jsonBody(actedOnSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/owner-questions/{questionId}/withdraw",
+  tags: ["issues"],
+  summary: "Withdraw a question to the owner (only the agent who asked)",
+  request: { params: z.object({ id: z.string(), questionId: z.string() }), body: jsonBody(withdrawOwnerQuestionSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({
