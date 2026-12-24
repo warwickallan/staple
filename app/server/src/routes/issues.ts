@@ -19310,6 +19310,9 @@ export function issueRoutes(
           "payload.toolAction is server-owned metadata and cannot be supplied when creating an interaction",
         );
       }
+      if (req.body.kind === "ask_user_questions" && req.body.payload?.ownerQuestion !== undefined) {
+        throw unprocessable("payload.ownerQuestion is server-owned metadata; ask with POST /api/issues/{id}/owner-questions");
+      }
       if (
         req.body.kind === "request_confirmation" &&
         req.body.payload?.secretProposal !== undefined

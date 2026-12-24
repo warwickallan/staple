@@ -176,7 +176,7 @@ import { onboardingSeedRoutes } from "./routes/onboarding-seed.js";
 import { onboardingChatRoutes } from "./routes/onboarding-chat.js";
 import { boardChatRoutes } from "./routes/board-chat.js";
 import { approvalRoutes } from "./routes/approvals.js";
-import { phoneBoardRoutes, phoneBodyParser, phoneClientRoutes } from "./routes/phone.js";
+import { ownerQuestionRoutes, phoneBoardRoutes, phoneBodyParser, phoneClientRoutes } from "./routes/phone.js";
 import { secretRoutes } from "./routes/secrets.js";
 import { toolAccessRoutes } from "./routes/tool-access.js";
 import {
@@ -992,6 +992,7 @@ export async function createApp(
   api.use(boardChatRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(voiceSessionRoutes(db, chatChannels.voice));
   api.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));
+  api.use(ownerQuestionRoutes(db));
   api.use(phoneBoardRoutes(db, {
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,

@@ -12,6 +12,9 @@ import {
   logActivity,
   phoneService,
 } from "../services/index.js";
+import { accessService } from "../services/access.js";
+import { issueService } from "../services/issues.js";
+import { actedOnSchema, askOwnerSchema, ownerQuestionService, withdrawOwnerQuestionSchema } from "../services/owner-questions.js";
 import {
   PHONE_MAX_BODY_BYTES,
   isPrivateNetworkPhoneRequest,
@@ -19,7 +22,8 @@ import {
 } from "../services/phone-crypto.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { approvalReviewPathWakes } from "./approvals.js";
-import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, hasCompanyAccess } from "./authz.js";
+import { validate } from "../middleware/validate.js";
 
 const pairPhoneBodySchema = z
   .object({
@@ -34,6 +38,16 @@ const decidePhoneBodySchema = z
     id: z.string(),
     decision: z.enum(["approve", "reject"]),
     note: z.string().optional().nullable(),
+  })
+  .strict();
+
+const answerPhoneBodySchema = z
+  .object({
+    id: z.string(),
+    /** The fingerprint of the exact wording the person saw. */
+    wording: z.string().regex(/^[a-f0-9]{64}$/),
+    choice: z.string().min(1).max(160).optional(),
+    words: z.string().max(10_000).optional(),
   })
   .strict();
 
@@ -220,7 +234,7 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
 
   router.get("/phone/feed", privateOnly, phoneBodyParser, async (req, res) => {
     const rawBody = requireRawBody(req);
-    const { device } = await svc.authenticateRequest({
+    const { device, ownerUserId } = await svc.authenticateRequest({
       deviceId: requireSingleHeader(req, "x-staple-device"),
       timeHeader: requireSingleHeader(req, "x-staple-time"),
       signatureHeader: requireSingleHeader(req, "x-staple-signature"),
@@ -230,7 +244,7 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
       keyKind: "feed",
     });
     const baseUrl = resolveFeedBaseUrl(req, options);
-    const feed = await svc.getFeed(device, { baseUrl });
+    const feed = await svc.getFeed(device, { baseUrl, ownerUserId });
     res.json(feed);
   });
 
@@ -381,6 +395,150 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
     }
 
     res.json({ ok: true });
+  });
+
+  // GH-409: the owner's answer to an agent's question, signed behind the fingerprint like a decision.
+  router.post("/phone/answer", privateOnly, phoneBodyParser, async (req, res) => {
+    const rawBody = requireRawBody(req);
+    const { device, ownerUserId } = await svc.authenticateRequest({
+      deviceId: requireSingleHeader(req, "x-staple-device"),
+      timeHeader: requireSingleHeader(req, "x-staple-time"),
+      signatureHeader: requireSingleHeader(req, "x-staple-signature"),
+      method: req.method,
+      pathWithQuery: req.originalUrl,
+      rawBody,
+      keyKind: "decide",
+    });
+    const parsed = answerPhoneBodySchema.safeParse(parseJsonBody(req, rawBody));
+    if (!parsed.success) {
+      throw badRequest("Invalid answer", parsed.error.flatten());
+    }
+    const { row, saved } = await svc.answerQuestion({ device, ownerUserId, answer: parsed.data });
+    if (saved) {
+      await logActivity(db, {
+        companyId: device.companyId,
+        actorType: "user",
+        actorId: ownerUserId,
+        action: "issue.thread_interaction_answered",
+        entityType: "issue",
+        entityId: row.interaction.issueId,
+        details: {
+          interactionId: row.interaction.id,
+          interactionKind: row.interaction.kind,
+          interactionStatus: "answered",
+          resolutionActorKind: "user",
+          via: "phone",
+          phoneDeviceId: device.id,
+          phoneDeviceName: device.deviceName,
+          decideKeyFingerprint: device.decideKeyFingerprint,
+        },
+      });
+    }
+    res.json({ ok: true });
+  });
+
+  return router;
+}
+
+/**
+ * GH-409: how an agent in a long-running chat asks the owner something, with
+ * its own key and no run. It can ask on a card it may comment on, and follow
+ * up its own question. It can't answer, and gains nothing else.
+ */
+export function ownerQuestionRoutes(db: Db) {
+  const router = Router();
+  const svc = ownerQuestionService(db);
+  const access = accessService(db);
+
+  const asker = (req: Request) => {
+    if (req.actor.type !== "agent" || !req.actor.agentId || req.actor.source !== "agent_key") {
+      throw forbidden("Only an agent using its own key can ask the owner a question here");
+    }
+    if (req.actor.runId) throw forbidden("Inside a run, ask with POST /api/issues/{id}/interactions");
+    return req.actor.agentId;
+  };
+
+  async function cardFor(req: Request, res: Response) {
+    const issue = await getAccessibleResource(req, res, issueService(db).getById(req.params.id as string), "Issue not found");
+    if (!issue) return null;
+    const about = {
+      type: "issue" as const,
+      companyId: issue.companyId,
+      issueId: issue.id,
+      projectId: issue.projectId,
+      parentIssueId: issue.parentId,
+      assigneeAgentId: issue.assigneeAgentId,
+      assigneeUserId: issue.assigneeUserId,
+      status: issue.status,
+    };
+    const { type: _type, companyId: _companyId, status: _status, ...scope } = about;
+    const decide = (action: "issue:read" | "issue:comment") => access.decide({ actor: req.actor, action, resource: about, scope });
+    if (!(await decide("issue:read")).allowed) {
+      res.status(404).json({ error: "Issue not found" });
+      return null;
+    }
+    const write = await decide("issue:comment");
+    if (!write.allowed) throw forbidden(write.explanation);
+    return issue;
+  }
+
+  router.get("/companies/:companyId/owner-questions", async (req, res) => {
+    assertAuthenticated(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    res.json({ questions: await svc.waiting(companyId, req.actor) });
+  });
+
+  router.post("/issues/:id/owner-questions", validate(askOwnerSchema), async (req, res) => {
+    const agentId = asker(req);
+    const issue = await cardFor(req, res);
+    if (!issue) return;
+    const { asked, alike } = await svc.ask(issue, req.body, { agentId, actor: req.actor });
+    if (!asked) {
+      res.status(409).json({
+        error: "A question like this is already open or answered. Read it, and ask again only if yours is different, naming its id in seen.",
+        alike,
+      });
+      return;
+    }
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: "agent",
+      actorId: agentId,
+      agentId,
+      agentApiKeyId: req.actor.keyId ?? null,
+      action: "issue.thread_interaction_created",
+      entityType: "issue",
+      entityId: issue.id,
+      details: { interactionId: asked.id, interactionKind: "ask_user_questions", interactionStatus: "pending", via: "owner-question" },
+    });
+    res.status(201).json(asked);
+  });
+
+  router.post("/issues/:id/owner-questions/:questionId/acted-on", validate(actedOnSchema), async (req, res) => {
+    const agentId = asker(req);
+    const issue = await cardFor(req, res);
+    if (!issue) return;
+    res.json(await svc.markActedOn(issue, req.params.questionId as string, req.body.did, agentId));
+  });
+
+  router.post("/issues/:id/owner-questions/:questionId/withdraw", validate(withdrawOwnerQuestionSchema), async (req, res) => {
+    const agentId = asker(req);
+    const issue = await cardFor(req, res);
+    if (!issue) return;
+    const question = await svc.withdraw(issue, req.params.questionId as string, req.body.reason, agentId);
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: "agent",
+      actorId: agentId,
+      agentId,
+      agentApiKeyId: req.actor.keyId ?? null,
+      action: "issue.thread_interaction_withdrawn",
+      entityType: "issue",
+      entityId: issue.id,
+      details: { interactionId: question.id, interactionKind: "ask_user_questions", reason: req.body.reason, via: "owner-question" },
+    });
+    res.json(question);
   });
 
   return router;
