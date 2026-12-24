@@ -15,6 +15,7 @@ import {
   phoneDevices,
 } from "@paperclipai/db";
 import { phoneService } from "../services/phone.js";
+import { plainTitle } from "../services/phone-happening.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -156,7 +157,7 @@ describeDb("GH-418 what's happening on the phone", () => {
 
   it("names nobody it can't be sure of", async () => {
     const sync = async (values: Card) => {
-      const row = await card({ status: "done", completedAt: ago(HOUR), ...values });
+      const row = await card({ completedAt: ago(HOUR), ...values });
       await db.insert(activityLog).values({
         companyId: f.companyId,
         actorType: "plugin",
@@ -174,6 +175,21 @@ describeDb("GH-418 what's happening on the phone", () => {
     expect((await info()).map((item) => item.title).sort()).toEqual(
       [`Builder's card ${held.identifier} is finished: Closed by the sync`, `${loose.identifier} is finished: Nobody's`].sort(),
     );
+  });
+
+  it.each([
+    ["GH-418: What's happening", "What's happening"],
+    ["mabel#123: When a job is missed", "When a job is missed"],
+    ["#7: Backups", "Backups"],
+    ["GH-9 follow-up: Backups", "Backups"],
+    ["Staple App: a phone list", "Staple App: a phone list"],
+    ["Release 11: what's in it", "Release 11: what's in it"],
+    ["GH-9:", "GH-9:"],
+  ])("shows %s as %s", async (title, plain) => {
+    expect(plainTitle(title)).toBe(plain);
+    const one = await card({ title, status: "done" });
+    await moved(one.id, "in_progress", "done", HOUR);
+    expect((await info()).map((item) => item.title)).toEqual([`Builder finished ${one.identifier}: ${plain}`]);
   });
 
   it("reads a finish from the task queue, and a move that left no note", async () => {

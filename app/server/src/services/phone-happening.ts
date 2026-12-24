@@ -20,6 +20,10 @@ type Moved = keyof typeof MOVES;
 
 export type MovedCard = { id: string; card: string | null; title: string; status: string; at: Date };
 
+/** The title without the issue number in front ("GH-12:", "repo#12:", "GH-12 follow-up:"), which means nothing on a phone. */
+export const plainTitle = (title: string) =>
+  title.replace(/^\s*(?:[\w.-]*#\d+|[A-Za-z]{2,}-\d+)(?:\s+follow-up)?\s*:\s*(?=\S)/i, "");
+
 export async function cardsThatMoved(
   db: Db,
   companyId: string,
@@ -98,7 +102,7 @@ export async function cardsThatMoved(
       : card.holder
         ? `${card.holder}'s card ${name} ${words.now}`
         : `${name} ${words.now}`;
-    moved.push({ id: card.id, card: card.card, title: `${what}: ${card.title}`, status: words.status, at });
+    moved.push({ id: card.id, card: card.card, title: `${what}: ${plainTitle(card.title)}`, status: words.status, at });
   }
   return moved;
 }
