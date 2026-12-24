@@ -468,6 +468,8 @@
   .msg-text { font-size: 16px; line-height: 1.55; }
   .src-pill { background: none; border-radius: var(--radius-sm); font-weight: 500; font-size: 12.5px; }
   .thread-note { background: none; border: 0; }
+  #voiceNote { flex-shrink: 0; align-self: center; font-size: 13.5px; color: var(--ink); }
+  button#voiceNote { min-height: 44px; padding: 8px 18px; }
   .talk-btn { border-radius: var(--radius); background: var(--accent); font-family: var(--font-display); font-weight: 600; font-size: 16px; min-height: 46px; min-width: 84px; }
   .talk-btn.is-listening, .talk-btn.is-speaking { color: var(--accent-ink); }
   .type-form { background: rgba(9, 22, 36, 0.8); border-radius: var(--radius); min-height: 46px; align-items: center; }
@@ -510,6 +512,14 @@
     .presence-orb { width: min(58vw, 30vh); height: min(58vw, 30vh); }
     .quiet-pill { font-size: 12.5px; padding: 4px 7px; }
     .drawer { border-radius: 10px 10px 0 0; }
+    /* Idle, every turning part costs power on every frame, so they move in small steps of about a pixel, 15 a second at
+       most. Each count is the ring's seconds times its steps a second, chosen so that the rings move on the same frames. */
+    body[data-voice-state="idle"] .j-a { animation-timing-function: steps(600); } body[data-voice-state="idle"] .j-b { animation-timing-function: steps(800); } body[data-voice-state="idle"] .j-c { animation-timing-function: steps(690); } body[data-voice-state="idle"] .j-d { animation-timing-function: steps(450); } body[data-voice-state="idle"] .j-e { animation-timing-function: steps(300); }
+    body[data-voice-state="idle"] .p-halo { animation-timing-function: steps(4); }
+  }
+  @media (min-width: 801px) and (max-width: 900px) {   /* an open Fold: the rings are bigger, so 24 a second */
+    body[data-voice-state="idle"] .j-a { animation-timing-function: steps(960); } body[data-voice-state="idle"] .j-b { animation-timing-function: steps(960); } body[data-voice-state="idle"] .j-c { animation-timing-function: steps(1104); } body[data-voice-state="idle"] .j-d { animation-timing-function: steps(720); } body[data-voice-state="idle"] .j-e { animation-timing-function: steps(480); }
+    body[data-voice-state="idle"] .p-halo { animation-timing-function: steps(4); }
   }
   @media (max-width: 480px) {   /* five buttons and the name on one line */
     .brand-name { font-size: 15px; letter-spacing: 0.08em; }
@@ -723,6 +733,7 @@
     audioAbort: null,
     audioCtx: null,
     activeAudioSources: [],
+    voiceNote: null,  // why the last answer wasn't heard, and what to play if it can still be
   };
 
   async function apiJson(url, opts) {
@@ -918,6 +929,7 @@
     const v = app.viewing = { id, title: "", at: null, messages: [{ role: "note", text: "Opening…" }], ready: false };
     app.drawer = null;
     app.refusal = "";
+    app.voiceNote = null;
     noteAddress();
     render();
     try {
@@ -944,6 +956,7 @@
   // Another chat is now the current one, on every device. Nothing known about the last one belongs to it.
   function takeUpChat(res) {
     app.freshChats += 1;
+    app.voiceNote = null;
     if (res.session_id) app.liveSessionId = String(res.session_id);
     if (res.stored_session_id) app.dbSessionId = String(res.stored_session_id);
     app.executionGeneration = null;
@@ -1370,6 +1383,21 @@
     app.activeAudioSources = [];
   }
 
+  const VOICE_OFF = "JARVIS's voice is off, so this answer is text only.";
+  const VOICE_CUT = "JARVIS's voice stopped part-way. The whole answer is here to read.";
+  const lastSaid = () => String((app.messages.filter((m) => m.role !== "note").pop() || {}).text || "").trim();
+
+  // Until a page has been touched, the browser may hold its sound back, and it never says so: resume() just doesn't finish.
+  // A permitted start is quick, so 1.5 seconds is long enough there. On a touched page it is allowed, so a slow one gets 5.
+  async function soundStarts(ctx) {
+    const untouched = navigator.userActivation && !navigator.userActivation.hasBeenActive;
+    let timer;
+    const tooLong = new Promise((r) => { timer = setTimeout(r, untouched ? 1500 : 5000); });
+    await Promise.race([ctx.resume().catch(() => {}), tooLong]);
+    clearTimeout(timer);
+    return ctx.state === "running";
+  }
+
   async function speakReply(text, { msgRef = null, full = false } = {}) {
     text = answerText(text).replace(/\*\*/g, "");
     if (!text) return;
@@ -1382,6 +1410,16 @@
     app.audioAbort = abort;
     app.voiceState = "speaking";
     render();
+    const chat = app.freshChats;
+    const after = lastSaid();
+    let heard = 0;   // seconds of sound so far
+    let ending = null;   // what to say once the sound that did arrive has been played
+    const finish = (note) => {
+      if (abort.signal.aborted || (app.voiceState !== "speaking" && app.voiceState !== "idle")) return;   // something newer is going on
+      if (note && chat === app.freshChats && after === lastSaid()) app.voiceNote = { ...note, after };
+      app.voiceState = "idle";
+      render();
+    };
 
     try {
       const res = await fetch("/jarvis-api/voice/tts", {
@@ -1390,10 +1428,8 @@
         body: JSON.stringify({ text, full }),
         signal: abort.signal,
       });
-      if (!res.ok) {
-        const msg = await res.text().catch(() => "");
-        throw new Error(`Voice output failed (HTTP ${res.status}${msg ? `: ${msg.slice(0, 120)}` : ""})`);
-      }
+      if (res.status === 401) return finish();   // signed out: that isn't the voice, and the page is on its way to sign in
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const hasMore = res.headers.get("X-Jarvis-Has-More") === "true";
       if (msgRef) {
         msgRef.hasMoreSpoken = hasMore;
@@ -1407,7 +1443,11 @@
         return;
       }
       if (!app.audioCtx) app.audioCtx = new AudioCtx({ sampleRate: 24000 });
-      if (app.audioCtx.state === "suspended") await app.audioCtx.resume();
+      if (app.audioCtx.state === "suspended" && !(await soundStarts(app.audioCtx))) {
+        finish({ play: () => speakReply(text, { msgRef, full }) });
+        abort.abort();
+        return;
+      }
 
       const reader = res.body.getReader();
       let leftover = new Uint8Array(0);
@@ -1417,6 +1457,8 @@
         const { value, done } = await reader.read();
         if (done || abort.signal.aborted) break;
         if (!value || !value.length) continue;
+        // The server passes on whatever the voice service sends, so its error page arrives here looking like sound.
+        if (!heard && value.length > 15 && value.every((b) => b > 8 && b < 127)) throw new Error("words, not sound");
 
         const merged = new Uint8Array(leftover.length + value.length);
         merged.set(leftover, 0);
@@ -1439,23 +1481,21 @@
         src.start(startAt);
         nextTime = startAt + buf.duration;
         app.activeAudioSources.push(src);
+        heard += buf.duration;
         src.onended = () => {
           app.activeAudioSources = app.activeAudioSources.filter((s) => s !== src);
-          if (!app.activeAudioSources.length && app.voiceState === "speaking" && !abort.signal.aborted) {
-            app.voiceState = "idle";
-            render();
-          }
+          if (!app.activeAudioSources.length && app.voiceState === "speaking") finish(ending);
         };
       }
-      if (!app.activeAudioSources.length && !abort.signal.aborted) {
-        app.voiceState = "idle";
-        render();
-      }
-    } catch (err) {
-      if (err && err.name === "AbortError") return;
-      app.refusal = `Could not play JARVIS voice: ${err.message || err}`;
-      app.voiceState = "idle";
-      render();
+      // If the voice fails part-way the server still ends the sound neatly, so go by length. Speech runs at about 15
+      // characters a second; over 35 means a good part is missing. A cut nearer the end than that can't be told.
+      const due = Math.min(Number(res.headers.get("X-Jarvis-Spoken-Chars")) || 0, (text.match(/[a-z0-9]/gi) || []).length) / 35;
+      const nothingToSay = !/[\p{L}\p{N}]/u.test(text);
+      if (heard ? heard < due : !nothingToSay) ending = { say: heard ? VOICE_CUT : VOICE_OFF };
+      if (!app.activeAudioSources.length) finish(ending);
+    } catch {
+      ending = { say: heard ? VOICE_CUT : VOICE_OFF };
+      if (!app.activeAudioSources.length) finish(ending);
     }
   }
 
@@ -1517,6 +1557,7 @@
   async function sendChatText(raw, opts = {}) {
     const text = String(raw || "").trim();
     if (!text) return;
+    app.voiceNote = null;
     if (app.viewing && !(await carryOn(text))) return;
     const chat = app.freshChats;
     let submissionId = typeof opts.submissionId === "string" && opts.submissionId.trim()
@@ -1608,6 +1649,7 @@
   }
 
   function render() {
+    if (app.voiceNote && (app.voiceState !== "idle" || app.voiceNote.after !== lastSaid())) app.voiceNote = null;   // no longer about what's on the screen
     document.body.setAttribute("data-voice-state", app.voiceState);
     const isGem = app.brain.toLowerCase().includes("gemini");
     $("topBrainLabel").textContent = app.brain;
@@ -1707,6 +1749,21 @@
         if (rm) rm.onclick = () => speakReply(m.text, { msgRef: m, full: true });
       }
       wrap.appendChild(el);
+    }
+    if (app.voiceNote && !app.viewing) {
+      const { say, play } = app.voiceNote;
+      const n = document.createElement(play ? "button" : "div");
+      n.className = play ? "action-btn" : "thread-note";
+      n.id = "voiceNote";
+      n.textContent = say || "Tap to hear JARVIS";
+      if (play) {
+        n.type = "button";
+        n.onclick = () => {
+          app.audioCtx.resume().catch(() => {});   // inside the tap itself: some browsers only allow it there
+          play();
+        };
+      }
+      wrap.appendChild(n);
     }
     // Last, where the thread is scrolled to: at the top of a long chat nobody sees it.
     if (app.refusal) {
@@ -1994,6 +2051,7 @@
       };
       $("btnStartFresh").onclick = async () => {
         app.drawer = null;
+        app.voiceNote = null;
         try {
           const ws = await ensureWs();
           const res = await rpcCall(ws, "session.create", {
