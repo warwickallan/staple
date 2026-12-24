@@ -16,7 +16,7 @@ import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvern
 
 clock.now = () => Date.parse('2027-01-10T12:00:00Z');   // past every dated exception; a test that needs another day sets it
 const SHA = 'a'.repeat(40), OLD = 'b'.repeat(40);
-const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}`, ...o });
+const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', description: `Purpose: why\nCommit: ${SHA}\nTested: Mack, 2026-12-30 10:00Z, for ${SHA}\nReviewed: Carbon, Gemini, 2026-12-30 11:00Z, for ${SHA}\nWanted: Warwick, Marley's chat, 2026-12-30 09:00Z: put it live tonight`, ...o });
 const issue = (o = {}) => ({ number: 9, state: 'open', title: 'T', labels: ['type:tool', 'risk:normal', 'ready-to-build'], body: '## Done when\n1. a\n2. b', milestone: null, ...o });
 const pr = (o = {}) => ({ number: 3, body: 'Built by: Keel / Claude Code / claude-opus-5-5', head: { sha: SHA }, ...o });
 const feature = (o = {}) => issue({ labels: ['type:feature', 'risk:normal', 'ready-to-build'], milestone: ms(), ...o });
@@ -281,6 +281,14 @@ test('programme reads through STAPLE_GH_READ, and that never lets it write (GH-2
   const g2 = github({ STAPLE_GH_READ: 'node r.mjs', STAPLE_GH: 'node gh-as.mjs Marley gh' }, (cmd, args) => { both.push([cmd, ...args]); return '{}'; });
   g2.get('issues/1'); g2.write(['pr', 'comment', '1']);
   assert.deepEqual(both.map(c => c.slice(0, 2)), [['node', 'r.mjs'], ['node', 'gh-as.mjs']], 'reads via the reader, writes via the agent identity');
+});
+
+test('a release waits until Warwick wants it, however finished the work is', () => {
+  const unasked = ms().description.replace(/\nWanted:.*/, ''), at = d => ready({ milestone: ms({ description: d }) });
+  has(at(unasked), /Warwick hasn't asked for this release/);
+  for (const w of ['Marley, chat, 2026-12-30 09:00Z: it is ready', 'Warwick, chat, 2026-12-30 09:00Z', 'Warwick, chat, 2026-12-30 09:00Z:  ', 'Warwick wants it']) has(at(`${unasked}\nWanted: ${w}`), /hasn't asked/);
+  assert.deepEqual(at(`${unasked}\nYes: Warwick, chat, 2026-12-30 12:00Z, for ${SHA}`), [], 'a recorded yes is Warwick wanting it');
+  assert.ok(!ready({ milestone: ms({ title: 'Hot fix 1: Live is down', description: unasked }) }).some(p => /hasn't asked/.test(p)), 'a hot fix never waits for this');
 });
 
 test('one release a day: a second release the same UTC day is refused, the next day is not', () => {
