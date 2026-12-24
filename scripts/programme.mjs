@@ -426,7 +426,7 @@ export function releaseOf(milestone) {
   const m = /^(Release|Hot fix) (\d+): \S/.exec(milestone?.title ?? '');
   if (!m) return null;
   const line = key => new RegExp(`^${key}:[ \\t]*(.+)$`, 'im').exec(String(milestone.description ?? '').replace(/\r/g, ''))?.[1].trim() ?? null;
-  return { hotfix: m[1] === 'Hot fix', number: Number(m[2]), title: milestone.title, purpose: line('Purpose'), commit: line('Commit'), yes: line('Yes'), live: line('Live'), tested: line('Tested'), reviewed: line('Reviewed'), hold: line('On hold'), open: milestone.state === 'open' };
+  return { hotfix: m[1] === 'Hot fix', number: Number(m[2]), title: milestone.title, purpose: line('Purpose'), commit: line('Commit'), yes: line('Yes'), live: line('Live'), tested: line('Tested'), reviewed: line('Reviewed'), wanted: line('Wanted'), hold: line('On hold'), open: milestone.state === 'open' };
 }
 
 // Only changes to the app are released (Warwick, 18 Dec 2026). Tool work goes into use when it merges, in no release.
@@ -573,6 +573,8 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   for (const p of prs.filter(p => p.state === 'open')) out.push(`PR ${p.number} is still open`);
   for (const p of prs.filter(p => p.problems?.length)) out.push(...p.problems.map(x => `PR ${p.number}: ${x}`));
   if (r.hold) out.push(`on hold: ${r.hold}`);
+  // Finished work is no reason for a release (Warwick, 24 Dec 2026). It waits, tested, until Warwick wants it. A recorded yes says so too.
+  if (!r.hotfix && !r.yes && !/^Warwick, .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z: \S/.test(r.wanted ?? '')) out.push("Warwick hasn't asked for this release, so don't ask for a yes. Say once that it's ready, then leave it. When Warwick wants it, add to the milestone: \"Wanted: Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>\"");
   // At most one release a day (Warwick, 19 Dec 2026): each one costs a test run, a review, his yes, and a backup that fills the HP.
   const sameDay = !r.hotfix && earlier.find(e => !e.hotfix && liveAt(e.live)?.slice(0, 10) === today.slice(0, 10));
   if (sameDay) out.push(`one release a day: Release ${sameDay.number} went live today, so this one waits until tomorrow (UTC). Add any other ready work to it meanwhile.`);
@@ -871,7 +873,8 @@ export function rulesText() {
    bridge or service needs restarting for it, Mack does that. App work (feature, upgrade, hot fix) is in a release,
    parked, or a decision.
 2. RELEASES hold only app changes. A release is a GitHub milestone named "Release N: name" with a "Purpose:" line,
-   agreed with Warwick. It has no item limit. At most one release goes live a day (hot fixes aside): ready work waits for the next one.
+   agreed with Warwick. It has no item limit. It goes out only when Warwick wants one, never because work is finished
+   (Warwick, 24 Dec 2026), and never more than one a day (hot fixes aside).
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. Dispatch work only through
    "programme.mjs dispatch <issue>" (with --gap "<unmet items>" if PRs have already merged); the builder's brief carries the gap line.
    At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
@@ -907,7 +910,8 @@ export function rulesText() {
    Issues live here, except MABEL's and CAP's: in a MABEL PR, "#n" is MABEL's own issue (CAP's likewise) and "${REPO}#n" is one here.
    Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
    "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
-7. RELEASE the app when its work is ready. Test the exact commit once on the test copy
+7. RELEASE the app only when Warwick wants one, recorded as "Wanted:" on the milestone. Say once that work is ready, then don't ask again.
+   Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
    prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
