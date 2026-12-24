@@ -985,7 +985,7 @@ test('jarvis gui: Stop during an answer is not followed by that answer being rea
   assert.deepEqual([desktop.spoken, phone.spoken], [[], []]);
   await desktop.event('message.start');
   await desktop.event('message.complete', { text: 'Claude: The next answer.' });
-  assert.deepEqual(desktop.spoken, ['Claude: The next answer.']);
+  assert.deepEqual(desktop.spoken, ['The next answer.']);   // JARVIS doesn't say which brain it is
 });
 
 test('jarvis gui: accepts >1MiB Hermes WS frames (max_size=None), refuses .. paths, non-blocking slow board, speaker-only TTS, and reconnect catch-up', { skip: SCREEN_SKIP }, () => {
@@ -1647,8 +1647,8 @@ test('jarvis gui: a page that loads shows the thread once, and one that slept mi
   state.messages = [...older, { role: 'user', text: 'New question' }, { role: 'assistant', text: 'Claude: The first half and the rest.' }];
   await page.wake();
   assert.equal(page.resumes.at(-1), 5);
-  assert.deepEqual([page.count('New question'), page.count('Claude: The first ha')], [1, 1]);
-  assert.equal(page.count('Claude: The first half and the rest.'), 1);
+  assert.deepEqual([page.count('New question'), page.count('The first ha')], [1, 1]);
+  assert.equal(page.count('The first half and the rest.'), 1);
   assert.match(page.label(), /^Ready/);
 
   const other = await openPage({ messages: older });
@@ -1658,7 +1658,7 @@ test('jarvis gui: a page that loads shows the thread once, and one that slept mi
   other.event('user.message', { text: 'Asked here', replay: true }, 5);   // its own question comes back
   other.event('message.complete', { text: 'Claude: Part and whole.', speak: false, replay: true }, 6);
   await tick();
-  assert.deepEqual([other.count('Asked here'), other.count('Claude: Par'), other.count('Claude: Part and whole.')], [1, 1, 1]);
+  assert.deepEqual([other.count('Asked here'), other.count('Par'), other.count('Part and whole.')], [1, 1, 1]);
 });
 
 test('jarvis gui: Sources are only what the Brain listed, for the answer it was asked for (bullets, links, names, Stop, reload)', { skip: SCREEN_SKIP }, () => {
@@ -2379,7 +2379,7 @@ asyncio.run(main())
     await tick(30);
     const jarvisBubbles = items.filter((x) => x.cls.includes('msg-jarvis'));
     assert.equal(jarvisBubbles.length, 1);
-    assert.equal(jarvisBubbles[0].html.includes('Claude: Partial reply'), true);
+    assert.equal(jarvisBubbles[0].html.includes('>Partial reply<'), true);
     assert.equal(jarvisBubbles[0].html.includes('Stopped'), true);
 
     // Point 3a: turn.stopped from another screen removes empty streaming bubble & shows "Stopped"
@@ -2415,7 +2415,7 @@ asyncio.run(main())
       send('message.complete', { text: 'Claude: Part one', status: 'interrupted' });
       await tick(20);
       assert.equal(since(q).length, 1, q);       // one bubble, not the part-answer twice
-      assert.match(since(q)[0].html, /Stopped[^]*Claude: Part one/);
+      assert.match(since(q)[0].html, /Stopped[^]*>Part one</);
     }
     for (const refuse of [false, true]) {        // the answer ends while Stop is on its way: not read out, not left "thinking"
       refuseInterrupt = refuse;
@@ -3399,4 +3399,24 @@ print(json.dumps(out))
   assert.equal(running.row()[1], 'unknown');
   await running.tick();
   assert.equal(running.row()[1], 'unknown');
+});
+
+test('jarvis gui: #394 an answer neither shows nor says "Claude:" or "Gemini:", bold is bold, and a long chat scrolls beside the rings', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const answerText = new Function(`${/const answerText = [^]*?\n  };/.exec(html)[0]}; return answerText;`)();
+  for (const [said, shown] of [
+    ['Claude: Two things.', 'Two things.'],
+    ['Gemini: Two things.', 'Two things.'],
+    ['**Claude:** Two things.', 'Two things.'],
+    ['Claude: **Two** things.', '**Two** things.'],
+    ['Claude: Claude: is a name.', 'Claude: is a name.'],   // only the first one goes
+    ['Claude is one of the brains.', 'Claude is one of the brains.'],
+    ['Nobody. Claude: no.', 'Nobody. Claude: no.'],
+    ['C', 'C'],                                             // a whole answer, however short, is kept
+    ['Clause 4 applies.', 'Clause 4 applies.'], ['', ''],
+  ]) assert.equal(answerText(said), shown, said);
+  assert.deepEqual(['Cla', 'Gemini:', 'Clau se'].map((t) => answerText(t, true)), ['', '', 'Clau se']);   // still arriving
+  const bold = /esc\(answerText\(m\.text, m\.streaming\)\)\.replace\((\/.*?\/g), "(.*?)"\)/.exec(html);
+  assert.equal('**Two** things**'.replace(new Function(`return ${bold[1]}`)(), bold[2]), '<strong>Two</strong> things**');
+  assert.match(html, /\.thread-wrap \{ align-self: stretch; \}/);   // without it a long chat ran off the screen at 801px and wider
 });

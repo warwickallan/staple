@@ -525,6 +525,7 @@
     .presence-orb { width: min(100%, 62vh, 540px); height: auto; aspect-ratio: 1; }
     .presence-caption { font-size: 19px; }
     .thread-wrap, .talk-dock { max-width: 720px; justify-self: stretch; }
+    .thread-wrap { align-self: stretch; }   /* or a long chat grows past the screen instead of scrolling */
     .thread-wrap > :first-child { margin-top: auto; }
   }
   @media (max-width: 800px) {
@@ -682,6 +683,13 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  // The brain starts each answer with its own name ("Claude: ..."). JARVIS neither shows nor says it: pressing the name
+  // on the answer tells you. While the words are still arriving, a half-written name isn't shown either.
+  const answerText = (t, arriving = false) => {
+    const s = String(t || "").trimStart();
+    if (arriving && ["claude:", "gemini:"].some((n) => n.startsWith(s.toLowerCase()))) return "";
+    return s.replace(/^(?:\*\*(?:Claude|Gemini):\*\*|(?:Claude|Gemini):)\s*/i, "");
+  };
 
   const app = {
     voiceState: "idle",
@@ -1278,6 +1286,7 @@
   }
 
   async function speakReply(text, { msgRef = null, full = false } = {}) {
+    text = answerText(text).replace(/\*\*/g, "");
     if (!text) return;
     stopAudioNodes();
     if (app.audioAbort) {
@@ -1586,7 +1595,7 @@
             <summary>JARVIS${m.stopped ? " (Stopped)" : ""}</summary>
             <span>answered by ${esc(msgBrain)}</span>
           </details>
-          <div class="msg-text">${esc(m.text)}</div>
+          <div class="msg-text">${esc(answerText(m.text, m.streaming)).replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")}</div>
           ${(pills || bPills || moreBtn) ? `<div class="msg-sources">${pills}${bPills}${moreBtn}</div>` : ""}
         `;
         const rm = el.querySelector("[data-read-more]");
