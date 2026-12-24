@@ -74,6 +74,44 @@ def combine_brain_names(names: list[str]) -> str:
     return "Brain"
 
 
+def step_line(tool_name: str, failed: bool = False, result: Any = None) -> str:
+    """One plain line for what JARVIS is doing. Never a tool's own name, what it was asked or what it said."""
+    t = str(tool_name or "").strip().lower()
+    if is_brain_tool_name(t):
+        brain = {"Warwick's Brain": "your Brain", "Brain": "the Brain"}.get(name := brain_name_for_tool(t), name)
+        if failed and "No answer:" in str(result)[:400]:
+            return f"{brain[0].upper()}{brain[1:]} had no answer"
+        return f"Couldn't search {brain}" if failed else f"Searching {brain}"
+    if t.startswith("mcp__staple__"):
+        return "Couldn't read the board" if failed else "Looking at the board"
+    if failed:
+        return "One step didn't work"
+    if t == "memory":
+        return "Checking its memory"
+    return "Choosing how to find out" if t.startswith("tool_") else "Working on it"
+
+
+def step_failed(result: Any, is_error: bool = False) -> bool:
+    """Hermes sends no failure flag with a finished step, so it's read from the result's own error fields, never from its words."""
+    if is_error:
+        return True
+    if isinstance(result, str):
+        s = _RE.sub(r"^<untrusted_tool_result[^>]*>\s*|\s*</untrusted_tool_result>$", "", result.strip())
+        if s.startswith("No answer:"):
+            return True
+        if not s.startswith("{"):
+            return False
+        try:
+            result = json.loads(s)
+        except ValueError:
+            return False
+    if not isinstance(result, dict):
+        return False
+    if result.get("error") or result.get("isError") or result.get("is_error") or result.get("success") is False:
+        return True
+    return str(result.get("result") or "").strip().startswith("No answer:")
+
+
 def unwrap_brain_tool_text(raw_result: Any) -> str:
     """Extract the Brain tool's own text payload from tool.complete or state.db tool content."""
     if isinstance(raw_result, dict):
@@ -494,13 +532,14 @@ def _format_utc_ts(raw_ts: Any) -> str:
     return datetime.fromtimestamp(val, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _infer_brain_from_text(txt: str, default_model: str = "") -> str:
-    low = (txt or "").lstrip().lower()
-    if low.startswith("gemini:"):
-        return "Gemini"
-    if low.startswith("claude:"):
-        return "Claude"
-    return "Gemini" if "gemini" in (default_model or "").lower() else "Claude"
+def _brain_of_model(model: Any) -> str:
+    return "Gemini" if "gemini" in str(model or "").lower() else "Claude"
+
+
+def _infer_brain_from_text(txt: str) -> str:
+    """The brain that signed this answer. Empty if it isn't signed: the chat's present brain may not be the one that gave it."""
+    low = (txt or "").lstrip().lstrip("*").lower()
+    return "Gemini" if low.startswith("gemini:") else "Claude" if low.startswith("claude:") else ""
 
 
 _MERGED_PRIOR_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
@@ -604,6 +643,62 @@ def _last_shortened_label(summary_id: int | None, recorded_at: float | None, not
 _SHORTEN_DIVIDER_TEXT = "Chat shortened here. JARVIS now works from a summary of what's above."
 
 
+_NO_TITLE = "Chat with no title"
+
+
+def _own_chats(conn: sqlite3.Connection) -> list[dict[str, Any]] | None:
+    """Warwick's chats on this screen, last used first. None if this state.db doesn't record where a chat began.
+
+    A chat Hermes shortened into a new session is one chat. Hidden or archived anywhere along the way counts for all of it."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    want = ("id", "created_source", "parent_session_id", "end_reason", "title", "started_at", "last_activity_at", "hidden", "archived")
+    if "created_source" not in cols:
+        return None
+    rows = {r[0]: dict(zip(want, r)) for r in conn.execute(f"SELECT {', '.join(c if c in cols else 'NULL' for c in want)} FROM sessions")}
+    summary = "AND COALESCE(_compressed_summary, 0) = 0" if "_compressed_summary" in {r[1] for r in conn.execute("PRAGMA table_info(messages)")} else ""
+    said = {r[0] for r in conn.execute(f"SELECT DISTINCT session_id FROM messages WHERE role = 'user' {summary}")}
+    carried_on = {r["parent_session_id"] for r in rows.values() if (rows.get(r["parent_session_id"]) or {}).get("end_reason") == "compression"}
+    chats = []
+    for tip in rows.values():
+        if tip["id"] in carried_on:
+            continue
+        chain = [tip]
+        while (up := rows.get(chain[-1]["parent_session_id"])) and up["end_reason"] == "compression" and up not in chain:
+            chain.append(up)
+        if chain[-1]["parent_session_id"] or any(r["created_source"] != "desktop" or r["hidden"] or r["archived"] for r in chain):
+            continue   # a side chat an agent started from another one, another surface's, or put away
+        if not any(r["id"] in said for r in chain):
+            continue
+        titles = (str(r["title"] or "").strip() for r in chain)
+        chats.append({
+            "id": tip["id"],
+            "title": next((t for t in titles if t and not t.startswith((_COMPACTION_NOTE_HEADER, _MERGED_PRIOR_HEADER))), _NO_TITLE),
+            "at": tip["last_activity_at"] or tip["started_at"],
+            "ids": [r["id"] for r in chain],
+        })
+    return sorted(chats, key=lambda c: c["at"] or 0, reverse=True)
+
+
+def _list_own_chats(hermes_home: Path) -> list[dict[str, Any]]:
+    db = hermes_home / "state.db"
+    if not db.exists():
+        return []
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return _own_chats(conn) or []
+    finally:
+        conn.close()
+
+
+def _open_own_chat(hermes_home: Path, chat_id: str, limit: int = 40) -> dict[str, Any] | None:
+    """One of Warwick's chats and what was said in it, or None if it isn't in his list. Any id the chat has had finds it."""
+    chat = next((c for c in _list_own_chats(hermes_home) if chat_id in c["ids"]), None)
+    if chat is None:
+        return None
+    thread = _read_shared_thread(hermes_home, limit, active_session_id=chat["id"])
+    return {**chat, "brain": _brain_of_model(thread.get("model")), "messages": thread["messages"]}
+
+
 def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id: str = "", shortened_at: float | None = None) -> dict[str, Any]:
     """Read the latest active JARVIS thread from Hermes's existing state.db (read-only)."""
     db = hermes_home / "state.db"
@@ -625,7 +720,9 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
             ).fetchone()
             found_active = row is not None
             seen_ids = {active_session_id}
-            while row is not None and "parent_session_id" in sess_cols:   # shortening can carry the chat on in a new session: follow it
+            while row is not None and "parent_session_id" in sess_cols and (   # a helper's chat also has a parent, but isn't this one carried on
+                "end_reason" not in sess_cols or conn.execute("SELECT end_reason FROM sessions WHERE id = ?", (row[0],)).fetchone()[0] == "compression"
+            ):   # shortening can carry the chat on in a new session: follow it
                 child = conn.execute(
                     f"SELECT id, model, title, {parent_col}, {started_col}, ({tok_expr}) FROM sessions WHERE parent_session_id = ? ORDER BY started_at DESC LIMIT 1",
                     (row[0],),
@@ -634,7 +731,10 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                     break
                 seen_ids.add(child[0])
                 row = child
-        if row is None:
+        own = _own_chats(conn) if row is None else None
+        if own:   # nothing open: carry on with the chat used last, never a hidden one or another agent's
+            row = conn.execute(f"SELECT id, model, title, {parent_col}, {started_col}, ({tok_expr}) FROM sessions WHERE id = ?", (own[0]["id"],)).fetchone()
+        if row is None and own is None:
             row = conn.execute(
                 f"SELECT s.id, s.model, s.title, {parent_col.replace('parent_session_id', 's.parent_session_id') if 'parent_session_id' in sess_cols else 'NULL'}, "
                 f"{started_col.replace('started_at', 's.started_at') if 'started_at' in sess_cols else 'NULL'}, "
@@ -643,7 +743,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 "WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant') AND (COALESCE(m.active, 1) = 1 OR COALESCE(m.compacted, 0) = 1)) "
                 "ORDER BY s.started_at DESC LIMIT 1"
             ).fetchone()
-        if row is None:
+        if row is None and own is None:
             row = conn.execute(
                 f"SELECT id, model, title, {parent_col}, {started_col}, ({tok_expr}) FROM sessions ORDER BY started_at DESC LIMIT 1"
             ).fetchone()
@@ -743,7 +843,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
             if brain_source_name:
                 item["brain_source_name"] = brain_source_name
             if role == "assistant":
-                item["brain"] = _infer_brain_from_text(txt, str(model or ""))
+                item["brain"] = _infer_brain_from_text(txt)
                 if finish == "interrupted":
                     item["stopped"] = True
                 turn_answer = item
@@ -839,6 +939,26 @@ class _SharedScreenHub:
         self.turn_stopped: bool = False
         self.event_seq: int = 0
         self.recent_events: list[dict[str, Any]] = []
+        self.left_sids: set[str] = set()   # chats this connection has moved on from: their late words go nowhere
+        self.rpc_sids: dict[int, str] = {}
+        self.open_chat: Callable[[str], dict[str, Any] | None] | None = None
+
+    def _move_to(self, session_id: str) -> None:
+        """Another chat is now the shared one. Nothing known about the last one may be taken for this one's."""
+        if self.live_session_id and self.live_session_id != session_id:
+            self.left_sids.add(self.live_session_id)
+        self.left_sids.discard(session_id)
+        self.execution_generation = None
+        self.revision = None
+        self.turn_in_flight = False
+        self.turn_stopped = False
+        self.inflight_user_text = ""
+        self.turn_brain_sources = []
+        self.turn_brain_names = []
+        self.shortened_at = 0.0
+        if not self.compress_in_flight:
+            self.compress_state = "idle"
+            self.compress_message = ""
 
     def _adopt_meta(self, obj: Any) -> None:
         if not isinstance(obj, dict):
@@ -901,6 +1021,7 @@ class _SharedScreenHub:
                     if not fut.done():
                         fut.set_result(msg)
                     continue
+                left = self.rpc_sids.pop(uid, "") in self.left_sids if uid is not None else False
                 has_pending = uid is not None and uid in self.pending_rpc
                 is_submit = uid is not None and uid in self.submit_rpc_uids
                 is_interrupt = uid is not None and uid in self.interrupt_rpc_uids
@@ -919,7 +1040,7 @@ class _SharedScreenHub:
                         self.turn_brain_sources = []
                         self.turn_brain_names = []
                     res = msg.get("result")
-                    if isinstance(res, dict):
+                    if isinstance(res, dict) and not left:
                         self._adopt_meta(res)
                         if res.get("session_id"):
                             self.live_session_id = str(res["session_id"])
@@ -981,11 +1102,18 @@ class _SharedScreenHub:
                     params = msg["params"]
                     evt_type = str(params.get("type") or "")
                     payload = dict(params.get("payload") or {})
+                    if str(params.get("session_id") or "") in self.left_sids:
+                        continue
                     self._adopt_meta(params)
                     self._adopt_meta(payload)
                     sid = str(params.get("session_id") or self.live_session_id)
-                    if evt_type == "tool.complete":
+                    if evt_type in ("tool.start", "tool.complete"):
                         t_name = str(payload.get("name") or payload.get("tool_name") or "")
+                        t_result = payload.get("result") if payload.get("result") is not None else payload.get("result_text")
+                        t_failed = evt_type == "tool.complete" and step_failed(t_result, bool(payload.get("is_error")))
+                        if not self.turn_stopped and (t_failed or evt_type == "tool.start"):
+                            await self.broadcast_event("jarvis.step", {"text": step_line(t_name, t_failed, t_result), "failed": t_failed})
+                    if evt_type == "tool.complete":
                         if is_brain_tool_name(t_name):
                             b_name, b_srcs = extract_brain_tool_sources(
                                 t_name,
@@ -1039,6 +1167,8 @@ class _SharedScreenHub:
             was_compressing = self.compress_in_flight
             if dropped:
                 self.upstream = None
+                self.left_sids.clear()
+                self.rpc_sids.clear()
                 self.live_session_id = ""   # it died with the connection; the next resume gets a new one
                 self.execution_generation = None
                 self.revision = None
@@ -1142,6 +1272,24 @@ class _SharedScreenHub:
             force_new = bool(params.pop("force_new", False))
             after_seq_raw = params.pop("after_seq", None)
             async with self.session_lock:
+                chat = None
+                if force_new and method == "session.resume":   # carry on from an older chat
+                    refuse = ""
+                    try:
+                        chat = await asyncio.to_thread(self.open_chat, str(params.get("session_id") or "")) if self.open_chat else None
+                        refuse = "" if chat else "That chat isn't in the list any more."
+                    except sqlite3.Error:
+                        refuse = "JARVIS's chats can't be read just now."
+                    if chat and self.stored_session_id in chat["ids"] and self.live_session_id:
+                        force_new = False   # it is the current one
+                    elif self.compress_in_flight:
+                        refuse = "JARVIS is still shortening the current chat. Send this when it has finished."
+                    elif self.turn_in_flight:
+                        refuse = "JARVIS is still answering in the current chat. Send this when it has finished, or press Stop there first."
+                    if refuse:
+                        await client_ws.send_text(json.dumps({"jsonrpc": "2.0", "id": orig_id, "error": {"code": 4090, "message": refuse}}))
+                        return
+                    params["session_id"] = chat["id"]
                 if self.live_session_id and not force_new:
                     shared_res: dict[str, Any] = {
                         "session_id": self.live_session_id,
@@ -1153,6 +1301,8 @@ class _SharedScreenHub:
                         shared_res["execution_generation"] = self.execution_generation
                     if self.revision is not None:
                         shared_res["revision"] = self.revision
+                    if chat:
+                        shared_res["thread"] = chat
                     await client_ws.send_text(json.dumps({
                         "jsonrpc": "2.0",
                         "id": orig_id,
@@ -1161,11 +1311,12 @@ class _SharedScreenHub:
                     if isinstance(after_seq_raw, int):
                         await self.replay_since(client_ws, after_seq_raw)
                     return
-                if force_new:
-                    self.execution_generation = None
-                    self.revision = None
+                if method == "session.resume" and not force_new and self.stored_session_id:
+                    params["session_id"] = self.stored_session_id   # a page that slept may still ask for the chat before this one
                 up_resp = await self.call_upstream(method, params)
                 res = up_resp.get("result")
+                if force_new and isinstance(res, dict) and res.get("session_id"):   # only once Hermes has agreed
+                    self._move_to(str(res["session_id"]))
                 if isinstance(res, dict):
                     self._adopt_meta(res)
                 if isinstance(res, dict) and res.get("session_id"):
@@ -1175,18 +1326,31 @@ class _SharedScreenHub:
                     elif method == "session.resume" and params.get("session_id"):
                         self.stored_session_id = str(params["session_id"])
                     res["seq"] = self.event_seq
+                    if chat:
+                        res["thread"] = chat
                 up_resp["id"] = orig_id
                 await client_ws.send_text(json.dumps(up_resp))
                 if force_new and isinstance(res, dict) and res.get("session_id"):
                     await self.broadcast_event(
                         "session.reset",
-                        {"session_id": self.live_session_id},
+                        {"session_id": self.live_session_id, "stored_session_id": self.stored_session_id, **({"thread": chat} if chat else {})},
                         skip=client_ws,
                         record=True,
                     )
                 elif isinstance(after_seq_raw, int):
                     await self.replay_since(client_ws, after_seq_raw)
                 return
+
+        if self.session_lock.locked():   # the chat is being changed: find out which one this is for
+            async with self.session_lock:
+                pass
+        if str(params.get("session_id") or "") in self.left_sids:
+            if orig_id is not None:
+                await client_ws.send_text(json.dumps({
+                    "jsonrpc": "2.0", "id": orig_id,
+                    "error": {"code": 4091, "message": "Another chat was opened on your other device, so this wasn't sent."},
+                }))
+            return
 
         if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress", "session.mutate", "session.stats", "session.account_usage"):
             params["session_id"] = self.live_session_id
@@ -1233,6 +1397,7 @@ class _SharedScreenHub:
 
         uid = self.next_uid
         self.next_uid += 1
+        self.rpc_sids[uid] = self.live_session_id
         if orig_id is not None:
             self.pending_rpc[uid] = (client_ws, orig_id)
         if method == "prompt.submit":
@@ -1281,6 +1446,8 @@ class _SharedScreenHub:
             task = self.upstream_task
             self.upstream = None
             self.upstream_task = None
+            self.left_sids.clear()
+            self.rpc_sids.clear()
             self.live_session_id = ""
             self.execution_generation = None
             self.revision = None
@@ -1325,6 +1492,7 @@ def create_app(
     dials_path = home / "plugin-data" / "jarvis-guard" / "dials.json"
     upstream_ws_base = (ws_upstream_url or _http_to_ws_url(webapp_url)).rstrip("/")
     hub = _SharedScreenHub(upstream_ws_base, webapp_url)
+    hub.open_chat = lambda chat_id: _open_own_chat(home, chat_id)
     hub.on_shortened = lambda stored_id, at: _remember_shortened(home, stored_id, at)
 
     def call_board(tool_name: str, args: dict[str, Any] | None = None) -> Any:
@@ -1413,6 +1581,28 @@ def create_app(
             "services": services,
         })
 
+    @app.get("/jarvis-api/chats")
+    async def past_chats(req: Request) -> JSONResponse:
+        await require_api_auth(req)
+        try:
+            chats = await asyncio.to_thread(_list_own_chats, home)
+        except sqlite3.Error as exc:
+            return JSONResponse({"chats": [], "error": f"Could not read JARVIS chat history (state.db): {exc}"})
+        now = next((c for c in chats if hub.stored_session_id in c["ids"]), None) if hub.stored_session_id else next(iter(chats), None)
+        return JSONResponse({"chats": [{**{k: c[k] for k in ("id", "title", "at")}, "current": c is now} for c in chats], "error": ""})
+
+    @app.get("/jarvis-api/chats/{chat_id}")
+    async def past_chat(chat_id: str, req: Request) -> JSONResponse:
+        """One older chat to look at. It only reads: nothing is sent to Hermes, so the chat that's open is not touched."""
+        await require_api_auth(req)
+        try:
+            chat = await asyncio.to_thread(_open_own_chat, home, chat_id, 2000)   # all of it: it's drawn once, not at every word
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail=f"Could not read JARVIS chat history (state.db): {exc}")
+        if chat is None:
+            raise HTTPException(status_code=404, detail="That chat isn't in the list any more.")
+        return JSONResponse(chat)
+
     @app.get("/jarvis-api/state")
     async def gui_state(req: Request) -> JSONResponse:
         await require_api_auth(req)
@@ -1433,7 +1623,7 @@ def create_app(
                 f"JARVIS stopped instead of moving to a paid route. Resets at {reset_label}."
             )
         return JSONResponse({
-            "active_brain": "Gemini" if "gemini" in thread.get("model", "").lower() else "Claude",
+            "active_brain": _brain_of_model(thread.get("model")),
             "active_model": thread.get("model") or "claude-sonnet-5-5",
             "voice": "Jarvis Voice 1 (local)",
             "available_brains": [
