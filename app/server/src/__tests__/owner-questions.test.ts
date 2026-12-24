@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -374,6 +374,62 @@ describeDb("GH-409 questions for the owner, both ways", () => {
     await db.update(issueThreadInteractions).set({ dismissedAt: new Date() }).where(eq(issueThreadInteractions.id, id));
     expect(await (await phone()).feed()).toEqual([]);
     expect(await waiting()).toMatchObject([{ id, state: "closed", answer: null, why: "It was put aside without an answer." }]);
+  });
+
+  const withdraw = (id: string) => request(as(f.asker)).post(`/api/issues/${f.card}/owner-questions/${id}/withdraw`).send({ reason: "Not now" });
+  const putAside = (id: string) => db.update(issueThreadInteractions).set({ dismissedAt: new Date() }).where(eq(issueThreadInteractions.id, id));
+  const closeThenReopen = async (status: "done" | "cancelled") => {
+    await db.update(issues).set({ status }).where(eq(issues.id, f.card));
+    await issueThreadInteractionService(db).expirePendingInteractionsForTerminalIssue({ id: f.card, companyId: f.companyId, status });
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.card));
+  };
+
+  it.each([
+    ["was withdrawn", withdraw],
+    ["was put aside", putAside],
+    ["ended with its finished card, now reopened", () => closeThenReopen("done")],
+    ["ended with its cancelled card, now reopened", () => closeThenReopen("cancelled")],
+  ])("GH-414 asks again as a new open question after the first %s, however often", async (_name, end) => {
+    const ids = [(await ask()).body.id as string];
+    for (let time = 0; time < 2; time++) {
+      await end(ids.at(-1)!);
+      const again = await ask();
+      expect(again.status).toBe(201);
+      expect(again.body.state).toBe("open");
+      expect(ids).not.toContain(again.body.id);
+      ids.push(again.body.id);
+    }
+    expect((await (await phone()).feed()).map((q) => q.id)).toEqual([ids.at(-1)]);
+    expect((await waiting()).filter((q) => q.state === "open").map((q) => q.id)).toEqual([ids.at(-1)]);
+  });
+
+  it("GH-414 the same request sent twice while it's open is one question, the first time and after an ending", async () => {
+    const open = async () => (await waiting()).filter((q) => q.state === "open");
+    for (let time = 0; time < 2; time++) {
+      const sent = await Promise.all([ask(), ask()]);
+      const [only, ...more] = await open();
+      expect(more).toEqual([]);
+      // Whichever comes second is given the same question, or shown that it is already open.
+      for (const res of sent) expect(res.status === 201 ? res.body.id : res.body.alike[0].id).toBe(only!.id);
+      expect((await ask()).status).toBe(409);
+      expect(await open()).toHaveLength(1);
+      await withdraw(only!.id);
+    }
+  });
+
+  it("GH-414 never says a question was asked when it has already ended", async () => {
+    // As if someone put it aside in the moment between saving it and reading it back.
+    await db.execute(sql`create function gh414_end() returns trigger language plpgsql as $$ begin new.dismissed_at := now(); return new; end $$`);
+    await db.execute(sql`create trigger gh414_end before insert on issue_thread_interactions for each row execute function gh414_end()`);
+    try {
+      const res = await ask();
+      expect(res.status).toBe(409);
+      expect(res.body.error).toContain("Ask it again");
+    } finally {
+      await db.execute(sql`drop trigger gh414_end on issue_thread_interactions`);
+      await db.execute(sql`drop function gh414_end()`);
+    }
+    expect((await ask()).body.state).toBe("open");
   });
 
   it("refuses to mark an open question as acted on", async () => {
