@@ -4,6 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>JARVIS</title>
+<meta name="theme-color" content="#050b14">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <style>
   *, *::before, *::after { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -472,6 +476,7 @@
   button#voiceNote { min-height: 44px; padding: 8px 18px; }
   .talk-btn { border-radius: var(--radius); background: var(--accent); font-family: var(--font-display); font-weight: 600; font-size: 16px; min-height: 46px; min-width: 84px; }
   .talk-btn.is-listening, .talk-btn.is-speaking { color: var(--accent-ink); }
+  .talk-btn.is-called { outline: 3px solid #ffffff; outline-offset: 3px; box-shadow: 0 0 22px 6px var(--accent); }   /* opened from the Talk link */
   .type-form { background: rgba(9, 22, 36, 0.8); border-radius: var(--radius); min-height: 46px; align-items: center; }
   .type-form:focus-within { border-color: var(--accent); }
   .type-input { font-size: 16px; }
@@ -733,13 +738,24 @@
     audioAbort: null,
     audioCtx: null,
     activeAudioSources: [],
+    link: (/^\?open=(talk|new)$/.exec(location.search || "") || [])[1] || "",   // a home-screen link still to be acted on. Nothing else in the address counts
+    linkTry: null,
+    firstLoad: null,
+    loaded: false,
+    leaving: false,   // on the way to sign in
+    talkFirst: false, // opened to talk: Talk is made obvious until he does something
     voiceNote: null,  // why the last answer wasn't heard, and what to play if it can still be
   };
+
+  function toSignIn() {   // a link still waiting comes back afterwards. One already used doesn't, and nothing else in the address is carried
+    app.leaving = true;
+    location.href = "/login?next=" + encodeURIComponent(location.pathname + (app.link ? `?open=${app.link}` : ""));
+  }
 
   async function apiJson(url, opts) {
     const res = await fetch(url, opts);
     if (res.status === 401) {
-      location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+      toSignIn();
       throw new Error("Sign in required (HTTP 401)");
     }
     let data = {};
@@ -801,6 +817,7 @@
       }
       render();
       if (!refreshUsageOnly && !th.db_error) {
+        app.loaded = true;
         ensureWs().catch(() => {});
       }
     } catch (err) {
@@ -926,6 +943,7 @@
 
   // Looking at an older chat only reads it, on this device. The current chat stays as it is, and stays connected.
   async function lookAt(id) {
+    app.link = "";   // he has chosen something else since
     const v = app.viewing = { id, title: "", at: null, messages: [{ role: "note", text: "Opening…" }], ready: false };
     app.drawer = null;
     app.refusal = "";
@@ -950,7 +968,7 @@
 
   function noteAddress() {   // so a reload comes back to the chat being looked at
     if (typeof history === "undefined") return;
-    history.replaceState(null, "", location.pathname + location.search + (app.viewing ? `#chat=${encodeURIComponent(app.viewing.id)}` : ""));
+    history.replaceState(null, "", location.pathname + (/^\?open=(talk|new)$/.test(location.search) && !app.link ? "" : location.search) + (app.viewing ? `#chat=${encodeURIComponent(app.viewing.id)}` : ""));
   }
 
   // Another chat is now the current one, on every device. Nothing known about the last one belongs to it.
@@ -974,6 +992,71 @@
     if (th && app.viewing && (app.viewing.id === th.id || (th.ids || []).includes(app.viewing.id))) {
       app.viewing = null;
       noteAddress();
+    }
+  }
+
+  async function startFresh(link) {
+    app.drawer = null;
+    app.voiceNote = null;
+    let done = false;
+    try {
+      const ws = await ensureWs();
+      const res = await rpcCall(ws, "session.create", {
+        profile: "jarvis",
+        source: "gui",
+        request_id: newClientId(),
+        force_new: true,
+        ...(link ? { from_link: true } : {}),
+      }, link ? 0 : undefined);   // for a link the server gives up by itself, and says so
+      takeUpChat(res || {});
+      app.viewing = null;
+      if (link && app.voiceState === "thinking") app.voiceState = "idle";   // the server says nothing is being answered
+      noteAddress();
+      done = true;
+    } catch (err) {
+      const why = String((err && err.message) || err);
+      app.refusal = link && /WebSocket closed/.test(why) ? "The connection dropped, so a new chat may not have started. If this is still the old one, press Usage, then Start fresh."
+        : /no new chat was started/.test(why) ? why : `Could not start fresh thread: ${why}`;
+    }
+    render();
+    return done;
+  }
+
+  // The Talk and New chat links (#404). A link only opens the screen a certain way: it never listens, types or sends.
+  // It stays in the address until JARVIS can be reached, then comes out just before it's acted on, so it can't happen twice.
+  async function tryLink() {
+    const link = app.link;
+    await (app.firstLoad ||= loadInitialState());
+    if (!app.loaded) { app.firstLoad = null; return false; }
+    try {
+      await ensureWs();
+    } catch {
+      if (link === "new" && app.link && !app.leaving) {
+        app.refusal = "Can't reach JARVIS yet. Your new chat will start when it answers.";
+        render();
+      }
+      return false;
+    }
+    if (!app.link) return false;
+    app.link = "";
+    noteAddress();
+    if (link === "new") return startFresh(true);
+    const using = document.activeElement;
+    if (app.talkFirst && app.voiceState === "idle" && (!using || using === document.body)) $("btnTalkStop").focus();
+    return true;
+  }
+
+  function takeUpLink() {
+    return app.linkTry ||= tryLink().finally(() => { app.linkTry = null; });
+  }
+
+  async function openFromLink() {
+    app.talkFirst = app.link === "talk";
+    for (let wait = 800; ; wait = Math.min(8000, wait * 1.6)) {
+      await takeUpLink();
+      if (!app.link || app.leaving) return;
+      await new Promise((r) => setTimeout(r, wait));
+      if (!app.link || app.leaving) return;
     }
   }
 
@@ -1226,7 +1309,7 @@
     app.wsReadyPromise = (async () => {
       const tRes = await fetch("/api/webapp/socket-ticket?socket=gateway&profile=jarvis", { method: "POST" });
       if (tRes.status === 401) {
-        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+        toSignIn();
         throw new Error("Sign in required to open JARVIS socket (HTTP 401)");
       }
       if (!tRes.ok) {
@@ -1558,6 +1641,13 @@
     const text = String(raw || "").trim();
     if (!text) return;
     app.voiceNote = null;
+    app.talkFirst = false;
+    if (app.link !== "talk" && (app.link || app.linkTry) && !(await takeUpLink())) {   // said for the new chat he asked for, so not put in the old one
+      $("typeInput").value = [text, $("typeInput").value].filter(Boolean).join(" ");
+      if (app.voiceState === "listening") app.voiceState = "idle";
+      render();
+      return;
+    }
     if (app.viewing && !(await carryOn(text))) return;
     const chat = app.freshChats;
     let submissionId = typeof opts.submissionId === "string" && opts.submissionId.trim()
@@ -1678,6 +1768,7 @@
       talkBtn.classList.add("is-listening");
       talkBtn.textContent = "Listening…";
     } else {
+      if (app.talkFirst) talkBtn.classList.add("is-called");
       talkBtn.textContent = "Talk";
     }
     $("liveTranscript").hidden = app.voiceState !== "listening";
@@ -2049,29 +2140,12 @@
           }
         }
       };
-      $("btnStartFresh").onclick = async () => {
-        app.drawer = null;
-        app.voiceNote = null;
-        try {
-          const ws = await ensureWs();
-          const res = await rpcCall(ws, "session.create", {
-            profile: "jarvis",
-            source: "gui",
-            request_id: newClientId(),
-            force_new: true,
-          });
-          takeUpChat(res || {});
-          app.viewing = null;
-          noteAddress();
-        } catch (err) {
-          app.refusal = `Could not start fresh thread: ${err.message || err}`;
-        }
-        render();
-      };
+      $("btnStartFresh").onclick = () => startFresh();
     }
   }
 
   $("btnTalkStop").onclick = async () => {
+    app.talkFirst = false;
     if (app.voiceState === "speaking") {
       await stopSpeechNow();
     } else if (app.voiceState === "thinking") {
@@ -2318,9 +2392,10 @@
   $("btnCloseDrawer").onclick = () => { app.drawer = null; render(); };
   $("drawerBackdrop").onclick = () => { app.drawer = null; render(); };
 
-  loadInitialState();
+  app.firstLoad = loadInitialState();
   const lookedAt = /^#chat=(.+)$/.exec(location.hash || "");
-  if (lookedAt) lookAt(decodeURIComponent(lookedAt[1]));
+  if (app.link) openFromLink();
+  else if (lookedAt) lookAt(decodeURIComponent(lookedAt[1]));
 })();
 </script>
 </body>
