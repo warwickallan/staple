@@ -3480,7 +3480,7 @@ with tempfile.TemporaryDirectory() as d:
         "current": _read_shared_thread(Path(d))["session_id"],
         "untouched": Path(d, "state.db").read_bytes() == before,
     }
-    c.execute("DELETE FROM sessions WHERE hidden = 0 AND archived = 0 AND created_source = 'desktop'"); c.commit()
+    c.execute("DELETE FROM sessions WHERE hidden = 0 AND archived = 0 AND created_source = 'desktop'"); c.commit(); c.close()
     out["none_left"] = _read_shared_thread(Path(d))["session_id"]
     Path(d, "state.db").write_text("not a database")
     out["broken"] = get("/jarvis-api/chats").json()
@@ -3546,7 +3546,7 @@ test('jarvis gui: #393 carrying on moves both devices to the older chat, never m
 ${HUB_393}
 async def main(d):
     c = make_db(d)
-    chat(c, "old", 1000, "Garden"); chat(c, "now", 2000, "Today"); chat(c, "test", 1500, "Hidden", hidden=1)
+    chat(c, "old", 1000, "Garden"); chat(c, "now", 2000, "Today"); chat(c, "test", 1500, "Hidden", hidden=1); c.close()
     out = {}
     hub, up, a, b = start(d)
     move = lambda page, i, sid: call(hub, page, i, "session.resume", session_id=sid, force_new=True)
