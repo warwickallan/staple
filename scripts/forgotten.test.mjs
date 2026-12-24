@@ -93,6 +93,7 @@ test('the list goes to the one folder, the screen shows counts, and private word
   assert.match(text, /Alfie: \(private chat, words left out\)/);
   assert.match(text, /Travers: \(private chat, words left out\)/);
   assert.match(text, /Warwick typed in the last 24 hours: 5\. A card was named after 1, 1 were only a few words, and 3 are listed/);
+  assert.ok(text.indexOf('NOT here: the Hermes agents, GPT') < text.indexOf('## '), 'what it cannot see is said before the list');
   assert.match(text, /STA-2 Gate \| waits on WARWICK: Pick a colour\n- STA-4 Fence \| waits on WARWICK: high or low\n- STA-1 Shed \| waits on an agent: More nails\n- STA-5 Path \| who it waits on is not filled in: read the card/);
   assert.match(text, /STA-7 \(private\) \(last moved/);
   assert.match(text, /- Moss: \d\d:\d\dZ STA-3/);
