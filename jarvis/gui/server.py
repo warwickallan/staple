@@ -21,7 +21,7 @@ import time
 from typing import Any, Awaitable, Callable
 import urllib.error
 import urllib.request
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -41,6 +41,17 @@ from brain_control import ALLOWED_BRAINS, parse_switch_intent, resolve_brain, un
 from character import load_character_state, set_dial  # noqa: E402
 from usage_report import build_daily_report  # noqa: E402
 from voice_client import summarize_for_speech  # noqa: E402
+
+# The only two links the screen takes (#404), matched whole: nothing else in an address is ever passed on.
+OPEN_LINKS = {"open=talk": "?open=talk", "open=new": "?open=new"}
+# What makes it open like an app. Only these are served from this folder.
+APP_FILES = {
+    "manifest.webmanifest": "application/manifest+json",
+    "icon.svg": "image/svg+xml",
+    "icon-192.png": "image/png",
+    "icon-512.png": "image/png",
+    "icon-maskable-512.png": "image/png",
+}
 
 CARD_ID_RE = __import__("re").compile(r"\b([A-Z]{2,6}-\d+)\b")
 _RE = __import__("re")
@@ -690,6 +701,23 @@ def _list_own_chats(hermes_home: Path) -> list[dict[str, Any]]:
         conn.close()
 
 
+def _chat_is_empty(hermes_home: Path, session_id: str) -> bool:
+    """Nothing has been said in this chat yet. Raises sqlite3.Error if the chats can't be read."""
+    db = hermes_home / "state.db"
+    if not db.exists():
+        return True
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+            return True   # not saved yet
+    finally:
+        conn.close()
+    thread = _read_shared_thread(hermes_home, active_session_id=session_id)
+    if thread["db_error"]:
+        raise sqlite3.OperationalError(thread["db_error"])
+    return not thread["messages"]
+
+
 def _open_own_chat(hermes_home: Path, chat_id: str, limit: int = 40) -> dict[str, Any] | None:
     """One of Warwick's chats and what was said in it, or None if it isn't in his list. Any id the chat has had finds it."""
     chat = next((c for c in _list_own_chats(hermes_home) if chat_id in c["ids"]), None)
@@ -942,6 +970,7 @@ class _SharedScreenHub:
         self.left_sids: set[str] = set()   # chats this connection has moved on from: their late words go nowhere
         self.rpc_sids: dict[int, str] = {}
         self.open_chat: Callable[[str], dict[str, Any] | None] | None = None
+        self.is_empty: Callable[[str], bool] | None = None
 
     def _move_to(self, session_id: str) -> None:
         """Another chat is now the shared one. Nothing known about the last one may be taken for this one's."""
@@ -1270,6 +1299,7 @@ class _SharedScreenHub:
 
         if method in ("session.create", "session.resume"):
             force_new = bool(params.pop("force_new", False))
+            from_link = bool(params.pop("from_link", False))
             after_seq_raw = params.pop("after_seq", None)
             async with self.session_lock:
                 chat = None
@@ -1290,6 +1320,20 @@ class _SharedScreenHub:
                         await client_ws.send_text(json.dumps({"jsonrpc": "2.0", "id": orig_id, "error": {"code": 4090, "message": refuse}}))
                         return
                     params["session_id"] = chat["id"]
+                if from_link and method == "session.create":   # the New chat link (#404): decided here, as a page that has just opened can't be sure what the others are doing
+                    refuse = ""
+                    try:
+                        if self.compress_in_flight:
+                            refuse = "JARVIS is still shortening the current chat, so no new chat was started."
+                        elif self.turn_in_flight:
+                            refuse = "JARVIS is still answering, so no new chat was started."
+                        elif self.live_session_id and self.stored_session_id and self.is_empty and await asyncio.to_thread(self.is_empty, self.stored_session_id):
+                            force_new = False   # the current one hasn't been used
+                    except sqlite3.Error:
+                        refuse = "JARVIS's chats can't be read just now, so no new chat was started."
+                    if refuse:
+                        await client_ws.send_text(json.dumps({"jsonrpc": "2.0", "id": orig_id, "error": {"code": 4090, "message": refuse}}))
+                        return
                 if self.live_session_id and not force_new:
                     shared_res: dict[str, Any] = {
                         "session_id": self.live_session_id,
@@ -1329,15 +1373,17 @@ class _SharedScreenHub:
                     if chat:
                         res["thread"] = chat
                 up_resp["id"] = orig_id
-                await client_ws.send_text(json.dumps(up_resp))
-                if force_new and isinstance(res, dict) and res.get("session_id"):
-                    await self.broadcast_event(
-                        "session.reset",
-                        {"session_id": self.live_session_id, "stored_session_id": self.stored_session_id, **({"thread": chat} if chat else {})},
-                        skip=client_ws,
-                        record=True,
-                    )
-                elif isinstance(after_seq_raw, int):
+                try:
+                    await client_ws.send_text(json.dumps(up_resp))
+                finally:   # the chat has moved even if the page that asked has gone: the others hear, and so does it when it's back
+                    if force_new and isinstance(res, dict) and res.get("session_id"):
+                        await self.broadcast_event(
+                            "session.reset",
+                            {"session_id": self.live_session_id, "stored_session_id": self.stored_session_id, **({"thread": chat} if chat else {})},
+                            skip=client_ws,
+                            record=True,
+                        )
+                if not force_new and isinstance(after_seq_raw, int):
                     await self.replay_since(client_ws, after_seq_raw)
                 return
 
@@ -1493,6 +1539,7 @@ def create_app(
     upstream_ws_base = (ws_upstream_url or _http_to_ws_url(webapp_url)).rstrip("/")
     hub = _SharedScreenHub(upstream_ws_base, webapp_url)
     hub.open_chat = lambda chat_id: _open_own_chat(home, chat_id)
+    hub.is_empty = lambda chat_id: _chat_is_empty(home, chat_id)
     hub.on_shortened = lambda stored_id, at: _remember_shortened(home, stored_id, at)
 
     def call_board(tool_name: str, args: dict[str, Any] | None = None) -> Any:
@@ -1546,9 +1593,17 @@ def create_app(
     @app.get("/", response_model=None)
     async def serve_index(req: Request) -> Response:
         if not await is_authenticated(req):
-            return RedirectResponse(url="/login?next=/", status_code=302)
+            link = OPEN_LINKS.get(req.url.query, "")
+            return RedirectResponse(url="/login?next=/" + quote(link, safe=""), status_code=302)
         html = (GUI_DIR / "index.html").read_text(encoding="utf-8")
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    # Open to anyone, like the sign-in page: a browser asks for the manifest without its sign-in, and there's nothing private in these.
+    def serve_app_file(name: str, media_type: str) -> Callable[[], Response]:
+        return lambda: Response((GUI_DIR / name).read_bytes(), media_type=media_type, headers={"Cache-Control": "no-cache"})
+
+    for name, media_type in APP_FILES.items():
+        app.add_api_route(f"/{name}", serve_app_file(name, media_type), methods=["GET"], response_model=None)
 
     @app.get("/jarvis-api/health")
     async def health() -> JSONResponse:

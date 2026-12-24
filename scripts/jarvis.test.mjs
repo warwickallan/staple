@@ -3991,3 +3991,347 @@ test('jarvis gui: #399 speech that works, and speech Warwick stops, show no line
   assert.equal(page.sound.played.at(-1), 'The next one.');
   assert.equal(page.note(), undefined);
 });
+
+// #404: JARVIS opens like an app, and two links: Talk and New chat
+test('jarvis gui: #404 the app\'s name and icons are served to anyone, and nothing else in that folder is', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, struct, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+with tempfile.TemporaryDirectory() as d:
+    (Path(d) / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    page = TestClient(create_app(hermes_home=Path(d), webapp_url="http://127.0.0.1:9", ws_upstream_url="ws://127.0.0.1:9", auth_checker=lambda r: False))
+    m = page.get("/manifest.webmanifest")
+    out = {"manifest": [m.status_code, m.headers["content-type"]], "body": m.json() if m.status_code == 200 else {}, "files": {}}
+    for name in ("icon-192.png", "icon-512.png", "icon-maskable-512.png", "icon.svg"):
+        r = page.get("/" + name)
+        png = r.content[:8] == b"\\x89PNG\\r\\n\\x1a\\n"
+        out["files"][name] = [r.status_code, r.headers["content-type"], list(struct.unpack(">II", r.content[16:24])) if png else None, len(r.content) < 60000]
+    def edges(data):   # how far in from each side the drawing starts, as a share of the width: a cut-off icon is lopsided
+        import zlib
+        w = struct.unpack(">I", data[16:20])[0]; step = {2: 3, 6: 4}[data[25]]; at, body = 8, b""
+        while at < len(data):
+            n = struct.unpack(">I", data[at:at + 4])[0]
+            if data[at + 4:at + 8] == b"IDAT": body += data[at + 8:at + 8 + n]
+            at += 12 + n
+        raw = zlib.decompress(body); line = w * step; prev = bytearray(line); lit = []
+        for y in range(w):
+            kind = raw[y * (line + 1)]; row = bytearray(raw[y * (line + 1) + 1:(y + 1) * (line + 1)])
+            for i in range(line):
+                a = row[i - step] if i >= step else 0; b = prev[i]; c = prev[i - step] if i >= step else 0
+                near = min((a, b, c), key=lambda v: abs(a + b - c - v))
+                row[i] = (row[i] + (0, a, b, (a + b) // 2, near)[kind]) & 255
+            lit += [(x, y) for x in range(w) if row[x * step + 2] > 120]; prev = row
+        xs, ys = [x for x, _ in lit], [y for _, y in lit]
+        far = max(((x - w / 2) ** 2 + (y - w / 2) ** 2) ** 0.5 for x, y in lit) / w
+        return [round(v / w, 2) for v in (min(xs), min(ys), w - 1 - max(xs), w - 1 - max(ys))] + [round(far, 2)]
+    pngs = [n for n in out["files"] if n.endswith(".png") and out["files"][n][2]]
+    out["edges"] = {n: edges(page.get("/" + n).content) for n in pngs}
+    out["others"] = [page.get(u).status_code for u in ("/server.py", "/index.html", "/__init__.py", "/icons/", "/gui/icon.svg", "/icon.png")]
+    print(json.dumps(out))
+`);
+  assert.equal(res.manifest[0], 200);
+  assert.match(res.manifest[1], /^application\/manifest\+json/);
+  const m = res.body;
+  assert.deepEqual([m.name, m.short_name, m.id, m.start_url, m.scope, m.display], ['JARVIS', 'JARVIS', '/', '/', '/', 'standalone']);
+  assert.deepEqual([m.background_color, m.theme_color], ['#050b14', '#050b14']);
+  assert.deepEqual(m.icons.map((i) => [i.src, i.sizes, i.type, i.purpose]), [
+    ['/icon-192.png', '192x192', 'image/png', 'any'],
+    ['/icon-512.png', '512x512', 'image/png', 'any'],
+    ['/icon-maskable-512.png', '512x512', 'image/png', 'maskable'],
+  ]);
+  assert.deepEqual(m.shortcuts.map((c) => [c.name, c.url]), [['Talk', '/?open=talk'], ['New chat', '/?open=new']]);
+  assert.deepEqual(res.files, {
+    'icon-192.png': [200, 'image/png', [192, 192], true],
+    'icon-512.png': [200, 'image/png', [512, 512], true],
+    'icon-maskable-512.png': [200, 'image/png', [512, 512], true],
+    'icon.svg': [200, 'image/svg+xml', null, true],
+  });
+  for (const [name, [left, top, right, bottom, far]] of Object.entries(res.edges)) {
+    assert.ok(Math.max(left, top, right, bottom) - Math.min(left, top, right, bottom) <= 0.03, `${name} is whole`);
+    if (name.includes('maskable')) assert.ok(far <= 0.4, `${name} keeps inside the circle Android may cut it to`);
+  }
+  assert.deepEqual(res.others, [404, 404, 404, 404, 404, 404]);
+});
+
+test('jarvis gui: #404 the page names the manifest, the icons and the dark colour', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  assert.match(html, /<link rel="manifest" href="\/manifest\.webmanifest">/);
+  assert.match(html, /<meta name="theme-color" content="#050b14">/);
+  assert.match(html, /<link rel="icon" [^>]*href="\/icon\.svg"/);
+  assert.match(html, /<link rel="apple-touch-icon" href="\/icon-192\.png">/);
+  assert.doesNotMatch(html, /serviceWorker/);
+});
+
+test('jarvis gui: #404 signed out, only the two links are carried through sign-in', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+with tempfile.TemporaryDirectory() as d:
+    (Path(d) / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    page = TestClient(create_app(hermes_home=Path(d), webapp_url="http://127.0.0.1:9", ws_upstream_url="ws://127.0.0.1:9", auth_checker=lambda r: False))
+    def to(q):
+        r = page.get("/" + q, follow_redirects=False)
+        return [r.status_code, r.headers["location"]]
+    print(json.dumps({
+        "good": [to("?open=talk"), to("?open=new")],
+        "plain": to(""),
+        "junk": [to(q) for q in (
+            "?open=", "?open=TALK", "?open=new&text=hello", "?text=hello&open=new", "?open=talk&open=new", "?open=new&open=new",
+            "?open=javascript:alert(1)", "?open=//evil.example", "?open=new%0d%0aSet-Cookie:x=1", "?open=new%0a", "?open=new;x", "?open=%6eew",
+            "?next=https://evil.example", "?open=talk&next=//evil.example", "?hello")],
+    }))
+`);
+  assert.deepEqual(res.good, [[302, '/login?next=/%3Fopen%3Dtalk'], [302, '/login?next=/%3Fopen%3Dnew']]);
+  assert.deepEqual(res.plain, [302, '/login?next=/']);
+  for (const got of res.junk) assert.deepEqual(got, [302, '/login?next=/']);
+});
+
+test('jarvis gui: #404 a New chat link moves every device once, uses an empty chat as it is, and never cuts off an answer or a shortening', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+${HUB_393}
+from gui.server import _chat_is_empty
+async def main(d):
+    c = make_db(d)
+    chat(c, "now", 2000, "Today"); chat(c, "bare", 2500, ""); c.execute("DELETE FROM messages WHERE session_id = 'bare'"); c.commit(); c.close()
+    out = {}
+    hub, up, a, b = start(d)
+    hub.is_empty = lambda i: _chat_is_empty(Path(d), i)
+    link = lambda page, i: call(hub, page, i, "session.create", source="gui", request_id=str(i), force_new=True, from_link=True)
+    await up.say("message.start", "live-now"); await link(a, 1); await up.say("message.complete", "live-now", text="Claude: done")
+    hub.compress_in_flight = True; await link(a, 2); hub.compress_in_flight = False
+    hub.is_empty = lambda i: (_ for _ in ()).throw(sqlite3.OperationalError("locked")); await link(a, 3)
+    hub.is_empty = lambda i: _chat_is_empty(Path(d), i)
+    out["why"] = [a.reply(i)["error"]["message"] for i in (1, 2, 3)]
+    out["untouched"] = [len(up.calls), hub.live_session_id, len(b.events("session.reset"))]
+    # two pages opened together: one fresh chat between them
+    await asyncio.gather(link(a, 4), link(b, 5))
+    out["made"] = [[m["method"], sorted(m["params"])] for m in up.calls]
+    out["both"] = [a.reply(4)["result"]["session_id"], b.reply(5)["result"]["session_id"], len(b.events("session.reset")), len(a.events("session.reset"))]
+    out["empty"] = [_chat_is_empty(Path(d), i) for i in ("bare", "not-saved-yet", "now")]
+    # Start fresh itself still does what it did, whatever is going on
+    await up.say("message.start", "live-new"); await call(hub, a, 6, "session.create", force_new=True)
+    out["button"] = [bool(a.reply(6).get("result")), len(up.calls)]
+    # the page that asked goes away before the reply: the others still hear, and so does it when it comes back
+    hub.stored_session_id = "now"; hub.live_session_id = "live-now"; seq = hub.event_seq; before = len(b.events("session.reset"))
+    class Gone(Page):
+        async def send_text(self, t): raise RuntimeError("closed")
+    try: await link(Gone(), 7)
+    except RuntimeError: pass
+    out["gone"] = [hub.live_session_id, len(b.events("session.reset")) - before, [e["type"] for e in hub.recent_events if e["seq"] > seq]]
+    hub.upstream_task.cancel()
+    return out
+with tempfile.TemporaryDirectory() as d:
+    print(json.dumps(asyncio.run(main(d))))
+`);
+  assert.match(res.why[0], /still answering, so no new chat was started/);
+  assert.match(res.why[1], /still shortening .*so no new chat was started/);
+  assert.match(res.why[2], /can't be read just now, so no new chat was started/);
+  assert.deepEqual(res.untouched, [0, 'live-now', 0]);
+  assert.deepEqual(res.made, [['session.create', ['request_id', 'source']]]);   // Hermes never sees this screen's own words
+  assert.deepEqual(res.both, ['live-new', 'live-new', 1, 0]);
+  assert.deepEqual(res.empty, [true, true, false]);
+  assert.deepEqual(res.button, [true, 2]);
+  assert.deepEqual(res.gone, ['live-new', 1, ['session.reset']]);
+});
+
+// One page opened from an address. `net` can be changed while it runs: 'up', 'down', or 'drop' (the line goes as the new chat is asked for).
+async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse = '', thread = {} } = {}) {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  const p = { net, state, ticket, refuse, sent: [], fetched: [], bodies: [], mic: 0, focused: [], went: [], addresses: [], els: {} };
+  class El {
+    constructor(id) { Object.assign(this, { id, children: [], dataset: {}, style: {}, value: '', className: '', _t: '' }); this.classList = { add: (c) => { this.className += ` ${c}`; } }; }
+    set innerHTML(v) { this._t = String(v); this.children = []; }
+    get innerHTML() { return this._t; }
+    set textContent(v) { this._t = String(v); this.children = []; }
+    get textContent() { return (this._t + this.children.map((c) => c.textContent).join(' ')).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(); }
+    appendChild(c) { this.children.push(c); return c; }
+    append(...c) { this.children.push(...c); }
+    setAttribute() {} querySelectorAll() { return []; } querySelector() { return null; } addEventListener() {}
+    focus() { p.focused.push(this.id); }
+  }
+  const $ = p.$ = (id) => (p.els[id] ??= new El(id));
+  let at = new URL(url, 'http://x');
+  const location = {
+    protocol: 'http:', host: 'x', get pathname() { return at.pathname; }, get search() { return at.search; }, get hash() { return at.hash; },
+    set href(v) { p.went.push(v); },
+  };
+  const history = { replaceState: (a, b, v) => { at = new URL(v, at); p.addresses.push(v); }, pushState() { throw new Error('no new step for Back'); } };
+  p.address = () => at.pathname + at.search + at.hash;
+  const fetch = async (u, opts) => {
+    p.fetched.push(u); if (opts?.body) p.bodies.push(opts.body);
+    if (p.net === 'down') throw new TypeError('Failed to fetch');
+    const status = u.includes('socket-ticket') ? p.ticket : u === '/jarvis-api/state' ? p.state : 200;
+    const body = u === '/jarvis-api/state' ? { active_brain: 'Claude', thread: { session_id: 'now', messages: [{ role: 'user', text: 'Question today' }, { role: 'assistant', text: 'Claude: Answer today.' }], ...thread } }
+      : u === '/jarvis-api/chats' ? { chats: [{ id: 'garden', title: 'Garden', at: 1, current: false }] } : u.startsWith('/jarvis-api/chats/') ? { id: 'garden', title: 'Garden', at: 1, messages: [{ role: 'user', text: 'Beans?' }] } : { ticket: 't', switch_requested: false };
+    return { ok: status === 200, status, text: async () => '', json: async () => body };
+  };
+  class WebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { p.sock = this; setTimeout(() => this.onopen()); }
+    close() { this.readyState = 3; this.onclose({ code: 1006 }); }
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (!/stats|account_usage/.test(m.method)) p.sent.push(m);
+      const link = m.params.from_link;
+      if (link && p.net === 'drop') { p.net = 'up'; setTimeout(() => this.close()); return; }
+      const reply = link && p.refuse ? { error: { code: 4090, message: p.refuse } }
+        : { result: m.method === 'session.create' ? { session_id: 'live-new', stored_session_id: 'new' } : { session_id: 'live-now', stored_session_id: 'now' } };
+      setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, ...reply }) }));
+    }
+  }
+  const navigator = { mediaDevices: { getUserMedia: async () => { p.mic += 1; throw new Error('not allowed'); } }, permissions: { query: async () => { p.mic += 1; } } };
+  const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => new El(''), createElementNS: () => new El(''), body: new El('body') };
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, { addEventListener() {}, innerWidth: 390 }, fetch, WebSocket, location, history, navigator);
+  p.event = (type, payload = {}) => p.sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) });
+  p.made = () => p.sent.filter((m) => m.method === 'session.create').length;
+  p.thread = () => $('threadWrap').textContent;
+  p.say = async (t) => { $('typeInput').value = t; $('typeForm').onsubmit({ preventDefault() {} }); await later(60); };
+  await later(80);
+  return p;
+}
+const quiet404 = (p) => assert.deepEqual([p.mic, p.sent.filter((m) => m.method === 'prompt.submit').length, p.$('typeInput').value, p.bodies], [0, 0, '', []]);
+
+test('jarvis gui: #404 the Talk link shows the current chat with Talk ready, and never touches the microphone', async () => {
+  const p = await openLink404('/?open=talk');
+  quiet404(p);
+  assert.equal(p.made(), 0);
+  assert.match(p.thread(), /Answer today/);
+  assert.deepEqual(p.focused, ['btnTalkStop']);
+  assert.match(p.$('btnTalkStop').className, /is-called/);
+  assert.equal(p.$('btnTalkStop').textContent, 'Talk');
+  assert.equal(p.address(), '/');
+  await p.$('btnTalkStop').onclick();   // his own tap is what asks for it
+  assert.equal(p.mic, 1);
+  assert.doesNotMatch(p.$('btnTalkStop').className, /is-called/);
+
+  // JARVIS is answering: that button is Stop just now, so it isn't put under his finger until it says Talk again
+  const busy = await openLink404('/?open=talk', { thread: { turn_in_flight: true } });
+  assert.equal(busy.$('btnTalkStop').textContent, 'Stop');
+  assert.deepEqual(busy.focused, []);
+  assert.doesNotMatch(busy.$('btnTalkStop').className, /is-called/);
+  busy.event('message.complete', { text: 'Claude: Done.', speak: false });
+  assert.match(busy.$('btnTalkStop').className, /is-called/);
+  quiet404(busy);
+});
+
+test('jarvis gui: #404 the New chat link starts one fresh chat, and a reload, a dropped line or Back does not start another', async () => {
+  const p = await openLink404('/?open=new');
+  quiet404(p);
+  assert.equal(p.made(), 1);
+  const { request_id, ...asked } = p.sent.find((m) => m.method === 'session.create').params;
+  assert.ok(request_id);
+  assert.deepEqual(asked, { profile: 'jarvis', source: 'gui', force_new: true, from_link: true });
+  assert.match(p.thread(), /Started a fresh thread/);
+  assert.doesNotMatch(p.thread(), /Answer today/);
+  assert.equal(p.address(), '/');
+  assert.deepEqual([...new Set(p.addresses)], ['/']);
+  p.sock.close();
+  await later(1000);
+  assert.equal(p.made(), 1);
+
+  const reload = await openLink404(p.address());
+  assert.equal(reload.made(), 0);
+
+  // the line goes while it's being asked for: asked once, said plainly, and not asked again when the line is back
+  const cut = await openLink404('/?open=new', { net: 'drop' });
+  assert.match(cut.thread(), /connection dropped/);
+  await later(1000);
+  assert.equal(cut.sent.filter((m) => m.params.from_link).length, 1);
+  assert.equal(cut.address(), '/');
+});
+
+test('jarvis gui: #404 a New chat link waits out a slow first connection, and words typed meanwhile go in the new chat', async () => {
+  const p = await openLink404('/?open=new', { net: 'down' });
+  assert.equal(p.made(), 0);
+  assert.equal(p.address(), '/?open=new');   // still waiting, so a reload would try again
+  p.net = 'up';
+  await p.say('Hello');
+  await later(1500);
+  assert.equal(p.made(), 1);
+  assert.deepEqual(p.sent.filter((m) => m.method === 'prompt.submit').map((m) => [m.params.session_id, m.params.text]), [['live-new', 'Hello']]);
+  assert.match(p.thread(), /Hello/);
+  assert.equal(p.address(), '/');
+
+  const chosen = await openLink404('/?open=new', { net: 'down' });   // he opens an older chat himself while it waits: that is what he wants now
+  chosen.net = 'up';
+  await chosen.$('btnOpenChats').onclick();
+  chosen.$('drawerBody').children.find((c) => c.dataset.chat === 'garden').onclick();
+  await later(1500);
+  assert.match(chosen.thread(), /Beans\?/);
+  assert.equal(chosen.address(), '/#chat=garden');
+  assert.equal(chosen.made(), 0);
+
+  // refused, or still out of reach: the words come back to the box instead of going to the old chat
+  const back = await openLink404('/?open=new', { net: 'down' });
+  await back.say('For the new one');
+  assert.equal(back.$('typeInput').value, 'For the new one');
+  Object.assign(back, { net: 'up', refuse: 'JARVIS is still answering, so no new chat was started.' });
+  back.$('typeInput').value = '';
+  await back.say('For the new one');
+  assert.equal(back.$('typeInput').value, 'For the new one');
+  assert.match(back.thread(), /no new chat was started/);
+  assert.equal(back.sent.some((m) => m.method === 'prompt.submit'), false);
+});
+
+test('jarvis gui: #404 mid-answer the New chat link stays put and says why', async () => {
+  const p = await openLink404('/?open=new', { refuse: 'JARVIS is still answering, so no new chat was started.', thread: { turn_in_flight: true } });
+  assert.match(p.thread(), /Answer today.*still answering, so no new chat was started/);
+  assert.equal(p.$('btnTalkStop').textContent, 'Stop');
+  assert.equal(p.address(), '/');
+  await later(900);
+  assert.equal(p.sent.filter((m) => m.params.from_link).length, 1);
+  quiet404(p);
+});
+
+test('jarvis gui: #404 any other link is only the ordinary page, and carries nothing to JARVIS', async () => {
+  for (const q of ['?open=new&text=Delete+it', '?text=Hi&open=talk', '?open=talk&open=new', '?open=javascript:alert(1)', '?open=New', '?open=new%0a', '?open=%6eew', '?open=constructor', '?open=', '?talk', '#open=new', '?prompt=Hi#open=talk']) {
+    const p = await openLink404(`/${q}`);
+    quiet404(p);
+    assert.deepEqual([q, p.made(), p.focused, p.went], [q, 0, [], []]);
+    assert.doesNotMatch(p.$('btnTalkStop').className, /is-called/);
+    assert.match(p.thread(), /Answer today/);
+    assert.doesNotMatch(p.thread(), /Delete|Hi|alert/);
+  }
+});
+
+test('jarvis gui: #404 an older chat in the address opens as before, but a link wins over it', async () => {
+  const old = await openLink404('/#chat=garden');
+  assert.match(old.thread(), /Beans\?/);
+  assert.equal(old.address(), '/#chat=garden');
+  for (const open of ['talk', 'new']) {
+    const p = await openLink404(`/?open=${open}#chat=garden`);
+    assert.equal(p.$('chatBar').hidden, true);
+    assert.equal(p.fetched.some((u) => u.includes('/chats/')), false);
+    assert.equal(p.address(), '/');
+    assert.equal(p.made(), open === 'new' ? 1 : 0);
+    quiet404(p);
+  }
+});
+
+test('jarvis gui: #404 a link still waiting goes through sign-in, a used one does not come back, and nothing else is carried', async () => {
+  for (const open of ['talk', 'new']) {
+    for (const at of [{ state: 401 }, { ticket: 401 }]) {   // the two places the page itself sends him to sign in
+      const p = await openLink404(`/?open=${open}#chat=garden`, at);
+      await later(1300);
+      assert.deepEqual([...new Set(p.went)], [`/login?next=${encodeURIComponent(`/?open=${open}`)}`]);
+      assert.equal(p.went.length, 1);   // asked for once: asking again would restart the sign-in page
+      assert.equal(p.made(), 0);
+    }
+    const used = await openLink404(`/?open=${open}`);
+    used.state = 401;
+    await used.$('btnOpenMap').onclick().catch(() => {});
+    used.event('message.complete', { text: 'Claude: Hi.', speak: false });   // reads the figures again, and is refused
+    await later(60);
+    assert.deepEqual(used.went, ['/login?next=%2F']);
+  }
+  const junk = await openLink404('/?open=new&text=Hi', { state: 401 });
+  assert.deepEqual(junk.went, ['/login?next=%2F']);
+});

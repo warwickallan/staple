@@ -1,0 +1,12 @@
+<!-- JARVIS's icon (#404), our own design. The PNGs are this drawn at 192 and 512; the maskable one shows it from further back (viewBox -10 -10 532 532), so a round mask cuts nothing off. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="30 30 452 452" fill="none">
+  <path fill="#050b14" d="M-52-52h616v616H-52z"/>
+  <circle cx="256" cy="256" r="172" fill="#0b2536"/>
+  <circle cx="256" cy="256" r="196" stroke="#6fdcf5" stroke-width="7" opacity=".55"/>
+  <path d="M82.9 164.0A196 196 0 0 1 376.7 101.5" stroke="#c9f5ff" stroke-width="22"/>
+  <path d="M410.5 376.7A196 196 0 0 1 170.1 432.2" stroke="#6fdcf5" stroke-width="22"/>
+  <path d="M378.7 173.2A148 148 0 1 1 127.8 182.0" stroke="#64b2f2" stroke-width="26" opacity="0.8"/>
+  <path d="M157.0 146.0A148 148 0 0 1 347.1 139.4" stroke="#ffb52e" stroke-width="14"/>
+  <circle cx="256" cy="256" r="118" fill="#040a11" stroke="#6fdcf5" stroke-width="8"/>
+  <path d="M296 186v86a42 42 0 0 1-82 14" stroke="#fff" stroke-width="32" stroke-linecap="round"/>
+</svg>
