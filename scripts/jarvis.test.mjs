@@ -3663,7 +3663,7 @@ with tempfile.TemporaryDirectory() as d:
 });
 
 // The real page's script on a small made-up document, with a made-up server behind it.
-async function openPage393({ hash = '', refuse = '' } = {}) {
+async function openPage393({ hash = '', refuse = '', sound = null } = {}) {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   const els = {}, calls = [], fetched = [], socks = [];
@@ -3694,8 +3694,9 @@ async function openPage393({ hash = '', refuse = '' } = {}) {
   };
   const chatOf = (id) => ({ ...chats.find((c) => c.id === id), brain: id === 'garden' ? 'Gemini' : 'Claude', messages: threads[id].map((m) => ({ ...m })) });
   let moved = '';   // the chat now in use, once one has been carried on
-  const fetch = async (url) => {
+  const fetch = async (url, opts) => {
     fetched.push(url);
+    if (sound && url.endsWith('/voice/tts')) return sound.answer(JSON.parse(opts.body).text, opts.signal);
     const id = (url.match(/^\/jarvis-api\/chats\/(.+)$/) || [])[1];
     const body = url === '/jarvis-api/chats' ? { chats, error: '' } : id ? chatOf(id)
       : url === '/jarvis-api/state' ? moved ? { active_brain: chatOf(moved).brain, thread: { session_id: moved, messages: chatOf(moved).messages } } : { active_brain: 'Claude', thread: { session_id: 'now', messages: [{ role: 'user', text: 'Question today' }, { role: 'assistant', text: 'Claude: Answer today.', brain: 'Claude' }] } }
@@ -3719,9 +3720,9 @@ async function openPage393({ hash = '', refuse = '' } = {}) {
   const location = { protocol: 'http:', host: 'x', pathname: '/', search: '', hash };
   const history = { replaceState: (a, b, url) => { location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; } };
   const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => new El(), createElementNS: () => new El(), body: new El() };
-  const window = { addEventListener() {}, innerWidth: 1200 };
+  const window = { addEventListener() {}, innerWidth: 1200, AudioContext: sound?.AudioContext };
   const wait = () => new Promise((r) => setTimeout(r, 40));
-  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', script)(document, window, fetch, WebSocket, location, history);
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, window, fetch, WebSocket, location, history, sound?.navigator ?? navigator);
   await wait(); await wait();
   const rows = () => $('drawerBody').children.flatMap((c) => [c, ...c.children]).filter((c) => c.dataset.chat);
   return {
@@ -3842,4 +3843,151 @@ test('jarvis gui: #393 one plain line says what JARVIS is doing, and goes when i
   begin(); page.event('session.reset', { session_id: 'live-new' }); page.event('message.start');
   assert.equal(page.label(), 'Thinking…');
   assert.doesNotMatch(page.thread() + page.label(), /mcp__|private/);
+});
+
+// A made-up voice service and speaker. `page` is what the browser allows: 'touched', 'untouched' (sound held back, and
+// resume() never finishes) or 'slow' (allowed, but takes 300 ms). `voice` is what the server sends back for speech.
+function madeUpSound({ page = 'touched', voice = 'on' } = {}) {
+  const played = [], asked = [];
+  const s = { page, voice, played, asked, navigator: { userActivation: { get hasBeenActive() { return s.page === 'touched'; } } } };
+  s.AudioContext = class {
+    state = 'suspended'; currentTime = 0; destination = {};
+    resume() {
+      if (s.page === 'untouched') return new Promise(() => {});
+      return new Promise((r) => setTimeout(() => { this.state = 'running'; r(); }, s.page === 'slow' ? 300 : 1));
+    }
+    createBuffer(_, n) { const data = new Float32Array(n); return { duration: n / 24000, getChannelData: () => data }; }
+    createBufferSource() {
+      const src = { connect() {}, stop: () => src.onended?.(), start: () => { played.push(src.said); setTimeout(() => src.onended?.(), 60); } };
+      src.said = s.now;
+      return src;
+    }
+  };
+  const words = (t) => new TextEncoder().encode(t);
+  s.answer = async (text, signal) => {
+    asked.push(text);
+    s.now = text;
+    const head = { ok: true, status: 200, headers: { get: (h) => (h === 'X-Jarvis-Spoken-Chars' ? String(text.length) : 'false') }, text: async () => 'SECRETDETAIL' };
+    if (s.voice === '502') return { ...head, ok: false, status: 502 };
+    if (s.voice === 'unreachable') throw new TypeError('Failed to fetch SECRETDETAIL');
+    const pcm = new Uint8Array(12000).map((_, i) => (i * 37) % 251);
+    const parts = { on: [pcm, pcm], refused: ['break'], empty: [], 'error page': [words('{"detail":"SECRETDETAIL"}')], 'part-way': [pcm, 'break'], 'cut short': [pcm], 'slow part-way': [pcm, 'wait', 'break'], long: [pcm, 'hold'] }[s.voice].slice();
+    return { ...head, body: { getReader: () => ({ read: async () => {
+      if (signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      if (parts[0] === 'wait') { parts.shift(); await new Promise((r) => setTimeout(r, 120)); }
+      if (parts[0] === 'hold') return new Promise((_, no) => signal.addEventListener('abort', () => no(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+      if (parts[0] === 'break') throw new TypeError('network error SECRETDETAIL');
+      return parts.length ? { value: parts.shift(), done: false } : { done: true };
+    } }) } };
+  };
+  return s;
+}
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+async function answered399(opts, text = 'Claude: Two things.') {
+  const sound = madeUpSound(opts);
+  const page = await openPage393({ sound });
+  page.sound = sound;
+  page.note = () => page.$('threadWrap').children.find((c) => c.id === 'voiceNote');
+  page.answer = async (t, extra = {}) => { page.event('message.start'); page.event('message.complete', { text: t, ...extra }); await later(120); };
+  await page.answer(text);
+  return page;
+}
+
+test('jarvis gui: #399 sound held back on an untouched page goes back to Ready, and one tap plays that answer once', async () => {
+  for (const voice of ['on', 'refused']) {
+    const page = await answered399({ page: 'untouched', voice });
+    await later(1600);
+    assert.match(page.label(), /^Ready/, `voice ${voice}`);
+    assert.equal(page.note().textContent, 'Tap to hear JARVIS');
+    assert.deepEqual(page.sound.played, []);
+    page.sound.page = 'touched';   // the tap is also what lets the browser play
+    page.note().onclick();
+    assert.equal(page.note(), undefined);   // gone at once, so a second tap can't play it again
+    assert.match(page.label(), /^Speaking/);
+    await later(200);
+    assert.match(page.label(), /^Ready/);
+    assert.deepEqual(page.sound.asked, ['Two things.', 'Two things.']);   // from the start
+    assert.deepEqual(page.sound.played, voice === 'on' ? ['Two things.', 'Two things.'] : []);   // its two pieces, once each
+    assert.equal(page.note()?.textContent, voice === 'on' ? undefined : "JARVIS's voice is off, so this answer is text only.");
+  }
+  const slow = await answered399({ page: 'slow' });   // allowed, only slow: not called blocked
+  await later(450);
+  assert.equal(slow.sound.played.length, 2);
+  assert.equal(slow.note(), undefined);
+  assert.match(slow.label(), /^Ready/);
+});
+
+test('jarvis gui: #399 an answer that was held back is never offered once Warwick or the chat has moved on', async () => {
+  const moves = {
+    'a new message': (p) => p.say('Something else'),
+    'a message from the other device': (p) => p.event('user.message', { text: 'Something else' }),
+    'a newer answer': (p) => p.answer('Claude: Newer.', { speak: false }),
+    'Stop on the other device': (p) => p.event('turn.stopped'),
+    'Start fresh elsewhere': (p) => p.event('session.reset', { session_id: 'live-new', stored_session_id: 'new' }),
+    'opening an older chat': async (p) => { await p.open('garden'); p.$('btnBackToCurrent').onclick(); },
+    'Talk': async (p) => { await p.$('btnTalkStop').onclick(); },   // no microphone here, so it ends at Ready
+  };
+  await Promise.all(Object.entries(moves).flatMap(([name, move]) => [1600, 0].map(async (wait) => {   // after the offer, and before it
+    const page = await answered399({ page: 'untouched' });
+    if (name === 'Talk' && !wait) return;   // it is Stop then, covered below
+    await later(wait);
+    if (wait) assert.ok(page.note(), name);
+    if (name === 'opening an older chat' && !wait) return;   // it can still be offered on the way back: nothing newer was said
+    await move(page);
+    page.sound.page = 'touched';
+    await later(1700);
+    assert.equal(page.note(), undefined, `${name} ${wait}`);
+    assert.deepEqual(page.sound.played, [], `${name} ${wait}`);
+  })));
+  const page = await answered399({ page: 'untouched' });
+  await page.$('btnTalkStop').onclick();   // Stop, while it was still finding out
+  await later(1600);
+  assert.match(page.label(), /^Stopped/);
+  assert.equal(page.note(), undefined);
+});
+
+test('jarvis gui: #399 when the voice service fails the screen says so plainly, once, until something newer happens', async () => {
+  const off = "JARVIS's voice is off, so this answer is text only.";
+  const cut = "JARVIS's voice stopped part-way. The whole answer is here to read.";
+  for (const [voice, says, pieces] of [['refused', off, 0], ['502', off, 0], ['unreachable', off, 0], ['empty', off, 0], ['error page', off, 0], ['part-way', cut, 1], ['slow part-way', cut, 1], ['cut short', cut, 1]]) {   // the real server ends a cut-off answer as if it were whole
+    const page = await answered399({ voice }, 'Claude: Two things today, and both of them are small.');
+    await later(150);
+    assert.equal(page.note()?.textContent, says, voice);
+    assert.match(page.label(), /^Ready/, voice);
+    assert.equal(page.sound.played.length, pieces, voice);
+    assert.doesNotMatch(page.thread(), /SECRET|HTTP|network|Could not play/, voice);
+    await page.answer('Claude: Again, two things today, both small.');
+    await later(150);
+    assert.equal(page.$('threadWrap').children.filter((c) => c.id === 'voiceNote').length, 1, voice);   // it doesn't pile up
+    page.sound.voice = 'on';
+    await page.answer('Claude: Working again.');
+    assert.equal(page.note(), undefined, voice);
+  }
+  const symbol = await answered399({ voice: 'empty' }, '👍');   // nothing in it to say
+  assert.equal(symbol.note(), undefined);
+});
+
+test('jarvis gui: #399 speech that works, and speech Warwick stops, show no line about the voice', async () => {
+  const page = await answered399({});
+  await later(100);
+  assert.deepEqual(page.sound.played, ['Two things.', 'Two things.']);
+  assert.match(page.label(), /^Ready/);
+  assert.equal(page.note(), undefined);
+  page.sound.voice = 'long';
+  page.event('message.start');
+  page.event('message.complete', { text: 'Claude: A long one.' });
+  await later(30);
+  assert.match(page.label(), /^Speaking/);
+  await page.$('btnTalkStop').onclick();
+  await later(150);
+  assert.match(page.label(), /^Stopped/);
+  assert.equal(page.note(), undefined);
+  page.event('message.start');
+  page.event('message.complete', { text: 'Claude: Another long one.' });
+  await later(30);
+  page.sound.voice = 'on';
+  await page.answer('Claude: The next one.');   // takes over from it
+  await later(100);
+  assert.equal(page.sound.played.at(-1), 'The next one.');
+  assert.equal(page.note(), undefined);
 });
