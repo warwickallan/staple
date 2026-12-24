@@ -387,6 +387,7 @@ describeDb("GH-409 questions for the owner, both ways", () => {
   it.each([
     ["was withdrawn", withdraw],
     ["was put aside", putAside],
+    ["ended with its finished card, now reopened", () => closeThenReopen("done")],
     ["ended with its cancelled card, now reopened", () => closeThenReopen("cancelled")],
   ])("GH-414 asks again as a new open question after the first %s, however often", async (_name, end) => {
     const ids = [(await ask()).body.id as string];
@@ -400,17 +401,6 @@ describeDb("GH-409 questions for the owner, both ways", () => {
     }
     expect((await (await phone()).feed()).map((q) => q.id)).toEqual([ids.at(-1)]);
     expect((await waiting()).filter((q) => q.state === "open").map((q) => q.id)).toEqual([ids.at(-1)]);
-  });
-
-  it("GH-414 a question whose card was done and reopened is open again itself, so asking again shows it", async () => {
-    const id = (await ask()).body.id;
-    await closeThenReopen("done");
-    expect((await (await phone()).feed()).map((q) => q.id)).toEqual([id]);
-    const again = await ask();
-    expect(again.status).toBe(409);
-    expect(again.body.alike).toMatchObject([{ id, state: "open" }]);
-    await withdraw(id);
-    expect((await ask()).body.state).toBe("open");
   });
 
   it("GH-414 the same request sent twice while it's open is one question, the first time and after an ending", async () => {

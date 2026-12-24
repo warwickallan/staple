@@ -318,6 +318,17 @@ export function ownerQuestionService(db: Db) {
         ],
       });
       const { seen: _seen, ...wording } = input;
+      // GH-414: one that has ended isn't shown as alike, so it has to count here or asking again gets the ended one back.
+      const ended = rows
+        .filter(
+          (row) =>
+            row.interaction.issueId === issue.id &&
+            row.interaction.createdByAgentId === asker.agentId &&
+            stateOf(row).state === "closed" &&
+            looksAlike(shown(row).question, input.question),
+        )
+        .map((row) => row.interaction.id)
+        .sort();
       const created = await interactions.create(
         issue,
         {
@@ -325,7 +336,7 @@ export function ownerQuestionService(db: Db) {
           resolverPolicy: "human_only",
           continuationPolicy: "none",
           // The same request sent twice is one question; asking again on purpose is a new one.
-          idempotencyKey: `owner-question:${createHash("sha256").update(JSON.stringify([asker.agentId, wording, seen])).digest("hex")}`,
+          idempotencyKey: `owner-question:${createHash("sha256").update(JSON.stringify([asker.agentId, wording, seen, ended])).digest("hex")}`,
           title: input.question.slice(0, 240),
           payload: { ...payload, ownerQuestion: { because: input.because, neededBy: input.neededBy ?? null } },
         },
@@ -333,6 +344,8 @@ export function ownerQuestionService(db: Db) {
         { supersedePendingSiblingInteractions: false },
       );
       const row = await one(issue, created.id);
+      // It can end between the reading above and here. Never say a question was asked when nobody can answer it.
+      if (stateOf(row).state !== "open") throw conflict("This question ended while it was being asked. Ask it again.", { code: "question_ended" });
       return { asked: view(row, new Map()), alike: [] };
     },
 
