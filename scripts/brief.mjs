@@ -148,9 +148,11 @@ export function extractNextStep(comments, agentsById = new Map()) {
   return { explicitNext: nextRe.test(String(chosen.body)), author: actorLabel(chosen, agentsById), createdAt: chosen.createdAt ?? null, body: String(chosen.body).trim() };
 }
 
-const UNFINISHED_PROOF_RE = /^(?:[-?]+|none|missing|n\/a|tbd|todo|wip|pending|nothing(?:\s+yet)?)\.?$|\b(?:not\s+done(?:\s+yet)?|not\s+yet|todo|tbd|wip|unfinished|incomplete|still\s+(?:needed|to\s+do|pending|open|working|missing)|will\s+(?:test|verify|check|do)|to\s+be\s+(?:done|checked|verified|tested)|no\s+proof|missing\s+proof|is\s+missing|proof\s+(?:pending|missing|needed))\b/i;
+const UNFINISHED_PROOF_RE = /^(?:[-?]+|none|missing|n\/a|tbd|todo|wip|pending|nothing(?:\s+yet)?)\.?$|\b(?:not\s+done(?:\s+yet)?|not\s+yet|todo|tbd|wip|unfinished|incomplete|still\s+(?:needed|to\s+do|pending|open|working|missing)|will\s+(?:test|verify|check|do)|to\s+be\s+(?:done|checked|verified|tested)|(?:proof|evidence|screenshot|link)\s+is\s+missing|proof\s+(?:pending|missing|needed))\b/i;
+const UNFINISHED_STATE_RE = /^(?:still|in\s+progress|part(?:ly|ially)|half|almost|nearly|blocked|waiting|awaiting|outstanding|to\s+do|not|nobody|nothing\s+(?:seen|opened|checked|run)|cannot|can't|couldn't|could\s+not|needs?|should|will)\b|\b(?:not|never|nobody\s+has|(?:has|have|is|was|did)n't)\s+(?:(?:been|be|fully|yet)\s+)*(?:done|finish(?:ed)?|completed?|start(?:ed)?|ready|verif(?:y|ied)|check(?:ed)?|test(?:ed)?|open(?:ed)?|run|merged)\b/i;
+const OBSERVED_RE = /\b(?:opened|saw|seen|shows?|showed|shown|prints?|printed|ran|read|walked|used|tried|clicked|viewed|looked|watched|confirm(?:s|ed)|verified|checked|match(?:es|ed)?|refuse[sd]|says|said|displays?|displayed|returned|returns|generated|produced|exported|restarted|installed|loaded|loads|works|worked)\b/i;
 const PROOF_POINTER_RE = /https?:\/\/\S+|\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*\d)[0-9a-f]*[a-f][0-9a-f]*\b|(?:[A-Za-z]:)?(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+|\b[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|ts|tsx|jsx|json|md|txt|log|csv|pdf|html|png|jpg|jpeg|webp|svg|gif|ps1|sh|py|sql|yml|yaml)\b|\b(?:comment|cmt|pr|pull|issue|card)\s*#?[A-Za-z0-9_-]*\d+\b|#[1-9]\d*\b/gi;
-const TEST_ONLY_NOISE_RE = /\b(?:all|the|our|my|these|those|unit|integration|e2e|automated|local|full|ci|tests?|suite|suites|pass(?:ed|es|ing)?|green|ran|run|running|vitest|jest|pytest|npm|pnpm|yarn|node|in|on|with|and|are|is|still)\b/gi;
+const TEST_ONLY_NOISE_RE = /\b(?:all|the|our|my|these|those|unit|integration|e2e|automated|local|full|ci|tests?|suite|suites|pass(?:ed|es|ing)?|green|ran|run|running|vitest|jest|pytest|npm|pnpm|yarn|node|in|on|with|and|are|is|still|regression|smoke|new|added|every|each|of|at|for|from|to|see|saw|shows?|showed|confirm(?:s|ed)|verified|checked|that|they|it|i|output|logs?|results?|local(?:ly)?|now|was|were|have|has|been|successful(?:ly)?|succeed(?:s|ed)|success|clean(?:ly)?|no|zero|without|any|fail(?:ed|s|ures?)?|errors?|skipped|checks?|builds?|commit|windows|linux|macos|mac|ubuntu)\b/gi;
 
 /** Detect proofs that rely solely on passing tests without observable outcome evidence. */
 export function isTestOnlyProof(proofText) {
@@ -158,16 +160,18 @@ export function isTestOnlyProof(proofText) {
   if (!clean) return false;
   const withoutPointers = clean.replace(PROOF_POINTER_RE, ' ');
   const rest = withoutPointers.replace(/\b\d+\s*(?:\/\s*\d+)?\b/g, ' ').replace(TEST_ONLY_NOISE_RE, ' ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
-  const hasTestWord = /\b(?:tests?|vitest|jest|pytest|ci|all\s+green)\b/i.test(clean);
+  const hasTestWord = /\b(?:tests?|vitest|jest|pytest|ci|all\s+green|checks|builds?)\b/i.test(clean);
   return hasTestWord && rest.length < 10;
 }
 
 function validateProof(text) {
   const clean = String(text ?? '').trim().replace(/^[-*]\s+/, '');
-  if (!clean || UNFINISHED_PROOF_RE.test(clean)) return 'proof states the work is unfinished or missing';
+  const claim = clean.replace(/"[^"]*"/g, ' ');
+  if (!clean || UNFINISHED_PROOF_RE.test(claim) || UNFINISHED_STATE_RE.test(claim.replace(PROOF_POINTER_RE, ' ').replace(/^[^A-Za-z]+/, ''))) return 'proof states the work is unfinished or missing';
   if (isTestOnlyProof(clean)) return 'passing tests alone never makes an outcome finished';
   const pointers = clean.match(PROOF_POINTER_RE) ?? [];
   if (!pointers.length) return 'proof must point to something openable (link, commit, file, comment, or screenshot)';
+  if (!OBSERVED_RE.test(claim.replace(PROOF_POINTER_RE, ' '))) return 'proof must say what was opened or run and what was seen';
   const observed = clean.replace(PROOF_POINTER_RE, ' ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
   const words = observed ? observed.split(/\s+/) : [];
   if (observed.length < 12 || words.length < 2) return 'proof must say what was seen alongside the pointer';
@@ -185,7 +189,7 @@ export function extractPointProofs(comments, finishPoints, agentsById = new Map(
     for (const line of body.split('\n')) {
       const isHeading = /^\s*(?:#{1,6}\s+|\*\*[^*\n]+\*\*\s*:?\s*$)/.test(line);
       if (/^\s*(?:#{1,6}\s+|\*\*)?(?:proof|evidence|verification)\b[:*]*/i.test(line) && !/^\s*(?:[-*]\s*)?(?:proof|evidence|verified|proves)\s*(?:#|\(#?)?\d+/i.test(line)) {
-        inBlock = !/(?:still\s+(?:needed|to\s+do|pending)|todo|remaining|needed|missing|not\s+done|pending)\b/i.test(line);
+        inBlock = !/(?:still\s+(?:needed|to\s+do|pending)|todo|to\s+(?:do|come|collect|follow)|plan(?:ned)?|steps|outstanding|required|remaining|needed|missing|not\s+done|pending)\b/i.test(line);
         continue;
       }
       if (isHeading) { inBlock = false; continue; }
