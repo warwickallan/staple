@@ -91,45 +91,6 @@
     overflow: hidden;
   }
   .presence-svg { width: 100%; height: 100%; }
-  .p-halo { fill: var(--accent-soft); transform-origin: 120px 120px; transition: fill 0.25s ease, transform 0.3s ease; }
-  .p-orbit-outer { fill: none; stroke: var(--line-strong); stroke-width: 2.5; stroke-dasharray: 14 10; transform-origin: 120px 120px; }
-  .p-orbit-mid { fill: none; stroke: var(--accent); stroke-width: 3.5; stroke-linecap: round; stroke-dasharray: 92 24 22 24; transform-origin: 120px 120px; }
-  .p-core { fill: var(--accent); transform-origin: 120px 120px; transition: fill 0.2s ease, transform 0.2s ease; }
-
-  .glyph-idle, .glyph-listen, .glyph-think, .glyph-speak, .glyph-stop { display: none; transform-origin: 120px 120px; }
-  body[data-voice-state="idle"] .glyph-idle { display: block; }
-  body[data-voice-state="idle"] .p-halo { animation: idleBreath 4.2s ease-in-out infinite; }
-  body[data-voice-state="idle"] .p-orbit-mid { animation: spinCW 28s linear infinite; opacity: 0.6; }
-
-  body[data-voice-state="listening"] .glyph-listen { display: block; }
-  body[data-voice-state="listening"] .p-halo { fill: var(--listen-soft); }
-  body[data-voice-state="listening"] .p-orbit-outer { stroke: var(--listen); stroke-dasharray: 5 7; animation: spinCCW 10s linear infinite; }
-  body[data-voice-state="listening"] .p-orbit-mid { stroke: var(--listen); stroke-width: 4; stroke-dasharray: 150 28; }
-  body[data-voice-state="listening"] .p-core { fill: var(--listen); transform: scale(1.06); }
-
-  body[data-voice-state="thinking"] .glyph-think { display: block; animation: spinCW 2.4s linear infinite; }
-  body[data-voice-state="thinking"] .p-halo { fill: var(--think-soft); animation: thinkPulse 1.3s ease-in-out infinite alternate; }
-  body[data-voice-state="thinking"] .p-orbit-outer { stroke: var(--think); stroke-dasharray: 38 18; animation: spinCW 3.6s linear infinite; }
-  body[data-voice-state="thinking"] .p-orbit-mid { stroke: var(--think); stroke-dasharray: 28 22; animation: spinCCW 2.2s linear infinite; }
-  body[data-voice-state="thinking"] .p-core { fill: var(--think); }
-
-  body[data-voice-state="speaking"] .glyph-speak { display: block; }
-  body[data-voice-state="speaking"] .p-halo { fill: var(--speak-soft); }
-  body[data-voice-state="speaking"] .p-orbit-outer { stroke: var(--speak); stroke-dasharray: none; opacity: 0.45; }
-  body[data-voice-state="speaking"] .p-orbit-mid { stroke: var(--speak); stroke-width: 4.5; animation: spinCW 9s linear infinite; }
-  body[data-voice-state="speaking"] .p-core { fill: var(--speak); }
-  .speak-bar { transform-origin: 0 120px; }
-
-  body[data-voice-state="interrupted"] .glyph-stop { display: block; }
-  body[data-voice-state="interrupted"] .p-halo { fill: var(--stop-soft); transform: scale(0.94); }
-  body[data-voice-state="interrupted"] .p-orbit-outer { stroke: var(--stop); stroke-dasharray: 8 16; }
-  body[data-voice-state="interrupted"] .p-orbit-mid { stroke: var(--stop); stroke-dasharray: 10 20; stroke-width: 4; }
-  body[data-voice-state="interrupted"] .p-core { fill: var(--stop); transform: scale(0.94); }
-
-  @keyframes spinCW { to { transform: rotate(360deg); } }
-  @keyframes spinCCW { to { transform: rotate(-360deg); } }
-  @keyframes idleBreath { 0%,100% { transform: scale(0.95); } 50% { transform: scale(1.03); } }
-  @keyframes thinkPulse { from { transform: scale(0.92); } to { transform: scale(1.03); } }
 
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition-duration: 0.01ms !important; }
@@ -408,8 +369,8 @@
     --bg: #050b14; --bg-card: rgba(12, 28, 46, 0.72); --bg-soft: rgba(70, 160, 210, 0.13); --bg-overlay: rgba(2, 6, 12, 0.66);
     --ink: #e6f4fb; --ink-soft: #9dbdcf; --ink-faint: #7f9fb2; --line: rgba(110, 190, 230, 0.22); --line-strong: rgba(120, 205, 245, 0.42);
     --accent: #6fdcf5; --accent-soft: rgba(85, 208, 255, 0.14); --accent-ink: #03141f;
-    --listen: #4df0b4; --listen-soft: rgba(77, 240, 180, 0.13); --think: #7cc4ff; --think-soft: rgba(124, 196, 255, 0.13);
-    --speak: #8ff0ff; --speak-soft: rgba(143, 240, 255, 0.13); --stop: #ff7466; --stop-soft: rgba(255, 116, 102, 0.14);
+    --listen: #3ae8d6; --listen-soft: rgba(58, 232, 214, 0.13); --think: #7cc4ff;
+    --speak: #8ff0ff; --stop: #ff7466; --stop-soft: rgba(255, 116, 102, 0.14);
     --claude: #6fdcf5; --gemini: #a9b8ff; --live: var(--accent);
     --font-display: Bahnschrift, "DIN Alternate", "Roboto Condensed", sans-serif-condensed, "Segoe UI", system-ui, sans-serif;
     --font-body: "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui, sans-serif;
@@ -429,41 +390,14 @@
   .quiet-pill:hover { background: var(--accent-soft); border-color: transparent; }
   .brain-dot { width: 7px; height: 7px; }
 
-  .presence-orb { width: 280px; height: 280px; overflow: visible; }
-  .presence-svg { overflow: visible; }
-  body .p-halo { fill: url(#jHalo) !important; }
-  .j-stop { stop-color: var(--live); transition: stop-color 0.35s ease; }
-  .j-l, .j-tick, .j-gold, .j-band, .j-cut, .j-cutline { fill: none; }
-  .j-l, .j-tick { stroke: var(--live); transition: stroke 0.35s ease; }
-  .w1 { stroke-width: 0.9; } .w2 { stroke-width: 2.4; } .w3 { stroke-width: 3; } .w6 { stroke-width: 6; } .w8 { stroke-width: 8; }
-  .dim { opacity: 0.5; } .dimmer { opacity: 0.18; }
-  .j-tick { stroke-width: 1.1; opacity: 0.72; }
-  .j-cut, .j-cutline { stroke: #071320; } .j-cutline { stroke-width: 0.8; opacity: 0.7; }
-  .j-band { stroke: #64b2f2; stroke-width: 17; opacity: 0.62; }
-  .j-gold { stroke: #ffb52e; stroke-linecap: round; } .j-y { fill: #ffe14d; } .j-dot { fill: var(--live); }
-  .j-spin { transform-origin: 120px 120px; animation: spinCW 80s linear infinite; }
-  .j-b { animation-duration: 160s; animation-direction: reverse; } .j-c { animation-duration: 46s; animation-direction: reverse; } .j-d { animation-duration: 30s; } .j-e { animation-duration: 20s; animation-direction: reverse; }
-  /* The glow is on the still ring only: a blur on a turning part would be redrawn every frame on the phone. */
-  body .j-glow .p-orbit-outer { filter: drop-shadow(0 0 5px var(--live)); }
-  body .p-orbit-outer { stroke: var(--live) !important; stroke-width: 2; stroke-dasharray: none !important; opacity: 0.9 !important; animation: none !important; }
-  body .p-orbit-mid { stroke: color-mix(in srgb, var(--live) 70%, #ffffff) !important; fill: none; stroke-width: 6; stroke-linecap: butt; stroke-dasharray: none !important; opacity: 1 !important; animation: none !important; }
-  body .p-core { fill: rgba(3, 10, 18, 0.88) !important; transform: none !important; }
+  .presence-orb { position: relative; width: 280px; height: 280px; overflow: visible; }
+  .presence-svg { overflow: visible; position: relative; }
+  #motion { position: absolute; pointer-events: none; }   /* the look: see "globe" in the script */
   .j-name { fill: #ffffff; font-family: var(--font-display); font-size: 15px; font-weight: 700; filter: drop-shadow(0 0 3px var(--live)); }
   /* The state sign sits small under the name. */
-  .glyph-listen, .glyph-think, .glyph-speak, .glyph-stop { transform: translate(120px, 148px) scale(0.5) translate(-120px, -120px) !important; transform-origin: 0 0 !important; }
-  body[data-voice-state="thinking"] .glyph-think { animation: none; }
-  /* Listening and speaking: the page's clock turns the rings and lights the band, all on the same frames (see "rings" in the script). */
-  body:is([data-voice-state="listening"], [data-voice-state="speaking"]) .j-spin { animation-play-state: paused; }
-  body:is([data-voice-state="listening"], [data-voice-state="speaking"]) :is(.j-band, .p-halo) { will-change: opacity; }
-  /* Speaking has a shape of its own even between words: a heavy ring round the name and a bigger sign. */
-  body[data-voice-state="speaking"] .p-orbit-outer { stroke-width: 9; }
-  body[data-voice-state="speaking"] .glyph-speak { transform: translate(120px, 149px) scale(0.68) translate(-120px, -120px) !important; }
-  /* Not while the clock sets the light itself: each fade would run at the screen's full rate and undo the saving. */
-  body:not([data-voice-state="listening"], [data-voice-state="speaking"]) :is(.j-band, .j-tick, .j-gold, .j-y, .j-cutline, .j-spin .dim) { transition: opacity 0.35s ease; }
-  /* Stopped: nothing turns, everything between the outer and inner rings is gone, and the sign is big. */
-  body[data-voice-state="interrupted"] .j-spin { animation-play-state: paused; }
-  body[data-voice-state="interrupted"] :is(.j-band, .j-tick, .j-gold, .j-y, .j-cutline, .j-spin .dim) { opacity: 0; }
-  body[data-voice-state="interrupted"] .glyph-stop { transform: translate(120px, 149px) scale(0.95) translate(-120px, -120px) !important; }
+  .speak-bar { transform-origin: 0 120px; }
+  .glyph-listen, .glyph-think, .glyph-speak, .glyph-stop { transform: translate(120px, 147px) scale(0.42) translate(-120px, -120px); opacity: 0; transition: opacity 0.25s ease; }
+  body[data-voice-state="listening"] .glyph-listen, body[data-voice-state="thinking"] .glyph-think, body[data-voice-state="speaking"] .glyph-speak, body[data-voice-state="interrupted"] .glyph-stop { opacity: 0.95; transition-delay: 0.2s; }
   .presence-caption { font-family: var(--font-display); font-size: 15px; color: var(--ink); }
 
   .thread-wrap { scrollbar-color: var(--line-strong) transparent; scroll-padding-top: 36px; }   /* what the keyboard reaches stops below the fade */
@@ -524,14 +458,6 @@
     .presence-orb { width: min(58vw, 30vh); height: min(58vw, 30vh); }
     .quiet-pill { font-size: 12.5px; padding: 4px 7px; }
     .drawer { border-radius: 10px 10px 0 0; }
-    /* Idle, every turning part costs power on every frame, so they move in small steps of about a pixel, 15 a second at
-       most. Each count is the ring's seconds times its steps a second, chosen so that the rings move on the same frames. */
-    body[data-voice-state="idle"] .j-a { animation-timing-function: steps(600); } body[data-voice-state="idle"] .j-b { animation-timing-function: steps(800); } body[data-voice-state="idle"] .j-c { animation-timing-function: steps(690); } body[data-voice-state="idle"] .j-d { animation-timing-function: steps(450); } body[data-voice-state="idle"] .j-e { animation-timing-function: steps(300); }
-    body[data-voice-state="idle"] .p-halo { animation-timing-function: steps(4); }
-  }
-  @media (min-width: 801px) and (max-width: 900px) {   /* an open Fold: the rings are bigger, so 24 a second */
-    body[data-voice-state="idle"] .j-a { animation-timing-function: steps(960); } body[data-voice-state="idle"] .j-b { animation-timing-function: steps(960); } body[data-voice-state="idle"] .j-c { animation-timing-function: steps(1104); } body[data-voice-state="idle"] .j-d { animation-timing-function: steps(720); } body[data-voice-state="idle"] .j-e { animation-timing-function: steps(480); }
-    body[data-voice-state="idle"] .p-halo { animation-timing-function: steps(4); }
   }
   @media (max-width: 480px) {   /* five buttons and the name on one line */
     .brand-name { font-size: 15px; letter-spacing: 0.08em; }
@@ -564,56 +490,10 @@
 
   <main class="stage">
     <div class="presence-hero">
-      <div class="presence-orb" aria-label="JARVIS presence">
+      <div class="presence-orb" id="orb" aria-label="JARVIS presence">
+        <canvas id="motion" aria-hidden="true"></canvas>
         <svg class="presence-svg" viewBox="0 0 240 240">
-          <defs><radialGradient id="jHalo"><stop class="j-stop" offset="0.35" stop-opacity="0.20" /><stop class="j-stop" offset="0.75" stop-opacity="0.07" /><stop class="j-stop" offset="1" stop-opacity="0" /></radialGradient></defs>
-          <circle class="p-halo" cx="120" cy="120" r="118" />
-          <g class="j-spin j-a">
-          <path class="j-l w2" d="M187.72,33.32 A110,110 0 0 1 193.60,201.75" />
-          <path class="j-l w2" d="M181.51,211.19 A110,110 0 0 1 52.28,206.68" />
-          <path class="j-l w2" d="M43.59,199.13 A110,110 0 0 1 38.25,46.40" />
-          <path class="j-l w2" d="M46.40,38.25 A110,110 0 0 1 175.00,24.74" />
-          <path class="j-l w6" d="M39.37,47.40 A108.5,108.5 0 0 1 79.36,19.40" />
-          <path class="j-l w1" d="M30.17,49.81 A114,114 0 0 1 63.00,21.27" />
-          <path class="j-l w8" d="M221.06,79.17 A109,109 0 0 1 225.76,146.37" />
-          <path class="j-cut w3" d="M222.43,82.72 A109,109 0 0 1 227.34,138.93" />
-          <path class="j-l w1" d="M221.4,87.1L225.9,85.6M222.6,91.0L227.2,89.7M223.6,94.9L228.3,93.8M224.5,98.9L229.2,98.0M225.2,103.0L230.0,102.2M225.8,107.0L230.6,106.4M226.2,111.1L231.0,110.7M226.5,115.2L231.3,114.9M226.6,119.3L231.4,119.2M226.5,123.3L231.3,123.5M226.3,127.4L231.1,127.8M226.0,131.5L230.7,132.0M225.5,135.6L230.2,136.3"/>
-          <path class="j-l w1" d="M208.10,46.08 A115,115 0 0 1 231.58,92.18" />
-          <path class="j-l w6" d="M177.50,212.01 A108.5,108.5 0 0 1 131.34,227.91" />
-          <path class="j-l w1" d="M116.02,233.93 A114,114 0 0 1 59.59,216.68" />
-          <circle class="j-dot" cx="13.3" cy="127.5" r="1.6"/><circle class="j-dot" cx="13.0" cy="120.0" r="1.6"/><circle class="j-dot" cx="13.3" cy="112.5" r="1.6"/><circle class="j-dot" cx="14.0" cy="105.1" r="1.6"/>
-          <path class="j-l w1" d="M29.07,172.50 A105,105 0 0 1 16.02,134.61" />
-          </g>
-          <g class="j-spin j-b">
-          <path class="j-tick" d="M208.0,120.0L217.0,120.0M207.5,129.2L216.5,130.1M206.1,138.3L214.9,140.2M203.7,147.2L212.3,150.0M200.4,155.8L208.6,159.5M196.2,164.0L204.0,168.5M191.2,171.7L198.5,177.0M185.4,178.9L192.1,184.9M178.9,185.4L184.9,192.1M171.7,191.2L177.0,198.5M164.0,196.2L168.5,204.0M155.8,200.4L159.5,208.6M147.2,203.7L150.0,212.3M138.3,206.1L140.2,214.9M129.2,207.5L130.1,216.5M120.0,208.0L120.0,217.0M110.8,207.5L109.9,216.5M101.7,206.1L99.8,214.9M92.8,203.7L90.0,212.3M84.2,200.4L80.5,208.6M76.0,196.2L71.5,204.0M68.3,191.2L63.0,198.5M61.1,185.4L55.1,192.1M54.6,178.9L47.9,184.9M48.8,171.7L41.5,177.0M43.8,164.0L36.0,168.5M39.6,155.8L31.4,159.5M36.3,147.2L27.7,150.0M33.9,138.3L25.1,140.2M32.5,129.2L23.5,130.1M32.0,120.0L23.0,120.0M32.5,110.8L23.5,109.9M33.9,101.7L25.1,99.8M36.3,92.8L27.7,90.0M39.6,84.2L31.4,80.5M43.8,76.0L36.0,71.5M48.8,68.3L41.5,63.0M54.6,61.1L47.9,55.1M61.1,54.6L55.1,47.9M68.3,48.8L63.0,41.5M76.0,43.8L71.5,36.0M84.2,39.6L80.5,31.4M92.8,36.3L90.0,27.7M101.7,33.9L99.8,25.1M110.8,32.5L109.9,23.5M120.0,32.0L120.0,23.0M129.2,32.5L130.1,23.5M138.3,33.9L140.2,25.1M147.2,36.3L150.0,27.7M155.8,39.6L159.5,31.4M164.0,43.8L168.5,36.0M171.7,48.8L177.0,41.5M178.9,54.6L184.9,47.9M185.4,61.1L192.1,55.1M191.2,68.3L198.5,63.0M196.2,76.0L204.0,71.5M200.4,84.2L208.6,80.5M203.7,92.8L212.3,90.0M206.1,101.7L214.9,99.8M207.5,110.8L216.5,109.9"/>
-          </g>
-          <g class="j-spin j-c">
-          <path class="j-band" d="M44.05,122.65 A76,76 0 1 1 170.85,176.48" />
-          <path class="j-l w1 dim" d="M35.45,122.95 A84.6,84.6 0 1 1 176.61,182.87" />
-          <path class="j-cutline" d="M52.9,112.9L36.0,111.2M55.8,99.1L39.6,93.9M61.5,86.2L46.8,77.8M69.8,74.8L57.2,63.5M80.3,65.4L70.3,51.6M92.5,58.3L85.6,42.8M106.0,54.0L102.4,37.3M120.0,52.5L120.0,35.5M134.0,54.0L137.6,37.3M147.5,58.3L154.4,42.8M159.7,65.4L169.7,51.6M170.2,74.8L182.8,63.5M178.5,86.2L193.2,77.7M184.2,99.1L200.4,93.9M187.1,112.9L204.0,111.2M187.1,127.1L204.0,128.8M184.2,140.9L200.4,146.1M178.5,153.8L193.2,162.2M170.2,165.2L182.8,176.5"/>
-          <path class="j-l w1 dim" d="M162.30,193.27 A84.6,84.6 0 0 1 36.69,134.69" />
-          </g>
-          <g class="j-spin j-d">
-          <path class="j-gold w2" d="M56.91,133.41 A64.5,64.5 0 0 1 75.19,73.60" />
-          <path class="j-gold w1" d="M64.79,157.24 A66.6,66.6 0 0 1 55.38,136.11" />
-          <path class="j-gold w1" d="M68.27,154.89 A62.4,62.4 0 0 1 59.45,135.10" />
-          <circle class="j-y" cx="95.8" cy="60.2" r="1.5"/><circle class="j-y" cx="106.6" cy="56.9" r="1.5"/><circle class="j-y" cx="117.7" cy="55.5" r="1.5"/><circle class="j-y" cx="129.0" cy="56.1" r="1.5"/><circle class="j-y" cx="139.9" cy="58.7" r="1.5"/>
-          <path class="j-l w1 dim" d="M147.0,64.7L149.2,60.2M149.3,65.9L151.6,61.5M151.5,67.2L154.1,62.9M153.7,68.5L156.4,64.4M155.8,70.0L158.7,65.9M157.9,71.5L160.9,67.6M159.9,73.2L163.1,69.4M161.8,74.9L165.2,71.2M163.6,76.7L167.2,73.1M165.4,78.5L169.1,75.2M167.1,80.5L170.9,77.3M168.7,82.5L172.7,79.4M170.3,84.5L174.3,81.7M171.7,86.7L175.9,84.0M173.0,88.9L177.4,86.3M174.3,91.1L178.7,88.8M175.5,93.4L180.0,91.3M176.5,95.8L181.1,93.8M177.5,98.2L182.2,96.4M178.4,100.6L183.1,99.0M179.1,103.0L183.9,101.7M179.8,105.5L184.6,104.4M180.3,108.1L185.2,107.1M180.8,110.6L185.7,109.8M181.1,113.1L186.1,112.6M181.4,115.7L186.3,115.4M181.5,118.3L186.5,118.1M181.5,120.9L186.5,120.9"/>
-          <path class="j-l w1 dim" d="M177.8,141.0L182.5,142.7M176.9,143.4L181.5,145.3M175.8,145.8L180.4,147.9M174.7,148.1L179.1,150.4M173.5,150.4L177.8,152.8M172.2,152.6L176.4,155.2M170.7,154.7L174.9,157.6M169.2,156.8L173.2,159.8M167.7,158.9L171.5,162.0M166.0,160.8L169.7,164.2M164.2,162.7L167.8,166.2M162.4,164.5L165.9,168.2M160.5,166.3L163.8,170.0M158.5,167.9L161.7,171.8M156.5,169.5L159.5,173.5M154.4,171.0L157.2,175.1M152.2,172.4L154.8,176.6M150.0,173.7L152.4,178.0M147.7,174.9L150.0,179.4M145.4,176.0L147.5,180.6M143.0,177.0L144.9,181.7M140.6,177.9L142.3,182.6M138.2,178.7L139.7,183.5M135.7,179.5L137.0,184.3M133.2,180.1L134.3,184.9M130.7,180.6L131.5,185.5M128.1,181.0L128.8,185.9M125.6,181.2L126.0,186.2M123.0,181.4L123.2,186.4M120.4,181.5L120.5,186.5M117.9,181.5L117.7,186.5M115.3,181.3L114.9,186.3M112.7,181.1L112.1,186.0M110.2,180.7L109.4,185.6M107.6,180.2L106.6,185.1M105.1,179.7L103.9,184.5M102.6,179.0L101.2,183.8M100.2,178.2L98.6,183.0M97.8,177.3L96.0,182.0M95.4,176.4L93.4,180.9M93.0,175.3L90.8,179.8M90.7,174.1L88.4,178.5M88.5,172.8L85.9,177.1M86.3,171.5L83.6,175.6M84.2,170.0L81.3,174.1M82.1,168.5L79.1,172.4M80.1,166.8L76.9,170.6M78.2,165.1L74.8,168.8M76.4,163.3L72.8,166.9M74.6,161.5L70.9,164.8M72.9,159.5L69.1,162.7"/>
-          </g>
-          <circle class="p-core" cx="120" cy="120" r="55" />
-          <circle class="j-l w1 dim" cx="120" cy="120" r="38" stroke-dasharray="5 3" />
-          <circle class="j-l w1 dimmer" cx="120" cy="120" r="30" stroke-width="7" stroke-dasharray="4 4" />
-          <circle class="j-l w1 dimmer" cx="120" cy="120" r="47" />
-          <g class="j-glow">
-          <circle class="p-orbit-outer" cx="120" cy="120" r="56" />
-          <g class="j-spin j-e">
-          <path class="p-orbit-mid" d="M141.17,67.61 A56.5,56.5 0 0 1 149.94,167.91" />
-          <path class="p-orbit-mid" d="M70.11,146.53 A56.5,56.5 0 0 1 69.22,95.23" />
-          </g>
-          </g>
           <text class="j-name" x="120" y="125.6" text-anchor="middle" textLength="92" lengthAdjust="spacingAndGlyphs">J.A.R.V.I.S.</text>
-          <g class="glyph-idle"></g>
           <g class="glyph-listen">
             <path d="M84,96 A44,44 0 0,0 84,144" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" />
             <path d="M156,96 A44,44 0 0,1 156,144" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" />
@@ -1503,57 +1383,449 @@
     },
   };
 
-  const rings = {
-    parts: null, turns: [],
-    fps(state) {   // even beats of a 60 a second screen; the fastest edge moves about a pixel a frame at each size
-      if (state !== "listening" && state !== "speaking") return 0;   // the others move by themselves, or are still
-      return window.innerWidth > 900 ? 30 : window.innerWidth > 800 ? 20 : 15;
-    },
-    enter(state) {
-      const all = (what) => [...document.querySelectorAll(what)];
-      rings.parts ||= { lit: all(".j-band, .p-halo"), bars: all(".speak-bar") };
-      if (!rings.fps(state)) for (const el of [...rings.parts.lit, ...rings.parts.bars]) el.removeAttribute("style");
-      // Thinking speeds each ring up from where it is, so none jumps. Afterwards each is nudged back into step with the one
-      // that never changes speed: idle rings moving on different frames would cost several times as much.
-      const faster = { "j-a": 5.7, "j-c": 7.7, "j-d": 7.5, "j-e": 7.7 };
-      const together = window.innerWidth > 800 ? 1000 / 6 : 400;   // ms: every idle ring's step goes into it a whole number of times
-      const steady = all(".j-b").flatMap((el) => el.getAnimations())[0];
-      rings.turns = all(".j-spin").flatMap((el) => el.getAnimations().map((turn) => {
-        const speed = (state === "thinking" && faster[el.classList[1]]) || 1;
-        if (turn.playbackRate !== speed) {
-          turn.playbackRate = speed;
-          if (speed === 1) turn.currentTime = steady.currentTime + Math.round((turn.currentTime - steady.currentTime) / together) * together;
-        }
-        return turn;
-      }));
-    },
-    draw(state, level, seconds) {
-      for (const turn of rings.turns) turn.currentTime += seconds * 1000;
-      for (const el of rings.parts.lit) el.style.opacity = (0.4 + 0.6 * level).toFixed(2);
-      if (state === "speaking") rings.parts.bars.forEach((el, i) => { el.style.transform = `scaleY(${(0.45 + level * [0.7, 0.6, 0.75, 0.5, 0.65][i]).toFixed(2)})`; });
-    },
-  };
+  // The look Warwick chose (24 Dec 2026, "Both"): a globe of linked points inside thin rings, drawn on one plain canvas.
+  // The points are made up and stay the same: they are not his notes, and nothing is read or sent to draw them.
+  const globe = (() => {
+    const canvas = $("motion"), c = canvas.getContext?.("2d");
+    if (!c) return { fps: () => 0, enter() {}, draw() {}, fit() {}, down: () => false };   // the name, caption and controls don't need it
 
-  const look = rings;
+    const TAU = Math.PI * 2, BANDS = 8, STEPS = 40, FAR = 3.3;
+    const TINT = { idle: [84, 198, 244], listening: [58, 232, 214], thinking: [92, 156, 255], speaking: [150, 236, 255], interrupted: [116, 146, 172] };
+    const NAMES = Object.keys(TINT), CORAL = [255, 116, 102], GOLD = [255, 190, 84], TRAIL = [150, 205, 255];
+    const clamp = (x, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+    const mix = (a, b, k) => a + (b - a) * k;
+    const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+    const dice = (s) => () => { s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const sheet = (w, h) => Object.assign(document.createElement("canvas"), { width: Math.max(1, w | 0), height: Math.max(1, h | 0) });
+
+    // ---- ink: from deep blue through the state's own colour to white, so that dim also looks far away ----
+    const inks = new Map();
+    function shades(rgb) {
+      const q = rgb.map((v) => Math.round(v / 6) * 6), key = q.join();
+      if (!inks.has(key)) {
+        if (inks.size > 90) inks.clear();
+        const deep = [q[0] * 0.22 + 6, q[1] * 0.42 + 6, q[2] * 0.62 + 18];
+        inks.set(key, Array.from({ length: STEPS + 1 }, (_, i) => {
+          const a = i / STEPS * 1.3, k = clamp(a / 0.6), white = clamp((a - 0.72) / 0.58) * 0.85;
+          return `rgba(${q.map((v, j) => Math.round(mix(mix(deep[j], v, k), 255, white)))},${clamp(a * 1.05).toFixed(3)})`;
+        }));
+      }
+      return inks.get(key);
+    }
+    // Lines are gathered by width and brightness, then drawn in a few strokes.
+    const pen = () => {
+      const pots = new Map();
+      const line = (x1, y1, x2, y2, width, light) => {
+        const q = Math.min(STEPS, (light / 1.3 * STEPS + 0.5) | 0);
+        if (q < 1) return;
+        const key = Math.max(1, (width * 4 + 0.5) | 0) * 64 + q;
+        if (!pots.has(key)) pots.set(key, []);
+        pots.get(key).push(x1, y1, x2, y2);
+      };
+      return {
+        line,
+        dot: (x, y, r, light) => line(x, y, x + 0.01, y, r * 2, light),
+        flush(shade, halo = 0, cap = "butt") {
+          c.lineCap = cap;
+          c.lineJoin = "round";
+          for (const [key, p] of pots) {
+            const q = key & 63, width = (key >> 6) / 4;
+            let x, y;
+            c.beginPath();
+            for (let i = 0; i < p.length; i += 4) { if (p[i] !== x || p[i + 1] !== y) c.moveTo(p[i], p[i + 1]); c.lineTo(x = p[i + 2], y = p[i + 3]); }
+            if (halo && q > 12) { c.strokeStyle = shade[Math.max(1, (q * halo) | 0)]; c.lineWidth = width * 2.4 + 5; c.stroke(); }
+            c.strokeStyle = shade[q];
+            c.lineWidth = width;
+            c.stroke();
+          }
+          pots.clear();
+        },
+      };
+    };
+    const ink = pen(), hot = pen(), gold = pen();
+    const flush = (halo = 0.16) => { ink.flush(shades(tint), halo); gold.flush(shades(GOLD)); hot.flush(shades(CORAL), halo); };
+
+    // Soft round lights, painted once for each colour. Each stop is how far out, how strong and how white.
+    const LIGHTS = {
+      glow: [[0, 1, 0.95], [0.07, 0.95, 0.7], [0.16, 0.42, 0.1], [0.4, 0.12, 0], [1, 0, 0]],
+      mist: [[0, 0.5, 0], [0.5, 0.2, 0], [1, 0, 0]],
+      rim: [[0, 0, 0], [0.62, 0.02, 0], [0.84, 0.13, 0], [0.93, 0.34, 0.15], [0.97, 0.1, 0], [1, 0, 0]],
+    };
+    const lights = new Map();
+    function put(kind, x, y, r, light, rgb = tint) {
+      if (light < 0.01 || r < 0.3) return;
+      const q = rgb.map((v) => Math.round(v / 12) * 12), key = kind + q;
+      if (!lights.has(key)) {
+        if (lights.size > 60) lights.clear();
+        const s = sheet(96, 96), g = s.getContext("2d"), fade = g.createRadialGradient(48, 48, 0, 48, 48, 48);
+        for (const [at, a, white] of LIGHTS[kind]) fade.addColorStop(at, `rgba(${q.map((v) => Math.round(mix(v, 255, white)))},${a})`);
+        g.fillStyle = fade;
+        g.fillRect(0, 0, 96, 96);
+        lights.set(key, s);
+      }
+      c.globalAlpha = Math.min(1, light);
+      c.drawImage(lights.get(key), x - r, y - r, r * 2, r * 2);
+      c.globalAlpha = 1;
+    }
+
+    // ---- the made-up points: spread evenly over a ball, a few inside it, each linked to its nearest ----
+    let map = null, sx, sy, sz, sf, br;   // where each point is on the screen, how near, how big and how bright
+    function makeMap(n) {
+      const r = dice(71), at = [], links = [], next = [], has = new Set();
+      for (let i = 0; i < n; i++) {
+        const y = 1 - (i + 0.5) / n * 2, a = i * 2.39996 + r() * 0.5, q = Math.sqrt(1 - y * y), k = i % 5 === 4 ? 0.35 + r() * 0.4 : 0.93 + r() * 0.09;
+        at.push([Math.cos(a) * q * k, y * k, Math.sin(a) * q * k]);
+        next.push([]);
+      }
+      const apart = (a, b) => (at[a][0] - at[b][0]) ** 2 + (at[a][1] - at[b][1]) ** 2 + (at[a][2] - at[b][2]) ** 2;
+      const join = (a, b) => {
+        const key = Math.min(a, b) * 4096 + Math.max(a, b);
+        if (has.has(key)) return;
+        has.add(key); links.push([a, b]); next[a].push(b); next[b].push(a);
+      };
+      for (let i = 0; i < n; i++) at.map((_, j) => j).filter((j) => j !== i).sort((a, b) => apart(i, a) - apart(i, b)).slice(0, 3).forEach((j) => join(i, j));
+      for (;;) {   // one map, not islands
+        const seen = new Set([0]), look = [0];
+        let best = null;
+        while (look.length) for (const b of next[look.pop()]) if (!seen.has(b)) { seen.add(b); look.push(b); }
+        if (seen.size === n) break;
+        for (const a of seen) for (let b = 0; b < n; b++) if (!seen.has(b) && (!best || apart(a, b) < best[2])) best = [a, b, apart(a, b)];
+        join(best[0], best[1]);
+      }
+      map = { n, at, links, next, size: at.map(() => 0.75 + r() * 0.75), phase: at.map(() => r() * TAU) };
+      [sx, sy, sz, sf, br] = Array.from({ length: 5 }, () => new Float32Array(n));
+      paths = []; from = -1;
+    }
+
+    // ---- where things stand ----
+    let V = null, bloomA, bloomB, tint = TINT.idle, state = "idle", settled = false, now = 0;
+    const first = Object.fromEntries(NAMES.map((n) => [n, n === "idle" ? 1 : 0])), w = { ...first };   // how much of each state is showing: a change eases in twice, so it starts and ends gently
+    const W = (o) => NAMES.reduce((sum, n) => sum + w[n] * (o[n] || 0), 0);
+    const bars = [...document.querySelectorAll(".speak-bar")];
+    const turn = { yaw: 0.5, a: 0, b: 0, c: 0, d: 0, prec: 0, sway: 0, light: 0 };
+    let L = 0, slow = 0, past = 0;   // how loud; the same, averaged; and how far `heard` has been filled in
+    const B = new Float32Array(BANDS), heard = new Float32Array(256);   // low sounds to high; and the loudness of the last four seconds, 60 a second
+    const ago = (sec) => { const x = Math.max(0, now - Math.max(0, sec)) * 60, i = Math.floor(x); return mix(heard[i & 255], heard[(i + 1) & 255], i + 1 > past ? 0 : x - i); };
+    const band = (k) => { k = clamp(k) * (BANDS - 1); const i = Math.min(BANDS - 2, k | 0); return mix(B[i], B[i + 1], k - i); };
+    const still = () => Boolean(calm?.matches);
+
+    // The voice's shape, from the page's own meter. Loudness always comes from `level`; this only says which points it moves.
+    const EDGES = [90, 250, 500, 900, 1500, 2300, 3300, 5000, 8000], PLAIN = [0.85, 0.9, 0.6, 0.45, 0.5, 0.4, 0.2, 0.1];
+    let tones = null;
+    function listen(level, seconds) {
+      let shape = PLAIN;
+      if (level > 0 && voice.on && voice.tap.getFloatFrequencyData) {
+        tones ||= new Float32Array(voice.tap.frequencyBinCount);
+        voice.tap.getFloatFrequencyData(tones);
+        const wide = voice.tap.context.sampleRate / 2 / tones.length;
+        const loudest = EDGES.slice(1).map((to, i) => { let m = -140; for (let j = Math.ceil(EDGES[i] / wide); j < Math.min(tones.length, to / wide); j++) m = Math.max(m, tones[j]); return m; });
+        const top = Math.max(...loudest);
+        if (top > -110) shape = loudest.map((v) => clamp(1 + (v - top) / 36));
+      }
+      L = level;
+      slow += (L - slow) * (1 - Math.exp(-seconds / 0.5));
+      for (let i = 0; i < BANDS; i++) { const to = level * shape[i]; B[i] += (to - B[i]) * (1 - Math.exp(-seconds / (to > B[i] ? 0.03 : 0.15))); }
+      const to = Math.floor(now * 60), was = heard[past & 255], steps = to - past;
+      for (let i = 1; i <= steps; i++) heard[(past + i) & 255] = mix(was, L, i / steps);
+      past = to;
+    }
+
+    // ---- the rings, in space: x right, y down, z towards you ----
+    let ca = 1, sa = 0, cp = 1, tb = 0;   // how far the rings lean
+    const spot = [0, 0, 0, 1];
+    function at(r, a) {
+      const x = Math.cos(a) * r, y = Math.sin(a) * r, z = -cp * sa * x + tb * y, f = FAR / (FAR - z);
+      spot[0] = V.x + ca * x * f * V.R; spot[1] = V.y + (tb * sa * x + cp * y) * f * V.R; spot[2] = z; spot[3] = f;
+      return spot;
+    }
+    const near = (z) => 0.24 + 0.9 * smooth(-0.62, 0.62, z);
+    function arc(r, a0, a1, width, light, p = ink) {
+      const n = Math.max(2, Math.ceil(Math.abs(a1 - a0) * r * V.R / 9));
+      let [x, y] = at(r, a0);
+      for (let i = 1; i <= n; i++) { at(r, a0 + (a1 - a0) * i / n); p.line(x, y, spot[0], spot[1], width * spot[3] ** 2, light * near(spot[2])); [x, y] = spot; }
+    }
+    function spoke(r0, r1, a, width, light) { const [x, y] = at(r0, a); at(r1, a); ink.line(x, y, spot[0], spot[1], width * spot[3] ** 2, light * near(spot[2])); }
+
+    // ---- a search: from point to well-spaced point, always the same way round the name, on the near side ----
+    const rand = dice(9);
+    let paths = [], nextPath = 0, from = -1, lastWay = 1;
+    const HOP = 0.24;   // seconds from one point to the next
+    const searching = () => state === "thinking" && /^Searching /.test(app.step || "");   // the server's own words, never a guess
+    const held = (i) => [clamp(sx[i] - V.x, 0.22 * V.R - V.x, V.x - 0.22 * V.R), clamp(sy[i] - V.y, 0.15 * V.R - V.y, V.y - 0.15 * V.R)];
+    const inside = (i) => Math.abs(sx[i] - V.x) < V.x - V.R * 0.3 && Math.abs(sy[i] - V.y) < V.y - V.R * 0.24;
+    const clear = (i) => smooth(0.2, 0.5, Math.hypot((sx[i] - V.x) * 0.75, (sy[i] - V.y) * 1.6) / V.R);   // away from the name
+    const open = (x, y) => Math.abs(y) > 0.21 && !(Math.abs(x) < 0.18 && y > 0 && y < 0.36) || Math.abs(x) > 0.58;
+    function route(a, way) {
+      const p = [a];
+      while (p.length < 6) {
+        const u = p.at(-1), [ux, uy] = held(u);
+        let best = -1, score = -9;
+        for (let i = 0; i < map.n; i++) {
+          if (sz[i] < 0.1 || p.includes(i) || !inside(i) || clear(i) < 0.6) continue;
+          const [x, y] = held(i), d = Math.hypot(x - ux, y - uy) / V.R, round = Math.atan2(ux * y - uy * x, ux * x + uy * y) * way;
+          if (d < 0.24 || d > 0.52 || round < 0.12 || round > 1.25 || Math.abs(x) < 0.34 * V.R && y > 0 && y < 0.44 * V.R) continue;
+          if ([0.2, 0.4, 0.6, 0.8].some((q) => !open(mix(ux, x, q) / V.R, mix(uy, y, q) / V.R))) continue;
+          if (p.length > 1) { const b = held(p.at(-2)), ax = ux - b[0], ay = uy - b[1]; if (ax * (x - ux) + ay * (y - uy) < 0.5 * Math.hypot(ax, ay) * d * V.R) continue; }   // no doubling back
+          const s = sz[i] + rand() * 0.5 + map.size[i] * 0.2;
+          if (s > score) { score = s; best = i; }
+        }
+        if (best < 0) break;
+        p.push(best);
+      }
+      return p;
+    }
+    function search(seconds) {
+      for (const p of paths) {
+        if (now - p.t0 > p.nodes.length * HOP + 1.6) p.old = true;
+        if (p.old) p.fade *= Math.exp(-seconds / 0.3);
+      }
+      paths = paths.filter((p) => p.fade > 0.02);
+      if (!searching() || now < nextPath || !still() && first.thinking < 0.5) return;
+      const fresh = from < 0;
+      let best = null;
+      for (let k = 0; k < 150; k++) {
+        const a = fresh || k > 11 ? (rand() * map.n) | 0 : from;
+        if (sz[a] < 0.1 || !inside(a) || clear(a) < 0.6) continue;
+        const way = k < 12 && !fresh ? lastWay : k % 2 ? -1 : 1, nodes = route(a, way), s = nodes.length + nodes.reduce((q, i) => q + sz[i], 0) / nodes.length;
+        if (nodes.length > 3 && (!best || s > best.s)) best = { s, nodes, way };
+        if (best && !fresh && k > 5 && k < 12 && best.nodes.length > 4) break;
+      }
+      if (!best) { nextPath = now + 0.2; from = -1; return; }
+      for (const p of paths) p.old = true;
+      paths.push({ nodes: best.nodes, t0: now, fade: 1 });
+      lastWay = best.way;
+      from = best.nodes.at(-1);
+      nextPath = now + best.nodes.length * HOP + 0.75;
+    }
+    function drawPaths(k) {
+      if (k < 0.01) return;
+      const glows = [], thin = V.R > 160 ? 2.8 : 1.7;
+      for (const p of paths) {
+        const u = still() ? 99 : (now - p.t0) / HOP, f = p.fade * k, pts = p.nodes.map((i) => held(i).map((v, j) => v + (j ? V.y : V.x)));
+        p.nodes.forEach((a, i) => {
+          const g = clamp(u - i + 0.5), [ax, ay] = pts[i];
+          if (g <= 0) return;
+          const flash = Math.exp(-Math.max(0, u - i) * HOP / 0.3);
+          glows.push([ax, ay, V.R * (0.07 + 0.09 * flash) * Math.min(1.3, sf[a]), f * g * (0.35 + 0.65 * clear(a)) * (0.8 + 0.2 * flash)]);
+          if (flash > 0.05) for (const b of map.next[a]) ink.line(ax, ay, mix(ax, sx[b], 1 - flash * 0.4), mix(ay, sy[b], 1 - flash * 0.4), 0.8, 0.4 * flash * f);
+          if (i + 1 === p.nodes.length || u <= i) return;
+          const [bx, by] = pts[i + 1], e = Math.min(1, u - i), mx = (ax + bx) / 2, my = (ay + by) / 2, away = 0.1 * Math.hypot(ax - bx, ay - by) / (Math.hypot(mx - V.x, my - V.y) || 1);
+          const qx = mx + (mx - V.x) * away, qy = my + (my - V.y) * away, dim = 0.6 + 0.4 * Math.min(clear(a), clear(p.nodes[i + 1]));
+          let x = ax, y = ay;
+          for (let s = 1; s <= 8; s++) {
+            const v = e * s / 8, z = 1 - v, X = z * z * ax + 2 * z * v * qx + v * v * bx, Y = z * z * ay + 2 * z * v * qy + v * v * by;
+            ink.line(x, y, X, Y, thin, (0.8 + 0.55 * Math.exp(-(u - i - v) * 1.1)) * f * dim);
+            x = X; y = Y;
+          }
+          if (e < 1) glows.push([x, y, V.R * 0.17, f]);
+        });
+        const g = clamp((u - p.nodes.length + 1) * HOP / 0.35), [x, y] = pts.at(-1);
+        if (g <= 0) continue;   // found: a sight closes on the last point
+        glows.push([x, y, V.R * 0.2 * g, f * g]);
+        const R = V.R * mix(0.3, 0.115, 1 - (1 - g) ** 3), z = still() ? 0 : now * 0.9;
+        for (let s = 0; s < 4; s++) for (let j = 0; j < 5; j++) { const a = z + s * TAU / 4 + j * 0.17, b = a + 0.17; ink.line(x + Math.cos(a) * R, y + Math.sin(a) * R, x + Math.cos(b) * R, y + Math.sin(b) * R, 1.6, f * g * 1.1); }
+      }
+      flush(0.22);
+      for (const [x, y, r, light] of glows) put("glow", x, y, r, light, TRAIL);
+    }
+
+    // ---- one picture ----
+    function shade(dark, wide) {   // behind the name
+      c.globalCompositeOperation = "source-over";
+      c.save(); c.translate(V.x, V.y); c.scale(1, 0.3);
+      const r = V.R * wide, g = c.createRadialGradient(0, 0, 0, 0, 0, r);
+      g.addColorStop(0, `rgba(3,10,18,${dark})`); g.addColorStop(0.62, `rgba(3,10,18,${dark * 0.58})`); g.addColorStop(1, "rgba(3,10,18,0)");
+      c.fillStyle = g;
+      c.fillRect(-r, -r, r * 2, r * 2);
+      c.restore();
+      c.globalCompositeOperation = "lighter";
+    }
+    function bloom(k) {   // the glow: the picture itself, shrunk, softened and added back. Never when idle, so idle stays cheap
+      if (k < 0.03 || still()) return;
+      if (V.R < 160) k *= 0.62;
+      const a = bloomA.getContext("2d"), b = bloomB.getContext("2d");
+      a.globalCompositeOperation = b.globalCompositeOperation = "copy";
+      a.drawImage(canvas, 0, 0, bloomA.width, bloomA.height);
+      b.drawImage(bloomA, 0, 0, bloomB.width, bloomB.height);
+      a.globalCompositeOperation = "destination-in";   // the wide glow and the close one are joined small, so the big picture is covered once
+      a.fillStyle = `rgba(0,0,0,${Math.min(1, k * 0.38)})`;
+      a.fillRect(0, 0, bloomA.width, bloomA.height);
+      a.globalCompositeOperation = "lighter";
+      a.globalAlpha = Math.min(1, k * 0.55);
+      a.drawImage(bloomB, 0, 0, bloomA.width, bloomA.height);
+      a.globalAlpha = 1;
+      c.drawImage(bloomA, 0, 0, V.w, V.h);
+    }
+    function points() {
+      const { listening: li, thinking: th, speaking: sp, interrupted: st, idle: id } = w, thick = V.R > 160 ? 1 : 0.72, S = V.R, dot = V.R > 160 ? 2 : 1.3;
+      const rad = W({ idle: 0.67, listening: 0.68 - 0.07 * slow, thinking: 0.68, speaking: 0.58 + 0.12 * L, interrupted: 0.7 }), base = W({ idle: 0.68, listening: 0.4, thinking: 0.36, speaking: 0.5, interrupted: still() ? 0.6 : 0.42 });
+      const tip = 0.3 + 0.12 * Math.sin(turn.sway * 0.9) + 0.05 * th * Math.sin(turn.prec * 0.6), ya = Math.cos(turn.yaw), yb = Math.sin(turn.yaw), ta = Math.cos(tip), tb = Math.sin(tip);
+      put("mist", V.x, V.y, S * 0.98, W({ idle: 0.26, listening: 0.2 + 0.25 * L, thinking: 0.28, speaking: 0.3 + 0.6 * L, interrupted: 0.1 }));
+      put("rim", V.x, V.y, S * rad * 1.09, W({ idle: 0.75, listening: 0.7 + 0.3 * L, thinking: 0.7, speaking: 0.5 + 0.5 * L, interrupted: 0.2 }));
+      for (let i = 0; i < map.n; i++) {
+        const p = map.at[i];
+        let x = p[0] * ya + p[2] * yb, z = -p[0] * yb + p[2] * ya, y = p[1] * ta - z * tb;
+        z = p[1] * tb + z * ta;
+        // speaking: each point is thrown out by its own part of the voice. listening: a dent runs in from both sides
+        const v = sp > 0.01 ? band(Math.abs(p[1])) * (0.82 + 0.3 * Math.sin(3 * Math.atan2(p[2], p[0]) + 2.5 * p[1])) : 0, d = Math.abs(x), q = li > 0.01 ? ago(0.02 + (1 - d) * 0.42) : 0, k = rad * (1 + 0.17 * sp * v - 0.24 * li * q * (0.3 + 0.7 * d));
+        x *= k; y *= k; z *= k;
+        if (st > 0.001) {   // stopped: they settle along the bottom
+          const u = (i * 0.618) % 1, fall = smooth(0, 1, clamp(st * 1.5 - 0.5 * u)), to = (u * 2 - 1) * 0.5;
+          x = mix(x, to, fall);
+          y = mix(y, Math.max(Math.sqrt(0.64 * 0.64 - to * to) - 0.02 - 0.17 * ((i * 0.377) % 1) ** 1.6, 0.27), fall);
+          z = mix(z, Math.sin(map.phase[i]) * 0.35, fall);
+        }
+        const f = FAR / (FAR - z * 1.5);
+        sx[i] = V.x + x * f * S; sy[i] = V.y + y * f * S; sz[i] = z / 0.67; sf[i] = f;
+        const fog = 0.09 + 0.95 * smooth(-0.9, 0.95, sz[i]) ** 1.7, thought = id * Math.max(0, Math.sin(turn.light * 0.9 + map.phase[i])) ** 6 * 0.7, X = x * f, Y = y * f;
+        const name = 1 - (0.86 + 0.1 * sp) * Math.min(1, Math.exp(-(((X / 0.45) ** 2 + (Y / 0.135) ** 2) ** 2)) + (1 - id) * Math.exp(-(((X / 0.17) ** 2 + ((Y - 0.225) / 0.13) ** 2) ** 2)));
+        br[i] = name * (fog * (base + thought) + sp * v * (0.08 + 0.95 * fog) + li * q * (0.1 + fog));
+      }
+      for (const [a, b] of map.links) {
+        const q = Math.min(br[a], br[b]) * 0.8 + (br[a] + br[b]) * 0.05;
+        if (q > 0.02) ink.line(sx[a], sy[a], sx[b], sy[b], (0.6 + 0.7 * smooth(-0.7, 0.9, (sz[a] + sz[b]) / 2)) * (thick * 0.4 + 0.6), q * (1 - 0.85 * st));
+      }
+      flush(0);
+      for (let i = 0; i < map.n; i++) if (br[i] > 0.02) ink.dot(sx[i], sy[i], Math.min(6, map.size[i] * dot * sf[i] ** 3), br[i] * 1.3);
+      ink.flush(shades(tint), 0, "round");
+      for (let i = 0; i < map.n; i++) if (br[i] > 0.42 && sz[i] > -0.2) put("glow", sx[i], sy[i], Math.min(S * 0.11, map.size[i] * dot * sf[i] ** 3 * (3.2 + 1.6 * br[i])), Math.min(0.72, br[i] * 0.75));
+    }
+    function ringsRound() {
+      const { listening: li, thinking: th, speaking: sp, interrupted: st } = w, thick = V.R > 160 ? 1 : 0.72, roll = turn.a * (1 - li);
+      const yaw = 0.13 * Math.sin(turn.sway) * (1 - st), pitch = 0.11 * Math.sin(turn.sway * 0.77 + 1) * (1 - st);
+      ca = Math.cos(yaw); sa = Math.sin(yaw); cp = Math.cos(pitch); tb = Math.sin(pitch);
+      const e = W({ idle: 0.66, listening: 0.62 + 0.4 * L, thinking: 0.6, speaking: 0.75 + 0.4 * L, interrupted: 0.3 }), gap = W({ idle: 0.16, listening: 0.95, thinking: 0.5, interrupted: 1.1 });
+      for (let i = 0; i < 2; i++) {   // two halves: they part to listen and close to speak
+        const m = i * Math.PI + roll, h = Math.PI / 2 - gap / 2;
+        arc(0.93, m - h, m + h, 2.4 * thick, e);
+        arc(0.965, m - h * 0.72, m + h * 0.72, 1, e * 0.65);
+        arc(0.895, m - h * 0.9, m + h * 0.9, 1, e * 0.4);
+        if (st > 0.02) arc(0.93, m + Math.PI / 2 - 0.3, m + Math.PI / 2 + 0.3, 3 * thick, 0.85 * st, hot);
+      }
+      for (let i = 0; i < 24; i++) { at(0.862, i / 24 * TAU - turn.b * 1.5); ink.line(spot[0] - 1, spot[1], spot[0] + 1, spot[1], 2 * thick, W({ idle: 0.38, listening: 0.25, thinking: 0.45, speaking: 0.2, interrupted: 0.12 }) * near(spot[2]) * 1.3); }
+      arc(0.862, turn.d * 0.8, turn.d * 0.8 + 0.62, 2.4 * thick, 0.5 * (1 - st) * (1 - li) * (1 - sp), gold);
+      if (li + sp > 0.01) for (let i = 0; i < 96; i++) {   // the voice, as strokes round the ring: inwards for Warwick, outwards for JARVIS
+        const a = (i + 0.5) / 96 * TAU + Math.PI / 2, v = band(Math.abs(i / 48 - 1) * 0.94 + 0.03) * (0.78 + 0.45 * Math.abs(Math.sin(i * 2.4))), side = Math.abs(Math.cos(a));
+        if (li > 0.01) spoke(0.9, 0.9 - 0.21 * v * smooth(0.25, 0.7, side), a, 2.1 * thick, li * smooth(0.25, 0.6, side) * (0.25 + 1.05 * v));
+        if (sp > 0.01) spoke(0.93 - 0.11 * v, 0.935 + 0.1 * v, a, 2.6 * thick, sp * (0.2 + 1.1 * v));
+      }
+      if (th > 0.01) {   // light running round, both ways
+        for (let j = 0; j < 30; j++) { const a = turn.c * 0.75 - j * 0.045; arc(0.93, a, a - 0.045, 6 * thick, th * 1.2 * (1 - j / 30) ** 1.5); }
+        for (let j = 0; j < 12; j++) { const a = -turn.c * 0.5 + j * 0.05; arc(0.862, a, a + 0.05, 2.6 * thick, th * 0.8 * (1 - j / 12)); }
+      }
+      flush();
+    }
+    function paint() {
+      c.setTransform(V.kx, 0, 0, V.ky, 0, 0);
+      c.globalCompositeOperation = "source-over";
+      c.globalAlpha = 1;
+      c.clearRect(0, 0, V.w, V.h);
+      c.globalCompositeOperation = "lighter";
+      points();
+      drawPaths(w.thinking);
+      shade(0.62, 0.56);
+      ringsRound();
+      bloom(W({ listening: 0.32 + 0.45 * L, thinking: 0.7, speaking: 0.3 + 0.5 * L }));
+      if (w.speaking > 0.01) shade(0.45 * w.speaking, 0.5);   // speaking is the brightest, and the name must stay the clearest thing in it
+    }
+
+    // The canvas is a little bigger than the rings, and stops short of the caption and the chat.
+    function fit() {
+      const size = $("orb").clientWidth, R = size / 2 * 0.985, x = Math.min(R * 1.1, size / 2 + 10), y = Math.min(R * 1.1, size / 2 + 5), dpr = Math.min(window.devicePixelRatio || 1, 2);   // a 3x phone draws at 2x: finer than the eye needs here
+      if (!size || V && V.R === R && V.dpr === dpr) return;
+      V = { R, x, y, w: x * 2, h: y * 2, dpr };
+      const k = Math.min(dpr, Math.sqrt(1.1e6 / (V.w * V.h)));
+      canvas.width = Math.round(V.w * k); canvas.height = Math.round(V.h * k);
+      V.kx = canvas.width / V.w; V.ky = canvas.height / V.h;
+      Object.assign(canvas.style, { left: `${size / 2 - x}px`, top: `${size / 2 - y}px`, width: `${V.w}px`, height: `${V.h}px` });
+      bloomA = sheet(canvas.width / 4, canvas.height / 4); bloomB = sheet(canvas.width / 14, canvas.height / 14);
+      V.idle = canvas.width * canvas.height < 2e5 ? 7 : 5.5;   // idle costs by the size of the canvas, so a bigger one moves a little less often
+      const n = R > 160 ? 150 : 92;
+      if (map?.n !== n) makeMap(n);
+      paint();
+    }
+    window.addEventListener("resize", fit);
+    canvas.addEventListener("contextrestored", () => V && paint());
+
+    return {
+      fit,
+      down: () => w.interrupted > 0.35,   // the points are still at the bottom, or falling
+      fps(s) {
+        if (!V) return 0;
+        if (!settled || paths.length && s !== "thinking" || s === "listening" || s === "speaking" || s === "thinking") return window.innerWidth > 900 ? 30 : window.innerWidth > 800 ? 20 : 15;
+        return s === "idle" ? V.idle : 0;
+      },
+      enter(s) {
+        if (s !== state && s === "thinking") { nextPath = now + (still() ? 0 : 0.75); from = -1; }
+        // The ring's halves look the same half a turn on, so before they line up to listen it forgets the turns it has made.
+        if (s === "listening" && w.listening < 0.001) turn.a -= Math.PI * Math.round(turn.a / Math.PI);
+        state = s;
+        settled = false;
+        fit();
+        if (!V || !still()) return;
+        for (const el of bars) el.removeAttribute("style");
+        for (const n of NAMES) w[n] = first[n] = n === s ? 1 : 0;   // reduced motion: one still picture, at a middling loudness
+        tint = TINT[s]; L = slow = 0.45; heard.fill(0.35); B.forEach((_, i) => { B[i] = 0.55 - 0.05 * i; });
+        paths = []; from = -1; nextPath = 0;
+        paint();
+        search(0);
+        if (paths.length) paint();
+      },
+      draw(s, level, seconds) {
+        const wasDown = globe.down();
+        now += seconds;
+        let off = 0;
+        for (const n of NAMES) {
+          const to = n === s ? 1 : 0;
+          first[n] += (to - first[n]) * (1 - Math.exp(-seconds / 0.16));
+          w[n] += (first[n] - w[n]) * (1 - Math.exp(-seconds / 0.19));
+          off = Math.max(off, Math.abs(w[n] - to));
+        }
+        settled = off < 0.002;
+        if (settled) for (const n of NAMES) w[n] = first[n] = n === s ? 1 : 0;
+        tint = [0, 1, 2].map((i) => NAMES.reduce((sum, n) => sum + w[n] * TINT[n][i], 0));
+        listen(s === "listening" || s === "speaking" ? level : L * Math.exp(-seconds / 0.17), seconds);
+        const m = seconds * (1 - w.idle * (1 - V.idle / 8));   // idle moves in few frames, so it moves slower to match
+        turn.yaw += m * W({ idle: 0.045, listening: 0.09, thinking: 0.13, speaking: 0.22 });
+        turn.a += m * W({ idle: 0.012, listening: -0.05, thinking: 0.5, speaking: 0.1 });
+        turn.b += m * W({ idle: -0.01, listening: -0.03, thinking: -0.35 });
+        turn.c += m * W({ idle: 0.03, listening: 0.1, thinking: 4.6, speaking: 0.35 });
+        turn.d += m * W({ idle: 0.022, listening: 0.15, thinking: 1.9, speaking: 0.4 });
+        turn.prec += m * W({ thinking: 1.25, listening: 0.05 });
+        turn.sway += m * W({ idle: 0.2, listening: 0.6, thinking: 0.3, speaking: 0.7 });
+        turn.light += m * W({ idle: 1, listening: 1, thinking: 2, speaking: 1 });
+        search(seconds);
+        paint();
+        if (s === "speaking") bars.forEach((el, i) => { el.style.transform = `scaleY(${(0.45 + level * [0.7, 0.6, 0.75, 0.5, 0.65][i]).toFixed(2)})`; });
+        if (wasDown && !globe.down()) render();   // the caption waited for the points
+      },
+    };
+  })();
+
+  const look = globe;
   const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   const clock = {
-    running: false, last: 0, state: "",
+    running: false, last: 0, state: "", step: "", wait: 0,
     fps: () => document.hidden || calm?.matches ? 0 : look.fps(clock.state),   // asked every frame, so a look can finish a change before it rests
     set() {   // whenever the state, the size or what can be seen changes
       if (!window.requestAnimationFrame) return;
-      if (clock.state !== app.voiceState) look.enter(clock.state = app.voiceState);
+      const changed = clock.state !== app.voiceState;
+      if (changed || calm?.matches && clock.step !== app.step) look.enter(clock.state = app.voiceState);   // a still picture has to be redrawn for a new step
+      clock.step = app.step;
+      if (changed && clock.wait) { clearTimeout(clock.wait); clock.wait = 0; clock.running = false; }   // idle draws a few times a second: don't sit out its wait
       if (clock.running || !clock.fps()) return;
       clock.running = true;
       clock.last = performance.now();
       window.requestAnimationFrame(clock.tick);
     },
     tick(now) {
+      clock.wait = 0;
       const fps = clock.fps();
       if (!fps) { clock.running = false; return; }
       const seconds = Math.min(0.1, Math.max(0, (now - clock.last) / 1000));
       clock.last = now;
       look.draw(clock.state, voice.level(seconds), seconds);
-      setTimeout(() => window.requestAnimationFrame(clock.tick), 1000 / fps - 10);   // the frames between cost nothing
+      clock.wait = setTimeout(() => { clock.wait = 0; window.requestAnimationFrame(clock.tick); }, 1000 / fps - 10);   // the frames between cost nothing
     },
   };
   if (window.requestAnimationFrame) {
@@ -1858,6 +2130,7 @@
       interrupted: "Stopped · waiting for you",
     };
     const busy = app.voiceState === "thinking" || app.voiceState === "speaking";
+    if (app.voiceState === "idle" && clock.running && look.down()) captions.idle = captions.interrupted;   // until the points have risen again
     $("presenceLabel").textContent = (app.viewing && busy ? "Current chat: " : "") + (captions[app.voiceState] || captions.idle);
     $("chatBar").hidden = !app.viewing;
     if (app.viewing) $("chatBarText").textContent = app.viewing.ready ? `${app.viewing.title} · ${chatDate(app.viewing.at)}` : "Older chat";
