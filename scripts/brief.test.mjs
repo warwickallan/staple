@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   extractGitHubIssueRef,
+  extractProofRefs,
+  findCardLogEntry,
+  insertLogEntry,
   issueFingerprint,
   isTestOnlyProof,
   main,
@@ -13,10 +16,12 @@ import {
   parseSections,
   quoteText,
   readBoardToken,
+  resolveProjectLog,
   runAgentBriefs,
   runBrief,
   runFinish,
   runServes,
+  runUnlogged,
 } from './brief.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 
@@ -1028,4 +1033,609 @@ test('Veritas patch rejects unfinished lead-ins and test-only status lines in fi
   const passRes = await runFinish('CARD-VP', cfg);
   assert.equal(passRes.ok, true);
   assert.deepEqual(passRes.missingPoints, []);
+});
+
+test('falls back to card Done when and Limits when linked GitHub issue cannot be read', async (t) => {
+  const longPoint = 'Second criterion stays unclipped even when it exceeds three hundred characters ' + 'detail '.repeat(45) + 'end-of-point.';
+  const mock = makeMockPlatform({
+    issues: {
+      'CARD-FB-BOTH': {
+        id: 'uuid-fb-both', identifier: 'CARD-FB-BOTH', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Private repo card with own finish line and limits', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: [
+          'https://github.com/acme/private-vault/issues/42',
+          '',
+          '## Outcome',
+          'Keep work grounded when GitHub access is unavailable.',
+          '',
+          '## Done when',
+          'Only finish when both checks hold.',
+          '1. First criterion works end to end.',
+          `2. ${longPoint}`,
+          '',
+          '## Limits',
+          '- Never touch unrelated modules.',
+          '- Keep secrets out of output.',
+        ].join('\n'),
+      },
+      'CARD-FB-NONE': {
+        id: 'uuid-fb-none', identifier: 'CARD-FB-NONE', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Private repo card with no card sections', status: 'todo', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/private-vault/issues/43\n',
+      },
+      'CARD-FB-DONEONLY': {
+        id: 'uuid-fb-doneonly', identifier: 'CARD-FB-DONEONLY', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Private repo card with Done when only', status: 'todo', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/private-vault/issues/44\n\n## Done when\n1. Card finish line works without limits.',
+      },
+      'CARD-FB-LIMITSONLY': {
+        id: 'uuid-fb-limitsonly', identifier: 'CARD-FB-LIMITSONLY', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Missing issue card with Limits only', status: 'todo', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/widget/issues/999\n\n## Limits\n- Card limit still shows when issue is missing.',
+      },
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+
+  // (a) Card has both Done when and Limits: section 3 reports access error, 4 & 5 show card fallback in full
+  const both = await runBrief('CARD-FB-BOTH', cfg);
+  assert.equal(both.brief.taskFor.ghStatus, 'access_denied');
+  assert.match(both.brief.taskFor.ghMessage, /I can't read this issue with my access \(acme\/private-vault#42\)/);
+  assert.equal(both.brief.finishedWhen.status, 'ok');
+  assert.equal(both.brief.finishedWhen.source, 'card');
+  assert.equal(both.brief.finishedWhen.fromCardFallback, true);
+  assert.equal(both.brief.finishedWhen.changedSince, false);
+  assert.equal(both.brief.finishedWhen.closed, false);
+  assert.equal(both.brief.finishedWhen.openingLine, 'Only finish when both checks hold.');
+  assert.equal(both.brief.finishedWhen.points.length, 2);
+  assert.equal(both.brief.limits.status, 'ok');
+  assert.equal(both.brief.limits.source, 'card');
+  assert.equal(both.brief.limits.fromCardFallback, true);
+  assert.match(both.brief.limits.text, /Never touch unrelated modules\./);
+
+  const sec3 = both.text.slice(both.text.indexOf('3. This task is for:'), both.text.indexOf('4. Finished when:'));
+  const sec4 = both.text.slice(both.text.indexOf('4. Finished when:'), both.text.indexOf('5. Limits:'));
+  const sec5 = both.text.slice(both.text.indexOf('5. Limits:'), both.text.indexOf('6. Now, and next:'));
+  assert.match(sec3, /Linked issue acme\/private-vault#42: I can't read this issue with my access \(acme\/private-vault#42\)/);
+  assert.match(sec4, /^\s*From the card, because I can't read the issue:/m);
+  assert.match(sec4, /Only finish when both checks hold\./);
+  assert.match(sec4, /1\. > First criterion works end to end\./);
+  assert.match(sec4, /end-of-point\./);
+  assert.doesNotMatch(sec4, /\[truncated\]/);
+  assert.match(sec5, /^\s*From the card, because I can't read the issue:/m);
+  assert.match(sec5, /Never touch unrelated modules\./);
+  assert.match(sec5, /Keep secrets out of output\./);
+
+  // CLI --json and --agent --card also surface the fallback cleanly
+  const ioJson = captureIo();
+  const jsonCode = await main(['CARD-FB-BOTH', '--json'], cfg, ioJson.out, ioJson.err);
+  assert.equal(jsonCode, 0);
+  const parsedJson = JSON.parse(ioJson.stdout);
+  assert.equal(parsedJson.brief.finishedWhen.fromCardFallback, true);
+  assert.equal(parsedJson.brief.limits.fromCardFallback, true);
+  assert.equal(parsedJson.brief.finishedWhen.points.length, 2);
+
+  const agentRes = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-FB-BOTH' });
+  assert.equal(agentRes.ok, true);
+  assert.match(agentRes.text, /From the card, because I can't read the issue:/);
+  assert.match(agentRes.text, /end-of-point\./);
+  assert.match(agentRes.text, /Keep secrets out of output\./);
+
+  // serves & finish work naturally using the fallback finish points
+  const badServes = await runServes('CARD-FB-BOTH', '3', 'Out-of-range work', cfg);
+  assert.equal(badServes.ok, false);
+  const okServes = await runServes('CARD-FB-BOTH', '1', 'Build first criterion from card fallback', cfg);
+  assert.equal(okServes.ok, true);
+  const failFinish = await runFinish('CARD-FB-BOTH', cfg);
+  assert.equal(failFinish.ok, false);
+  assert.deepEqual(failFinish.missingPoints, [1, 2]);
+  mock.state.comments['uuid-fb-both'] = [
+    {
+      id: 'fb-p1', authorAgentId: 'agent-2', createdAt: '2026-12-25T13:10:00.000Z',
+      body: [
+        'Proof #1: Ran node scripts/brief.mjs CARD-FB-BOTH and saw first criterion pass.',
+        'Proof #2: Opened output.txt and confirmed the full second criterion text appeared.',
+      ].join('\n'),
+    },
+  ];
+  const passFinish = await runFinish('CARD-FB-BOTH', cfg);
+  assert.equal(passFinish.ok, true);
+  assert.deepEqual(passFinish.missingPoints, []);
+
+  // (b) Card has NO Done when or Limits: keeps today's access-denied / Unknown messages
+  const none = await runBrief('CARD-FB-NONE', cfg);
+  assert.equal(none.brief.finishedWhen.status, 'access_denied');
+  assert.equal(none.brief.limits.status, 'access_denied');
+  assert.match(none.text, /4\. Finished when:\n   I can't read this issue with my access \(acme\/private-vault#43\)/);
+  assert.match(none.text, /5\. Limits:\n   Unknown \(I can't read this issue with my access \(acme\/private-vault#43\)\)/);
+  assert.doesNotMatch(none.text, /From the card, because I can't read the issue/);
+
+  // (c) Partial fallback: Done when only, and Limits only
+  const doneOnly = await runBrief('CARD-FB-DONEONLY', cfg);
+  assert.equal(doneOnly.brief.finishedWhen.status, 'ok');
+  assert.equal(doneOnly.brief.finishedWhen.fromCardFallback, true);
+  assert.equal(doneOnly.brief.limits.status, 'access_denied');
+  assert.match(doneOnly.text, /4\. Finished when:\n   From the card, because I can't read the issue:\n   1\. > Card finish line works without limits\./);
+  assert.match(doneOnly.text, /5\. Limits:\n   Unknown \(I can't read this issue with my access \(acme\/private-vault#44\)\)/);
+
+  const limitsOnly = await runBrief('CARD-FB-LIMITSONLY', cfg);
+  assert.equal(limitsOnly.brief.finishedWhen.status, 'missing');
+  assert.equal(limitsOnly.brief.limits.status, 'ok');
+  assert.equal(limitsOnly.brief.limits.fromCardFallback, true);
+  assert.match(limitsOnly.text, /4\. Finished when:\n   This GitHub issue is missing \(404\) \(acme\/widget#999\)/);
+  assert.match(limitsOnly.text, /5\. Limits:\n   From the card, because I can't read the issue:\n> - Card limit still shows when issue is missing\./);
+});
+
+test('resolveProjectLog handles direct, org-nested, case-insensitive, ambiguous, missing, and symlink rejection', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-logs-'));
+  const outside = mkdtempSync(join(tmpdir(), 'brief-outside-'));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  // unset & dir-missing & no-project
+  assert.equal(resolveProjectLog({ name: 'DirectApp' }, { env: {} }).status, 'unset');
+  assert.equal(resolveProjectLog({ name: 'DirectApp' }, { projectsDir: join(root, 'does-not-exist') }).status, 'dir-missing');
+  assert.equal(resolveProjectLog(null, { projectsDir: root }).status, 'no-project');
+
+  // Direct layout: <dir>/<Project>/Log.md
+  const directDir = join(root, 'DirectApp');
+  mkdirSync(directDir, { recursive: true });
+  const directLog = join(directDir, 'Log.md');
+  writeFileSync(directLog, '# DirectApp Log\n', 'utf8');
+
+  // Org-subfolder layout: <dir>/<Org>/<Project>/Log.md
+  const nestedDir = join(root, 'OrgOne', 'NestedTool');
+  mkdirSync(nestedDir, { recursive: true });
+  const nestedLog = join(nestedDir, 'Log.md');
+  writeFileSync(nestedLog, '# NestedTool Log\n', 'utf8');
+
+  // Ambiguous across two org subfolders
+  mkdirSync(join(root, 'OrgOne', 'SharedName'), { recursive: true });
+  writeFileSync(join(root, 'OrgOne', 'SharedName', 'Log.md'), '# Shared 1\n', 'utf8');
+  mkdirSync(join(root, 'OrgTwo', 'SharedName'), { recursive: true });
+  writeFileSync(join(root, 'OrgTwo', 'SharedName', 'Log.md'), '# Shared 2\n', 'utf8');
+
+  // Direct & nested via STAPLE_PROJECTS_DIR and case-insensitive match
+  const rDirect = resolveProjectLog({ name: 'directapp' }, { env: { STAPLE_PROJECTS_DIR: root } });
+  assert.equal(rDirect.status, 'found');
+  assert.equal(rDirect.logPath, directLog);
+
+  const rNested = resolveProjectLog({ name: 'nestedtool' }, { projectsDir: root });
+  assert.equal(rNested.status, 'found');
+  assert.equal(rNested.logPath, nestedLog);
+
+  // Ambiguous & missing & traversal
+  const rAmb = resolveProjectLog({ name: 'SharedName' }, { projectsDir: root });
+  assert.equal(rAmb.status, 'ambiguous');
+  assert.equal(rAmb.matches.length, 2);
+
+  assert.equal(resolveProjectLog({ name: 'NonExistent' }, { projectsDir: root }).status, 'no-log');
+  assert.equal(resolveProjectLog({ name: '../outside' }, { projectsDir: root }).status, 'no-log');
+
+  // Symlink rejection (via mocked dirent isSymbolicLink AND real OS symlink when permitted)
+  writeFileSync(join(outside, 'Log.md'), '# Outside Secret\n', 'utf8');
+  const mockSym = resolveProjectLog({ name: 'SymProj' }, {
+    projectsDir: root,
+    readdir: () => [{ name: 'SymProj', isSymbolicLink: () => true, isDirectory: () => true, isFile: () => false }],
+  });
+  assert.equal(mockSym.status, 'no-log');
+
+  const symPath = join(root, 'RealSymProj');
+  let symCreated = false;
+  try {
+    symlinkSync(outside, symPath, 'dir');
+    symCreated = true;
+  } catch { /* Windows without symlink privilege */ }
+  if (symCreated) {
+    assert.equal(resolveProjectLog({ name: 'RealSymProj' }, { projectsDir: root }).status, 'no-log');
+  }
+});
+
+test('finish --log inserts newest-first line, keeps existing lines verbatim, derives proofs without status, and handles errors', async (t) => {
+  const projRoot = mkdtempSync(join(tmpdir(), 'brief-finish-log-'));
+  t.after(() => rmSync(projRoot, { recursive: true, force: true }));
+
+  const orgProj = join(projRoot, 'OrgAlpha', 'Core Workbench');
+  mkdirSync(orgProj, { recursive: true });
+  const logPath = join(orgProj, 'Log.md');
+  const initialLog = [
+    '# Core Workbench Log',
+    '',
+    'Newest entry first.',
+    '',
+    '- 2026-12-20 | Earlier ask | Shipped parser | Proof: WRK-1, PR #12 | Still open: none',
+    '- 2026-12-18 | Initial setup | Created repo | Proof: WRK-0 | Still open: add tests',
+    '',
+  ].join('\n');
+  writeFileSync(logPath, initialLog, 'utf8');
+
+  const mock = makeMockPlatform({
+    issues: {
+      'WRK-10': {
+        id: 'uuid-w10', identifier: 'WRK-10', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'GH-440: Export project logs', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/widget/issues/440\n\n## Done when\n1. Log writer splices newest-first.\n2. Permission errors print the exact line.',
+      },
+      'WRK-1': {
+        id: 'uuid-w1', identifier: 'WRK-1', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Already logged card', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: '## Done when\n1. Parser exists.',
+      },
+      'WRK-UNPROVED': {
+        id: 'uuid-unproved', identifier: 'WRK-UNPROVED', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Missing proof card', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: '## Done when\n1. Needs proof.',
+      },
+      'WRK-NOPROJ': {
+        id: 'uuid-wnoproj', identifier: 'WRK-NOPROJ', companyId: 'comp-a', projectId: null, project: null,
+        title: 'Card with no project', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: '## Done when\n1. Works standalone.',
+      },
+      'WRK-NOLOGPROJ': {
+        id: 'uuid-wnologproj', identifier: 'WRK-NOLOGPROJ', companyId: 'comp-a', projectId: 'proj-nogoal',
+        title: 'Project with no Log.md', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: '## Done when\n1. Check missing log refusal.',
+      },
+    },
+    comments: {
+      'uuid-w10': [
+        {
+          id: 'cw10', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:30:00.000Z',
+          body: [
+            'Proof #1: Merged PR #45 (commit abc1234) and verified Log.md spliced point #1 above older rows.',
+            'Proof #2: Ran brief.mjs finish WRK-10 on read-only Log.md and saw logLine printed in output.txt.',
+          ].join('\n'),
+        },
+      ],
+      'uuid-w1': [
+        { id: 'cw1', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:10:00.000Z', body: 'Proof #1: Opened parser.mjs and verified all tokens parse.' },
+      ],
+      'uuid-wnoproj': [
+        { id: 'cwnp', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:10:00.000Z', body: 'Proof #1: Opened output.txt and saw standalone result.' },
+      ],
+      'uuid-wnologproj': [
+        { id: 'cwnlp', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:10:00.000Z', body: 'Proof #1: Opened output.txt and saw missing log result.' },
+      ],
+    },
+    ghIssues: {
+      'acme/widget#440': {
+        number: 440, title: 'Export project logs', state: 'open', updated_at: '2026-12-25T11:00:00.000Z',
+        body: '## Done when\n1. Log writer splices newest-first.\n2. Permission errors print the exact line.',
+      },
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+  const fixedClock = { now: () => Date.parse('2026-12-25T18:00:00.000Z') };
+
+  // 1. finish without --log reports missing log line while keeping ok: true
+  const checkMissing = await runFinish('WRK-10', { ...cfg, projectsDir: projRoot });
+  assert.equal(checkMissing.ok, true);
+  assert.equal(checkMissing.logStatus, 'missing');
+  assert.match(checkMissing.text, /Project log: log line missing for WRK-10/);
+  assert.match(checkMissing.text, /--log "<wanted> \| <done> \| <still open>"/);
+
+  // 2. Refuses when proof check fails (even if valid --log passed) -> does NOT touch Log.md
+  const unproved = await runFinish('WRK-UNPROVED', {
+    ...cfg, projectsDir: projRoot, clock: fixedClock,
+    log: 'Add proof | Not done | everything',
+  });
+  assert.equal(unproved.ok, false);
+  assert.equal(readFileSync(logPath, 'utf8'), initialLog);
+
+  // 3. Refuses when --log is malformed -> does NOT touch Log.md
+  for (const badLog of ['', 'only two | fields', 'a | b | c | d', 'a |  | c', 'line1\nline2 | b | c']) {
+    const badRes = await runFinish('WRK-10', { ...cfg, projectsDir: projRoot, clock: fixedClock, log: badLog });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.logStatus, 'invalid_log');
+    assert.equal(readFileSync(logPath, 'utf8'), initialLog);
+  }
+
+  // 4. Refuses when --projects-dir unset, card has no project, or project has no Log.md
+  const unsetRes = await runFinish('WRK-10', { ...cfg, env: { ...cfg.env }, clock: fixedClock, log: 'W | D | none' });
+  assert.equal(unsetRes.ok, false);
+  assert.equal(unsetRes.logStatus, 'unset');
+
+  const noProjRes = await runFinish('WRK-NOPROJ', { ...cfg, projectsDir: projRoot, clock: fixedClock, log: 'W | D | none' });
+  assert.equal(noProjRes.ok, false);
+  assert.equal(noProjRes.logStatus, 'no-project');
+
+  const noLogRes = await runFinish('WRK-NOLOGPROJ', { ...cfg, projectsDir: projRoot, clock: fixedClock, log: 'W | D | none' });
+  assert.equal(noLogRes.ok, false);
+  assert.equal(noLogRes.logStatus, 'no-log');
+
+  // 5. Permission error (EACCES) outputs exact formatted log line in text and JSON logLine, and does not crash
+  const ioPerm = captureIo();
+  const permCode = await main(
+    ['finish', 'WRK-10', '--projects-dir', projRoot, '--log', 'Add log writer | Splices newest-first | none', '--json'],
+    {
+      ...cfg,
+      clock: fixedClock,
+      writeFile: () => { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; },
+    },
+    ioPerm.out,
+    ioPerm.err,
+  );
+  assert.equal(permCode, 1);
+  const permJson = JSON.parse(ioPerm.stdout);
+  assert.equal(permJson.ok, false);
+  assert.equal(permJson.logStatus, 'write_error');
+  assert.match(permJson.logLine, /^- 2026-12-25 \| Add log writer \| Splices newest-first \| Proof: WRK-10, PR #45, abc1234.* \| Still open: none$/);
+  assert.ok(!permJson.logLine.includes('in_progress'), 'must never copy card status into log line');
+  assert.ok(permJson.text.includes(permJson.logLine));
+  assert.equal(readFileSync(logPath, 'utf8'), initialLog);
+
+  // 6. Successful write: note WRK-1 is already in Log.md, which MUST NOT block WRK-10!
+  const ioWrite = captureIo();
+  const writeCode = await main(
+    ['finish', 'WRK-10', '--projects-dir', projRoot, '--log', 'Add log writer | Splices newest-first | follow up on docs'],
+    { ...cfg, clock: fixedClock },
+    ioWrite.out,
+    ioWrite.err,
+  );
+  assert.equal(writeCode, 0);
+  assert.equal(ioWrite.stderr, '');
+  const updatedLog = readFileSync(logPath, 'utf8');
+  const expectedNewLine = '- 2026-12-25 | Add log writer | Splices newest-first | Proof: WRK-10, PR #45, abc1234, #440, https://github.com/acme/widget/issues/440 | Still open: follow up on docs';
+  assert.equal(updatedLog, [
+    '# Core Workbench Log',
+    '',
+    'Newest entry first.',
+    '',
+    expectedNewLine,
+    '- 2026-12-20 | Earlier ask | Shipped parser | Proof: WRK-1, PR #12 | Still open: none',
+    '- 2026-12-18 | Initial setup | Created repo | Proof: WRK-0 | Still open: add tests',
+    '',
+  ].join('\n'));
+  assert.doesNotMatch(expectedNewLine, /\bin_progress\b|\btodo\b|\bdone\b/);
+
+  // 7. Refuses duplicate entry for WRK-10 and for WRK-1
+  const dup10 = await runFinish('WRK-10', { ...cfg, projectsDir: projRoot, clock: fixedClock, log: 'Again | Again | none' });
+  assert.equal(dup10.ok, false);
+  assert.equal(dup10.logStatus, 'duplicate');
+  assert.equal(readFileSync(logPath, 'utf8'), updatedLog);
+
+  const dup1 = await runFinish('WRK-1', { ...cfg, projectsDir: projRoot, clock: fixedClock, log: 'Again | Again | none' });
+  assert.equal(dup1.ok, false);
+  assert.equal(dup1.logStatus, 'duplicate');
+
+  // 8. finish without --log now reports log entry is present while preserving ok: true
+  const checkPresent = await runFinish('WRK-10', { ...cfg, projectsDir: projRoot });
+  assert.equal(checkPresent.ok, true);
+  assert.equal(checkPresent.logStatus, 'present');
+  assert.match(checkPresent.text, /Project log: entry already present for WRK-10/);
+
+  // 9. Preserves CRLF line endings and appends cleanly when no dated log entry exists yet
+  const crlfLog = '# Header\r\nIntro.\r\n';
+  assert.equal(insertLogEntry(crlfLog, '- 2026-12-25 | A | B | Proof: WRK-2 | Still open: none'), '# Header\r\nIntro.\r\n- 2026-12-25 | A | B | Proof: WRK-2 | Still open: none\r\n');
+  const crlfDated = '# Header\r\n\r\n- 2026-12-20 | Old | Done | Proof: WRK-1 | Still open: none\r\n';
+  assert.equal(
+    insertLogEntry(crlfDated, '- 2026-12-25 | New | Done | Proof: WRK-2 | Still open: none'),
+    '# Header\r\n\r\n- 2026-12-25 | New | Done | Proof: WRK-2 | Still open: none\r\n- 2026-12-20 | Old | Done | Proof: WRK-1 | Still open: none\r\n',
+  );
+  assert.equal(findCardLogEntry('- 2026-12-20 | Task | Done | Proof: WRK-1 | Still open: none', 'WRK-10'), null);
+  assert.equal(findCardLogEntry('- 2026-12-20 | Task | Done | Proof: WRK-10 | Still open: none', 'WRK-1'), null);
+  assert.equal(typeof extractProofRefs({ card: { identifier: 'X-1', title: 'T', status: 'in_progress' }, _cardDescription: '' }, []), 'string');
+});
+
+test('unlogged lists recent done cards missing from Log.md, excludes old/logged cards, and refuses unset dir', async (t) => {
+  const projRoot = mkdtempSync(join(tmpdir(), 'brief-unlogged-'));
+  t.after(() => rmSync(projRoot, { recursive: true, force: true }));
+
+  mkdirSync(join(projRoot, 'DirectProj'), { recursive: true });
+  writeFileSync(join(projRoot, 'DirectProj', 'Log.md'), [
+    '# DirectProj Log',
+    '',
+    '- 2026-12-24 | First task | Done | Proof: WRK-1 | Still open: none',
+    '',
+  ].join('\n'), 'utf8');
+
+  mkdirSync(join(projRoot, 'OrgBeta', 'Core Workbench'), { recursive: true });
+  writeFileSync(join(projRoot, 'OrgBeta', 'Core Workbench', 'Log.md'), '# Core Workbench Log\n', 'utf8');
+
+  const mock = makeMockPlatform({
+    projects: {
+      'proj-1': { id: 'proj-1', companyId: 'comp-a', name: 'Core Workbench' },
+      'proj-direct': { id: 'proj-direct', companyId: 'comp-a', name: 'DirectProj' },
+      'proj-nolog': { id: 'proj-nolog', companyId: 'comp-a', name: 'MissingFolderProj' },
+    },
+    issues: {
+      // Logged in DirectProj (WRK-1) -> excluded from unlogged
+      'WRK-1': {
+        id: 'u1', identifier: 'WRK-1', companyId: 'comp-a', projectId: 'proj-direct',
+        title: 'Logged direct task', status: 'done',
+        completedAt: '2026-12-24T10:00:00.000Z', updatedAt: '2026-12-24T10:00:00.000Z',
+      },
+      // WRK-10 in DirectProj: WRK-1 in Log.md must NOT hide WRK-10! -> included
+      'WRK-10': {
+        id: 'u10', identifier: 'WRK-10', companyId: 'comp-a', projectId: 'proj-direct',
+        title: 'Unlogged direct task ten', status: 'done',
+        completedAt: '2026-12-24T12:00:00.000Z', updatedAt: '2026-12-24T12:00:00.000Z',
+      },
+      // Recent in org-nested Core Workbench without log entry -> included
+      'WRK-20': {
+        id: 'u20', identifier: 'WRK-20', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Unlogged nested task', status: 'done',
+        updatedAt: '2026-12-22T09:00:00.000Z',
+      },
+      // Recent with no project -> included with no-project note
+      'WRK-21': {
+        id: 'u21', identifier: 'WRK-21', companyId: 'comp-a', projectId: null, project: null,
+        title: 'Unlogged orphan card', status: 'done',
+        completedAt: '2026-12-23T09:00:00.000Z', updatedAt: '2026-12-23T09:00:00.000Z',
+      },
+      // Recent with project missing Log.md -> included with no-log note
+      'WRK-22': {
+        id: 'u22', identifier: 'WRK-22', companyId: 'comp-a', projectId: 'proj-nolog',
+        title: 'Project lacks Log.md', status: 'done',
+        completedAt: '2026-12-23T08:00:00.000Z', updatedAt: '2026-12-23T08:00:00.000Z',
+      },
+      // Closed > 7 days ago -> excluded by default --days 7
+      'WRK-OLD': {
+        id: 'uold', identifier: 'WRK-OLD', companyId: 'comp-a', projectId: 'proj-direct',
+        title: 'Old closed task', status: 'done',
+        completedAt: '2026-12-10T10:00:00.000Z', updatedAt: '2026-12-10T10:00:00.000Z',
+      },
+      // Still open -> excluded
+      'WRK-OPEN': {
+        id: 'uopen', identifier: 'WRK-OPEN', companyId: 'comp-a', projectId: 'proj-direct',
+        title: 'Open task', status: 'in_progress',
+        updatedAt: '2026-12-25T10:00:00.000Z',
+      },
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+  const fixedClock = { now: () => Date.parse('2026-12-25T15:00:00.000Z') };
+
+  // Refuses plainly if --projects-dir / STAPLE_PROJECTS_DIR unset
+  const ioUnset = captureIo();
+  const unsetCode = await main(['unlogged'], { ...cfg, clock: fixedClock }, ioUnset.out, ioUnset.err);
+  assert.equal(unsetCode, 1);
+  assert.match(ioUnset.stderr, /STAPLE_PROJECTS_DIR is unset/);
+
+  // Refuses invalid --days
+  const badDays = await runUnlogged({ ...cfg, projectsDir: projRoot, clock: fixedClock, days: '0' });
+  assert.equal(badDays.ok, false);
+  assert.equal(badDays.reason, 'invalid_days');
+
+  // Default --days 7 via STAPLE_PROJECTS_DIR + --json
+  const ioJson = captureIo();
+  const code = await main(
+    ['unlogged', '--json'],
+    { ...cfg, env: { ...cfg.env, STAPLE_PROJECTS_DIR: projRoot }, clock: fixedClock },
+    ioJson.out,
+    ioJson.err,
+  );
+  assert.equal(code, 0);
+  assert.equal(ioJson.stderr, '');
+  const parsed = JSON.parse(ioJson.stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.days, 7);
+  assert.equal(parsed.checkedCount, 5);
+  assert.equal(parsed.loggedCount, 1);
+  assert.deepEqual(parsed.unlogged.map(u => u.identifier), ['WRK-10', 'WRK-21', 'WRK-22', 'WRK-20']);
+  assert.equal(parsed.unlogged.find(u => u.identifier === 'WRK-10').reason, 'missing-from-log');
+  assert.equal(parsed.unlogged.find(u => u.identifier === 'WRK-21').reason, 'no-project');
+  assert.equal(parsed.unlogged.find(u => u.identifier === 'WRK-22').reason, 'no-log');
+
+  // Plain text output and --days 30 includes WRK-OLD
+  const io30 = captureIo();
+  const code30 = await main(['unlogged', '--days', '30', '--projects-dir', projRoot], { ...cfg, clock: fixedClock }, io30.out, io30.err);
+  assert.equal(code30, 0);
+  assert.match(io30.stdout, /WRK-OLD/);
+  assert.match(io30.stdout, /WRK-10/);
+  assert.doesNotMatch(io30.stdout, /\bWRK-1\b \|/);
+  assert.doesNotMatch(io30.stdout, /WRK-OPEN/);
+
+  // Paginated board response (2 pages via fetchImpl)
+  let pageCalls = 0;
+  const pagedRes = await runUnlogged({
+    ...cfg,
+    projectsDir: projRoot,
+    clock: fixedClock,
+    company: 'comp-a',
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/api/companies/comp-a/issues') {
+        pageCalls += 1;
+        if (u.searchParams.get('offset') === '0') {
+          const page1 = Array.from({ length: 100 }, (_, i) => ({
+            id: `p1-${i}`, identifier: 'WRK-1', companyId: 'comp-a',
+            project: { id: 'proj-direct', companyId: 'comp-a', name: 'DirectProj' },
+            title: 'Logged', status: 'done', completedAt: '2026-12-24T10:00:00.000Z',
+          }));
+          return new Response(JSON.stringify(page1), { status: 200, headers: { 'X-Paperclip-Has-More': 'true' } });
+        }
+        return new Response(JSON.stringify([{
+          id: 'p2-1', identifier: 'WRK-PAGED', companyId: 'comp-a',
+          project: { id: 'proj-direct', companyId: 'comp-a', name: 'DirectProj' },
+          title: 'Second page unlogged card', status: 'done', completedAt: '2026-12-24T11:00:00.000Z',
+        }]), { status: 200, headers: { 'X-Paperclip-Has-More': 'false' } });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    },
+  });
+  assert.equal(pageCalls, 2);
+  assert.equal(pagedRes.ok, true);
+  assert.equal(pagedRes.checkedCount, 101);
+  assert.equal(pagedRes.loggedCount, 100);
+  assert.deepEqual(pagedRes.unlogged.map(u => u.identifier), ['WRK-PAGED']);
+});
+
+test('finish --log: a card named only as a follow-up can still be logged, and is listed until it is', async (t) => {
+  const line = '- 2026-12-25 | wish | deed after WRK-3 | Proof: WRK-1, PR #45, https://board.test/WRK-4 | Still open: WRK-2 does the rest';
+  assert.equal(findCardLogEntry(line, 'WRK-1'), line);
+  for (const other of ['WRK-2', 'WRK-3', 'WRK-4']) assert.equal(findCardLogEntry(line, other), null, other);
+  assert.equal(findCardLogEntry('- 2026-12-25 WRK-7 written by hand', 'WRK-7'), '- 2026-12-25 WRK-7 written by hand');
+});
+
+test('finish --log refuses a log that is not UTF-8 and leaves every byte alone', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-log-bytes-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'Core Workbench'));
+  const log = join(root, 'Core Workbench', 'Log.md');
+  const mock = makeMockPlatform({
+    issues: { 'WRK-1': { id: 'u1', identifier: 'WRK-1', companyId: 'comp-a', projectId: 'proj-1', title: 'Job', status: 'done', blockedBy: [], description: '## Done when\n1. It works.' } },
+    comments: { u1: [{ id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:00:00.000Z', body: 'Proof #1: Opened PR #45 and saw the page load correctly.' }] },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+  for (const bytes of [Buffer.from('- 2026-12-20 | caf\u00e9 \u00a35\n', 'latin1'), Buffer.from('\ufeff- 2026-12-20 | old\n', 'utf16le')]) {
+    writeFileSync(log, bytes);
+    const res = await runFinish('WRK-1', { ...cfg, projectsDir: root, log: 'a | b | none' });
+    assert.equal(res.logStatus, 'read_error');
+    assert.ok(readFileSync(log).equals(bytes));
+  }
+});
+
+test('finish --log: closes at the same moment never lose a line, and a failed write leaves the log whole', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-log-race-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'Core Workbench'), log = join(dir, 'Log.md'), old = '- 2026-12-20 | old\n';
+  mkdirSync(dir);
+  writeFileSync(log, old);
+  const card = id => ({ id: `u${id}`, identifier: id, companyId: 'comp-a', projectId: 'proj-1', title: 'Job', status: 'done', blockedBy: [], description: '## Done when\n1. It works.' });
+  const comments = id => ({ [`u${id}`]: [{ id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:00:00.000Z', body: 'Proof #1: Opened PR #45 and saw the page load correctly.' }] });
+  const mock = makeMockPlatform({ issues: { 'WRK-1': card('WRK-1'), 'WRK-2': card('WRK-2') }, comments: { ...comments('WRK-1'), ...comments('WRK-2') } });
+  const cfg = { ...(await mock.start()), projectsDir: root, log: 'a | b | none' };
+  t.after(() => mock.stop());
+
+  const full = await runFinish('WRK-1', { ...cfg, writeFile: (p, s, o) => { writeFileSync(p, s ? s.slice(0, 4) : s, o); if (s) throw Object.assign(new Error('full'), { code: 'ENOSPC' }); } });
+  assert.equal(full.logStatus, 'write_error');
+  assert.equal(readFileSync(log, 'utf8'), old);
+
+  writeFileSync(`${log}.new`, '');   // another close is part way through
+  const busy = await runFinish('WRK-1', cfg);
+  assert.equal(busy.logStatus, 'write_error');
+  assert.match(busy.text, /another close is writing it/);
+  assert.equal(readFileSync(log, 'utf8'), old);
+  rmSync(`${log}.new`);
+
+  assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'written');
+  assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'duplicate');
+  assert.equal((await runFinish('WRK-2', cfg)).logStatus, 'written');
+  assert.deepEqual(readdirSync(dir), ['Log.md']);
+  assert.equal(readFileSync(log, 'utf8').split('\n').length, 4);
+});
+
+test("resolveProjectLog never falls through to another project's folder of the same name", (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-log-own-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'Alpha'));
+  mkdirSync(join(root, 'Beta', 'Alpha'), { recursive: true });
+  writeFileSync(join(root, 'Beta', 'Alpha', 'Log.md'), '# Log\n');
+  assert.equal(resolveProjectLog({ name: 'Alpha' }, { env: {}, projectsDir: root }).status, 'no-log');
 });
