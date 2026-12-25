@@ -4145,10 +4145,10 @@ with tempfile.TemporaryDirectory() as d:
 });
 
 // One page opened from an address. `net` can be changed while it runs: 'up', 'down', or 'drop' (the line goes as the new chat is asked for).
-async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse = '', thread = {}, win = {}, doc = {}, nav } = {}) {
+async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse = '', thread = {}, win = {}, doc = {}, nav, els = {}, sheet, tts, time = globalThis } = {}) {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-  const p = { net, state, ticket, refuse, sent: [], fetched: [], bodies: [], mic: 0, focused: [], went: [], addresses: [], els: {} };
+  const p = { net, state, ticket, refuse, sent: [], fetched: [], bodies: [], mic: 0, focused: [], went: [], addresses: [], els };
   class El {
     constructor(id) { Object.assign(this, { id, children: [], dataset: {}, style: {}, value: '', className: '', _t: '' }); this.classList = { add: (c) => { this.className += ` ${c}`; } }; }
     set innerHTML(v) { this._t = String(v); this.children = []; }
@@ -4171,6 +4171,7 @@ async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse 
   const fetch = async (u, opts) => {
     p.fetched.push(u); if (opts?.body) p.bodies.push(opts.body);
     if (p.net === 'down') throw new TypeError('Failed to fetch');
+    if (tts && u.includes('/voice/tts')) return tts();
     const status = u.includes('socket-ticket') ? p.ticket : u === '/jarvis-api/state' ? p.state : 200;
     const body = u === '/jarvis-api/state' ? { active_brain: 'Claude', thread: { session_id: 'now', messages: [{ role: 'user', text: 'Question today' }, { role: 'assistant', text: 'Claude: Answer today.' }], ...thread } }
       : u === '/jarvis-api/chats' ? { chats: [{ id: 'garden', title: 'Garden', at: 1, current: false }] } : u.startsWith('/jarvis-api/chats/') ? { id: 'garden', title: 'Garden', at: 1, messages: [{ role: 'user', text: 'Beans?' }] } : { ticket: 't', switch_requested: false };
@@ -4192,8 +4193,8 @@ async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse 
     }
   }
   const navigator = nav ?? { mediaDevices: { getUserMedia: async () => { p.mic += 1; throw new Error('not allowed'); } }, permissions: { query: async () => { p.mic += 1; } } };
-  const document = Object.assign(doc, { visibilityState: 'visible', addEventListener: doc.addEventListener ?? (() => {}), getElementById: $, createElement: () => new El(''), createElementNS: () => new El(''), body: new El('body') });
-  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, Object.assign(win, { addEventListener: win.addEventListener ?? (() => {}), innerWidth: win.innerWidth ?? 390 }), fetch, WebSocket, location, history, navigator);
+  const document = Object.assign(doc, { visibilityState: 'visible', addEventListener: doc.addEventListener ?? (() => {}), getElementById: $, createElement: (tag) => tag === 'canvas' && sheet ? sheet() : new El(''), createElementNS: () => new El(''), body: new El('body') });
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', 'performance', 'setTimeout', 'clearTimeout', script)(document, Object.assign(win, { addEventListener: win.addEventListener ?? (() => {}), innerWidth: win.innerWidth ?? 390 }), fetch, WebSocket, location, history, navigator, time.performance, time.setTimeout, time.clearTimeout);
   p.event = (type, payload = {}) => p.sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) });
   p.made = () => p.sent.filter((m) => m.method === 'session.create').length;
   p.thread = () => $('threadWrap').textContent;
@@ -4387,14 +4388,15 @@ test('jarvis gui: #402 a page opened part-way through an answer shows it once wh
   assert.match(p.thread(), /answered by Claude .*Made-up note/);   // its words, its brain and its sources are kept
 });
 
-// The page with rings, a screen that draws when told to, a microphone and a speaker, all made up. `s.sound` is how loud it is.
-async function moving402({ width = 1536, calm = false, noTap = false } = {}) {
-  const s = { sound: 0, frames: [], asked: 0, joined: [], heard: {} };
-  const part = () => ({ style: {}, removeAttribute() { this.style = {}; } });
-  s.lit = [part(), part()]; s.bars = [part(), part(), part(), part(), part()];
-  s.spins = 'abcde'.split('').map((c) => { const turn = { currentTime: 1000, playbackRate: 1 }; return { classList: ['j-spin', `j-${c}`], turn, getAnimations: () => calm ? [] : [turn] }; });
+// The page with a canvas, a screen that draws when told to, a microphone and a speaker, all made up. `s.sound` is how loud it is.
+// `s.pictures` holds what each frame drew: its strokes as [width, colour, [x1, y1, x2, y2]...] and the colour of its soft lights.
+async function moving402({ width = 1536, calm = false, noTap = false, noCanvas = false } = {}) {
+  const s = { sound: 0, frames: [], asked: 0, joined: [], heard: {}, pictures: [], R: (width > 800 ? 540 : 226) / 2 * 0.985 };
   const on = (what, fn) => { (s.heard[what] ??= []).push(fn); };
-  const doc = { hidden: false, addEventListener: on, querySelectorAll: (q) => q === '.speak-bar' ? s.bars : q === '.j-spin' ? s.spins : q === '.j-b' ? [s.spins[1]] : s.lit };
+  let now = 1000, last = 0;   // the page's own time, which only s.run() moves: quick, and the same on a busy machine
+  const timers = new Map(), time = { performance: { now: () => now }, setTimeout: (fn, ms = 0) => { timers.set(++last, [now + ms, fn]); return last; }, clearTimeout: (id) => { timers.delete(id); } };
+  s.bars = Array.from({ length: 5 }, () => ({ style: {}, removeAttribute() { this.style = {}; } }));
+  const doc = { hidden: false, addEventListener: on, querySelectorAll: (q) => q === '.speak-bar' ? s.bars : [] };
   const node = (name) => ({ name, connect(to) { s.joined.push([name, to.name]); }, disconnect() { s.joined.push([name, 'off']); }, start() {}, stop() {} });
   class AudioContext {
     state = 'running'; currentTime = 0; destination = { name: 'speakers' };
@@ -4404,22 +4406,58 @@ async function moving402({ width = 1536, calm = false, noTap = false } = {}) {
     createBuffer(_, n) { const d = new Float32Array(n); return { duration: 60, getChannelData: () => d }; }
     createBufferSource() { return node('voice'); }
   }
-  const win = { innerWidth: width, addEventListener: on, AudioContext, matchMedia: () => ({ matches: calm, addEventListener: on }), requestAnimationFrame: (fn) => { s.frames.push(fn); } };
+  const paper = (sheet) => {
+    let at = [], path = [];
+    const does = {
+      createRadialGradient: () => ({ addColorStop(_, colour) { sheet.colour ??= colour; } }),
+      clearRect() { s.pictures.push({ strokes: [], lights: [] }); },
+      beginPath() { path = []; }, moveTo(x, y) { at = [x, y]; }, lineTo(x, y) { path.push([...at, x, y]); at = [x, y]; },
+      stroke() { if (sheet === s.canvas) s.pictures.at(-1).strokes.push([o.lineWidth, o.strokeStyle, path]); },
+      drawImage(what) { if (sheet === s.canvas) s.pictures.at(-1).lights.push(what.colour); },
+    };
+    const o = new Proxy(does, { get: (all, k) => all[k] ?? (() => {}) });
+    return o;
+  };
+  const canvas = () => { const c = { style: {}, addEventListener() {}, getContext: () => noCanvas ? null : c.paper ??= paper(c) }; return c; };
+  s.canvas = canvas();
+  const win = { innerWidth: width, devicePixelRatio: 1, addEventListener: on, AudioContext, matchMedia: () => ({ matches: calm, addEventListener: on }), requestAnimationFrame: (fn) => { s.frames.push(fn); } };
   s.stream = { getTracks: () => [{ stop() {} }] };
   s.nav = { userActivation: { hasBeenActive: true }, mediaDevices: { getUserMedia: async () => { s.asked += 1; return s.stream; } } };
-  s.p = await openLink404('/', { win, doc, nav: s.nav });
+  const tts = () => { let sent = false; return { ok: true, status: 200, headers: { get: () => null }, body: { getReader: () => ({ read: async () => sent ? { done: true } : (sent = true, { value: new Uint8Array(4800) }) }) } }; };
+  s.p = await openLink404('/', { win, doc, nav: s.nav, tts, time, sheet: canvas, els: { motion: s.canvas, orb: { clientWidth: width > 800 ? 540 : 226 } } });
   Object.assign(s, { doc, win });
   // Runs the screen for a while at 60 a second, and says how often the page drew.
   s.run = async (ms) => {
-    let drew = 0;
-    const real = setTimeout, till = performance.now() + ms;
-    while (performance.now() < till) { const due = s.frames.splice(0); for (const fn of due) { drew += 1; fn(performance.now()); } await new Promise((r) => real(r, 1000 / 60)); }
-    return drew;
+    const before = s.pictures.length, till = now + ms;
+    while (now < till) {
+      now += 1000 / 60;
+      for (const [id, [at, fn]] of [...timers].sort((a, b) => a[1][0] - b[1][0])) if (at <= now && timers.delete(id)) fn();
+      for (const fn of s.frames.splice(0)) fn(now);
+      await new Promise((r) => setImmediate(r));
+    }
+    return s.pictures.length - before;
+  };
+  s.talk = async () => {   // presses Talk, with a recorder that keeps nothing
+    globalThis.MediaRecorder = class { state = 'recording'; start() {} stop() { this.state = 'inactive'; } };
+    try { await s.p.$('btnTalkStop').onclick(); } finally { delete globalThis.MediaRecorder; }
+  };
+  s.speak = async () => { s.p.event('message.start'); s.p.event('message.complete', { text: 'Claude: Two things.' }); await s.run(100); assert.match(s.p.label(), /^Speaking/); };
+  // The last picture, measured from the middle, where 1 is the ring area's radius.
+  s.seen = () => {
+    const pic = s.pictures.at(-1), lines = pic.strokes.flatMap(([, , path]) => path.map((l) => l.map((v, i) => (v - (i % 2 ? s.canvas.height : s.canvas.width) / 2) / s.R)));
+    const far = (l) => Math.hypot(l[0], l[1]), points = lines.filter((l) => Math.abs((l[2] - l[0]) * s.R - 0.01) < 1e-6), rim = lines.filter((l) => far(l) > 0.88);
+    return {
+      points: points.length, highest: Math.min(...points.map((l) => l[1])),
+      above: rim.some((l) => l[1] < 0 && Math.abs(l[0]) < 0.12), beside: rim.some((l) => Math.abs(l[1]) < 0.12),
+      inward: Math.max(...rim.map((l) => far(l) - Math.hypot(l[2], l[3]))),   // how far a stroke runs in from the ring
+      outward: Math.max(0, ...lines.filter((l) => far(l) > 0.75 && far(l) < 0.97).map((l) => Math.hypot(l[2], l[3]) - far(l))),   // and how far one runs out
+      path: pic.lights.filter((c) => c === 'rgba(250,252,255,1)').length,   // the search path has a light of its own colour
+    };
   };
   return s;
 }
 
-test('jarvis gui: #402 the rings follow the microphone while listening, without a second microphone or any change to the recording', async () => {
+test('jarvis gui: #402 the look follows the microphone while listening, without a second microphone or any change to the recording', async () => {
   const s = await moving402(), recorded = [];
   globalThis.MediaRecorder = class { constructor(stream) { recorded.push(stream); this.state = 'recording'; } start() { recorded.push('start'); } stop() { this.state = 'inactive'; } };
   try {
@@ -4427,21 +4465,39 @@ test('jarvis gui: #402 the rings follow the microphone while listening, without 
     assert.equal(s.asked, 1);
     assert.deepEqual(recorded, [s.stream, 'start']);   // the recorder still gets the microphone itself
     assert.deepEqual(s.joined, [['microphone', 'tap']]);   // and Warwick never hears himself
-    await s.run(300);
-    const quiet = Number(s.lit[0].style.opacity);
+    await s.run(1500);
+    const quiet = s.seen().inward;
     s.sound = 0.1;
-    await s.run(150);
-    const loud = Number(s.lit[0].style.opacity);
-    assert.ok(loud > quiet + 0.3, `quiet ${quiet}, loud ${loud}`);
+    await s.run(250);
+    const loud = s.seen().inward;
+    assert.ok(loud > quiet + 0.08, `quiet ${quiet}, loud ${loud}`);
     s.sound = 0;
     await s.run(120);
-    const falling = Number(s.lit[0].style.opacity);
-    assert.ok(falling < loud && falling > quiet + 0.1, `falls gently: ${loud}, ${falling}, ${quiet}`);
-    assert.ok(s.spins[0].turn.currentTime > 1300);   // the rings turn on the same frames
+    const falling = s.seen().inward;
+    assert.ok(falling < loud && falling > quiet + 0.02, `falls gently: ${loud}, ${falling}, ${quiet}`);
+    await s.run(1500);
+    assert.ok(Math.abs(s.seen().inward - quiet) < 0.01, 'and comes back to rest');
   } finally { delete globalThis.MediaRecorder; }
 });
 
-test('jarvis gui: #402 the rings follow what JARVIS is playing, and the sound still goes straight to the speakers', async () => {
+test('jarvis gui: #402 the ring closes to speak, even between words, swells with what is playing and comes back to rest', async () => {
+  const s = await moving402();
+  await s.speak();
+  await s.run(1500);
+  const quiet = s.seen();
+  assert.deepEqual([quiet.above, quiet.beside], [true, true]);
+  s.sound = 0.12;
+  await s.run(300);
+  assert.ok(s.seen().outward > quiet.outward + 0.08, `${quiet.outward}, then ${s.seen().outward}`);
+  const tall = () => Number(s.bars[2].style.transform.match(/^scaleY\((.+)\)$/)[1]);   // the sign's bars move with it
+  assert.ok(tall() > 0.9, `${tall()}`);
+  s.sound = 0;
+  await s.run(1500);
+  assert.ok(Math.abs(s.seen().outward - quiet.outward) < 0.02);
+  assert.ok(tall() < 0.5, `${tall()}`);
+});
+
+test('jarvis gui: #402 what JARVIS plays is measured, and the sound still goes straight to the speakers', async () => {
   const sound = madeUpSound(), joined = [];
   const Plain = sound.AudioContext;
   for (const measured of [true, false]) {
@@ -4460,63 +4516,139 @@ test('jarvis gui: #402 the rings follow what JARVIS is playing, and the sound st
   }
 });
 
-test('jarvis gui: #402 listening and speaking draw a limited number of times a second; the other states, a hidden page and a calm one draw nothing', async () => {
-  for (const [width, most] of [[390, 15], [820, 20], [1536, 30]]) {
+test('jarvis gui: #402 each state reaches the drawing at once: brackets to listen, and Stopped drops every point and rests', async () => {
+  for (const width of [390, 820, 1536]) {
     const s = await moving402({ width });
-    globalThis.MediaRecorder = class { state = 'recording'; start() {} stop() { this.state = 'inactive'; } };
-    try {
-      assert.equal(await s.run(120), 0, 'idle');
-      s.p.event('message.start');
-      assert.equal(await s.run(120), 0, 'thinking');
-      s.p.event('turn.stopped');
-      assert.equal(await s.run(120), 0, 'stopped');
-      await s.p.$('btnTalkStop').onclick();
-      const drew = await s.run(1000);
-      assert.ok(drew > most * 0.6 && drew <= most + 2, `${width}: ${drew} a second`);
-      s.doc.hidden = true; s.heard.visibilitychange.forEach((fn) => fn());
-      await s.run(100);
-      assert.equal(await s.run(200), 0, 'hidden');
-      s.doc.hidden = false; s.heard.visibilitychange.forEach((fn) => fn());
-      assert.ok(await s.run(300) > 2, 'seen again');
-      await s.p.$('btnTalkStop').onclick();
-      await s.run(100);
-      assert.equal(await s.run(200), 0, 'idle again');
-      assert.deepEqual([s.lit[0].style, s.bars[0].style], [{}, {}]);   // nothing of the voice is left on idle's rings
-    } finally { delete globalThis.MediaRecorder; }
-  }
-  const still = await moving402({ calm: true });
-  globalThis.MediaRecorder = class { state = 'recording'; start() {} };
-  try { await still.p.$('btnTalkStop').onclick(); assert.equal(await still.run(200), 0); } finally { delete globalThis.MediaRecorder; }
-});
-
-test('jarvis gui: #402 a browser that will not measure the sound still listens, and the rings keep a beat of their own', async () => {
-  const s = await moving402({ noTap: true });
-  let started = 0;
-  globalThis.MediaRecorder = class { state = 'recording'; start() { started += 1; } };
-  try {
+    await s.run(600);
+    const idle = s.seen();
+    assert.ok(idle.points > 50 && idle.highest < -0.3, 'idle: points all round');
+    await s.talk();
+    assert.ok(await s.run(100) >= 1, 'a change does not wait for the next slow idle frame');
+    await s.run(1500);
+    assert.deepEqual([s.seen().above, s.seen().beside], [false, true], 'listening: open above and below');
     await s.p.$('btnTalkStop').onclick();
-    const seen = new Set();
-    for (let i = 0; i < 6; i++) { await s.run(120); seen.add(s.lit[0].style.opacity); }
-    assert.equal(started, 1);
-    assert.ok(seen.size > 3);
-    assert.match(s.p.label(), /^Listening/);
-  } finally { delete globalThis.MediaRecorder; }
+    s.p.event('message.start');
+    await s.run(300);
+    s.p.event('turn.stopped');
+    await s.run(2500);
+    assert.ok(s.seen().points > 30 && s.seen().highest > 0.2, `stopped: every point is at the bottom, ${s.seen().highest}`);
+    assert.equal(await s.run(300), 0, 'and nothing more is drawn');
+  }
 });
 
-test('jarvis gui: #402 no ring jumps as thinking starts or ends, and afterwards they all step together again', async () => {
+test('jarvis gui: #402 the caption goes back to Ready only once the points have risen', async () => {
+  const s = await moving402();
+  s.p.event('message.start'); s.p.event('turn.stopped');
+  await s.run(2000);
+  s.p.event('session.reset', {});
+  assert.match(s.p.label(), /^Stopped/);
+  assert.equal(s.p.$('btnTalkStop').textContent, 'Talk');
+  let highest;
+  for (let i = 0; i < 40 && /^Stopped/.test(s.p.label()); i++) { await s.run(40); highest = s.seen().highest; }
+  assert.match(s.p.label(), /^Ready/);
+  assert.ok(highest < 0, `${highest}`);
+});
+
+test('jarvis gui: #402 a path crosses the globe only while the server says a Brain is being searched', async () => {
   const s = await moving402();
   s.p.event('message.start');
-  assert.deepEqual(s.spins.map((e) => [e.turn.playbackRate, e.turn.currentTime]), [[5.7, 1000], [1, 1000], [7.7, 1000], [7.5, 1000], [7.7, 1000]]);
-  s.spins.forEach((e, i) => { e.turn.currentTime = [12345, 3000, 16001, 15777, 16432][i]; });
-  s.p.event('turn.stopped');
-  const beat = 1000 / 6;
-  for (const [i, was] of [12345, 3000, 16001, 15777, 16432].entries()) {
-    const { playbackRate, currentTime } = s.spins[i].turn;
-    assert.equal(playbackRate, 1);
-    assert.ok(Math.abs(currentTime - was) <= beat / 2 + 0.01, `ring ${i} moved ${currentTime - was} ms`);
-    const off = (currentTime - 3000) / beat;
-    assert.ok(Math.abs(off - Math.round(off)) < 1e-6, `ring ${i} is out of step`);
+  for (const [text, failed] of [['', false], ['Working on it', false], ['Looking at the board', false], ['Choosing how to find out', false], ['Checking its memory', false], ["Couldn't search your Brain", true]]) {
+    if (text) s.p.event('jarvis.step', { text, failed });
+    await s.run(1100);
+    assert.equal(s.seen().path, 0, text || 'plain thinking');
   }
+  s.p.event('jarvis.step', { text: 'Searching your Brain', failed: false });
+  await s.run(1500);
+  assert.ok(s.seen().path > 1, 'searching');
+  s.p.event('jarvis.step', { text: 'Working on it', failed: false });
+  await s.run(5000);
+  assert.equal(s.seen().path, 0, 'the search is over');
+});
+
+test('jarvis gui: #402 every state draws a limited number of times a second, and a hidden page draws nothing', async () => {
+  for (const [width, most] of [[390, 15], [820, 20], [1536, 30]]) {
+    const s = await moving402({ width });
+    await s.run(400);
+    const idle = await s.run(1000);
+    assert.ok(idle >= 3 && idle <= 8, `idle: ${idle} a second`);
+    const busy = async (what) => { await s.run(200); const drew = await s.run(1000); assert.ok(drew > most * 0.6 && drew <= most + 2, `${width} ${what}: ${drew} a second`); };
+    s.p.event('message.start');
+    await busy('thinking');
+    s.p.event('turn.stopped');
+    await s.talk();
+    await busy('listening');
+    s.doc.hidden = true; s.heard.visibilitychange.forEach((fn) => fn());
+    await s.run(100);
+    assert.equal(await s.run(300), 0, 'hidden');
+    s.doc.hidden = false; s.heard.visibilitychange.forEach((fn) => fn());
+    assert.ok(await s.run(300) > 2, 'seen again');
+  }
+});
+
+test('jarvis gui: #402 reduced motion gets one still picture for each state, each its own, and the path is still shown', async () => {
+  const s = await moving402({ calm: true }), stills = [];
+  const still = async (what, most = 2) => { const drew = s.pictures.length - (still.last ?? 0); still.last = s.pictures.length; assert.ok(drew >= 1 && drew <= most, `${what}: ${drew}`); assert.equal(await s.run(200), 0, what); stills.push(JSON.stringify(s.pictures.at(-1))); };
+  await still('idle');
+  await s.talk(); await still('listening');
+  await s.p.$('btnTalkStop').onclick(); await still('idle again');
+  s.p.event('message.start'); await still('thinking');
+  assert.equal(s.seen().path, 0);
+  s.p.event('jarvis.step', { text: 'Searching your Brain', failed: false }); await still('searching');
+  assert.ok(s.seen().path > 1);
+  s.p.event('turn.stopped'); await still('stopped');
+  assert.ok(s.seen().highest > 0.2);
+  await s.speak(); still.last = s.pictures.length - 1; await still('speaking');
+  assert.equal(new Set(stills).size, 6);   // the two idles are the same picture
+  s.p.event('session.reset', {});
+  assert.match(s.p.label(), /^Ready/);   // nothing to wait for
+});
+
+test('jarvis gui: #402 without a canvas the name, the caption and the controls still work', async () => {
+  const s = await moving402({ noCanvas: true });
+  assert.match(s.p.label(), /^Ready/);
+  await s.talk();
+  assert.match(s.p.label(), /^Listening/);
+  await s.p.$('btnTalkStop').onclick();
+  s.p.event('message.start'); s.p.event('turn.stopped');
+  assert.match(s.p.label(), /^Stopped/);
+  s.p.event('session.reset', {});
+  assert.match(s.p.label(), /^Ready/);
+  assert.equal(await s.run(200), 0);
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  assert.match(html, /<canvas id="motion" aria-hidden="true"><\/canvas>/);
+  assert.match(html, /<text class="j-name"[^>]*>J\.A\.R\.V\.I\.S\.<\/text>/);   // words, not part of the drawing
+});
+
+test('jarvis gui: #402 the look sends nothing and fetches nothing, and its points are made up', async () => {
+  const asked = [];
+  for (const noCanvas of [true, false]) {
+    const s = await moving402({ noCanvas });
+    s.p.event('message.start'); s.p.event('jarvis.step', { text: 'Searching your Brain', failed: false });
+    await s.run(1500);
+    s.p.event('turn.stopped');
+    await s.run(300);
+    asked.push([s.p.fetched.filter((u) => !u.includes('ticket')), s.p.sent.map((m) => m.method)]);
+  }
+  assert.deepEqual(asked[0], asked[1]);
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const look = html.slice(html.indexOf('const globe = '), html.indexOf('const look = globe'));
+  assert.ok(look.length > 5000);
+  assert.doesNotMatch(look, /fetch|rpcCall|app\.(messages|board|sources)|localStorage|Math\.random/);
+});
+
+test('jarvis gui: #402 a browser that will not measure the sound still listens, and the look keeps a beat of its own', async () => {
+  const s = await moving402({ noTap: true });
+  await s.talk();
+  await s.run(1200);
+  const seen = new Set();
+  for (let i = 0; i < 6; i++) { await s.run(120); seen.add(s.seen().inward.toFixed(3)); }
+  assert.ok(seen.size > 3);
+  assert.match(s.p.label(), /^Listening/);
+});
+
+test('jarvis gui: #402 nothing of the old rings is left behind', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  assert.doesNotMatch(html, /p-halo|p-orbit|p-core|j-spin|j-band|j-tick|j-gold|jHalo|spinC|idleBreath|thinkPulse|const rings/);
 });
 
 test('jarvis gui: #402 text scrolled past the top fades, and nothing is dimmed at the very top', async () => {
@@ -4536,10 +4668,4 @@ test('jarvis gui: #402 text scrolled past the top fades, and nothing is dimmed a
   assert.match(strip, /pointer-events: none/);   // taps, selecting and scrolling go through it
   assert.match(strip, /position: sticky/);
   assert.doesNotMatch(css, /\.thread-wrap[^:{]*\{[^}]*(mask|filter)/);   // on the chat itself, either makes every idle frame dearer
-});
-
-test('jarvis gui: #402 quiet speech and Stopped each have a shape of their own, not only a colour', async () => {
-  const css = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
-  assert.match(css, /body\[data-voice-state="speaking"\] \.p-orbit-outer \{ stroke-width: 9; \}/);
-  assert.match(css, /body\[data-voice-state="interrupted"\] :is\(\.j-band, \.j-tick, [^{]*\{ opacity: 0; \}/);
 });
