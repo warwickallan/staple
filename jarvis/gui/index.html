@@ -102,7 +102,7 @@
   body[data-voice-state="idle"] .p-orbit-mid { animation: spinCW 28s linear infinite; opacity: 0.6; }
 
   body[data-voice-state="listening"] .glyph-listen { display: block; }
-  body[data-voice-state="listening"] .p-halo { fill: var(--listen-soft); animation: listenExpand 1.4s ease-out infinite; }
+  body[data-voice-state="listening"] .p-halo { fill: var(--listen-soft); }
   body[data-voice-state="listening"] .p-orbit-outer { stroke: var(--listen); stroke-dasharray: 5 7; animation: spinCCW 10s linear infinite; }
   body[data-voice-state="listening"] .p-orbit-mid { stroke: var(--listen); stroke-width: 4; stroke-dasharray: 150 28; }
   body[data-voice-state="listening"] .p-core { fill: var(--listen); transform: scale(1.06); }
@@ -114,15 +114,11 @@
   body[data-voice-state="thinking"] .p-core { fill: var(--think); }
 
   body[data-voice-state="speaking"] .glyph-speak { display: block; }
-  body[data-voice-state="speaking"] .p-halo { fill: var(--speak-soft); animation: speakHalo 0.72s ease-in-out infinite alternate; }
+  body[data-voice-state="speaking"] .p-halo { fill: var(--speak-soft); }
   body[data-voice-state="speaking"] .p-orbit-outer { stroke: var(--speak); stroke-dasharray: none; opacity: 0.45; }
   body[data-voice-state="speaking"] .p-orbit-mid { stroke: var(--speak); stroke-width: 4.5; animation: spinCW 9s linear infinite; }
   body[data-voice-state="speaking"] .p-core { fill: var(--speak); }
-  body[data-voice-state="speaking"] .speak-bar { transform-origin: center; animation: barSpeak 0.34s ease-in-out infinite alternate; }
-  .speak-bar:nth-child(2) { animation-delay: 0.08s; }
-  .speak-bar:nth-child(3) { animation-delay: 0.16s; }
-  .speak-bar:nth-child(4) { animation-delay: 0.10s; }
-  .speak-bar:nth-child(5) { animation-delay: 0.21s; }
+  .speak-bar { transform-origin: 0 120px; }
 
   body[data-voice-state="interrupted"] .glyph-stop { display: block; }
   body[data-voice-state="interrupted"] .p-halo { fill: var(--stop-soft); transform: scale(0.94); }
@@ -133,10 +129,7 @@
   @keyframes spinCW { to { transform: rotate(360deg); } }
   @keyframes spinCCW { to { transform: rotate(-360deg); } }
   @keyframes idleBreath { 0%,100% { transform: scale(0.95); } 50% { transform: scale(1.03); } }
-  @keyframes listenExpand { 0% { transform: scale(0.88); opacity: 0.9; } 100% { transform: scale(1.12); opacity: 0.28; } }
   @keyframes thinkPulse { from { transform: scale(0.92); } to { transform: scale(1.03); } }
-  @keyframes speakHalo { from { transform: scale(0.95); } to { transform: scale(1.09); } }
-  @keyframes barSpeak { from { transform: scaleY(0.38); } to { transform: scaleY(1.26); } }
 
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition-duration: 0.01ms !important; }
@@ -426,7 +419,8 @@
   body[data-voice-state="thinking"] { --live: var(--think); }
   body[data-voice-state="speaking"] { --live: var(--speak); }
   body[data-voice-state="interrupted"] { --live: var(--stop); }
-  body { background: radial-gradient(80vmax 65vmax at 38% 42%, rgba(24, 78, 104, 0.55), rgba(5, 11, 20, 0) 70%), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='480' fill='none' stroke='%2378c8e6' stroke-width='1'%3E%3Cg opacity='.13'%3E%3Cpath d='M0 80h220v60h90M420 0v110h140v70h80M60 480V330h110v-50M640 380H500v60H390v40M0 240h40v30h90M330 480v-90h-60'/%3E%3Ccircle cx='220' cy='80' r='4'/%3E%3Ccircle cx='420' cy='110' r='4'/%3E%3Ccircle cx='170' cy='280' r='4'/%3E%3Ccircle cx='520' cy='300' r='34'/%3E%3Ccircle cx='520' cy='300' r='26' stroke-dasharray='3 4'/%3E%3Ccircle cx='100' cy='160' r='22' stroke-dasharray='6 4'/%3E%3Cpath d='M486 300h68M520 266v68M330 200h70v44h-70zM336 210h40M336 220h52M336 230h30M30 400h90M30 410h60M30 420h76'/%3E%3C/g%3E%3Cpath opacity='.05' d='M0 0h640M0 120h640M0 240h640M0 360h640M0 0v480M160 0v480M320 0v480M480 0v480'/%3E%3C/svg%3E"), #040a11; }
+  :root { --page: radial-gradient(80vmax 65vmax at 38% 42%, rgba(24, 78, 104, 0.55), rgba(5, 11, 20, 0) 70%), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='480' fill='none' stroke='%2378c8e6' stroke-width='1'%3E%3Cg opacity='.13'%3E%3Cpath d='M0 80h220v60h90M420 0v110h140v70h80M60 480V330h110v-50M640 380H500v60H390v40M0 240h40v30h90M330 480v-90h-60'/%3E%3Ccircle cx='220' cy='80' r='4'/%3E%3Ccircle cx='420' cy='110' r='4'/%3E%3Ccircle cx='170' cy='280' r='4'/%3E%3Ccircle cx='520' cy='300' r='34'/%3E%3Ccircle cx='520' cy='300' r='26' stroke-dasharray='3 4'/%3E%3Ccircle cx='100' cy='160' r='22' stroke-dasharray='6 4'/%3E%3Cpath d='M486 300h68M520 266v68M330 200h70v44h-70zM336 210h40M336 220h52M336 230h30M30 400h90M30 410h60M30 420h76'/%3E%3C/g%3E%3Cpath opacity='.05' d='M0 0h640M0 120h640M0 240h640M0 360h640M0 0v480M160 0v480M320 0v480M480 0v480'/%3E%3C/svg%3E"), #040a11; }
+  body { background: var(--page); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   .top-strip { background: none; border-bottom: 1px solid var(--line); }
@@ -458,14 +452,27 @@
   /* The state sign sits small under the name. */
   .glyph-listen, .glyph-think, .glyph-speak, .glyph-stop { transform: translate(120px, 148px) scale(0.5) translate(-120px, -120px) !important; transform-origin: 0 0 !important; }
   body[data-voice-state="thinking"] .glyph-think { animation: none; }
-  body[data-voice-state="thinking"] .j-a { animation-duration: 14s; } body[data-voice-state="thinking"] .j-c { animation-duration: 6s; } body[data-voice-state="thinking"] .j-d { animation-duration: 4s; } body[data-voice-state="thinking"] .j-e { animation-duration: 2.6s; }
-  body[data-voice-state="speaking"] .j-band { animation: jPulse 0.6s ease-in-out infinite alternate; }
-  body[data-voice-state="listening"] .j-band { animation: jPulse 1.7s ease-in-out infinite alternate; }
+  /* Listening and speaking: the page's clock turns the rings and lights the band, all on the same frames (see "rings" in the script). */
+  body:is([data-voice-state="listening"], [data-voice-state="speaking"]) .j-spin { animation-play-state: paused; }
+  body:is([data-voice-state="listening"], [data-voice-state="speaking"]) :is(.j-band, .p-halo) { will-change: opacity; }
+  /* Speaking has a shape of its own even between words: a heavy ring round the name and a bigger sign. */
+  body[data-voice-state="speaking"] .p-orbit-outer { stroke-width: 9; }
+  body[data-voice-state="speaking"] .glyph-speak { transform: translate(120px, 149px) scale(0.68) translate(-120px, -120px) !important; }
+  /* Not while the clock sets the light itself: each fade would run at the screen's full rate and undo the saving. */
+  body:not([data-voice-state="listening"], [data-voice-state="speaking"]) :is(.j-band, .j-tick, .j-gold, .j-y, .j-cutline, .j-spin .dim) { transition: opacity 0.35s ease; }
+  /* Stopped: nothing turns, everything between the outer and inner rings is gone, and the sign is big. */
   body[data-voice-state="interrupted"] .j-spin { animation-play-state: paused; }
-  @keyframes jPulse { from { opacity: 0.35; } to { opacity: 0.95; } }
+  body[data-voice-state="interrupted"] :is(.j-band, .j-tick, .j-gold, .j-y, .j-cutline, .j-spin .dim) { opacity: 0; }
+  body[data-voice-state="interrupted"] .glyph-stop { transform: translate(120px, 149px) scale(0.95) translate(-120px, -120px) !important; }
   .presence-caption { font-family: var(--font-display); font-size: 15px; color: var(--ink); }
 
-  .thread-wrap { scrollbar-color: var(--line-strong) transparent; }
+  .thread-wrap { scrollbar-color: var(--line-strong) transparent; scroll-padding-top: 36px; }   /* what the keyboard reaches stops below the fade */
+  /* Chat scrolled past the top edge fades out instead of being cut off: a strip of the page's own background laid over the edge.
+     It takes no room (the 38px is its height and the gap). Fading the chat itself would make every idle frame dearer. */
+  .thread-wrap::before {
+    content: ""; position: sticky; top: -4px; z-index: 1; flex: 0 0 28px; margin: 0 0 -38px; pointer-events: none; opacity: var(--fade, 0);
+    background: var(--page); background-attachment: fixed; mask: linear-gradient(#000, transparent);
+  }
   .msg-user { background: var(--bg-soft); border: 0; border-radius: var(--radius); font-size: 15px; }
   .msg-jarvis { background: none; border: 0; border-left: 2px solid var(--accent); border-radius: 0; padding: 2px 0 4px 16px; }
   .msg-who { font-family: var(--font-display); font-size: 13px; font-weight: 400; color: var(--accent); }
@@ -1097,8 +1104,11 @@
     return app.messages.filter((m) => m.role === "assistant" && m.streaming).pop() || null;
   }
 
+  // Judged on the words shown: the brain's name arrives first, and an answer stopped there would be an empty bubble.
+  const saysNothing = (m) => !answerText(m.text, m.streaming || m.stopped);
+
   function dropEmptyAnswers() {
-    app.messages = app.messages.filter((m) => m.role !== "assistant" || String(m.text || "").trim());
+    app.messages = app.messages.filter((m) => m.role !== "assistant" || !saysNothing(m));
   }
 
   function finalizeStoppedMessages() {
@@ -1198,9 +1208,10 @@
       return;
     }
     if (evtType === "message.complete") {
-      const finalText = String((payload && payload.text) || "").trim();
+      let finalText = String((payload && payload.text) || "").trim();
       const modelStr = String((payload && payload.model) || "").toLowerCase();
       const stopped = Boolean(app.stoppedTurn || (payload && (payload.status === "interrupted" || payload.interrupted)));
+      if (saysNothing({ text: finalText, stopped })) finalText = "";
       const quiet = stopped || app.stopAsked;   // Stop was pressed, so don't read it out even if Hermes hasn't answered yet
       app.stopAsked = false;
       let last = openAnswer();
@@ -1459,6 +1470,98 @@
     return { claudeLeft: claudeLeft || "unknown", geminiReset: geminiReset || "unknown" };
   }
 
+  // ---- How JARVIS moves ----
+  // app.voiceState is the state, `voice` says how loud the talking is, and `clock` says when to draw. `look` draws it: any
+  // object with fps(state), enter(state) and draw(state, level, seconds). 0 frames a second: nothing to draw in that state.
+
+  const voice = {   // a side branch: what's recorded and what's played never pass through it
+    tap: null, on: false, loud: 0,
+    hear(ctx, makeSource) {
+      try {
+        if (!voice.tap) {
+          voice.tap = ctx.createAnalyser();
+          voice.tap.fftSize = 1024;
+          voice.heard = new Float32Array(1024);
+        }
+        const source = makeSource();
+        source.connect(voice.tap);
+        voice.on = true;
+        return source;
+      } catch {
+        voice.on = false;   // some browsers won't take a microphone here: the rings keep a slow beat of their own instead
+        return null;
+      }
+    },
+    level(seconds) {   // 0 to 1, quick to rise and slower to fall
+      let now = 0.35 - 0.25 * Math.cos(performance.now() / 270);
+      if (voice.on) {
+        voice.tap.getFloatTimeDomainData(voice.heard);
+        const size = Math.sqrt(voice.heard.reduce((sum, v) => sum + v * v, 0) / voice.heard.length);
+        now = Math.min(1, Math.max(0, (20 * Math.log10(size + 1e-6) + 50) / 32));   // -50 dB is a quiet room, -18 a raised voice
+      }
+      return voice.loud += (now - voice.loud) * (1 - Math.exp(-seconds / (now > voice.loud ? 0.04 : 0.2)));
+    },
+  };
+
+  const rings = {
+    parts: null, turns: [],
+    fps(state) {   // even beats of a 60 a second screen; the fastest edge moves about a pixel a frame at each size
+      if (state !== "listening" && state !== "speaking") return 0;   // the others move by themselves, or are still
+      return window.innerWidth > 900 ? 30 : window.innerWidth > 800 ? 20 : 15;
+    },
+    enter(state) {
+      const all = (what) => [...document.querySelectorAll(what)];
+      rings.parts ||= { lit: all(".j-band, .p-halo"), bars: all(".speak-bar") };
+      if (!rings.fps(state)) for (const el of [...rings.parts.lit, ...rings.parts.bars]) el.removeAttribute("style");
+      // Thinking speeds each ring up from where it is, so none jumps. Afterwards each is nudged back into step with the one
+      // that never changes speed: idle rings moving on different frames would cost several times as much.
+      const faster = { "j-a": 5.7, "j-c": 7.7, "j-d": 7.5, "j-e": 7.7 };
+      const together = window.innerWidth > 800 ? 1000 / 6 : 400;   // ms: every idle ring's step goes into it a whole number of times
+      const steady = all(".j-b").flatMap((el) => el.getAnimations())[0];
+      rings.turns = all(".j-spin").flatMap((el) => el.getAnimations().map((turn) => {
+        const speed = (state === "thinking" && faster[el.classList[1]]) || 1;
+        if (turn.playbackRate !== speed) {
+          turn.playbackRate = speed;
+          if (speed === 1) turn.currentTime = steady.currentTime + Math.round((turn.currentTime - steady.currentTime) / together) * together;
+        }
+        return turn;
+      }));
+    },
+    draw(state, level, seconds) {
+      for (const turn of rings.turns) turn.currentTime += seconds * 1000;
+      for (const el of rings.parts.lit) el.style.opacity = (0.4 + 0.6 * level).toFixed(2);
+      if (state === "speaking") rings.parts.bars.forEach((el, i) => { el.style.transform = `scaleY(${(0.45 + level * [0.7, 0.6, 0.75, 0.5, 0.65][i]).toFixed(2)})`; });
+    },
+  };
+
+  const look = rings;
+  const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  const clock = {
+    running: false, last: 0, state: "",
+    fps: () => document.hidden || calm?.matches ? 0 : look.fps(clock.state),   // asked every frame, so a look can finish a change before it rests
+    set() {   // whenever the state, the size or what can be seen changes
+      if (!window.requestAnimationFrame) return;
+      if (clock.state !== app.voiceState) look.enter(clock.state = app.voiceState);
+      if (clock.running || !clock.fps()) return;
+      clock.running = true;
+      clock.last = performance.now();
+      window.requestAnimationFrame(clock.tick);
+    },
+    tick(now) {
+      const fps = clock.fps();
+      if (!fps) { clock.running = false; return; }
+      const seconds = Math.min(0.1, Math.max(0, (now - clock.last) / 1000));
+      clock.last = now;
+      look.draw(clock.state, voice.level(seconds), seconds);
+      setTimeout(() => window.requestAnimationFrame(clock.tick), 1000 / fps - 10);   // the frames between cost nothing
+    },
+  };
+  if (window.requestAnimationFrame) {
+    window.addEventListener("resize", clock.set);
+    document.addEventListener("visibilitychange", clock.set);
+    calm?.addEventListener?.("change", () => { clock.state = ""; clock.set(); });
+  }
+
   function stopAudioNodes() {
     for (const src of app.activeAudioSources) {
       try { src.stop(); } catch {}
@@ -1560,6 +1663,7 @@
         const src = app.audioCtx.createBufferSource();
         src.buffer = buf;
         src.connect(app.audioCtx.destination);
+        voice.hear(app.audioCtx, () => src);
         const startAt = Math.max(app.audioCtx.currentTime, nextTime);
         src.start(startAt);
         nextTime = startAt + buf.duration;
@@ -1583,7 +1687,7 @@
   }
 
   function stopSpeechHere() {
-    if (app.voiceState === "thinking") app.stoppedTurn = true;
+    if (app.voiceState === "thinking" || openAnswer()) app.stoppedTurn = true;   // a page opened part-way through may not have been "thinking"
     stopAudioNodes();
     if (app.audioAbort) {
       app.audioAbort.abort();
@@ -1741,6 +1845,7 @@
   function render() {
     if (app.voiceNote && (app.voiceState !== "idle" || app.voiceNote.after !== lastSaid())) app.voiceNote = null;   // no longer about what's on the screen
     document.body.setAttribute("data-voice-state", app.voiceState);
+    clock.set();
     const isGem = app.brain.toLowerCase().includes("gemini");
     $("topBrainLabel").textContent = app.brain;
     $("topBrainDot").className = `brain-dot ${isGem ? "dot-gemini" : "dot-claude"}`;
@@ -1820,7 +1925,7 @@
       if (m.role === "user") {
         el.innerHTML = `<div class="msg-text">${esc(m.text)}</div>`;
       } else {
-        if (!String(m.text || "").trim() && !m.streaming) continue;
+        if (!m.streaming && saysNothing(m)) continue;
         const pills = (m.sources || []).map((cid) => `<button class="src-pill" type="button" data-card-id="${esc(cid)}">${esc(cid)}</button>`).join("");
         const bSrcs = Array.isArray(m.brain_sources) ? m.brain_sources : [];
         const bPills = bSrcs.map((bs, idx) => {
@@ -1876,7 +1981,16 @@
       };
     });
     wrap.scrollTop = wrap.scrollHeight;
+    fadeTop();
   }
+
+  // The fade over the chat's top edge grows with what is hidden, so nothing is dimmed at the very top.
+  function fadeTop() {
+    const wrap = $("threadWrap");
+    const fade = Math.min(1, Math.max(0, wrap.scrollTop / 28));
+    if ((wrap.fade || 0) !== fade) wrap.style.cssText = `--fade: ${wrap.fade = fade}`;
+  }
+  $("threadWrap").onscroll = fadeTop;
 
   function renderDrawer() {
     const open = app.drawer !== null;
@@ -2165,9 +2279,11 @@
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         const chunks = [];
         const mr = new MediaRecorder(stream);
+        const mic = app.audioCtx && voice.hear(app.audioCtx, () => app.audioCtx.createMediaStreamSource(stream));
         mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);
         mr.onstop = async () => {
           stream.getTracks().forEach((t) => t.stop());
+          if (mic) mic.disconnect();
           const fd = new FormData();
           fd.append("file", new Blob(chunks, { type: "audio/webm" }), "turn.webm");
           try {
