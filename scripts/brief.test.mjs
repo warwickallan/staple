@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1573,4 +1573,69 @@ test('unlogged lists recent done cards missing from Log.md, excludes old/logged 
   assert.equal(pagedRes.checkedCount, 101);
   assert.equal(pagedRes.loggedCount, 100);
   assert.deepEqual(pagedRes.unlogged.map(u => u.identifier), ['WRK-PAGED']);
+});
+
+test('finish --log: a card named only as a follow-up can still be logged, and is listed until it is', async (t) => {
+  const line = '- 2026-12-25 | wish | deed after WRK-3 | Proof: WRK-1, PR #45, https://board.test/WRK-4 | Still open: WRK-2 does the rest';
+  assert.equal(findCardLogEntry(line, 'WRK-1'), line);
+  for (const other of ['WRK-2', 'WRK-3', 'WRK-4']) assert.equal(findCardLogEntry(line, other), null, other);
+  assert.equal(findCardLogEntry('- 2026-12-25 WRK-7 written by hand', 'WRK-7'), '- 2026-12-25 WRK-7 written by hand');
+});
+
+test('finish --log refuses a log that is not UTF-8 and leaves every byte alone', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-log-bytes-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'Core Workbench'));
+  const log = join(root, 'Core Workbench', 'Log.md');
+  const mock = makeMockPlatform({
+    issues: { 'WRK-1': { id: 'u1', identifier: 'WRK-1', companyId: 'comp-a', projectId: 'proj-1', title: 'Job', status: 'done', blockedBy: [], description: '## Done when\n1. It works.' } },
+    comments: { u1: [{ id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:00:00.000Z', body: 'Proof #1: Opened PR #45 and saw the page load correctly.' }] },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+  for (const bytes of [Buffer.from('- 2026-12-20 | caf\u00e9 \u00a35\n', 'latin1'), Buffer.from('\ufeff- 2026-12-20 | old\n', 'utf16le')]) {
+    writeFileSync(log, bytes);
+    const res = await runFinish('WRK-1', { ...cfg, projectsDir: root, log: 'a | b | none' });
+    assert.equal(res.logStatus, 'read_error');
+    assert.ok(readFileSync(log).equals(bytes));
+  }
+});
+
+test('finish --log: closes at the same moment never lose a line, and a failed write leaves the log whole', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-log-race-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'Core Workbench'), log = join(dir, 'Log.md'), old = '- 2026-12-20 | old\n';
+  mkdirSync(dir);
+  writeFileSync(log, old);
+  const card = id => ({ id: `u${id}`, identifier: id, companyId: 'comp-a', projectId: 'proj-1', title: 'Job', status: 'done', blockedBy: [], description: '## Done when\n1. It works.' });
+  const comments = id => ({ [`u${id}`]: [{ id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:00:00.000Z', body: 'Proof #1: Opened PR #45 and saw the page load correctly.' }] });
+  const mock = makeMockPlatform({ issues: { 'WRK-1': card('WRK-1'), 'WRK-2': card('WRK-2') }, comments: { ...comments('WRK-1'), ...comments('WRK-2') } });
+  const cfg = { ...(await mock.start()), projectsDir: root, log: 'a | b | none' };
+  t.after(() => mock.stop());
+
+  const full = await runFinish('WRK-1', { ...cfg, writeFile: (p, s, o) => { writeFileSync(p, s ? s.slice(0, 4) : s, o); if (s) throw Object.assign(new Error('full'), { code: 'ENOSPC' }); } });
+  assert.equal(full.logStatus, 'write_error');
+  assert.equal(readFileSync(log, 'utf8'), old);
+
+  writeFileSync(`${log}.new`, '');   // another close is part way through
+  const busy = await runFinish('WRK-1', cfg);
+  assert.equal(busy.logStatus, 'write_error');
+  assert.match(busy.text, /another close is writing it/);
+  assert.equal(readFileSync(log, 'utf8'), old);
+  rmSync(`${log}.new`);
+
+  assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'written');
+  assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'duplicate');
+  assert.equal((await runFinish('WRK-2', cfg)).logStatus, 'written');
+  assert.deepEqual(readdirSync(dir), ['Log.md']);
+  assert.equal(readFileSync(log, 'utf8').split('\n').length, 4);
+});
+
+test("resolveProjectLog never falls through to another project's folder of the same name", (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-log-own-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'Alpha'));
+  mkdirSync(join(root, 'Beta', 'Alpha'), { recursive: true });
+  writeFileSync(join(root, 'Beta', 'Alpha', 'Log.md'), '# Log\n');
+  assert.equal(resolveProjectLog({ name: 'Alpha' }, { env: {}, projectsDir: root }).status, 'no-log');
 });

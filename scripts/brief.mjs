@@ -10,7 +10,7 @@
 //       STAPLE_BOARD_KEY, PAPERCLIP_API_KEY, or <STAPLE_AGENT_ROOT>/<Agent>/claim-response.json.
 // GitHub: STAPLE_GH_TOKEN, or the calling agent's GitHub App (<STAPLE_AGENT_ROOT>/<Agent>/github-app.pem).
 import { createHash, createSign } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_BOARD, parseBoardUrl, readToken } from './board-read.mjs';
@@ -680,7 +680,7 @@ export function resolveProjectLog(project, depsOrOverrides = {}) {
 
   const needle = projectName.toLowerCase();
   const candidates = [];
-  let topEntries;
+  let topEntries, ownFolder = null;
   try { topEntries = readdir(projectsDir, { withFileTypes: true }); }
   catch { return { status: 'dir-missing', logPath: null, projectsDir, projectName, message: `cannot read projects directory: ${projectsDir}` }; }
 
@@ -690,7 +690,7 @@ export function resolveProjectLog(project, depsOrOverrides = {}) {
     let entryStat;
     try { entryStat = lstat(entryPath); } catch { continue; }
     if (entryStat.isSymbolicLink() || !entryStat.isDirectory() || !isSafeChild(entryPath)) continue;
-    if (entry.name.toLowerCase() === needle) candidates.push(...findLogsInDir(entryPath));
+    if (entry.name.toLowerCase() === needle) { const own = findLogsInDir(entryPath); candidates.push(...own); if (!own.length) ownFolder = entryPath; }
     let subEntries;
     try { subEntries = readdir(entryPath, { withFileTypes: true }); } catch { continue; }
     for (const sub of subEntries) {
@@ -710,7 +710,7 @@ export function resolveProjectLog(project, depsOrOverrides = {}) {
       if (!seenReal.has(r)) { seenReal.add(r); deduped.push(c); }
     } catch { /* ignore */ }
   }
-  if (!deduped.length) {
+  if (!deduped.length || ownFolder) {
     return { status: 'no-log', logPath: null, projectsDir, projectName, message: `no Log.md found for project "${projectName}" in ${projectsDir}` };
   }
   if (deduped.length > 1) {
@@ -725,7 +725,9 @@ export function findCardLogEntry(logContent, cardIdentifier) {
   if (!id) return null;
   const tokenRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(id)}(?![A-Za-z0-9_-])`, 'i');
   for (const line of String(logContent ?? '').replace(/\r\n?/g, '\n').split('\n')) {
-    if (/^\s*[-*]\s+\d{4}-\d{2}-\d{2}\b/.test(line) && tokenRe.test(line)) return line;
+    // a line belongs to the card its proof names; its other text may name a follow-up card
+    const own = (/\|\s*Proof:([^|]*)/.exec(line)?.[1] ?? line).replace(/https?:\/\/\S+/g, ' ');
+    if (/^\s*[-*]\s+\d{4}-\d{2}-\d{2}\b/.test(line) && tokenRe.test(own)) return line;
   }
   return null;
 }
@@ -855,10 +857,22 @@ export async function runFinish(cardRef, depsOverrides = {}) {
     return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: resolved.status, logPath: null, logLine, reason: resolved.status, text: lines.join('\n') };
   }
 
+  // Claimed before the read and renamed over the log: two closes can't lose each other's line, and a failed write leaves it whole.
+  const claim = `${resolved.logPath}.new`, drop = () => rmSync(claim, { force: true });
+  const cannotWrite = e => {
+    const why = e?.code === 'EEXIST' ? `another close is writing it: try again, or delete ${claim} if none is` : e?.code || e?.message || String(e);
+    lines.push(`CANNOT WRITE ${resolved.logPath} (${why}). Hand this log line to the project lead to add manually:\n${logLine}`);
+    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'write_error', logPath: resolved.logPath, logLine, reason: why, text: lines.join('\n') };
+  };
+  try { deps.writeFile(claim, '', { flag: 'wx' }); } catch (e) { return cannotWrite(e); }
+
   let currentLog;
   try {
-    currentLog = String(deps.readFile(resolved.logPath, 'utf8'));
+    const bytes = deps.readFile(resolved.logPath);
+    currentLog = String(bytes);
+    if (Buffer.isBuffer(bytes) && !Buffer.from(currentLog, 'utf8').equals(bytes)) throw new Error('it is not UTF-8, so rewriting it would damage it');
   } catch (e) {
+    drop();
     const why = e?.code || e?.message || String(e);
     lines.push(`CANNOT LOG ${brief.card.identifier}: could not read ${resolved.logPath} (${why}). Hand this log line to the project lead to add manually:\n${logLine}`);
     return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'read_error', logPath: resolved.logPath, logLine, reason: why, text: lines.join('\n') };
@@ -866,18 +880,16 @@ export async function runFinish(cardRef, depsOverrides = {}) {
 
   const existing = findCardLogEntry(currentLog, brief.card.identifier);
   if (existing) {
+    drop();
     lines.push(`CANNOT LOG ${brief.card.identifier}: ${resolved.logPath} already contains a log entry for ${brief.card.identifier} (${existing}).`);
     return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'duplicate', logPath: resolved.logPath, existingLogLine: existing, reason: 'duplicate', text: lines.join('\n') };
   }
 
   const updatedLog = insertLogEntry(currentLog, logLine);
   try {
-    deps.writeFile(resolved.logPath, updatedLog, 'utf8');
-  } catch (e) {
-    const why = e?.code || e?.message || String(e);
-    lines.push(`CANNOT WRITE ${resolved.logPath} (${why}). Hand this log line to the project lead to add manually:\n${logLine}`);
-    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'write_error', logPath: resolved.logPath, logLine, reason: why, text: lines.join('\n') };
-  }
+    deps.writeFile(claim, updatedLog, 'utf8');
+    renameSync(claim, resolved.logPath);
+  } catch (e) { drop(); return cannotWrite(e); }
 
   lines.push(`Project log updated (${resolved.logPath}):\n${logLine}`);
   return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: 'written', logPath: resolved.logPath, logLine, text: lines.join('\n') };
