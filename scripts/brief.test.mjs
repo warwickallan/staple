@@ -1294,7 +1294,7 @@ test('finish --log inserts newest-first line, keeps existing lines verbatim, der
         {
           id: 'cw10', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:30:00.000Z',
           body: [
-            'Proof #1: Merged PR #45 (commit abc1234) and verified Log.md spliced point #1 above older rows.',
+            'Proof #1: Merged acme/widget#45 (https://github.com/acme/widget/issues/440) and verified Log.md spliced point #1 above older rows.',
             'Proof #2: Ran brief.mjs finish WRK-10 on read-only Log.md and saw logLine printed in output.txt.',
           ].join('\n'),
         },
@@ -1372,7 +1372,7 @@ test('finish --log inserts newest-first line, keeps existing lines verbatim, der
   const permJson = JSON.parse(ioPerm.stdout);
   assert.equal(permJson.ok, false);
   assert.equal(permJson.logStatus, 'write_error');
-  assert.match(permJson.logLine, /^- 2026-12-25 \| Add log writer \| Splices newest-first \| Proof: WRK-10, PR #45, abc1234.* \| Still open: none$/);
+  assert.match(permJson.logLine, /^- 2026-12-25 \| Add log writer \| Splices newest-first \| Proof: WRK-10, https:\/\/github\.com\/acme\/widget\/issues\/440, acme\/widget#45 \| Still open: none$/);
   assert.ok(!permJson.logLine.includes('in_progress'), 'must never copy card status into log line');
   assert.ok(permJson.text.includes(permJson.logLine));
   assert.equal(readFileSync(logPath, 'utf8'), initialLog);
@@ -1388,7 +1388,7 @@ test('finish --log inserts newest-first line, keeps existing lines verbatim, der
   assert.equal(writeCode, 0);
   assert.equal(ioWrite.stderr, '');
   const updatedLog = readFileSync(logPath, 'utf8');
-  const expectedNewLine = '- 2026-12-25 | Add log writer | Splices newest-first | Proof: WRK-10, PR #45, abc1234, #440, https://github.com/acme/widget/issues/440 | Still open: follow up on docs';
+  const expectedNewLine = '- 2026-12-25 | Add log writer | Splices newest-first | Proof: WRK-10, https://github.com/acme/widget/issues/440, acme/widget#45 | Still open: follow up on docs';
   assert.equal(updatedLog, [
     '# Core Workbench Log',
     '',
@@ -1638,4 +1638,206 @@ test("resolveProjectLog never falls through to another project's folder of the s
   mkdirSync(join(root, 'Beta', 'Alpha'), { recursive: true });
   writeFileSync(join(root, 'Beta', 'Alpha', 'Log.md'), '# Log\n');
   assert.equal(resolveProjectLog({ name: 'Alpha' }, { env: {}, projectsDir: root }).status, 'no-log');
+});
+
+test('resolveProjectLog matches board: property before folder name, skips type: org, rejects duplicate board:, and falls back cleanly', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-board-prop-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // Folder literally named "Core Workbench" has its own Log.md, plus an org page with type: org
+  mkdirSync(join(root, 'Core Workbench'), { recursive: true });
+  writeFileSync(join(root, 'Core Workbench', 'Log.md'), '# Folder-named Log\n', 'utf8');
+  mkdirSync(join(root, 'OrgOne'), { recursive: true });
+  writeFileSync(join(root, 'OrgOne', 'OrgOne.md'), '---\ntype: org\nboard: "WRK, project Core Workbench"\nlog: none\n---\n# OrgOne\n', 'utf8');
+
+  // Differently-named nested folder matches via "WRK, project Core Workbench" -> wins over folder name!
+  const diffDir = join(root, 'OrgOne', 'Different Folder');
+  mkdirSync(diffDir, { recursive: true });
+  const diffLog = join(diffDir, 'Log.md');
+  writeFileSync(diffLog, '# Different Folder Log\n', 'utf8');
+  writeFileSync(join(diffDir, 'Workbench.md'), '---\nboard: "WRK, project Core Workbench"\n---\n# Workbench\n', 'utf8');
+
+  // Direct board: <Name> match on another folder
+  const directMatchDir = join(root, 'Alias Direct');
+  mkdirSync(directMatchDir, { recursive: true });
+  const directMatchLog = join(directMatchDir, 'Log.md');
+  writeFileSync(directMatchLog, '# Alias Direct Log\n', 'utf8');
+  writeFileSync(join(directMatchDir, 'Page.md'), "---\nboard: 'Direct Alias'\n---\n", 'utf8');
+
+  // Folder with placeholder board: none recorded -> falls back to folder name
+  const placeholderDir = join(root, 'FallbackProj');
+  mkdirSync(placeholderDir, { recursive: true });
+  const placeholderLog = join(placeholderDir, 'Log.md');
+  writeFileSync(placeholderLog, '# Fallback Log\n', 'utf8');
+  writeFileSync(join(placeholderDir, 'FallbackProj.md'), '---\nboard: none recorded yet\n---\n', 'utf8');
+
+  assert.deepEqual(
+    {
+      status: resolveProjectLog({ name: 'Core Workbench' }, { projectsDir: root }).status,
+      logPath: resolveProjectLog({ name: 'Core Workbench' }, { projectsDir: root }).logPath,
+    },
+    { status: 'found', logPath: diffLog },
+  );
+  assert.equal(resolveProjectLog({ name: 'direct alias' }, { projectsDir: root }).logPath, directMatchLog);
+  assert.equal(resolveProjectLog({ name: 'FallbackProj' }, { projectsDir: root }).logPath, placeholderLog);
+
+  // If the single board:-matched folder has no Log.md, do NOT fall back to a same-named folder
+  rmSync(diffLog);
+  assert.equal(resolveProjectLog({ name: 'Core Workbench' }, { projectsDir: root }).status, 'no-log');
+
+  // Duplicate board: across two folders -> ambiguous and finish --log writes nothing
+  const dupDir = join(root, 'Second Workbench');
+  mkdirSync(dupDir, { recursive: true });
+  const dupLog = join(dupDir, 'Log.md');
+  const dupInitial = '# Second Log\n';
+  writeFileSync(dupLog, dupInitial, 'utf8');
+  writeFileSync(join(dupDir, 'Other.md'), '---\nboard: Core Workbench\n---\n', 'utf8');
+
+  const amb = resolveProjectLog({ name: 'Core Workbench' }, { projectsDir: root });
+  assert.equal(amb.status, 'ambiguous');
+  assert.equal(amb.matches.length, 2);
+  assert.match(amb.message, /multiple project pages name board project/);
+
+  const mock = makeMockPlatform({
+    issues: {
+      'WRK-AMB': {
+        id: 'u-amb', identifier: 'WRK-AMB', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Ambiguous board prop', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: '## Done when\n1. Verify output.',
+      },
+    },
+    comments: {
+      'u-amb': [{ id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:10:00.000Z', body: 'Proof #1: Opened output.txt and saw expected lines.' }],
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+  const finAmb = await runFinish('WRK-AMB', { ...cfg, projectsDir: root, log: 'W | D | none' });
+  assert.equal(finAmb.ok, false);
+  assert.equal(finAmb.logStatus, 'ambiguous');
+  assert.equal(readFileSync(dupLog, 'utf8'), dupInitial);
+});
+
+test('log: none passes finish (with and without --log) without writing, and unlogged omits it with one summary line', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'brief-log-none-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // Project matched via board: with log: none (no Log.md)
+  const silentDir = join(root, 'OrgOne', 'Quiet Folder');
+  mkdirSync(silentDir, { recursive: true });
+  writeFileSync(join(silentDir, 'Quiet.md'), '---\nboard: WRK, project Silent Sandbox\nlog: none\n---\n', 'utf8');
+
+  // Second log: none project matched via folder name with quoted uppercase NONE
+  const secondDir = join(root, 'SecondNoLog');
+  mkdirSync(secondDir, { recursive: true });
+  writeFileSync(join(secondDir, 'SecondNoLog.md'), '---\nlog: "NONE"\n---\n', 'utf8');
+
+  // Normal logged project for contrast in unlogged
+  const activeDir = join(root, 'ActiveProj');
+  mkdirSync(activeDir, { recursive: true });
+  writeFileSync(join(activeDir, 'Log.md'), '# ActiveProj Log\n', 'utf8');
+
+  const res = resolveProjectLog({ name: 'Silent Sandbox' }, { projectsDir: root });
+  assert.equal(res.status, 'none');
+  assert.equal(res.logPath, null);
+  assert.match(res.message, /log: none/);
+
+  const mock = makeMockPlatform({
+    projects: {
+      'proj-silent': { id: 'proj-silent', companyId: 'comp-a', name: 'Silent Sandbox' },
+      'proj-second': { id: 'proj-second', companyId: 'comp-a', name: 'SecondNoLog' },
+      'proj-active': { id: 'proj-active', companyId: 'comp-a', name: 'ActiveProj' },
+    },
+    issues: {
+      'WRK-N1': {
+        id: 'un1', identifier: 'WRK-N1', companyId: 'comp-a', projectId: 'proj-silent',
+        title: 'Silent task 1', status: 'done', completedAt: '2026-12-24T10:00:00.000Z',
+        blockedBy: [], description: '## Done when\n1. Verify output.',
+      },
+      'WRK-N2': {
+        id: 'un2', identifier: 'WRK-N2', companyId: 'comp-a', projectId: 'proj-second',
+        title: 'Silent task 2', status: 'done', completedAt: '2026-12-24T11:00:00.000Z',
+        blockedBy: [], description: '## Done when\n1. Verify output.',
+      },
+      'WRK-N-UNPROVED': {
+        id: 'unu', identifier: 'WRK-N-UNPROVED', companyId: 'comp-a', projectId: 'proj-silent',
+        title: 'Unproved silent task', status: 'in_progress',
+        blockedBy: [], description: '## Done when\n1. Needs proof.',
+      },
+      'WRK-ACT': {
+        id: 'uact', identifier: 'WRK-ACT', companyId: 'comp-a', projectId: 'proj-active',
+        title: 'Active unlogged task', status: 'done', completedAt: '2026-12-24T12:00:00.000Z',
+        blockedBy: [], description: '',
+      },
+    },
+    comments: {
+      un1: [{ id: 'cn1', authorAgentId: 'agent-2', createdAt: '2026-12-24T09:00:00.000Z', body: 'Proof #1: Ran command and saw expected output in output.txt.' }],
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+  const fixedClock = { now: () => Date.parse('2026-12-25T15:00:00.000Z') };
+
+  // Proof check still gates finish even when log: none
+  const unproved = await runFinish('WRK-N-UNPROVED', { ...cfg, projectsDir: root });
+  assert.equal(unproved.ok, false);
+
+  // finish without --log passes with logStatus: 'none'
+  const finNoFlag = await runFinish('WRK-N1', { ...cfg, projectsDir: root });
+  assert.equal(finNoFlag.ok, true);
+  assert.equal(finNoFlag.logStatus, 'none');
+  assert.equal(finNoFlag.logPath, null);
+  assert.match(finNoFlag.text, /log: none/);
+
+  // finish with --log also passes, sets logStatus: 'none', and writes nothing
+  const finWithFlag = await runFinish('WRK-N1', { ...cfg, projectsDir: root, log: 'Wanted | Done | none' });
+  assert.equal(finWithFlag.ok, true);
+  assert.equal(finWithFlag.logStatus, 'none');
+  assert.equal(finWithFlag.logPath, null);
+  assert.match(finWithFlag.text, /log: none/);
+  assert.deepEqual(readdirSync(silentDir), ['Quiet.md']);
+
+  // unlogged omits log: none cards and prints one summary line naming omitted projects
+  const unlogged = await runUnlogged({ ...cfg, projectsDir: root, clock: fixedClock });
+  assert.equal(unlogged.ok, true);
+  assert.deepEqual(unlogged.unlogged.map(u => u.identifier), ['WRK-ACT']);
+  assert.deepEqual(unlogged.excludedLogNone, ['SecondNoLog', 'Silent Sandbox']);
+  const logNoneLines = unlogged.text.split('\n').filter(l => /log: none/.test(l));
+  assert.equal(logNoneLines.length, 1);
+  assert.match(logNoneLines[0], /SecondNoLog/);
+  assert.match(logNoneLines[0], /Silent Sandbox/);
+  assert.doesNotMatch(unlogged.text, /WRK-N1|WRK-N2/);
+});
+
+test('extractProofRefs keeps card id plus valid proof URLs and owner/repo#num refs, ignoring title/desc, bare numbers, and SHAs', () => {
+  const brief = {
+    card: {
+      identifier: 'WRK-9',
+      title: 'GH-99 #88 PR 77 https://example.com/from-title acme/ignored#1',
+      status: 'in_progress',
+    },
+    _cardDescription: 'https://example.com/from-desc acme/ignored#2',
+  };
+  const report = [
+    {
+      number: 1,
+      proofs: [
+        { text: 'Opened https://github.com/acme/widget/pull/45 and checked #12, PR 34, GH-56, commit deadbeef1234, and acme/other#78.' },
+      ],
+      rejected: [
+        { text: 'https://example.com/rejected acme/rejected#9' },
+      ],
+    },
+    {
+      number: 2,
+      proofs: [
+        { text: 'Verified acme/widget#45 alongside https://example.com/run/99.' },
+      ],
+    },
+  ];
+  assert.equal(
+    extractProofRefs(brief, report),
+    'WRK-9, https://github.com/acme/widget/pull/45, acme/other#78, https://example.com/run/99',
+  );
 });

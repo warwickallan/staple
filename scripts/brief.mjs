@@ -424,7 +424,6 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs) {
   const limitsMismatch = Boolean(!ghFail && ghSec?.limits && cardSec.limits && normCompare(ghSec.limits) !== normCompare(cardSec.limits));
   return {
     ok: true, agent: ctx.agentName, readErrors,
-    _cardDescription: card.description ?? '',
     card: { id: card.id, identifier: card.identifier ?? card.id, title: card.title ?? '', status: card.status ?? 'unknown', updatedAt: card.updatedAt ?? null },
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
     projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
@@ -556,7 +555,7 @@ function fitSummaryList(lines, footer, maxChars = MAX_BRIEF_CHARS) {
   return { text, omitted, overLimit: text.length > maxChars };
 }
 
-const briefToJson = ({ comments: _c, _cardDescription: _d, ...publicBrief }) => publicBrief;
+const briefToJson = ({ comments: _c, ...publicBrief }) => publicBrief;
 
 async function loadSingleCard(cardRef, depsOverrides) {
   const deps = createDeps(depsOverrides), startedMs = deps.clock.now(), ctx = await loadBriefContext(deps);
@@ -627,11 +626,39 @@ export async function runServes(cardRef, pointArg, workText, depsOverrides = {})
 
 const escapeRegExp = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** Resolve a project's Log.md under projectsDir (direct or 1-level org subfolder), rejecting symlinks/traversal. */
+function parseFrontmatter(raw) {
+  const text = String(raw ?? '').replace(/^\ufeff/, '');
+  const m = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+  if (!m) return {};
+  const props = {};
+  for (const line of m[1].split(/\r?\n/)) {
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const kv = /^\s*([A-Za-z0-9_-]+)\s*:\s*(.*?)\s*$/.exec(line);
+    if (!kv) continue;
+    let val = kv[2].trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1).trim();
+    }
+    props[kv[1].toLowerCase()] = val;
+  }
+  return props;
+}
+
+function parseBoardProperty(rawBoard) {
+  const v = String(rawBoard ?? '').trim();
+  if (!v || /^(?:none(?:\s+recorded\b.*|\s*\(.*\))?|n\/a|na|tbd|unknown|pending|unlinked|-+|—|\(none\))$/i.test(v)) return null;
+  const m = /^[^,]+,\s*project\s+(.+)$/i.exec(v);
+  const extracted = (m ? m[1] : v).trim();
+  if (!extracted || /^(?:none(?:\s+recorded\b.*|\s*\(.*\))?|n\/a|na|tbd|unknown|-+|—)$/i.test(extracted)) return null;
+  return extracted;
+}
+
+/** Resolve a project's Log.md under projectsDir via project page `board:` property first, then folder name, rejecting symlinks/traversal. */
 export function resolveProjectLog(project, depsOrOverrides = {}) {
   const env = depsOrOverrides.env ?? process.env;
   const projectsDir = String(depsOrOverrides.projectsDir ?? env.STAPLE_PROJECTS_DIR ?? '').trim() || null;
   const readdir = depsOrOverrides.readdir ?? readdirSync;
+  const readFile = depsOrOverrides.readFile ?? readFileSync;
   const lstat = depsOrOverrides.lstat ?? lstatSync;
   const stat = depsOrOverrides.stat ?? statSync;
   const realpath = depsOrOverrides.realpath ?? realpathSync;
@@ -656,67 +683,112 @@ export function resolveProjectLog(project, depsOrOverrides = {}) {
     return { status: 'no-log', logPath: null, projectsDir, projectName, message: `invalid project folder name: ${projectName}` };
   }
 
-  const isSafeChild = candidatePath => {
+  const safeStat = candidatePath => {
     try {
-      if (lstat(candidatePath).isSymbolicLink()) return false;
+      const st = lstat(candidatePath);
+      if (st.isSymbolicLink()) return null;
       const rel = relative(rootReal, realpath(candidatePath));
-      return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel));
-    } catch { return false; }
-  };
-
-  const findLogsInDir = dirPath => {
-    const found = [];
-    let entries;
-    try { entries = readdir(dirPath, { withFileTypes: true }); } catch { return found; }
-    for (const e of entries) {
-      if (e.isSymbolicLink() || e.name.toLowerCase() !== 'log.md') continue;
-      const p = join(dirPath, e.name);
-      try {
-        if (!lstat(p).isSymbolicLink() && (e.isFile() || lstat(p).isFile()) && isSafeChild(p)) found.push(p);
-      } catch { /* ignore unreadable entry */ }
-    }
-    return found;
+      if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) return null;
+      return st;
+    } catch { return null; }
   };
 
   const needle = projectName.toLowerCase();
-  const candidates = [];
-  let topEntries, ownFolder = null;
+  const inspectFolder = (dirPath, name, isDirect) => {
+    let entries;
+    try { entries = readdir(dirPath, { withFileTypes: true }); } catch { return null; }
+    let logPath = null, hasLogNone = false, boardPage = null;
+    const subdirs = [];
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const p = join(dirPath, e.name), lower = e.name.toLowerCase();
+      if (e.isDirectory()) {
+        if (isDirect) subdirs.push({ name: e.name, path: p });
+        continue;
+      }
+      if (!e.isFile() || !lower.endsWith('.md')) continue;
+      const st = safeStat(p);
+      if (!st || !st.isFile()) continue;
+      if (lower === 'log.md') {
+        if (!logPath) logPath = p;
+        continue;
+      }
+      let fm = {};
+      try { fm = parseFrontmatter(readFile(p, 'utf8')); } catch { continue; }
+      if ((fm.type ?? '').trim().toLowerCase() === 'org') continue;
+      if ((fm.log ?? '').trim().toLowerCase() === 'none') hasLogNone = true;
+      const boardName = parseBoardProperty(fm.board);
+      if (boardName && boardName.toLowerCase() === needle && !boardPage) boardPage = p;
+    }
+    return { dirPath, name, isDirect, logPath, hasLogNone, boardPage, subdirs };
+  };
+
+  let topEntries;
   try { topEntries = readdir(projectsDir, { withFileTypes: true }); }
   catch { return { status: 'dir-missing', logPath: null, projectsDir, projectName, message: `cannot read projects directory: ${projectsDir}` }; }
 
+  const folders = [];
   for (const entry of topEntries) {
-    if (entry.isSymbolicLink()) continue;
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
     const entryPath = join(projectsDir, entry.name);
-    let entryStat;
-    try { entryStat = lstat(entryPath); } catch { continue; }
-    if (entryStat.isSymbolicLink() || !entryStat.isDirectory() || !isSafeChild(entryPath)) continue;
-    if (entry.name.toLowerCase() === needle) { const own = findLogsInDir(entryPath); candidates.push(...own); if (!own.length) ownFolder = entryPath; }
-    let subEntries;
-    try { subEntries = readdir(entryPath, { withFileTypes: true }); } catch { continue; }
-    for (const sub of subEntries) {
-      if (sub.isSymbolicLink() || sub.name.toLowerCase() !== needle) continue;
-      const subPath = join(entryPath, sub.name);
-      try {
-        const subStat = lstat(subPath);
-        if (!subStat.isSymbolicLink() && subStat.isDirectory() && isSafeChild(subPath)) candidates.push(...findLogsInDir(subPath));
-      } catch { /* ignore unreadable entry */ }
+    const st = safeStat(entryPath);
+    if (!st || !st.isDirectory()) continue;
+    const topFolder = inspectFolder(entryPath, entry.name, true);
+    if (!topFolder) continue;
+    folders.push(topFolder);
+    for (const sub of topFolder.subdirs) {
+      const subSt = safeStat(sub.path);
+      if (!subSt || !subSt.isDirectory()) continue;
+      const subFolder = inspectFolder(sub.path, sub.name, false);
+      if (subFolder) folders.push(subFolder);
     }
   }
 
-  const deduped = [], seenReal = new Set();
-  for (const c of candidates) {
-    try {
-      const r = realpath(c).toLowerCase();
-      if (!seenReal.has(r)) { seenReal.add(r); deduped.push(c); }
-    } catch { /* ignore */ }
+  const resolveFolder = folder => {
+    if (folder.hasLogNone) {
+      return { status: 'none', logPath: null, projectsDir, projectName, message: 'project keeps no log (log: none)' };
+    }
+    if (folder.logPath) {
+      return { status: 'found', logPath: folder.logPath, projectsDir, projectName, message: `found ${folder.logPath}` };
+    }
+    return { status: 'no-log', logPath: null, projectsDir, projectName, message: `no Log.md found for project "${projectName}" in ${projectsDir}` };
+  };
+
+  const boardMatches = folders.filter(f => f.boardPage);
+  if (boardMatches.length > 1) {
+    const pages = boardMatches.map(f => f.boardPage);
+    return {
+      status: 'ambiguous',
+      logPath: null,
+      matches: pages,
+      projectsDir,
+      projectName,
+      message: `multiple project pages name board project "${projectName}": ${pages.length} matches (${pages.join(', ')})`,
+    };
   }
-  if (!deduped.length || ownFolder) {
+  if (boardMatches.length === 1) return resolveFolder(boardMatches[0]);
+
+  const nameMatches = folders.filter(f => f.name.toLowerCase() === needle);
+  const directMatch = nameMatches.find(f => f.isDirect) ?? null;
+  if (directMatch && !directMatch.logPath && !directMatch.hasLogNone) {
     return { status: 'no-log', logPath: null, projectsDir, projectName, message: `no Log.md found for project "${projectName}" in ${projectsDir}` };
   }
-  if (deduped.length > 1) {
-    return { status: 'ambiguous', logPath: null, matches: deduped, projectsDir, projectName, message: `ambiguous Log.md for project "${projectName}": ${deduped.length} matches (${deduped.join(', ')})` };
+  const activeMatches = nameMatches.filter(f => f.logPath || f.hasLogNone);
+  if (!activeMatches.length) {
+    return { status: 'no-log', logPath: null, projectsDir, projectName, message: `no Log.md found for project "${projectName}" in ${projectsDir}` };
   }
-  return { status: 'found', logPath: deduped[0], projectsDir, projectName, message: `found ${deduped[0]}` };
+  if (activeMatches.length > 1) {
+    const matchRefs = activeMatches.map(f => f.logPath ?? f.dirPath);
+    return {
+      status: 'ambiguous',
+      logPath: null,
+      matches: matchRefs,
+      projectsDir,
+      projectName,
+      message: `ambiguous Log.md for project "${projectName}": ${matchRefs.length} matches (${matchRefs.join(', ')})`,
+    };
+  }
+  return resolveFolder(activeMatches[0]);
 }
 
 /** Find a dated log entry matching cardIdentifier as a whole token (PRJ-12 does not match PRJ-120). */
@@ -743,7 +815,7 @@ export function insertLogEntry(rawContent, logLine) {
   return `${raw}${needsEol ? eol : ''}${logLine}${eol}`;
 }
 
-/** Extract concise deduplicated concrete proof references from the card and valid proof comments (never card.status). */
+/** Extract concise deduplicated concrete proof references from valid proof comments (never card.status). */
 export function extractProofRefs(brief, report) {
   const refs = [], seen = new Set(), ghUrlIssues = new Set();
   const addRef = val => {
@@ -754,9 +826,9 @@ export function extractProofRefs(brief, report) {
     seen.add(k);
     refs.push(v);
   };
-  addRef(brief.card.identifier);
+  addRef(brief?.card?.identifier);
 
-  const scanText = (raw, { allowSha = false } = {}) => {
+  const scanText = raw => {
     let text = String(raw ?? '');
     text = text.replace(/https?:\/\/[^\s<>"'`]+/gi, u => {
       const clean = u.replace(/[.,;:)\]}]+$/, '');
@@ -765,26 +837,15 @@ export function extractProofRefs(brief, report) {
       addRef(clean);
       return ' ';
     });
-    text = text.replace(/\b([A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}#\d+)\b/g, (_, ref) => {
+    text.replace(/\b([A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}#\d+)\b/g, (_, ref) => {
       if (!ghUrlIssues.has(ref.toLowerCase())) addRef(ref);
       return ' ';
     });
-    text = text.replace(/\b(?:PR|pull)\s*#?(\d+)\b/gi, (_, n) => { addRef(`PR #${n}`); return ' '; });
-    text = text.replace(/\bGH-(\d+)\b/gi, (_, n) => { addRef(`#${n}`); return ' '; });
-    text = text.replace(/\b(?:point|step|item|comment|cmt|proof|line|row|part)\s*#(\d+)\b/gi, ' ');
-    text = text.replace(/(?<![A-Za-z0-9_\/-])#([1-9]\d*)\b/g, (_, n) => { addRef(`#${n}`); return ' '; });
-    if (allowSha) {
-      for (const m of text.matchAll(/\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*\d)[0-9a-f]*[a-f][0-9a-f]*\b/gi)) {
-        addRef(m[0]);
-      }
-    }
   };
 
-  for (const pt of report) {
-    for (const pr of pt.proofs ?? []) scanText(pr.text, { allowSha: true });
+  for (const pt of report ?? []) {
+    for (const pr of pt.proofs ?? []) scanText(pr.text);
   }
-  scanText(brief.card.title, { allowSha: false });
-  scanText(brief._cardDescription, { allowSha: false });
   return refs.slice(0, 8).join(', ');
 }
 
@@ -812,6 +873,11 @@ export async function runFinish(cardRef, depsOverrides = {}) {
 
   const hasLog = depsOverrides.log !== undefined && depsOverrides.log !== null;
   const resolved = resolveProjectLog(brief.projectOutcome.project, deps);
+
+  if (resolved.status === 'none') {
+    lines.push(`Project log: ${resolved.message}${hasLog ? '; nothing written' : ''}.`);
+    return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: 'none', logPath: null, text: lines.join('\n') };
+  }
 
   if (!hasLog) {
     let logStatus = resolved.status, existingLine = null;
@@ -950,7 +1016,15 @@ export async function runUnlogged(depsOverrides = {}) {
   };
 
   let loggedCount = 0;
-  const unlogged = [];
+  const unlogged = [], logNoneProjects = new Set(), resolvedCache = new Map();
+  const resolveCached = project => {
+    if (!project) return resolveProjectLog(null, deps);
+    const key = project.id ? `id:${project.id}` : (project.name ? `name:${project.name}` : '');
+    if (key && resolvedCache.has(key)) return resolvedCache.get(key);
+    const res = resolveProjectLog(project, deps);
+    if (key) resolvedCache.set(key, res);
+    return res;
+  };
   for (const card of recent) {
     const id = card.identifier ?? card.id ?? 'unknown';
     const closedAt = card.completedAt ?? card.updatedAt ?? null;
@@ -960,15 +1034,15 @@ export async function runUnlogged(depsOverrides = {}) {
       if (pr.ok) project = pr.project;
       else projErr = pr.error;
     }
-    if (project?.companyId && project.companyId !== companyId) {
-      unlogged.push({ id: card.id, identifier: id, title: card.title ?? '', closedAt, projectName: null, reason: 'cross-company', logPath: null, note: 'project belongs to another company' });
-      continue;
-    }
     if (projErr) {
       unlogged.push({ id: card.id, identifier: id, title: card.title ?? '', closedAt, projectName: null, reason: 'project-read-error', logPath: null, note: `could not read project (${projErr})` });
       continue;
     }
-    const resolved = resolveProjectLog(project, deps);
+    const resolved = resolveCached(project);
+    if (resolved.status === 'none') {
+      logNoneProjects.add(project?.name ?? resolved.projectName ?? '(unnamed project)');
+      continue;
+    }
     if (resolved.status !== 'found') {
       unlogged.push({ id: card.id, identifier: id, title: card.title ?? '', closedAt, projectName: project?.name ?? null, reason: resolved.status, logPath: null, note: resolved.message });
       continue;
@@ -985,10 +1059,12 @@ export async function runUnlogged(depsOverrides = {}) {
     }
   }
 
+  const excludedLogNone = [...logNoneProjects];
   const lines = [`Unlogged closed cards (last ${days} day(s)): ${unlogged.length} unlogged (${recent.length} closed card(s) checked)`];
   if (!unlogged.length) lines.push('All recently closed cards are logged.');
   else for (const u of unlogged) lines.push(`- ${u.identifier} | ${u.closedAt ?? 'unknown'} | ${u.projectName ?? '(no project)'} | ${u.title} — ${u.note}`);
-  return { ok: true, days, projectsDir: deps.projectsDir, checkedCount: recent.length, loggedCount, unlogged, text: lines.join('\n') };
+  if (excludedLogNone.length) lines.push(`Left out (log: none): ${excludedLogNone.join(', ')}`);
+  return { ok: true, days, projectsDir: deps.projectsDir, checkedCount: recent.length, loggedCount, excludedLogNone, unlogged, text: lines.join('\n') };
 }
 
 export function parseCli(argv) {
