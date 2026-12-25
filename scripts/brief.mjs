@@ -399,9 +399,10 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs) {
   const changedSince = issueVersionStatus === 'changed', ghClosed = Boolean(ghIssue && String(ghIssue.state).toLowerCase() === 'closed'), ghFail = Boolean(ghRef && !ghResult?.ok);
   const ghHasFinish = Boolean(ghSec && (ghSec.finishPoints.length || ghSec.doneWhen));
   const cardHasFinish = Boolean(cardSec.finishPoints.length || cardSec.doneWhen);
-  const fwSec = ghFail ? null : (ghHasFinish ? ghSec : cardSec), fwSource = ghHasFinish ? 'github_issue' : 'card';
+  const fwSec = ghFail ? (cardHasFinish ? cardSec : null) : (ghHasFinish ? ghSec : cardSec);
+  const fwSource = ghFail ? (cardHasFinish ? 'card' : null) : (ghHasFinish ? 'github_issue' : 'card');
   const finishMismatch = Boolean(!ghFail && ghHasFinish && cardHasFinish && normCompare(ghSec.doneWhen) !== normCompare(cardSec.doneWhen));
-  const limitsSource = ghFail ? null : (ghSec?.limits ? 'github_issue' : (cardSec.limits ? 'card' : (ghIssue ? 'github_issue' : 'card')));
+  const limitsSource = ghFail ? (cardSec.limits ? 'card' : null) : (ghSec?.limits ? 'github_issue' : (cardSec.limits ? 'card' : (ghIssue ? 'github_issue' : 'card')));
   const limitsPrimary = ghSec?.limits ?? cardSec.limits ?? null;
   const limitsMismatch = Boolean(!ghFail && ghSec?.limits && cardSec.limits && normCompare(ghSec.limits) !== normCompare(cardSec.limits));
   return {
@@ -410,10 +411,10 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs) {
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
     projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
     taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
-    finishedWhen: ghFail ? { status: ghResult.kind, message: ghResult.message, points: [], openingLine: null, rawText: null, changedSince: false, closed: false }
-      : { status: fwSec.finishPoints.length || fwSec.doneWhen ? 'ok' : 'no_finish_line', source: fwSource, message: fwSec.finishPoints.length || fwSec.doneWhen ? null : 'This card has no finish line yet', openingLine: fwSec.openingLine, points: fwSec.finishPoints, rawText: fwSec.finishPoints.length ? null : fwSec.doneWhen, ...(finishMismatch ? { cardDiff: { openingLine: cardSec.openingLine, points: cardSec.finishPoints, rawText: cardSec.finishPoints.length ? null : cardSec.doneWhen } } : {}), changedSince, issueVersionStatus, closed: ghClosed, ...(ghIssue ? { stateReason: ghIssue.state_reason ?? null } : {}) },
-    limits: ghFail ? { status: ghResult.kind, text: null, message: `Unknown (${ghResult.message})` }
-      : limitsPrimary ? { status: 'ok', source: limitsSource, text: limitsPrimary, ...(limitsMismatch ? { cardDiff: cardSec.limits } : {}) }
+    finishedWhen: !fwSec ? { status: ghResult.kind, message: ghResult.message, points: [], openingLine: null, rawText: null, changedSince: false, closed: false }
+      : { status: fwSec.finishPoints.length || fwSec.doneWhen ? 'ok' : 'no_finish_line', source: fwSource, ...(ghFail ? { fromCardFallback: true } : {}), message: fwSec.finishPoints.length || fwSec.doneWhen ? null : 'This card has no finish line yet', openingLine: fwSec.openingLine, points: fwSec.finishPoints, rawText: fwSec.finishPoints.length ? null : fwSec.doneWhen, ...(finishMismatch ? { cardDiff: { openingLine: cardSec.openingLine, points: cardSec.finishPoints, rawText: cardSec.finishPoints.length ? null : cardSec.doneWhen } } : {}), changedSince, issueVersionStatus, closed: ghClosed, ...(ghIssue ? { stateReason: ghIssue.state_reason ?? null } : {}) },
+    limits: limitsPrimary ? { status: 'ok', source: limitsSource, ...(ghFail ? { fromCardFallback: true } : {}), text: limitsPrimary, ...(limitsMismatch ? { cardDiff: cardSec.limits } : {}) }
+      : ghFail ? { status: ghResult.kind, text: null, message: `Unknown (${ghResult.message})` }
       : { status: 'none', source: limitsSource, message: ghIssue ? 'None stated in linked GitHub issue or on card' : 'None stated on card' },
     nowAndNext: { cardStatus: card.status ?? 'unknown', blockers: buildBlockers(card), commentsError: readErrors.comments ?? null, agentsError: readErrors.agents ?? null, nextComment: commentsState.ok ? extractNextStep(comments, ctx.agentsById) : null },
     elapsedMs: Math.max(0, deps.clock.now() - startedMs),
@@ -462,16 +463,17 @@ export function formatBriefText(brief, { omitLastComment = false } = {}) {
     if (block.points?.length) for (const pt of block.points) lines.push(`   ${pt.number}. ${quoteText(pt.text, { unlimited: true }).replace(/\n/g, '\n      ')}`);
     else if (block.rawText) lines.push(quoteText(block.rawText, { unlimited: true }));
   };
+  const cardHeading = tf.ghMessage ? "   From the card, because I can't read the issue:" : '   From card (linked issue has none):';
   const fw = brief.finishedWhen;
   lines.push(`4. Finished when${fw.closed ? ` [CLOSED (${fw.stateReason || 'closed'})]` : ''}:`);
   if (fw.points.length || fw.rawText) {
-    if (fw.source === 'card' && tf.linkedRef && !tf.ghMessage) lines.push('   From card (linked issue has none):');
+    if (fw.source === 'card' && tf.linkedRef) lines.push(cardHeading);
     formatFinishBlock(fw);
     if (fw.cardDiff) { lines.push('   The card says something different:'); formatFinishBlock(fw.cardDiff); }
   } else lines.push(`   ${fw.message}`);
   lines.push('5. Limits:');
   if (brief.limits.status === 'ok') {
-    if (brief.limits.source === 'card' && tf.linkedRef && !tf.ghMessage) lines.push('   From card (linked issue has none):');
+    if (brief.limits.source === 'card' && tf.linkedRef) lines.push(cardHeading);
     lines.push(quoteText(brief.limits.text, { unlimited: true }));
     if (brief.limits.cardDiff) lines.push('   The card says something different:', quoteText(brief.limits.cardDiff, { unlimited: true }));
   } else lines.push(`   ${brief.limits.message}`);

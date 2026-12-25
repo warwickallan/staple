@@ -1029,3 +1029,139 @@ test('Veritas patch rejects unfinished lead-ins and test-only status lines in fi
   assert.equal(passRes.ok, true);
   assert.deepEqual(passRes.missingPoints, []);
 });
+
+test('falls back to card Done when and Limits when linked GitHub issue cannot be read', async (t) => {
+  const longPoint = 'Second criterion stays unclipped even when it exceeds three hundred characters ' + 'detail '.repeat(45) + 'end-of-point.';
+  const mock = makeMockPlatform({
+    issues: {
+      'CARD-FB-BOTH': {
+        id: 'uuid-fb-both', identifier: 'CARD-FB-BOTH', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Private repo card with own finish line and limits', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: [
+          'https://github.com/acme/private-vault/issues/42',
+          '',
+          '## Outcome',
+          'Keep work grounded when GitHub access is unavailable.',
+          '',
+          '## Done when',
+          'Only finish when both checks hold.',
+          '1. First criterion works end to end.',
+          `2. ${longPoint}`,
+          '',
+          '## Limits',
+          '- Never touch unrelated modules.',
+          '- Keep secrets out of output.',
+        ].join('\n'),
+      },
+      'CARD-FB-NONE': {
+        id: 'uuid-fb-none', identifier: 'CARD-FB-NONE', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Private repo card with no card sections', status: 'todo', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/private-vault/issues/43\n',
+      },
+      'CARD-FB-DONEONLY': {
+        id: 'uuid-fb-doneonly', identifier: 'CARD-FB-DONEONLY', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Private repo card with Done when only', status: 'todo', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/private-vault/issues/44\n\n## Done when\n1. Card finish line works without limits.',
+      },
+      'CARD-FB-LIMITSONLY': {
+        id: 'uuid-fb-limitsonly', identifier: 'CARD-FB-LIMITSONLY', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Missing issue card with Limits only', status: 'todo', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/widget/issues/999\n\n## Limits\n- Card limit still shows when issue is missing.',
+      },
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+
+  // (a) Card has both Done when and Limits: section 3 reports access error, 4 & 5 show card fallback in full
+  const both = await runBrief('CARD-FB-BOTH', cfg);
+  assert.equal(both.brief.taskFor.ghStatus, 'access_denied');
+  assert.match(both.brief.taskFor.ghMessage, /I can't read this issue with my access \(acme\/private-vault#42\)/);
+  assert.equal(both.brief.finishedWhen.status, 'ok');
+  assert.equal(both.brief.finishedWhen.source, 'card');
+  assert.equal(both.brief.finishedWhen.fromCardFallback, true);
+  assert.equal(both.brief.finishedWhen.changedSince, false);
+  assert.equal(both.brief.finishedWhen.closed, false);
+  assert.equal(both.brief.finishedWhen.openingLine, 'Only finish when both checks hold.');
+  assert.equal(both.brief.finishedWhen.points.length, 2);
+  assert.equal(both.brief.limits.status, 'ok');
+  assert.equal(both.brief.limits.source, 'card');
+  assert.equal(both.brief.limits.fromCardFallback, true);
+  assert.match(both.brief.limits.text, /Never touch unrelated modules\./);
+
+  const sec3 = both.text.slice(both.text.indexOf('3. This task is for:'), both.text.indexOf('4. Finished when:'));
+  const sec4 = both.text.slice(both.text.indexOf('4. Finished when:'), both.text.indexOf('5. Limits:'));
+  const sec5 = both.text.slice(both.text.indexOf('5. Limits:'), both.text.indexOf('6. Now, and next:'));
+  assert.match(sec3, /Linked issue acme\/private-vault#42: I can't read this issue with my access \(acme\/private-vault#42\)/);
+  assert.match(sec4, /^\s*From the card, because I can't read the issue:/m);
+  assert.match(sec4, /Only finish when both checks hold\./);
+  assert.match(sec4, /1\. > First criterion works end to end\./);
+  assert.match(sec4, /end-of-point\./);
+  assert.doesNotMatch(sec4, /\[truncated\]/);
+  assert.match(sec5, /^\s*From the card, because I can't read the issue:/m);
+  assert.match(sec5, /Never touch unrelated modules\./);
+  assert.match(sec5, /Keep secrets out of output\./);
+
+  // CLI --json and --agent --card also surface the fallback cleanly
+  const ioJson = captureIo();
+  const jsonCode = await main(['CARD-FB-BOTH', '--json'], cfg, ioJson.out, ioJson.err);
+  assert.equal(jsonCode, 0);
+  const parsedJson = JSON.parse(ioJson.stdout);
+  assert.equal(parsedJson.brief.finishedWhen.fromCardFallback, true);
+  assert.equal(parsedJson.brief.limits.fromCardFallback, true);
+  assert.equal(parsedJson.brief.finishedWhen.points.length, 2);
+
+  const agentRes = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-FB-BOTH' });
+  assert.equal(agentRes.ok, true);
+  assert.match(agentRes.text, /From the card, because I can't read the issue:/);
+  assert.match(agentRes.text, /end-of-point\./);
+  assert.match(agentRes.text, /Keep secrets out of output\./);
+
+  // serves & finish work naturally using the fallback finish points
+  const badServes = await runServes('CARD-FB-BOTH', '3', 'Out-of-range work', cfg);
+  assert.equal(badServes.ok, false);
+  const okServes = await runServes('CARD-FB-BOTH', '1', 'Build first criterion from card fallback', cfg);
+  assert.equal(okServes.ok, true);
+  const failFinish = await runFinish('CARD-FB-BOTH', cfg);
+  assert.equal(failFinish.ok, false);
+  assert.deepEqual(failFinish.missingPoints, [1, 2]);
+  mock.state.comments['uuid-fb-both'] = [
+    {
+      id: 'fb-p1', authorAgentId: 'agent-2', createdAt: '2026-12-25T13:10:00.000Z',
+      body: [
+        'Proof #1: Ran node scripts/brief.mjs CARD-FB-BOTH and saw first criterion pass.',
+        'Proof #2: Opened output.txt and confirmed the full second criterion text appeared.',
+      ].join('\n'),
+    },
+  ];
+  const passFinish = await runFinish('CARD-FB-BOTH', cfg);
+  assert.equal(passFinish.ok, true);
+  assert.deepEqual(passFinish.missingPoints, []);
+
+  // (b) Card has NO Done when or Limits: keeps today's access-denied / Unknown messages
+  const none = await runBrief('CARD-FB-NONE', cfg);
+  assert.equal(none.brief.finishedWhen.status, 'access_denied');
+  assert.equal(none.brief.limits.status, 'access_denied');
+  assert.match(none.text, /4\. Finished when:\n   I can't read this issue with my access \(acme\/private-vault#43\)/);
+  assert.match(none.text, /5\. Limits:\n   Unknown \(I can't read this issue with my access \(acme\/private-vault#43\)\)/);
+  assert.doesNotMatch(none.text, /From the card, because I can't read the issue/);
+
+  // (c) Partial fallback: Done when only, and Limits only
+  const doneOnly = await runBrief('CARD-FB-DONEONLY', cfg);
+  assert.equal(doneOnly.brief.finishedWhen.status, 'ok');
+  assert.equal(doneOnly.brief.finishedWhen.fromCardFallback, true);
+  assert.equal(doneOnly.brief.limits.status, 'access_denied');
+  assert.match(doneOnly.text, /4\. Finished when:\n   From the card, because I can't read the issue:\n   1\. > Card finish line works without limits\./);
+  assert.match(doneOnly.text, /5\. Limits:\n   Unknown \(I can't read this issue with my access \(acme\/private-vault#44\)\)/);
+
+  const limitsOnly = await runBrief('CARD-FB-LIMITSONLY', cfg);
+  assert.equal(limitsOnly.brief.finishedWhen.status, 'missing');
+  assert.equal(limitsOnly.brief.limits.status, 'ok');
+  assert.equal(limitsOnly.brief.limits.fromCardFallback, true);
+  assert.match(limitsOnly.text, /4\. Finished when:\n   This GitHub issue is missing \(404\) \(acme\/widget#999\)/);
+  assert.match(limitsOnly.text, /5\. Limits:\n   From the card, because I can't read the issue:\n> - Card limit still shows when issue is missing\./);
+});
