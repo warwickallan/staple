@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   extractGitHubIssueRef,
+  issueFingerprint,
   isTestOnlyProof,
   main,
+  parseFinishPoints,
   parseSections,
   quoteText,
   readBoardToken,
@@ -16,6 +18,7 @@ import {
   runFinish,
   runServes,
 } from './brief.mjs';
+import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 
 const SECRET_BOARD_TOKEN = 'pcp_test_super_secret_board_token_987654';
 const SECRET_GH_TOKEN = 'ghp_test_super_secret_github_token_123456';
@@ -65,8 +68,18 @@ function makeMockPlatform(initialState = {}) {
       'acme/private-vault': { public: false, status: 403 },
     },
     ghIssues: {},
+    failRoutes: {},
     posts: [],
     ...initialState,
+  };
+
+  const resolveBoardCard = rawCard => {
+    if (!rawCard) return null;
+    if (!rawCard.projectId && !rawCard.goalId && !rawCard.goal && !rawCard.noDefaultGoal) {
+      const defGoal = state.goals.find(g => g.companyId === rawCard.companyId && g.level === 'company');
+      if (defGoal) return { ...rawCard, goalId: defGoal.id, goal: defGoal };
+    }
+    return rawCard;
   };
 
   const server = http.createServer(async (req, res) => {
@@ -111,9 +124,17 @@ function makeMockPlatform(initialState = {}) {
       return json(401, { error: 'Unauthorized' });
     }
 
+    if (req.method === 'GET' && state.failRoutes[path]) return json(state.failRoutes[path], { error: `Simulated ${state.failRoutes[path]}` });
+
     if (req.method === 'GET' && path === '/api/agents/me') return json(200, state.me);
     if (req.method === 'GET' && path === `/api/companies/${state.me.companyId}/goals`) return json(200, state.goals);
     if (req.method === 'GET' && path === `/api/companies/${state.me.companyId}/agents`) return json(200, state.agents);
+
+    const goalMatch = /^\/api\/goals\/([^/]+)$/.exec(path);
+    if (req.method === 'GET' && goalMatch) {
+      const g = state.goals.find(x => x.id === decodeURIComponent(goalMatch[1]));
+      return g ? json(200, g) : json(404, { error: 'Goal not found' });
+    }
 
     if (req.method === 'GET' && path === `/api/companies/${state.me.companyId}/issues`) {
       const status = url.searchParams.get('status');
@@ -160,7 +181,7 @@ function makeMockPlatform(initialState = {}) {
     if (req.method === 'GET' && issueMatch) {
       const ref = decodeURIComponent(issueMatch[1]);
       const card = Object.values(state.issues).find(i => i.id === ref || i.identifier === ref);
-      return card ? json(200, card) : json(404, { error: 'Issue not found' });
+      return card ? json(200, resolveBoardCard(card)) : json(404, { error: 'Issue not found' });
     }
 
     return json(404, { error: `Unknown route ${req.method} ${path}` });
@@ -371,7 +392,7 @@ test("card's own goal beats project goal; missing goal and missing project are r
         status: 'todo',
         updatedAt: '2026-12-25T12:00:00.000Z',
         blockedBy: [],
-        description: '## Ownership / Finish line\nOwnership prose that must not leak under Finished when without numbered points.',
+        description: '## Ownership\nOwnership prose that must not leak under Finished when without numbered points.',
       },
       'CARD-NOPROJ': {
         id: 'uuid-noproj',
@@ -380,11 +401,25 @@ test("card's own goal beats project goal; missing goal and missing project are r
         projectId: null,
         project: null,
         goalId: null,
-        title: 'Task with no project',
+        noDefaultGoal: true,
+        title: 'Task with no project and no default goal',
         status: 'todo',
         updatedAt: '2026-12-25T12:00:00.000Z',
         blockedBy: [],
         description: '',
+      },
+      'CARD-NOPROJ-GOAL': {
+        id: 'uuid-noproj-goal',
+        identifier: 'CARD-NOPROJ-GOAL',
+        companyId: 'comp-a',
+        projectId: null,
+        project: null,
+        goalId: null,
+        title: 'Task with no project gets default goal',
+        status: 'todo',
+        updatedAt: '2026-12-25T12:00:00.000Z',
+        blockedBy: [],
+        description: '## Outcome\nStand-alone card work.\n\n## Done when\n- Verify default goal does not crash.',
       },
     },
   });
@@ -405,6 +440,11 @@ test("card's own goal beats project goal; missing goal and missing project are r
   const noProj = await runBrief('CARD-NOPROJ', cfg);
   assert.equal(noProj.brief.projectOutcome.status, 'missing_project');
   assert.match(noProj.text, /Missing \(no project linked to this card\)/);
+
+  const noProjGoal = await runBrief('CARD-NOPROJ-GOAL', cfg);
+  assert.equal(noProjGoal.brief.projectOutcome.status, 'no_project_with_card_goal');
+  assert.match(noProjGoal.text, /No project linked to this card \(showing card goal\)/);
+  assert.match(noProjGoal.text, /Ship reliable tools with verified outcomes/);
 });
 
 test('distinguishes private GitHub issue (401/403) from missing (404), closed, and changed-since', async (t) => {
@@ -486,11 +526,33 @@ test('distinguishes private GitHub issue (401/403) from missing (404), closed, a
   assert.doesNotMatch(missing.text, /This card has no finish line yet/);
 
   const stale = await runBrief('CARD-STALE', cfg);
-  assert.equal(stale.brief.finishedWhen.changedSince, true);
   assert.equal(stale.brief.finishedWhen.closed, true);
+  assert.equal(stale.brief.finishedWhen.issueVersionStatus, 'unrecorded');
   assert.match(stale.text, /CLOSED/);
-  assert.match(stale.text, /This issue changed after the card was last touched\. Read it again\./);
-  assert.doesNotMatch(stale.text, /2026-12-25T12:30:00|2026-12-25T10:00:00|changed since card updatedAt|changed since card was last updated/i);
+  assert.match(stale.text, /No issue version recorded on this card yet\./);
+
+  // Reopen and stamp via serves, add a later unrelated comment, verify current -> then edit issue -> changed
+  mock.state.ghIssues['acme/widget#11'].state = 'open';
+  const stamped = await runServes('CARD-STALE', '1', 'Start checking updated point', cfg);
+  assert.equal(stamped.ok, true);
+  mock.state.comments['uuid-stale'].push({
+    id: 'c-later',
+    authorAgentId: 'agent-2',
+    createdAt: '2026-12-25T14:00:00.000Z',
+    body: 'Progress note after card touch',
+  });
+  mock.state.issues['CARD-STALE'].updatedAt = '2026-12-25T14:00:00.000Z';
+
+  const currentBrief = await runBrief('CARD-STALE', cfg);
+  assert.equal(currentBrief.brief.finishedWhen.issueVersionStatus, 'current');
+  assert.equal(currentBrief.brief.finishedWhen.changedSince, false);
+
+  mock.state.ghIssues['acme/widget#11'].body = '## Outcome\nUpdated scope.\n\n## Done when\n1. Check updated point.\n2. Newly added requirement.';
+  const changedBrief = await runBrief('CARD-STALE', cfg);
+  assert.equal(changedBrief.brief.finishedWhen.issueVersionStatus, 'changed');
+  assert.equal(changedBrief.brief.finishedWhen.changedSince, true);
+  assert.match(changedBrief.text, /This issue changed since work was recorded on this card\. Read it again\./);
+  assert.doesNotMatch(changedBrief.text, /2026-12-25T12:30:00|2026-12-25T10:00:00|changed since card updatedAt/i);
 });
 
 test('refuses cross-company project and quotes hostile issue text safely', async (t) => {
@@ -665,7 +727,8 @@ test('finish catches missing proof, rejects test-only proof for larger outcome, 
   const passRes = await runFinish('CARD-F1', cfg);
   assert.equal(passRes.ok, true);
   assert.deepEqual(passRes.missingPoints, []);
-  assert.match(passRes.text, /READY TO FINISH: all 2 finish points have proof/);
+  assert.match(passRes.text, /Every point has a proof line\. Someone else still has to check that they're true\./);
+  assert.doesNotMatch(passRes.text, /\bREADY\b/);
 
   const ioJson = captureIo();
   const jsonCode = await main(['finish', 'CARD-F1', '--json'], cfg, ioJson.out, ioJson.err);
@@ -675,4 +738,178 @@ test('finish catches missing proof, rejects test-only proof for larger outcome, 
   assert.equal(parsed.points.length, 2);
   assert.ok(!ioJson.stdout.includes(SECRET_BOARD_TOKEN));
   assert.ok(!ioJson.stdout.includes(SECRET_GH_TOKEN));
+});
+
+test('Finding 2 & 5: --agent isolates per-card errors; board HTTP 500 reads report "I couldn\'t read" and finish refuses', async (t) => {
+  const mock = makeMockPlatform({
+    issues: {
+      'CARD-OK': {
+        id: 'uuid-ok', identifier: 'CARD-OK', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Healthy card', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        executionBlocker: { cause: 'Upstream quota exhausted', nextAction: 'Switch runner pool and retry' },
+        description: '## Outcome\nWorks cleanly.\n## Done when\n1. Check report.csv shows two rows.',
+      },
+      'CARD-BAD': {
+        id: 'uuid-bad', identifier: 'CARD-BAD', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Failing card', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [], description: '',
+      },
+    },
+    failRoutes: {
+      '/api/issues/CARD-BAD': 500,
+      '/api/issues/CARD-OK/comments': 500,
+      '/api/companies/comp-a/agents': 500,
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+
+  // --agent still returns CARD-OK brief even when CARD-BAD returns HTTP 500
+  const agentRes = await runAgentBriefs('BuilderOne', cfg);
+  assert.equal(agentRes.ok, true);
+  assert.equal(agentRes.briefs.length, 1);
+  assert.equal(agentRes.failedCards.length, 1);
+  assert.match(agentRes.text, /=== CARD-OK/);
+  assert.match(agentRes.text, /executionBlocker=Upstream quota exhausted — next: Switch runner pool and retry/);
+  assert.doesNotMatch(agentRes.text, /blockers=none/);
+  assert.match(agentRes.text, /I couldn't read comments on this card/);
+  assert.doesNotMatch(agentRes.text, /No comments on card yet/);
+  assert.match(agentRes.text, /I couldn't read CARD-BAD/);
+
+  // Asking for another agent when /agents failed must say "I couldn't read the agent list"
+  const missingAgents = await runAgentBriefs('ReviewerTwo', cfg);
+  assert.equal(missingAgents.ok, false);
+  assert.match(missingAgents.text, /I couldn't read the agent list/);
+  assert.doesNotMatch(missingAgents.text, /Agent not found/);
+
+  // finish must refuse when comments failed to load
+  const fin = await runFinish('CARD-OK', cfg);
+  assert.equal(fin.ok, false);
+  assert.match(fin.text, /CANNOT FINISH CARD-OK: I couldn't read comments on this card\./);
+  assert.doesNotMatch(fin.text, /no proof found/);
+
+  // Card goal HTTP 500 must NOT silently fall back to project goal
+  mock.state.issues['CARD-G500'] = {
+    id: 'uuid-g500', identifier: 'CARD-G500', companyId: 'comp-a', projectId: 'proj-1',
+    goalId: 'goal-missing-remote', title: 'Unreadable goal card', status: 'todo',
+    updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [], description: '',
+  };
+  mock.state.failRoutes['/api/goals/goal-missing-remote'] = 500;
+  const g500 = await runBrief('CARD-G500', cfg);
+  assert.equal(g500.brief.projectOutcome.status, 'goal_read_error');
+  assert.match(g500.text, /Goal: I couldn't read this card's goal/);
+  assert.doesNotMatch(g500.text, /Keep every build task grounded in evidence/);
+});
+
+test('Finding 3: finish rejects unfinished placeholders, test-only claims, pending headings, and bare links', async (t) => {
+  const mock = makeMockPlatform({
+    issues: {
+      'CARD-F3': {
+        id: 'uuid-f3', identifier: 'CARD-F3', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Strict finish validation', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: '## Done when\n1. First criterion.\n2. Second criterion.',
+      },
+    },
+    comments: {
+      'uuid-f3': [
+        { id: 'p1', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:01:00.000Z', body: 'Proof #1: not done yet\nProof #2: TODO' },
+        { id: 'p2', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:02:00.000Z', body: 'Proof #1: none\nProof #2: missing' },
+        { id: 'p3', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:03:00.000Z', body: 'Proof #1: all 42 tests pass in CI\nProof #2: unit tests pass, 12/12' },
+        { id: 'p4', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:04:00.000Z', body: '## Verification still needed\n1. Check Windows\n2. Check Linux' },
+        { id: 'p5', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:05:00.000Z', body: 'Proof #1: https://example.com/pr/9\nProof #2: https://example.com/pr/9 — all 42 tests pass in CI' },
+      ],
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+
+  const fail1 = await runFinish('CARD-F3', cfg);
+  assert.equal(fail1.ok, false);
+  assert.deepEqual(fail1.missingPoints, [1, 2]);
+  assert.doesNotMatch(fail1.text, /\bREADY\b/);
+
+  mock.state.comments['uuid-f3'].push({
+    id: 'p6', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:06:00.000Z',
+    body: [
+      '## Proof',
+      '#1: Commit abc1234 printed both goals cleanly in output.txt with zero truncation.',
+      '#2: https://example.com/run/55 showed banner hidden when disabled across Firefox.',
+    ].join('\n'),
+  });
+  const pass = await runFinish('CARD-F3', cfg);
+  assert.equal(pass.ok, true);
+  assert.deepEqual(pass.missingPoints, []);
+  assert.match(pass.text, /Every point has a proof line\. Someone else still has to check that they're true\./);
+  assert.doesNotMatch(pass.text, /\bREADY\b/);
+});
+
+test('Finding 4 & 5: preserves bullets, opening lines, nested steps, ---/bold limits, and card/issue conflicts', async (t) => {
+  const issueBody = [
+    '## Outcome',
+    'Handle tricky formatting cleanly.',
+    '',
+    '## Done when',
+    'Every point must hold on Linux AND Windows.',
+    '- Bullet item one.',
+    '  1. Nested step A.',
+    '  2. Nested step B.',
+    '- Bullet item two.',
+    '',
+    '## Limits',
+    '- first',
+    '---',
+    '- NEVER delete customer data',
+    '**Money**',
+    '- no spend',
+  ].join('\n');
+
+  const sec = parseSections(issueBody);
+  assert.equal(sec.openingLine, 'Every point must hold on Linux AND Windows.');
+  assert.equal(sec.finishPoints.length, countProgrammeDoneWhen(issueBody));
+  assert.deepEqual(sec.finishPoints, [
+    { number: 1, text: 'Bullet item one.\n  1. Nested step A.\n  2. Nested step B.' },
+    { number: 2, text: 'Bullet item two.' },
+  ]);
+  assert.match(sec.limits, /---/);
+  assert.match(sec.limits, /\*\*Money\*\*/);
+  assert.match(sec.limits, /- no spend/);
+  assert.equal(parseFinishPoints('Unnumbered criterion line.').rawText, 'Unnumbered criterion line.');
+  assert.ok(issueFingerprint(sec)?.length === 12);
+
+  const mock = makeMockPlatform({
+    issues: {
+      'CARD-DIFF': {
+        id: 'uuid-diff', identifier: 'CARD-DIFF', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Mismatch card', status: 'in_progress', updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/widget/issues/20\n\n## Done when\n1. Card says an older rule.\n\n## Limits\n- Card limit differs.',
+      },
+      'CARD-CARDONLY': {
+        id: 'uuid-cardonly', identifier: 'CARD-CARDONLY', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Card holds details when issue lacks them', status: 'todo', updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: 'https://github.com/acme/widget/issues/21\n\n## Done when\nJust ship cleanly without breaking restarts.\n\n## Limits\n- Keep card-only limit visible.',
+      },
+    },
+    ghIssues: {
+      'acme/widget#20': { number: 20, title: 'Authoritative issue', state: 'open', updated_at: '2026-12-25T11:00:00.000Z', body: issueBody },
+      'acme/widget#21': { number: 21, title: 'Bare issue', state: 'open', updated_at: '2026-12-25T11:00:00.000Z', body: '## Outcome\nIssue gives only outcome.' },
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+
+  const diffBrief = await runBrief('CARD-DIFF', cfg);
+  assert.match(diffBrief.text, /Every point must hold on Linux AND Windows\./);
+  assert.match(diffBrief.text, /Nested step B\./);
+  assert.match(diffBrief.text, /NEVER delete customer data/);
+  assert.match(diffBrief.text, /no spend/);
+  assert.match(diffBrief.text, /The card says something different:/);
+  assert.match(diffBrief.text, /Card says an older rule/);
+  assert.match(diffBrief.text, /Card limit differs/);
+
+  const cardOnly = await runBrief('CARD-CARDONLY', cfg);
+  assert.match(cardOnly.text, /From card \(linked issue has none\):/);
+  assert.match(cardOnly.text, /Just ship cleanly without breaking restarts\./);
+  assert.match(cardOnly.text, /Keep card-only limit visible\./);
 });

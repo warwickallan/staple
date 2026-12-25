@@ -8,11 +8,12 @@
 // Auth: --key <file>, STAPLE_BOARD_KEY_FILE, PAPERCLIP_API_KEY_FILE, PAPERCLIP_KEY_FILE,
 //       STAPLE_BOARD_KEY, PAPERCLIP_API_KEY, or <STAPLE_AGENT_ROOT>/<Agent>/claim-response.json.
 // GitHub: STAPLE_GH_TOKEN, or the calling agent's GitHub App (<STAPLE_AGENT_ROOT>/<Agent>/github-app.pem).
-import { createSign } from 'node:crypto';
+import { createHash, createSign } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_BOARD, parseBoardUrl, readToken } from './board-read.mjs';
+import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 
 export { DEFAULT_BOARD, parseBoardUrl };
 export const DEFAULT_GITHUB_API = 'https://api.github.com';
@@ -73,31 +74,45 @@ function classifyHeading(line) {
   if (!h && !b && !ib && !ip) return null;
   const title = (h ? h[2] : b ? b[1] : ib ? ib[1] : ip[1]).replace(/[:*`.]/g, '').trim().toLowerCase();
   const key = /^outcome\b/.test(title) ? 'outcome'
-    : /^(done when|acceptance criteria|finish line|ownership\s*\/\s*finish line)\b/.test(title) ? 'doneWhen'
+    : /^(done when|acceptance criteria|acceptance|finish line)\b/.test(title) ? 'doneWhen'
     : /^(limits|boundaries)\b/.test(title) ? 'limits'
-    : (h || b) ? 'other' : null;
-  return key ? { key, depth: h ? h[1].length : 2, inlineText: ib ? ib[2] : ip ? ip[2] : null } : null;
+    : h ? 'other' : null;
+  return key ? { key, depth: h ? h[1].length : 2, isMarkdownHeading: Boolean(h), inlineText: ib ? ib[2] : ip ? ip[2] : null } : null;
 }
 
-/** Extract numbered items (1., 2., ...) from a markdown section body, preserving multi-line continuations. */
-export function parseNumberedPoints(sectionText) {
-  const points = [];
-  let cur = null;
-  for (const line of String(sectionText ?? '').replace(/\r\n?/g, '\n').split('\n')) {
-    const m = /^\s*(\d+)[.)]\s+(.+?)\s*$/.exec(line);
-    if (m) { if (cur) points.push(cur); cur = { number: Number(m[1]), text: m[2].trim() }; }
-    else if (cur && line.trim()) cur.text += /^\s+/.test(line) ? `\n  ${line.trim()}` : ` ${line.trim()}`;
+/** Extract top-level numbered or bulleted finish points (matching programme.mjs doneWhen), keeping opening lines and nested steps. */
+export function parseFinishPoints(sectionText) {
+  const rawText = String(sectionText ?? '').replace(/\r\n?/g, '\n').trim();
+  if (!rawText) return { openingLine: null, points: [], rawText: null };
+  const points = [], openingLines = [];
+  let cur = null, inFence = false;
+  for (const line of rawText.split('\n')) {
+    if (/^\s*```/.test(line)) { inFence = !inFence; if (cur) cur.text += `\n  ${line.trim()}`; else openingLines.push(line); continue; }
+    if (!inFence) {
+      const m = /^(?:\d+[.)]|[-*])\s+(\S.*)$/.exec(line);
+      if (m) { if (cur) points.push(cur); cur = { number: points.length + 1, text: m[1].trim() }; continue; }
+    }
+    if (cur && line.trim()) cur.text += /^\s+/.test(line) ? `\n  ${line.trim()}` : ` ${line.trim()}`;
+    else if (!cur && line.trim()) openingLines.push(line.trim());
   }
   if (cur) points.push(cur);
-  return points;
+  return { openingLine: points.length && openingLines.length ? openingLines.join('\n') : null, points, rawText };
 }
 
-/** Parse Outcome, Done when (plus numbered finish points), and Limits from full GitHub issue or card markdown. */
+export const parseNumberedPoints = sectionText => parseFinishPoints(sectionText).points;
+
+/** Compute a short deterministic fingerprint of an issue's Outcome, Done when, and Limits. */
+export function issueFingerprint(sec) {
+  if (!sec) return null;
+  const norm = s => String(s ?? '').replace(/\r\n?/g, '\n').trim();
+  return createHash('sha256').update([norm(sec.outcome), norm(sec.doneWhen), norm(sec.limits)].join('\n===\n')).digest('hex').slice(0, 12);
+}
+
+/** Parse Outcome, Done when (finish points + opening/raw text), and Limits from GitHub issue or card markdown. */
 export function parseSections(markdown) {
   const buckets = { outcome: [], doneWhen: [], limits: [] };
   let active = null, activeDepth = 2, inFence = false;
-  const rawLines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
-  for (const raw of rawLines) {
+  for (const raw of String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n')) {
     if (/^\s*```/.test(raw)) { inFence = !inFence; if (active) buckets[active].push(raw); continue; }
     if (inFence) { if (active) buckets[active].push(raw); continue; }
     const idx = raw.search(/\s+\*\*(?:Outcome|Done when|Finish line|Acceptance criteria|Limits|Boundaries)[:.]\*\*\s+/i);
@@ -105,15 +120,15 @@ export function parseSections(markdown) {
       const header = classifyHeading(line);
       if (header) {
         if (header.key === 'other') {
-          if (active && header.depth === activeDepth) active = null;
-          else if (active) buckets[active].push(line); // Keep nested/anomalous headings framed as section content.
+          if (active && header.isMarkdownHeading && header.depth === activeDepth) active = null;
+          else if (active) buckets[active].push(line);
         } else { if (header.inlineText) buckets[header.key].push(header.inlineText); active = header.key; activeDepth = header.depth; }
-      } else if (/^\s*---\s*$/.test(line)) active = null;
-      else if (active) buckets[active].push(line);
+      } else if (active) buckets[active].push(line);
     }
   }
   const outcome = buckets.outcome.join('\n').trim() || null, doneWhen = buckets.doneWhen.join('\n').trim() || null, limits = buckets.limits.join('\n').trim() || null;
-  return { outcome, doneWhen, finishPoints: doneWhen ? parseNumberedPoints(doneWhen) : [], limits };
+  const fp = parseFinishPoints(doneWhen), programmeCount = countProgrammeDoneWhen(markdown);
+  return { outcome, doneWhen, openingLine: fp.openingLine, finishPoints: fp.points, limits, programmeCount };
 }
 
 const actorLabel = (c, agentsById) => c?.authorAgentId
@@ -132,29 +147,47 @@ export function extractNextStep(comments, agentsById = new Map()) {
   return { explicitNext: nextRe.test(String(chosen.body)), author: actorLabel(chosen, agentsById), createdAt: chosen.createdAt ?? null, body: String(chosen.body).trim() };
 }
 
-const TEST_ONLY_RE = /^(?:(?:all|the)\s+)?(?:\d+\s+)?(?:unit\s+|integration\s+|automated\s+)?tests?\s+(?:all\s+)?pass(?:ed|ing)?(?:\s*\(\d+\/\d+\))?\.?$|^(?:passing\s+tests|tests\s+are\s+green|ci\s+(?:is\s+)?green|all\s+green)\.?$/i;
-const PURE_TEST_POINT_RE = /\b(unit\s+tests?|test\s+suite|tests?\s+pass)\b/i;
+const UNFINISHED_PROOF_RE = /^(?:[-?]+|none|missing|n\/a|tbd|todo|wip|pending|nothing(?:\s+yet)?)\.?$|\b(?:not\s+done(?:\s+yet)?|not\s+yet|todo|tbd|wip|unfinished|incomplete|still\s+(?:needed|to\s+do|pending|open|working|missing)|will\s+(?:test|verify|check|do)|to\s+be\s+(?:done|checked|verified|tested)|no\s+proof|missing\s+proof|is\s+missing|proof\s+(?:pending|missing|needed))\b/i;
+const PROOF_POINTER_RE = /https?:\/\/\S+|\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*\d)[0-9a-f]*[a-f][0-9a-f]*\b|(?:[A-Za-z]:)?(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+|\b[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|ts|tsx|jsx|json|md|txt|log|csv|pdf|html|png|jpg|jpeg|webp|svg|gif|ps1|sh|py|sql|yml|yaml)\b|\b(?:comment|cmt|pr|pull|issue|card)\s*#?[A-Za-z0-9_-]*\d+\b|#[1-9]\d*\b/gi;
+const TEST_ONLY_NOISE_RE = /\b(?:all|the|our|my|these|those|unit|integration|e2e|automated|local|full|ci|tests?|suite|suites|pass(?:ed|es|ing)?|green|ran|run|running|vitest|jest|pytest|npm|pnpm|yarn|node|in|on|with|and|are|is|still)\b/gi;
 
-/** Detect proofs that rely solely on passing tests without observable outcome evidence (Rule 7). */
-export function isTestOnlyProof(proofText, pointText = '') {
+/** Detect proofs that rely solely on passing tests without observable outcome evidence. */
+export function isTestOnlyProof(proofText) {
   const clean = String(proofText ?? '').trim().replace(/^[-*]\s+/, '');
   if (!clean) return false;
-  if (TEST_ONLY_RE.test(clean)) return true;
-  return /^(?:npm|pnpm|yarn|vitest|jest|pytest|node\s+--test)\b.*\bpass(?:ed|ing)?\.?$/i.test(clean) && !PURE_TEST_POINT_RE.test(pointText);
+  const withoutPointers = clean.replace(PROOF_POINTER_RE, ' ');
+  const rest = withoutPointers.replace(/\b\d+\s*(?:\/\s*\d+)?\b/g, ' ').replace(TEST_ONLY_NOISE_RE, ' ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
+  const hasTestWord = /\b(?:tests?|vitest|jest|pytest|ci|all\s+green)\b/i.test(clean);
+  return hasTestWord && rest.length < 10;
+}
+
+function validateProof(text) {
+  const clean = String(text ?? '').trim().replace(/^[-*]\s+/, '');
+  if (!clean || UNFINISHED_PROOF_RE.test(clean)) return 'proof states the work is unfinished or missing';
+  if (isTestOnlyProof(clean)) return 'passing tests alone never makes an outcome finished';
+  const pointers = clean.match(PROOF_POINTER_RE) ?? [];
+  if (!pointers.length) return 'proof must point to something openable (link, commit, file, comment, or screenshot)';
+  const observed = clean.replace(PROOF_POINTER_RE, ' ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
+  const words = observed ? observed.split(/\s+/) : [];
+  if (observed.length < 12 || words.length < 2) return 'proof must say what was seen alongside the pointer';
+  return null;
 }
 
 /** Extract proof entries per finish point from non-serves card comments. */
 export function extractPointProofs(comments, finishPoints, agentsById = new Map()) {
   const byPoint = new Map(finishPoints.map(p => [p.number, { valid: [], rejected: [] }]));
-  const pointTextByNum = new Map(finishPoints.map(p => [p.number, p.text]));
   for (const comment of sortComments(comments, false)) {
     const body = String(comment?.body ?? '').replace(/\r\n?/g, '\n');
     if (!body.trim() || /^\s*(?:\*\*)?\[serves\s+#\d+\]/i.test(body)) continue;
     const who = actorLabel(comment, agentsById), when = comment.createdAt ?? null;
     let inBlock = false;
     for (const line of body.split('\n')) {
-      if (/^\s*(?:#{1,6}\s+|\*\*)?(?:proof|evidence|verification)\b[:*]*/i.test(line) && !/^\s*(?:[-*]\s*)?(?:proof|evidence|verified|proves)\s*(?:#|\(#?)?\d+/i.test(line)) { inBlock = true; continue; }
-      if (/^\s*#{1,6}\s+/.test(line)) { inBlock = false; continue; }
+      const isHeading = /^\s*(?:#{1,6}\s+|\*\*[^*\n]+\*\*\s*:?\s*$)/.test(line);
+      if (/^\s*(?:#{1,6}\s+|\*\*)?(?:proof|evidence|verification)\b[:*]*/i.test(line) && !/^\s*(?:[-*]\s*)?(?:proof|evidence|verified|proves)\s*(?:#|\(#?)?\d+/i.test(line)) {
+        inBlock = !/(?:still\s+(?:needed|to\s+do|pending)|todo|remaining|needed|missing|not\s+done|pending)\b/i.test(line);
+        continue;
+      }
+      if (isHeading) { inBlock = false; continue; }
       const m = /^\s*(?:[-*]\s*)?(?:\*\*)?(?:proof|evidence|verified|proves)\s*(?:#|\(#?)?(\d+)\)?(?:\*\*)?\s*[:\-]\s*(.+?)\s*$/i.exec(line)
         ?? /^\s*(?:[-*]\s*)?\[proof\s+#?(\d+)\]\s*[:\-]?\s*(.+?)\s*$/i.exec(line)
         ?? /^\s*(?:[-*]\s*)?(?:\*\*)?point\s+#?(\d+)\s+(?:proof|evidence)(?:\*\*)?\s*[:\-]\s*(.+?)\s*$/i.exec(line)
@@ -162,8 +195,8 @@ export function extractPointProofs(comments, finishPoints, agentsById = new Map(
       if (!m) continue;
       const num = Number(m[1]), text = m[2].trim(), bucket = byPoint.get(num);
       if (!bucket || !text) continue;
-      const entry = { author: who, createdAt: when, text };
-      if (isTestOnlyProof(text, pointTextByNum.get(num) ?? '')) bucket.rejected.push({ ...entry, reason: 'passing tests alone never makes a larger outcome finished' });
+      const entry = { author: who, createdAt: when, text }, failReason = validateProof(text);
+      if (failReason) bucket.rejected.push({ ...entry, reason: failReason });
       else bucket.valid.push(entry);
     }
   }
@@ -268,7 +301,7 @@ function resolveCompanyAim(goals, companyId) {
   return { status: 'ok', goals: list, goal: list[0] };
 }
 
-function resolveProjectOutcome(card, goals, fetchedProject, fetchedGoal) {
+function resolveProjectOutcome(card, goals, fetchedProject, fetchedGoal, errors = {}) {
   const companyId = card.companyId, project = card.project ?? fetchedProject;
   const goalsById = new Map((Array.isArray(goals) ? goals : []).filter(g => g && (!g.companyId || g.companyId === companyId)).map(g => [g.id, g]));
   const cross = msg => ({ status: 'cross_company', project: null, goal: null, goalSource: null, message: msg });
@@ -276,12 +309,16 @@ function resolveProjectOutcome(card, goals, fetchedProject, fetchedGoal) {
   const cardGoal = card.goal ?? (card.goalId ? goalsById.get(card.goalId) ?? null : null) ?? fetchedGoal ?? null;
   if (cardGoal?.companyId && companyId && cardGoal.companyId !== companyId) return cross('Refused: card goal belongs to another company (not shown)');
   if (!project && !card.projectId) {
+    if (errors.goal) return { status: 'goal_read_error', project: null, goal: null, goalSource: null, message: errors.goal };
     return cardGoal
       ? { status: 'no_project_with_card_goal', project: null, goal: cardGoal, goalSource: 'card', message: 'No project linked to this card (showing card goal)' }
       : { status: 'missing_project', project: null, goal: null, goalSource: null, message: 'Missing (no project linked to this card)' };
   }
-  if (!project) return { status: 'project_unavailable', project: null, goal: cardGoal, goalSource: cardGoal ? 'card' : null, message: 'Linked project is unavailable or inaccessible' };
+  if (!project) {
+    return { status: errors.project ? 'project_read_error' : 'project_unavailable', project: null, goal: cardGoal, goalSource: cardGoal ? 'card' : null, message: errors.project ?? 'Linked project is unavailable or inaccessible' };
+  }
   const projInfo = { id: project.id, name: project.name ?? project.title ?? '(unnamed project)', description: project.description ?? null };
+  if (errors.goal) return { status: 'goal_read_error', project: projInfo, goal: null, goalSource: null, message: errors.goal };
   const goalIds = Array.isArray(project.goalIds) && project.goalIds.length ? project.goalIds : (project.goalId ? [project.goalId] : []);
   const projGoalId = goalIds[0] ?? project.goals?.[0]?.id ?? null;
   let projGoal = projGoalId ? (goalsById.get(projGoalId) ?? project.goals?.find(g => g.id === projGoalId) ?? null) : null;
@@ -296,15 +333,33 @@ function resolveProjectOutcome(card, goals, fetchedProject, fetchedGoal) {
     : { status: 'missing_goal', project: projInfo, goal: null, goalSource: null, message: 'Missing (neither this card nor its project has a goal)' };
 }
 
+function formatExecutionBlocker(eb) {
+  if (!eb) return null;
+  if (typeof eb === 'string') return eb.trim() || null;
+  const cause = String(eb.cause ?? eb.reason ?? eb.message ?? '').trim();
+  const next = String(eb.nextAction ?? '').trim();
+  if (cause && next) return `${cause} — next: ${next}`;
+  return cause || (next ? `next: ${next}` : null);
+}
+
 function buildBlockers(card) {
   const unresolved = (Array.isArray(card.blockedBy) ? card.blockedBy : []).filter(b => b && b.status !== 'done' && b.status !== 'cancelled');
-  return { count: unresolved.length || (Number(card.unresolvedBlockerCount) > 0 ? Number(card.unresolvedBlockerCount) : 0), items: unresolved.map(b => ({ id: b.identifier ?? b.id ?? 'blocker', status: b.status ?? 'open', title: b.title ?? null })), executionBlocker: card.executionBlocker?.reason ?? card.executionBlocker?.message ?? null, stalledCount: Array.isArray(card.stalledDependencies) ? card.stalledDependencies.length : 0 };
+  return { count: unresolved.length || (Number(card.unresolvedBlockerCount) > 0 ? Number(card.unresolvedBlockerCount) : 0), items: unresolved.map(b => ({ id: b.identifier ?? b.id ?? 'blocker', status: b.status ?? 'open', title: b.title ?? null })), executionBlocker: formatExecutionBlocker(card.executionBlocker), stalledCount: Array.isArray(card.stalledDependencies) ? card.stalledDependencies.length : 0 };
 }
 
 function createDeps(overrides = {}) {
   const env = overrides.env ?? process.env, readFile = overrides.readFile ?? readFileSync, fileExists = overrides.fileExists ?? existsSync;
   return { env, readFile, fileExists, fetchImpl: overrides.fetchImpl ?? fetch, clock: overrides.clock ?? { now: () => Date.now() }, baseUrl: parseBoardUrl(overrides.board ?? (env.STAPLE_URL?.trim() || env.PAPERCLIP_API_URL?.trim() || DEFAULT_BOARD)), token: overrides.token ?? readBoardToken({ keyFile: overrides.keyFile ?? null, env, readFile, fileExists }), ghApiBase: overrides.ghApiBase ?? null, ghReader: overrides.ghReader ?? null, company: overrides.company ?? null };
 }
+
+const normCompare = s => String(s ?? '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
+const latestRecordedIssueVersion = comments => {
+  for (const c of sortComments(comments, true)) {
+    const m = /(?:^|\n)\s*(?:[-*]\s*)?Issue version:\s*([0-9a-f]{8,64})\b/i.exec(String(c?.body ?? ''));
+    if (m) return m[1].toLowerCase();
+  }
+  return null;
+};
 
 async function loadBriefContext(deps) {
   const me = (await boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/agents/me`, deps.token)).body;
@@ -314,40 +369,48 @@ async function loadBriefContext(deps) {
   const ghReader = deps.ghReader ?? createGitHubReader({ agentName, env: deps.env, fetchImpl: deps.fetchImpl, readFile: deps.readFile, fileExists: deps.fileExists, ghApiBase: deps.ghApiBase });
   const [goalsRes, agentsRes] = await Promise.all([
     boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/companies/${encodeURIComponent(companyId)}/goals`, deps.token),
-    boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/companies/${encodeURIComponent(companyId)}/agents`, deps.token).catch(() => ({ body: [] })),
+    boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/companies/${encodeURIComponent(companyId)}/agents`, deps.token).then(r => ({ ok: true, body: r.body })).catch(() => ({ ok: false, body: [], error: "I couldn't read the agent list" })),
   ]);
   const goals = Array.isArray(goalsRes.body) ? goalsRes.body : [], agents = Array.isArray(agentsRes.body) ? agentsRes.body : [];
-  return { me, companyId, agentName, goals, agents, agentsById: new Map(agents.map(a => [a.id, a])), ghReader };
+  return { me, companyId, agentName, goals, agents, agentsError: agentsRes.ok ? null : agentsRes.error, agentsById: new Map(agents.map(a => [a.id, a])), ghReader };
 }
 
 async function assembleCardBrief(cardRef, ctx, deps, startedMs) {
   const enc = encodeURIComponent(cardRef);
-  const [cardRes, commentsRes] = await Promise.all([
+  const [cardRes, commentsState] = await Promise.all([
     boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/issues/${enc}`, deps.token),
-    boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/issues/${enc}/comments`, deps.token).catch(() => ({ body: [] })),
+    boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/issues/${enc}/comments`, deps.token).then(r => ({ ok: true, body: r.body })).catch(() => ({ ok: false, body: [], error: "I couldn't read comments on this card" })),
   ]);
-  const card = cardRes.body, comments = Array.isArray(commentsRes.body) ? commentsRes.body : [], ghRef = extractGitHubIssueRef(card.description);
-  const [fetchedProject, fetchedGoal, ghResult] = await Promise.all([
-    card.projectId && !card.project ? boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/projects/${encodeURIComponent(card.projectId)}`, deps.token).then(r => r.body).catch(() => null) : null,
-    card.goalId && !card.goal && !ctx.goals.some(g => g.id === card.goalId) ? boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/goals/${encodeURIComponent(card.goalId)}`, deps.token).then(r => r.body).catch(() => null) : null,
+  const card = cardRes.body, comments = Array.isArray(commentsState.body) ? commentsState.body : [], ghRef = extractGitHubIssueRef(card.description);
+  const [projectState, goalState, ghResult] = await Promise.all([
+    card.projectId && !card.project ? boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/projects/${encodeURIComponent(card.projectId)}`, deps.token).then(r => ({ ok: true, body: r.body })).catch(() => ({ ok: false, body: null, error: "I couldn't read this card's project" })) : { ok: true, body: null },
+    card.goalId && !card.goal && !ctx.goals.some(g => g.id === card.goalId) ? boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/goals/${encodeURIComponent(card.goalId)}`, deps.token).then(r => ({ ok: true, body: r.body })).catch(() => ({ ok: false, body: null, error: "I couldn't read this card's goal" })) : { ok: true, body: null },
     ghRef ? ctx.ghReader(ghRef) : null,
   ]);
+  const readErrors = { ...(ctx.agentsError ? { agents: ctx.agentsError } : {}), ...(commentsState.ok ? {} : { comments: commentsState.error }), ...(projectState.ok ? {} : { project: projectState.error }), ...(goalState.ok ? {} : { goal: goalState.error }) };
   const cardSec = parseSections(card.description), ghIssue = ghResult?.ok ? ghResult.issue : null, ghSec = ghIssue ? parseSections(ghIssue.body) : null;
-  const changedSince = Boolean(ghIssue?.updated_at && card.updatedAt && Date.parse(ghIssue.updated_at) > Date.parse(card.updatedAt));
-  const ghClosed = Boolean(ghIssue && String(ghIssue.state).toLowerCase() === 'closed'), activeSec = ghSec ?? cardSec;
-  const ghFail = ghRef && !ghResult?.ok;
+  const issueFp = ghSec ? issueFingerprint(ghSec) : null, recordedFp = ghSec ? latestRecordedIssueVersion(comments) : null;
+  const issueVersionStatus = !ghSec ? null : (!recordedFp ? 'unrecorded' : (recordedFp !== issueFp ? 'changed' : 'current'));
+  const changedSince = issueVersionStatus === 'changed', ghClosed = Boolean(ghIssue && String(ghIssue.state).toLowerCase() === 'closed'), ghFail = Boolean(ghRef && !ghResult?.ok);
+  const ghHasFinish = Boolean(ghSec && (ghSec.finishPoints.length || ghSec.doneWhen));
+  const cardHasFinish = Boolean(cardSec.finishPoints.length || cardSec.doneWhen);
+  const fwSec = ghFail ? null : (ghHasFinish ? ghSec : cardSec), fwSource = ghHasFinish ? 'github_issue' : 'card';
+  const finishMismatch = Boolean(!ghFail && ghHasFinish && cardHasFinish && normCompare(ghSec.doneWhen) !== normCompare(cardSec.doneWhen));
+  const limitsSource = ghFail ? null : (ghSec?.limits ? 'github_issue' : (cardSec.limits ? 'card' : (ghIssue ? 'github_issue' : 'card')));
+  const limitsPrimary = ghSec?.limits ?? cardSec.limits ?? null;
+  const limitsMismatch = Boolean(!ghFail && ghSec?.limits && cardSec.limits && normCompare(ghSec.limits) !== normCompare(cardSec.limits));
   return {
-    ok: true, agent: ctx.agentName,
+    ok: true, agent: ctx.agentName, readErrors,
     card: { id: card.id, identifier: card.identifier ?? card.id, title: card.title ?? '', status: card.status ?? 'unknown', updatedAt: card.updatedAt ?? null },
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
-    projectOutcome: resolveProjectOutcome(card, ctx.goals, fetchedProject, fetchedGoal),
-    taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
-    finishedWhen: ghFail ? { status: ghResult.kind, message: ghResult.message, points: [], changedSince: false, closed: false }
-      : { status: activeSec.finishPoints.length ? 'ok' : 'no_finish_line', message: activeSec.finishPoints.length ? null : 'This card has no finish line yet', points: activeSec.finishPoints, changedSince: ghIssue ? changedSince : false, closed: ghClosed, ...(ghIssue ? { stateReason: ghIssue.state_reason ?? null } : {}) },
+    projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
+    taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
+    finishedWhen: ghFail ? { status: ghResult.kind, message: ghResult.message, points: [], openingLine: null, rawText: null, changedSince: false, closed: false }
+      : { status: fwSec.finishPoints.length || fwSec.doneWhen ? 'ok' : 'no_finish_line', source: fwSource, message: fwSec.finishPoints.length || fwSec.doneWhen ? null : 'This card has no finish line yet', openingLine: fwSec.openingLine, points: fwSec.finishPoints, rawText: fwSec.finishPoints.length ? null : fwSec.doneWhen, ...(finishMismatch ? { cardDiff: { openingLine: cardSec.openingLine, points: cardSec.finishPoints, rawText: cardSec.finishPoints.length ? null : cardSec.doneWhen } } : {}), changedSince, issueVersionStatus, closed: ghClosed, ...(ghIssue ? { stateReason: ghIssue.state_reason ?? null } : {}) },
     limits: ghFail ? { status: ghResult.kind, text: null, message: `Unknown (${ghResult.message})` }
-      : activeSec.limits ? { status: 'ok', source: ghIssue ? 'github_issue' : 'card', text: activeSec.limits }
-      : { status: 'none', source: ghIssue ? 'github_issue' : 'card', message: ghIssue ? 'None stated in linked GitHub issue' : 'None stated on card' },
-    nowAndNext: { cardStatus: card.status ?? 'unknown', blockers: buildBlockers(card), nextComment: extractNextStep(comments, ctx.agentsById) },
+      : limitsPrimary ? { status: 'ok', source: limitsSource, text: limitsPrimary, ...(limitsMismatch ? { cardDiff: cardSec.limits } : {}) }
+      : { status: 'none', source: limitsSource, message: ghIssue ? 'None stated in linked GitHub issue or on card' : 'None stated on card' },
+    nowAndNext: { cardStatus: card.status ?? 'unknown', blockers: buildBlockers(card), commentsError: readErrors.comments ?? null, agentsError: readErrors.agents ?? null, nextComment: commentsState.ok ? extractNextStep(comments, ctx.agentsById) : null },
     elapsedMs: Math.max(0, deps.clock.now() - startedMs),
   };
 }
@@ -361,7 +424,7 @@ export function formatBriefText(brief) {
     if (brief.companyAim.status === 'conflict') for (const g of brief.companyAim.goals.slice(0, 3)) lines.push(quoteText(g.title, { maxLines: 1, maxChars: 180 }));
   }
   const po = brief.projectOutcome;
-  if (['cross_company', 'missing_project', 'project_unavailable'].includes(po.status)) {
+  if (['cross_company', 'missing_project', 'project_unavailable', 'no_project_with_card_goal', 'project_read_error'].includes(po.status) || !po.project) {
     lines.push(`2. Project outcome: ${po.message}`);
     if (po.goal) lines.push('   Card goal:', quoteText(po.goal.title, { maxLines: 2, maxChars: 240 }));
   } else {
@@ -380,22 +443,40 @@ export function formatBriefText(brief) {
     if (tf.ghMessage) lines.push(`   Linked issue ${tf.linkedRef}: ${tf.ghMessage}`);
     else {
       lines.push(`   Linked issue ${tf.linkedRef}${tf.ghStatus === 'closed' ? ' [CLOSED]' : ''}:`);
-      if (tf.changedSince) lines.push('   This issue changed after the card was last touched. Read it again.');
-      lines.push(tf.issueOutcome ? quoteText(tf.issueOutcome, { maxLines: 4, maxChars: 360 }) : '   Issue Outcome section missing.');
+      if (tf.issueVersionStatus === 'changed') lines.push('   This issue changed since work was recorded on this card. Read it again.');
+      else if (tf.issueVersionStatus === 'unrecorded') lines.push('   No issue version recorded on this card yet.');
+      if (tf.issueOutcome) lines.push(quoteText(tf.issueOutcome, { maxLines: 4, maxChars: 360 }));
+      else if (tf.cardOutcome) lines.push('   Card Outcome (issue Outcome missing):', quoteText(tf.cardOutcome, { maxLines: 4, maxChars: 360 }));
+      else lines.push('   Issue Outcome section missing.');
     }
   } else if (tf.cardOutcome) lines.push('   Card Outcome (no linked GitHub issue):', quoteText(tf.cardOutcome, { maxLines: 4, maxChars: 360 }));
   else lines.push('   No linked GitHub issue and no Outcome section on the card.');
 
+  const formatFinishBlock = block => {
+    if (block.openingLine) lines.push(quoteText(block.openingLine, { unlimited: true }));
+    if (block.points?.length) for (const pt of block.points) lines.push(`   ${pt.number}. ${quoteText(pt.text, { unlimited: true }).replace(/\n/g, '\n      ')}`);
+    else if (block.rawText) lines.push(quoteText(block.rawText, { unlimited: true }));
+  };
   const fw = brief.finishedWhen;
   lines.push(`4. Finished when${fw.closed ? ` [CLOSED (${fw.stateReason || 'closed'})]` : ''}:`);
-  if (fw.points.length) for (const pt of fw.points) lines.push(`   ${pt.number}. ${quoteText(pt.text, { unlimited: true }).replace(/\n/g, '\n      ')}`);
-  else lines.push(`   ${fw.message}`);
-  lines.push('5. Limits:', brief.limits.status === 'ok' ? quoteText(brief.limits.text, { unlimited: true }) : `   ${brief.limits.message}`);
+  if (fw.points.length || fw.rawText) {
+    if (fw.source === 'card' && tf.linkedRef && !tf.ghMessage) lines.push('   From card (linked issue has none):');
+    formatFinishBlock(fw);
+    if (fw.cardDiff) { lines.push('   The card says something different:'); formatFinishBlock(fw.cardDiff); }
+  } else lines.push(`   ${fw.message}`);
+  lines.push('5. Limits:');
+  if (brief.limits.status === 'ok') {
+    if (brief.limits.source === 'card' && tf.linkedRef && !tf.ghMessage) lines.push('   From card (linked issue has none):');
+    lines.push(quoteText(brief.limits.text, { unlimited: true }));
+    if (brief.limits.cardDiff) lines.push('   The card says something different:', quoteText(brief.limits.cardDiff, { unlimited: true }));
+  } else lines.push(`   ${brief.limits.message}`);
 
-  const nn = brief.nowAndNext;
-  const blockerSummary = nn.blockers.count ? `${nn.blockers.count} unresolved (${nn.blockers.items.map(b => `${b.id} [${b.status}]`).join(', ') || 'count only'})` : 'none';
-  lines.push(`6. Now, and next: status=${nn.cardStatus}; blockers=${blockerSummary}${nn.blockers.executionBlocker ? `; executionBlocker=${nn.blockers.executionBlocker}` : ''}`);
-  if (nn.nextComment) {
+  const nn = brief.nowAndNext, eb = nn.blockers.executionBlocker;
+  const blockerSummary = nn.blockers.count ? `${nn.blockers.count} unresolved (${nn.blockers.items.map(b => `${b.id} [${b.status}]`).join(', ') || 'count only'})` : (eb ? 'execution blocker' : 'none');
+  lines.push(`6. Now, and next: status=${nn.cardStatus}; blockers=${blockerSummary}${eb ? `; executionBlocker=${eb}` : ''}`);
+  if (nn.agentsError) lines.push(`   ${nn.agentsError}.`);
+  if (nn.commentsError) lines.push(`   ${nn.commentsError}.`);
+  else if (nn.nextComment) {
     const label = nn.nextComment.explicitNext ? 'Last comment stating what is next' : 'Latest comment (no explicit next-step marker)';
     lines.push(`   ${label} (${nn.nextComment.author}${nn.nextComment.createdAt ? `, ${nn.nextComment.createdAt}` : ''}):`, quoteText(nn.nextComment.body, { maxLines: 4, maxChars: 320 }));
   } else lines.push('   No comments on card yet (nothing says what is next).');
@@ -421,7 +502,10 @@ export async function runAgentBriefs(agentName, depsOverrides = {}) {
   const needle = String(agentName ?? '').trim().toLowerCase();
   const match = a => [a?.id, a?.urlKey, a?.name].some(v => String(v ?? '').toLowerCase() === needle);
   const target = ctx.agents.find(match) ?? (match(ctx.me) ? ctx.me : null);
-  if (!target) return { ok: false, error: `Agent not found in company: ${agentName}`, text: `Agent not found in company: ${agentName}` };
+  if (!target) {
+    const err = ctx.agentsError ?? `Agent not found in company: ${agentName}`;
+    return { ok: false, error: err, text: err };
+  }
   const cards = [];
   for (let offset = 0; ; offset += 100) {
     const url = `${deps.baseUrl}/api/companies/${encodeURIComponent(ctx.companyId)}/issues?status=in_progress&assigneeAgentId=${encodeURIComponent(target.id)}&limit=100&offset=${offset}`;
@@ -430,9 +514,15 @@ export async function runAgentBriefs(agentName, depsOverrides = {}) {
     cards.push(...body);
     if (headers.get('X-Paperclip-Has-More') === 'false' || body.length < 100) break;
   }
-  const briefs = await Promise.all(cards.map(c => assembleCardBrief(c.id, ctx, deps, startedMs)));
-  const text = briefs.length ? briefs.map(formatBriefText).join('\n\n') : `No in_progress cards assigned to ${target.name ?? agentName}.`;
-  return { ok: true, agent: target.name ?? agentName, briefs: briefs.map(briefToJson), text, elapsedMs: Math.max(0, deps.clock.now() - startedMs) };
+  const settled = await Promise.allSettled(cards.map(c => assembleCardBrief(c.identifier ?? c.id, ctx, deps, startedMs)));
+  const briefs = [], failedCards = [], parts = [];
+  settled.forEach((s, i) => {
+    const cid = cards[i].identifier ?? cards[i].id;
+    if (s.status === 'fulfilled') { briefs.push(s.value); parts.push(formatBriefText(s.value)); }
+    else { const msg = `I couldn't read ${cid}: ${s.reason?.message ?? s.reason}`; failedCards.push({ card: cid, error: msg }); parts.push(`=== ${cid} ===\n${msg}`); }
+  });
+  const text = parts.length ? parts.join('\n\n') : `No in_progress cards assigned to ${target.name ?? agentName}.`;
+  return { ok: !cards.length || briefs.length > 0, agent: target.name ?? agentName, briefs: briefs.map(briefToJson), failedCards, text, elapsedMs: Math.max(0, deps.clock.now() - startedMs) };
 }
 
 /** Record which numbered finish point planned work serves, or refuse if outside this card. */
@@ -447,16 +537,19 @@ export async function runServes(cardRef, pointArg, workText, depsOverrides = {})
   const matched = points.find(p => p.number === pointNum);
   if (!matched) return refuse('point_not_found', `Outside this card: point #${pointNum} does not match any finish point on ${brief.card.identifier} (active points: ${points.map(p => p.number).join(', ')}; nothing written).`);
   const timestamp = new Date(deps.clock.now()).toISOString();
-  const commentBody = [`**[serves #${matched.number}] ${timestamp} — ${ctx.agentName}**`, `- Finish point #${matched.number}:`, quoteText(matched.text, { maxLines: 4, maxChars: 320 }), '- Planned work:', quoteText(cleanWork, { maxLines: 6, maxChars: 500 })].join('\n');
+  const versionLine = brief.taskFor.issueFingerprint ? [`- Issue version: ${brief.taskFor.issueFingerprint}`] : [];
+  const commentBody = [`**[serves #${matched.number}] ${timestamp} — ${ctx.agentName}**`, ...versionLine, `- Finish point #${matched.number}:`, quoteText(matched.text, { maxLines: 4, maxChars: 320 }), '- Planned work:', quoteText(cleanWork, { maxLines: 6, maxChars: 500 })].join('\n');
   const posted = await boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/issues/${encodeURIComponent(brief.card.id)}/comments`, deps.token, { method: 'POST', body: { body: commentBody } });
-  return { ok: true, card: brief.card.identifier, point: matched.number, pointText: matched.text, work: cleanWork, agent: ctx.agentName, timestamp, commentId: posted.body?.id ?? null, text: `Recorded on ${brief.card.identifier}: work serves finish point #${matched.number} (${timestamp}).` };
+  return { ok: true, card: brief.card.identifier, point: matched.number, pointText: matched.text, work: cleanWork, issueFingerprint: brief.taskFor.issueFingerprint, agent: ctx.agentName, timestamp, commentId: posted.body?.id ?? null, text: `Recorded on ${brief.card.identifier}: work serves finish point #${matched.number} (${timestamp}).` };
 }
 
-/** Verify every numbered finish point has concrete proof on the card; refuse if any point lacks proof. */
+/** Verify every finish point has concrete proof on the card; refuse if any point lacks proof or reads fail. */
 export async function runFinish(cardRef, depsOverrides = {}) {
   const { ctx, brief } = await loadSingleCard(cardRef, depsOverrides), points = brief.finishedWhen.points;
+  const blockerErr = brief.readErrors?.comments ?? brief.readErrors?.goal ?? brief.readErrors?.project;
+  if (blockerErr) return { ok: false, card: brief.card.identifier, reason: blockerErr, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${blockerErr}.` };
   if (!points.length) {
-    const reason = brief.finishedWhen.message || 'This card has no finish line yet';
+    const reason = brief.finishedWhen.message || (brief.finishedWhen.rawText ? 'Finish line has no numbered or bulleted points to verify individually' : 'This card has no finish line yet');
     return { ok: false, card: brief.card.identifier, reason, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${reason}.` };
   }
   const proofMap = extractPointProofs(brief.comments, points, ctx.agentsById), report = [], missingPoints = [], lines = [`=== Finish check: ${brief.card.identifier} ===`];
@@ -469,7 +562,7 @@ export async function runFinish(cardRef, depsOverrides = {}) {
     else lines.push(`   MISSING PROOF (point #${pt.number}): ${bucket.rejected[0]?.reason ?? 'no proof found on card'}`);
   }
   const ok = missingPoints.length === 0;
-  lines.push(ok ? `READY TO FINISH: all ${points.length} finish points have proof on ${brief.card.identifier}.` : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
+  lines.push(ok ? "Every point has a proof line. Someone else still has to check that they're true." : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
   return { ok, card: brief.card.identifier, points: report, missingPoints, text: lines.join('\n') };
 }
 
