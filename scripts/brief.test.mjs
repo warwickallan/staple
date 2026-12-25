@@ -983,3 +983,49 @@ test('9,500-char limit cuts other-cards list and last comment first, while never
   assert.match(giant.text, /end-20\./);
   assert.match(giant.text, /stop-20\./);
 });
+
+test('Veritas patch rejects unfinished lead-ins and test-only status lines in finish', async (t) => {
+  const mock = makeMockPlatform({
+    issues: {
+      'CARD-VP': {
+        id: 'uuid-vp', identifier: 'CARD-VP', companyId: 'comp-a', projectId: 'proj-1',
+        title: 'Proof wording checks', status: 'in_progress', assigneeAgentId: 'agent-1',
+        updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [],
+        description: '## Done when\n1. Outcome one.\n2. Outcome two.',
+      },
+    },
+    comments: {
+      'uuid-vp': [
+        {
+          id: 'vp1', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:05:00.000Z',
+          body: [
+            'Proof #1: Not started, tracked in issue #12',
+            'Proof #2: CI is green on PR #436, 135 tests passed, 0 failed, 1 skipped',
+          ].join('\n'),
+        },
+        {
+          id: 'vp2', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:06:00.000Z',
+          body: 'Proof #2: https://example.com/run/1 all 42 tests passed successfully',
+        },
+      ],
+    },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+
+  const failRes = await runFinish('CARD-VP', cfg);
+  assert.equal(failRes.ok, false);
+  assert.deepEqual(failRes.missingPoints, [1, 2]);
+  assert.doesNotMatch(failRes.text, /\bREADY\b/);
+
+  mock.state.comments['uuid-vp'].push({
+    id: 'vp3', authorAgentId: 'agent-2', createdAt: '2026-12-25T12:07:00.000Z',
+    body: [
+      'Proof #1: Opened output.txt and saw "it says the project is missing in plain words".',
+      'Proof #2: Ran node scripts/brief.mjs CARD-VP and saw both finish lines rendered.',
+    ].join('\n'),
+  });
+  const passRes = await runFinish('CARD-VP', cfg);
+  assert.equal(passRes.ok, true);
+  assert.deepEqual(passRes.missingPoints, []);
+});
