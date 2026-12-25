@@ -10,7 +10,7 @@ ALLOWED_TOOLS: frozenset[str] = frozenset({
     "mcp__staple_brain__ask",
     "mcp__warwick_brain__ask",
     "memory",
-    "todo",
+    "todo_list",
     "clarify",
     "jarvis_usage_today",
     "jarvis_switch_brain",
