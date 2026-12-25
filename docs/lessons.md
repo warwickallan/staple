@@ -15,10 +15,28 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 - **After a merge, look for two functions with one name in the same file.** Git shows no conflict, and one silently replaces the other. *(mabel#128, commit 12cb4a0.)*
 - **Before writing an issue, read the file it would change.** *(cap#55: the test runner already did what the issue asked for, so the finished PR was closed unmerged.)*
 - **GitHub closes an issue when merge text says "fix GH-n", even by accident.** Until an issue is proven, write "Part of #n", and don't end a branch name with "fix". *([PR #364](https://github.com/warwickallan/staple/pull/364): a branch ending in "-fix" came just before "GH-361" in the merge text, and that closed [#361](https://github.com/warwickallan/staple/issues/361).)*
-- **A stand-in must refuse what the real service refuses, and be as slow.** Otherwise the tests pass and the real thing fails. *([PR #362](https://github.com/warwickallan/staple/pull/362) for refusing, [PR #385](https://github.com/warwickallan/staple/pull/385) for a false time-out.)*
+- **A stand-in must refuse what the real service refuses, be as slow, and store values the same way.** Otherwise the tests pass and the real thing fails. *([PR #362](https://github.com/warwickallan/staple/pull/362) for refusing, [PR #385](https://github.com/warwickallan/staple/pull/385) for a false time-out, [PR #382](https://github.com/warwickallan/staple/pull/382) for a value stored as text where the real one stores a number.)*
 - **A feature that needs live settings isn't done when its code merges.** It's done when it's switched on and seen working. *([PR #406](https://github.com/warwickallan/staple/pull/406): the code for [#296](https://github.com/warwickallan/staple/issues/296) merged on 21 December, was never switched on, and nothing said so.)*
 - **A test result covers only the commit it ran on.** Name that commit, and say when it isn't the one being merged. *(mabel#137 and mabel#138: the whole run was on a branch holding both, and each PR says so.)*
 - **Tests remove their own temp folders.** One shared helper can remove them after a pass and keep a failed run's for a day. *(mabel#138.)*
+
+## 25 December 2026: picked by hand from PRs 166 to 421
+
+- **When one call to an upgraded service is refused, compare every call before fixing that one.** *([PR #363](https://github.com/warwickallan/staple/pull/363): one refusal was reported, and three calls were wrong.)*
+- **When two devices share a connection, test what happens when it drops while both are open.** *([PR #348](https://github.com/warwickallan/staple/pull/348): the dead connection stayed in use until both were closed.)*
+- **Never write today's date into a test.** Pin the clock, or let the code supply the date. *([PR #345](https://github.com/warwickallan/staple/pull/345), [PR #392](https://github.com/warwickallan/staple/pull/392): both tests passed until the day changed.)*
+- **Before reusing a check, list everything it refuses.** *([PR #335](https://github.com/warwickallan/staple/pull/335): a privacy check also refused hidden tasks, which would have taken decisions away from people allowed to see them.)*
+- **A test that something stopped must look at the thing that should stop.** *([PR #333](https://github.com/warwickallan/staple/pull/333): the old check could pass while the work carried on.)*
+- **A link is a read of its target.** Check that the reader may open the target, not only the page holding the link. *([PR #331](https://github.com/warwickallan/staple/pull/331).)*
+- **A script should enforce only what it can see.** A rule about something it can't see makes people guess. *([PR #232](https://github.com/warwickallan/staple/pull/232): a rule about model versions stalled a PR.)*
+- **When a PR changes who approves what, say so in plain words before asking for the yes.** A yes to the merge isn't a yes to a rule nobody pointed out. *([PR #211](https://github.com/warwickallan/staple/pull/211).)*
+- **Put a check inside the same lock as the write that depends on it.** A check made in one call and acted on in the next can be out of date. *([PR #207](https://github.com/warwickallan/staple/pull/207).)*
+- **Green CI covers only the tests it was given.** After an upgrade, check that our own tests were in the run. *([PR #202](https://github.com/warwickallan/staple/pull/202): 37 of ours hadn't been.)*
+- **When waiting for a server to start, watch the process as well as the health address.** Otherwise a crash looks like a slow start until the time runs out. *([PR #183](https://github.com/warwickallan/staple/pull/183): a failed start now rolls back in about 2 seconds, not 5 minutes.)*
+- **When a permission replaces a role check, list every route that reads it.** It may open more than the one being changed. *([PR #176](https://github.com/warwickallan/staple/pull/176).)*
+- **An alert that travels over the thing it watches can't arrive while that thing is down.** Hold it, and say so on recovery. *([PR #174](https://github.com/warwickallan/staple/pull/174).)*
+- **Record what the other side confirmed, not what you asked for.** It can refuse, or give you something else, without saying so. *([PR #173](https://github.com/warwickallan/staple/pull/173): "listening" was logged at the request and hid an hour of silence. [PR #175](https://github.com/warwickallan/staple/pull/175): a new chat could come up on another model.)*
+- **A change to how state is stored needs a rollback note as well as a forward migration.** *([PR #168](https://github.com/warwickallan/staple/pull/168): the older version ignores messages the newer one has queued.)*
 
 ## 15 December 2026: added by scripts/lessons-gap.mjs
 
