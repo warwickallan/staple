@@ -1293,6 +1293,16 @@ test('GH-343 Done when 4: the rules and AGENTS.md say who leads and builds CAP, 
   assert.match(agents, /^- No CAP or biosafety material\./m);
 });
 
+test('GH-435: AGENTS.md is short enough to be shown at start-up, with its Limits', () => {
+  // Claude Code shows only the first 2,000 characters or so of a start-up message over about 10,000. The start-up scripts print the Limits and
+  // the rest as two messages, with a few hundred characters of their own around each. Too long? Shorten a rule; don't raise the number.
+  const all = readFileSync(new URL('../AGENTS.md', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const limits = all.match(/^## Limits\n[\s\S]*?(?=^## )/m)?.[0] ?? '';
+  assert.match(limits, /Always ask Warwick first/);
+  assert.ok(limits.length <= 8700, `the Limits are ${limits.length} characters`);
+  assert.ok(all.length - limits.length <= 8700, `the rest is ${all.length - limits.length} characters`);
+});
+
 test('GH-24: Buzz is used as the caller only, through say.mjs, and no key is shown', () => {
   const root = mkdtempSync(join(tmpdir(), 'ready-24-')), bell = join(root, 'bell'), id = a => join(root, a, 'buzz-identity.txt');
   try {
