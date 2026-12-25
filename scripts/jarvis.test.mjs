@@ -1608,6 +1608,7 @@ test('jarvis gui: a page that loads shows the thread once, and one that slept mi
     });
     const $ = (id) => (els[id] ??= el());
     els.threadWrap = {
+      style: {},
       set innerHTML(v) { shown.length = 0; },
       appendChild: (n) => shown.push(String(n.innerHTML || n.textContent || '')),
       querySelectorAll: () => [],
@@ -1706,15 +1707,18 @@ async def stopped():
         await up.q.put({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "session_id": "s1", "payload": payload}}); await settled()
     await call(1, "prompt.submit"); await event("tool.complete", {"name": W, "result": said("A: https://example.com/a")})
     await call(2, "session.interrupt"); await call(3, "prompt.submit"); await event("message.complete", {"text": "No Brain used."})
+    await call(4, "prompt.submit"); await event("tool.complete", {"name": W, "result": said("A: https://example.com/a")})
+    await call(5, "session.interrupt"); await event("message.complete", {"text": "Half an", "status": "interrupted"})
+    await call(6, "prompt.submit"); await event("message.complete", {"text": "No Brain used."})
     task.cancel()
-    return [m["params"]["payload"]["brain_sources"] for m in page.sent if m.get("method") == "event" and m["params"]["type"] == "message.complete"]
+    return [[s["title"] for s in m["params"]["payload"]["brain_sources"]] for m in page.sent if m.get("method") == "event" and m["params"]["type"] == "message.complete"]
 print(json.dumps({"bullets": [s["title"] for s in bullets], "link": link, "quoted": quoted, "reloaded": reloaded, "stopped": asyncio.run(stopped())}))
 `);
   assert.deepEqual(res.bullets, ['House rules']);                    // bullets inside a passage are not sources
   assert.equal(res.link, 'https://example.com/Mercury_(planet)');    // the whole link, brackets and all
   assert.equal(res.quoted, "Staple's Brain");                        // a passage that mentions the other Brain doesn't rename it
   assert.deepEqual(res.reloaded, [[], [], ['A']]);                   // on the turn's last words, as on the live screen
-  assert.deepEqual(res.stopped, [[]]);                               // a stopped answer's sources don't show under the next one
+  assert.deepEqual(res.stopped, [[], ['A'], []]);                    // a stopped answer keeps its sources, as a reload shows it, and they don't show under the next one
 });
 
 test('jarvis gui: the Sources panel names the Brain the server returned, and index.html keeps no duplicate Brain-tool parser', async () => {
@@ -4141,7 +4145,7 @@ with tempfile.TemporaryDirectory() as d:
 });
 
 // One page opened from an address. `net` can be changed while it runs: 'up', 'down', or 'drop' (the line goes as the new chat is asked for).
-async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse = '', thread = {} } = {}) {
+async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse = '', thread = {}, win = {}, doc = {}, nav } = {}) {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   const p = { net, state, ticket, refuse, sent: [], fetched: [], bodies: [], mic: 0, focused: [], went: [], addresses: [], els: {} };
@@ -4187,12 +4191,13 @@ async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse 
       setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, ...reply }) }));
     }
   }
-  const navigator = { mediaDevices: { getUserMedia: async () => { p.mic += 1; throw new Error('not allowed'); } }, permissions: { query: async () => { p.mic += 1; } } };
-  const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => new El(''), createElementNS: () => new El(''), body: new El('body') };
-  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, { addEventListener() {}, innerWidth: 390 }, fetch, WebSocket, location, history, navigator);
+  const navigator = nav ?? { mediaDevices: { getUserMedia: async () => { p.mic += 1; throw new Error('not allowed'); } }, permissions: { query: async () => { p.mic += 1; } } };
+  const document = Object.assign(doc, { visibilityState: 'visible', addEventListener: doc.addEventListener ?? (() => {}), getElementById: $, createElement: () => new El(''), createElementNS: () => new El(''), body: new El('body') });
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, Object.assign(win, { addEventListener: win.addEventListener ?? (() => {}), innerWidth: win.innerWidth ?? 390 }), fetch, WebSocket, location, history, navigator);
   p.event = (type, payload = {}) => p.sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) });
   p.made = () => p.sent.filter((m) => m.method === 'session.create').length;
   p.thread = () => $('threadWrap').textContent;
+  p.label = () => $('presenceLabel').textContent;
   p.say = async (t) => { $('typeInput').value = t; $('typeForm').onsubmit({ preventDefault() {} }); await later(60); };
   await later(80);
   return p;
@@ -4334,4 +4339,207 @@ test('jarvis gui: #404 a link still waiting goes through sign-in, a used one doe
   }
   const junk = await openLink404('/?open=new&text=Hi', { state: 401 });
   assert.deepEqual(junk.went, ['/login?next=%2F']);
+});
+
+// What the thread shows for JARVIS: the words of each bubble, and whether it is marked stopped.
+const bubbles402 = (p) => p.$('threadWrap').children.filter((c) => /msg-jarvis/.test(c.className))
+  .map((c) => [/<div class="msg-text">([^]*?)<\/div>/.exec(c.innerHTML)[1], /JARVIS \(Stopped\)/.test(c.innerHTML)]);
+
+test('jarvis gui: #402 Stop before any words leaves no empty bubble, here, on the other device or after a reload', async () => {
+  const before = [['Answer today.', false]];
+  const stops = { 'Stop here': (p) => p.$('btnTalkStop').onclick(), 'Stop on the other device': (p) => p.event('turn.stopped') };
+  for (const [name, stop] of Object.entries(stops)) {
+    for (const said of ['', 'Claude:', 'Claude: ', '**Claude:** ', 'Gemini:\n', 'Cl']) {   // the brain's name comes first and is never shown, so on its own it is no words at all
+      const at = `${name}, after ${JSON.stringify(said)}`;
+      const p = await openLink404('/');
+      p.event('user.message', { text: 'Look it up' });
+      p.event('message.start');
+      if (said) p.event('message.delta', { text: said });
+      p.event('jarvis.step', { text: 'Searching your Brain' });
+      await stop(p);
+      assert.deepEqual(bubbles402(p), before, at);
+      p.event('message.delta', { text: ' late' });   // was already on its way
+      p.event('message.complete', { text: said.trim(), status: 'interrupted', speak: false, brain_sources: [{ title: 'Made-up note' }] });
+      await later(5);
+      assert.deepEqual(bubbles402(p), before, `${at}, once Hermes ends it`);
+      assert.match(p.label(), /^Stopped/);
+      const asked = { role: 'user', text: 'Look it up' }, today = [{ role: 'user', text: 'Question today' }, { role: 'assistant', text: 'Claude: Answer today.' }];
+      const reload = await openLink404('/', { thread: { messages: [...today, asked, ...(said.trim() ? [{ role: 'assistant', text: said.trim(), stopped: true }] : [])] } });
+      assert.deepEqual(bubbles402(reload), before, `${at}, reloaded`);
+
+      p.event('user.message', { text: 'Again' });   // the next answer is an ordinary one
+      p.event('message.start');
+      p.event('message.delta', { text: 'Claude: Here' });
+      p.event('message.complete', { text: 'Claude: Here it is.', speak: false });
+      assert.deepEqual(bubbles402(p), [...before, ['Here it is.', false]], `${at}, next answer`);
+    }
+  }
+});
+
+test('jarvis gui: #402 a page opened part-way through an answer shows it once when it is stopped elsewhere', async () => {
+  const p = await openLink404('/');
+  p.event('message.delta', { text: 'Claude: Half of' });   // it missed the start, so it was still showing Ready
+  p.event('turn.stopped');
+  p.event('message.delta', { text: ' an answer' });
+  assert.deepEqual(bubbles402(p), [['Answer today.', false], ['Half of', true]]);
+  p.event('message.complete', { text: 'Claude: Half of an answer', status: 'interrupted', speak: false, brain_sources: [{ title: 'Made-up note' }] });
+  assert.deepEqual(bubbles402(p), [['Answer today.', false], ['Half of an answer', true]]);
+  assert.match(p.thread(), /answered by Claude .*Made-up note/);   // its words, its brain and its sources are kept
+});
+
+// The page with rings, a screen that draws when told to, a microphone and a speaker, all made up. `s.sound` is how loud it is.
+async function moving402({ width = 1536, calm = false, noTap = false } = {}) {
+  const s = { sound: 0, frames: [], asked: 0, joined: [], heard: {} };
+  const part = () => ({ style: {}, removeAttribute() { this.style = {}; } });
+  s.lit = [part(), part()]; s.bars = [part(), part(), part(), part(), part()];
+  s.spins = 'abcde'.split('').map((c) => { const turn = { currentTime: 1000, playbackRate: 1 }; return { classList: ['j-spin', `j-${c}`], turn, getAnimations: () => calm ? [] : [turn] }; });
+  const on = (what, fn) => { (s.heard[what] ??= []).push(fn); };
+  const doc = { hidden: false, addEventListener: on, querySelectorAll: (q) => q === '.speak-bar' ? s.bars : q === '.j-spin' ? s.spins : q === '.j-b' ? [s.spins[1]] : s.lit };
+  const node = (name) => ({ name, connect(to) { s.joined.push([name, to.name]); }, disconnect() { s.joined.push([name, 'off']); }, start() {}, stop() {} });
+  class AudioContext {
+    state = 'running'; currentTime = 0; destination = { name: 'speakers' };
+    async resume() {}
+    createAnalyser() { if (noTap) throw new Error('not here'); return { name: 'tap', getFloatTimeDomainData: (a) => a.fill(s.sound) }; }
+    createMediaStreamSource() { return node('microphone'); }
+    createBuffer(_, n) { const d = new Float32Array(n); return { duration: 60, getChannelData: () => d }; }
+    createBufferSource() { return node('voice'); }
+  }
+  const win = { innerWidth: width, addEventListener: on, AudioContext, matchMedia: () => ({ matches: calm, addEventListener: on }), requestAnimationFrame: (fn) => { s.frames.push(fn); } };
+  s.stream = { getTracks: () => [{ stop() {} }] };
+  s.nav = { userActivation: { hasBeenActive: true }, mediaDevices: { getUserMedia: async () => { s.asked += 1; return s.stream; } } };
+  s.p = await openLink404('/', { win, doc, nav: s.nav });
+  Object.assign(s, { doc, win });
+  // Runs the screen for a while at 60 a second, and says how often the page drew.
+  s.run = async (ms) => {
+    let drew = 0;
+    const real = setTimeout, till = performance.now() + ms;
+    while (performance.now() < till) { const due = s.frames.splice(0); for (const fn of due) { drew += 1; fn(performance.now()); } await new Promise((r) => real(r, 1000 / 60)); }
+    return drew;
+  };
+  return s;
+}
+
+test('jarvis gui: #402 the rings follow the microphone while listening, without a second microphone or any change to the recording', async () => {
+  const s = await moving402(), recorded = [];
+  globalThis.MediaRecorder = class { constructor(stream) { recorded.push(stream); this.state = 'recording'; } start() { recorded.push('start'); } stop() { this.state = 'inactive'; } };
+  try {
+    await s.p.$('btnTalkStop').onclick();
+    assert.equal(s.asked, 1);
+    assert.deepEqual(recorded, [s.stream, 'start']);   // the recorder still gets the microphone itself
+    assert.deepEqual(s.joined, [['microphone', 'tap']]);   // and Warwick never hears himself
+    await s.run(300);
+    const quiet = Number(s.lit[0].style.opacity);
+    s.sound = 0.1;
+    await s.run(150);
+    const loud = Number(s.lit[0].style.opacity);
+    assert.ok(loud > quiet + 0.3, `quiet ${quiet}, loud ${loud}`);
+    s.sound = 0;
+    await s.run(120);
+    const falling = Number(s.lit[0].style.opacity);
+    assert.ok(falling < loud && falling > quiet + 0.1, `falls gently: ${loud}, ${falling}, ${quiet}`);
+    assert.ok(s.spins[0].turn.currentTime > 1300);   // the rings turn on the same frames
+  } finally { delete globalThis.MediaRecorder; }
+});
+
+test('jarvis gui: #402 the rings follow what JARVIS is playing, and the sound still goes straight to the speakers', async () => {
+  const sound = madeUpSound(), joined = [];
+  const Plain = sound.AudioContext;
+  for (const measured of [true, false]) {
+    joined.length = 0; sound.played.length = 0;
+    sound.AudioContext = class extends Plain {
+      destination = { name: 'speakers' };
+      createAnalyser() { if (!measured) throw new Error('not here'); return { name: 'tap' }; }
+      createBufferSource() { return Object.assign(super.createBufferSource(), { connect: (to) => joined.push(to.name) }); }
+    };
+    const page = await openPage393({ sound });
+    page.event('message.start');
+    page.event('message.complete', { text: 'Claude: Two things.' });
+    await later(120);
+    assert.equal(sound.played.length, 2);
+    assert.deepEqual(joined, measured ? ['speakers', 'tap', 'speakers', 'tap'] : ['speakers', 'speakers']);
+  }
+});
+
+test('jarvis gui: #402 listening and speaking draw a limited number of times a second; the other states, a hidden page and a calm one draw nothing', async () => {
+  for (const [width, most] of [[390, 15], [820, 20], [1536, 30]]) {
+    const s = await moving402({ width });
+    globalThis.MediaRecorder = class { state = 'recording'; start() {} stop() { this.state = 'inactive'; } };
+    try {
+      assert.equal(await s.run(120), 0, 'idle');
+      s.p.event('message.start');
+      assert.equal(await s.run(120), 0, 'thinking');
+      s.p.event('turn.stopped');
+      assert.equal(await s.run(120), 0, 'stopped');
+      await s.p.$('btnTalkStop').onclick();
+      const drew = await s.run(1000);
+      assert.ok(drew > most * 0.6 && drew <= most + 2, `${width}: ${drew} a second`);
+      s.doc.hidden = true; s.heard.visibilitychange.forEach((fn) => fn());
+      await s.run(100);
+      assert.equal(await s.run(200), 0, 'hidden');
+      s.doc.hidden = false; s.heard.visibilitychange.forEach((fn) => fn());
+      assert.ok(await s.run(300) > 2, 'seen again');
+      await s.p.$('btnTalkStop').onclick();
+      await s.run(100);
+      assert.equal(await s.run(200), 0, 'idle again');
+      assert.deepEqual([s.lit[0].style, s.bars[0].style], [{}, {}]);   // nothing of the voice is left on idle's rings
+    } finally { delete globalThis.MediaRecorder; }
+  }
+  const still = await moving402({ calm: true });
+  globalThis.MediaRecorder = class { state = 'recording'; start() {} };
+  try { await still.p.$('btnTalkStop').onclick(); assert.equal(await still.run(200), 0); } finally { delete globalThis.MediaRecorder; }
+});
+
+test('jarvis gui: #402 a browser that will not measure the sound still listens, and the rings keep a beat of their own', async () => {
+  const s = await moving402({ noTap: true });
+  let started = 0;
+  globalThis.MediaRecorder = class { state = 'recording'; start() { started += 1; } };
+  try {
+    await s.p.$('btnTalkStop').onclick();
+    const seen = new Set();
+    for (let i = 0; i < 6; i++) { await s.run(120); seen.add(s.lit[0].style.opacity); }
+    assert.equal(started, 1);
+    assert.ok(seen.size > 3);
+    assert.match(s.p.label(), /^Listening/);
+  } finally { delete globalThis.MediaRecorder; }
+});
+
+test('jarvis gui: #402 no ring jumps as thinking starts or ends, and afterwards they all step together again', async () => {
+  const s = await moving402();
+  s.p.event('message.start');
+  assert.deepEqual(s.spins.map((e) => [e.turn.playbackRate, e.turn.currentTime]), [[5.7, 1000], [1, 1000], [7.7, 1000], [7.5, 1000], [7.7, 1000]]);
+  s.spins.forEach((e, i) => { e.turn.currentTime = [12345, 3000, 16001, 15777, 16432][i]; });
+  s.p.event('turn.stopped');
+  const beat = 1000 / 6;
+  for (const [i, was] of [12345, 3000, 16001, 15777, 16432].entries()) {
+    const { playbackRate, currentTime } = s.spins[i].turn;
+    assert.equal(playbackRate, 1);
+    assert.ok(Math.abs(currentTime - was) <= beat / 2 + 0.01, `ring ${i} moved ${currentTime - was} ms`);
+    const off = (currentTime - 3000) / beat;
+    assert.ok(Math.abs(off - Math.round(off)) < 1e-6, `ring ${i} is out of step`);
+  }
+});
+
+test('jarvis gui: #402 text scrolled past the top fades, and nothing is dimmed at the very top', async () => {
+  const p = await openLink404('/');
+  const wrap = p.$('threadWrap');
+  const fade = () => Number((wrap.style.cssText || '--fade: 0').match(/^--fade: ([\d.]+)$/)[1]);
+  const at = (y) => { wrap.scrollTop = y; wrap.onscroll(); return fade(); };
+  assert.equal(at(14), 0.5);   // it grows with what is hidden
+  assert.equal(at(900), 1);
+  assert.equal(at(0), 0);
+  wrap.scrollHeight = 2000;   // a long chat opens at its end
+  p.event('user.message', { text: 'More' });
+  assert.equal(fade(), 1);
+  const css = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const strip = css.match(/\n  \.thread-wrap::before \{[^}]*\}/)[0];   // a strip over the edge, and only on the chat
+  assert.match(strip, /opacity: var\(--fade, 0\)/);
+  assert.match(strip, /pointer-events: none/);   // taps, selecting and scrolling go through it
+  assert.match(strip, /position: sticky/);
+  assert.doesNotMatch(css, /\.thread-wrap[^:{]*\{[^}]*(mask|filter)/);   // on the chat itself, either makes every idle frame dearer
+});
+
+test('jarvis gui: #402 quiet speech and Stopped each have a shape of their own, not only a colour', async () => {
+  const css = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  assert.match(css, /body\[data-voice-state="speaking"\] \.p-orbit-outer \{ stroke-width: 9; \}/);
+  assert.match(css, /body\[data-voice-state="interrupted"\] :is\(\.j-band, \.j-tick, [^{]*\{ opacity: 0; \}/);
 });

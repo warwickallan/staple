@@ -1066,8 +1066,6 @@ class _SharedScreenHub:
                     if is_interrupt and not msg.get("error"):
                         self.turn_stopped = True
                         self.turn_in_flight = False
-                        self.turn_brain_sources = []
-                        self.turn_brain_names = []
                     res = msg.get("result")
                     if isinstance(res, dict) and not left:
                         self._adopt_meta(res)
