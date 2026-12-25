@@ -3691,7 +3691,7 @@ with tempfile.TemporaryDirectory() as d:
 });
 
 // The real page's script on a small made-up document, with a made-up server behind it.
-async function openPage393({ hash = '', refuse = '', sound = null } = {}) {
+async function openPage393({ hash = '', refuse = '', sound = null, shorten = {} } = {}) {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   const els = {}, calls = [], fetched = [], socks = [];
@@ -3740,6 +3740,7 @@ async function openPage393({ hash = '', refuse = '', sound = null } = {}) {
       if (!/stats|account_usage/.test(m.method)) calls.push([m.method, m.params.session_id, m.params.force_new || m.params.text || '']);
       const move = m.method === 'session.resume' && m.params.force_new;
       const answer = move && refuse ? { error: { code: 4090, message: refuse } }
+        : m.method === 'session.mutate' ? { result: shorten }
         : { result: { session_id: `live-${m.params.session_id}`, stored_session_id: m.params.session_id, ...(move ? { thread: chatOf(m.params.session_id) } : {}) } };
       if (answer.result?.thread) moved = m.params.session_id;
       setTimeout(() => this.onmessage({ data: JSON.stringify({ id: m.id, ...answer }) }));
@@ -3842,6 +3843,28 @@ test('jarvis gui: #393 sending from an older chat carries it on, and a refusal g
   assert.deepEqual(phone.calls.at(-1), ['prompt.submit', 'live-garden', 'More']);
   phone.event('session.reset', { session_id: 'live-new', stored_session_id: 'new' });
   assert.equal(phone.thread(), 'Started a fresh thread');
+});
+
+test('jarvis gui: #361 "Nothing to shorten yet" is said where Warwick can see it, with an older chat open too', async () => {
+  const shorten = { session_id: 'now', operation: 'compress', status: 'noop', summary: { noop: true, aborted: false } };   // as Hermes sends it
+  const press = async (page) => { page.$('btnOpenUsage').onclick(); await page.$('btnShortenChat').onclick(); await page.wait(); };
+  const said = (text) => text.split('Nothing to shorten yet').length - 1;
+
+  const page = await openPage393({ shorten });
+  await press(page); await press(page);
+  assert.equal(said(page.thread()), 1);   // in the chat, once however often it's pressed
+  assert.equal(page.$('drawer').hidden, true);
+
+  const older = await openPage393({ shorten });
+  await older.open('garden');
+  await press(older);
+  assert.equal(said(older.thread()), 0);   // that chat isn't the one it's about
+  assert.equal(older.$('drawer').hidden, false, 'the panel closed and nothing on the screen says why');
+  assert.equal(said(older.$('drawerBody').textContent), 1);
+  older.$('btnCloseDrawer').onclick(); older.$('btnOpenUsage').onclick();       // looked at again later: that answer has gone
+  assert.equal(said(older.$('drawerBody').textContent), 0);
+  older.$('btnBackToCurrent').onclick();
+  assert.equal(said(older.thread()), 1);
 });
 
 test('jarvis gui: #393 one plain line says what JARVIS is doing, and goes when it should', async () => {

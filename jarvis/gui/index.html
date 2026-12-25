@@ -739,8 +739,9 @@
     app.pendingCompressReqId = null;
     app.shortenHandledKey = key;
     if (st === "noop") {
-      app.shortenStatus = { in_flight: false, state: "noop", message: "" };
-      if (app.drawer === "usage") app.drawer = null;
+      // With an older chat open, the note below is out of sight, so the panel stays and says it.
+      app.shortenStatus = { in_flight: false, state: "noop", message: app.viewing ? "Nothing to shorten yet" : "" };
+      if (app.drawer === "usage" && !app.viewing) app.drawer = null;
       app.messages = app.messages.filter((x) => !(x.role === "note" && x.text === "Nothing to shorten yet"));
       app.messages.push({ role: "note", text: "Nothing to shorten yet" });
       render();
@@ -2445,7 +2446,7 @@
         ? "Shortening chat… this can take a moment."
         : (app.shortenStatus && app.shortenStatus.state === "unknown"
             ? (app.shortenStatus.message || "JARVIS doesn't know yet whether shortening finished.")
-            : "");
+            : app.shortenStatus && app.shortenStatus.state === "noop" ? app.shortenStatus.message : "");
       body.innerHTML = `
         ${u.limit_reached ? `
           <div class="refusal-note">
@@ -2773,6 +2774,7 @@
   $("btnOpenSources").onclick = openSourcesDrawer;
   $("btnOpenUsage").onclick = () => {
     app.drawer = app.drawer === "usage" ? null : "usage";
+    if (app.shortenStatus.state === "noop") app.shortenStatus.message = "";   // that was about an earlier press
     render();
     if (app.drawer === "usage" && app.ws && app.ws.readyState === WebSocket.OPEN && app.liveSessionId) {
       refreshLiveUsage(app.ws).catch(() => {});
