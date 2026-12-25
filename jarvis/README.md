@@ -7,7 +7,7 @@ Machine-specific settings, tokens, and `.env` stay on the Beast (never committed
 - `persona.md` — JARVIS character & read-and-talk-only instructions (`SOUL.md` template).
 - `plugins/jarvis-guard/` — Hermes plugin enforcing:
   - Approved subscription brains only (`claude-sonnet-5-5`, `gemini-4-hydrogen`), spoken/slash switching on the same thread, brain name prefixing, and deterministic refusal of unknown brains.
-  - Strict read-and-talk-only tool allowlist (`mcp__staple__list_cards`, `read_card`, `waiting_approvals`, `memory`, `todo`, `clarify`, `jarvis_*`).
+  - Strict read-and-talk-only tool allowlist (`mcp__staple__list_cards`, `read_card`, `waiting_approvals`, `memory`, `todo_list`, `clarify`, `jarvis_*`).
   - Daily usage tracking, cap enforcement, and hard refusal of any paid/non-subscription fallback route.
 - `profile_config.py` & `setup.py` — idempotent configurator that installs `jarvis-guard` and safe defaults (`model_aliases`, `compression.threshold_tokens: 40000`, `tools.tool_search.enabled: "off"`, `plugins.auto_update_check_hours: 0`, `fallback_providers: []`) without overwriting secrets or endpoints.
 - `usage_report.py` — daily usage and hypothetical pay-per-use equivalent report from `state.db` + `usage.jsonl`.

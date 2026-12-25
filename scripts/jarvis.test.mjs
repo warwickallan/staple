@@ -85,7 +85,7 @@ print(json.dumps({
   assert.equal(res.kept, 'Gemini: Your dog is Baxter.');
 });
 
-test('jarvis-guard policy: allows read-only board/memory/todo/clarify/jarvis tools, blocks shell/file/write', () => {
+test('jarvis-guard policy: allows read-only board/memory/to-do list/clarify/jarvis tools, blocks shell/file/write', () => {
   const res = runPythonTest(`
 import json, sys
 sys.path.insert(0, "jarvis/plugins/jarvis-guard")
@@ -93,7 +93,7 @@ from policy import check_tool_allowed
 
 allowed = [check_tool_allowed(t)[0] for t in (
     "mcp__staple__list_cards", "mcp__staple__read_card", "mcp__staple__waiting_approvals",
-    "memory", "todo", "clarify", "jarvis_usage_today", "jarvis_switch_brain", "jarvis_status"
+    "memory", "todo_list", "clarify", "jarvis_usage_today", "jarvis_switch_brain", "jarvis_status"
 )]
 blocked = [check_tool_allowed(t)[0] for t in (
     "terminal", "execute_code", "read_file", "write_file", "browser_exec",
@@ -104,6 +104,30 @@ print(json.dumps({"allowed": allowed, "blocked": blocked}))
 
   assert.ok(res.allowed.every(Boolean));
   assert.ok(res.blocked.every((v) => v === false));
+});
+
+test('jarvis-guard policy: these are all the tools JARVIS may use, and any addition fails here (#429)', () => {
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+from policy import ALLOWED_TOOLS
+print(json.dumps(sorted(ALLOWED_TOOLS)))
+`);
+
+  assert.deepEqual(res, [
+    'clarify',
+    'jarvis_dials',
+    'jarvis_status',
+    'jarvis_switch_brain',
+    'jarvis_usage_today',
+    'mcp__staple__list_cards',
+    'mcp__staple__read_card',
+    'mcp__staple__waiting_approvals',
+    'mcp__staple_brain__ask',
+    'mcp__warwick_brain__ask',
+    'memory',
+    'todo_list',   // the name Hermes gives its to-do tool; the tool group is still called todo
+  ]);
 });
 
 test('jarvis-guard usage_guard: tracks JSONL usage, refuses paid routes and caps', () => {
