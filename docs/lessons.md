@@ -4,6 +4,22 @@ One line each, newest first: what went wrong or nearly did, and what to do inste
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
 `node scripts/lessons-gap.mjs` lists merged PRs whose lesson isn't here yet; `--write` adds them.
 
+## 25 December 2026: from the week's builds
+
+- **Before writing rules to fix one batch of faults, agree the pass mark and the number of tries.** Each new set of rules can fix some faults and make others. *(mabel#105 and mabel#141: the third try did worse than the second, and the agreed limit ended it there.)*
+- **A button that records a decision does nothing until its item has been on screen long enough to see.** Count from when the item is drawn, not from the last press, and cover the keyboard too. *(mabel#138: a quick second press could approve the next item unread.)*
+- **A worked example must never come from the test set.** Search the instructions for the test items before judging the result. *(mabel#105: an example in the instructions was one of the items being marked, and came back as the answer.)*
+- **When an old test fails on new code, treat the code as wrong until the test's author has looked.** *(mabel#138: a failing test looked out of date, but had found a real fault. The code changed and the test's checks didn't.)*
+- **After undoing something, try the same act again.** *([#414](https://github.com/warwickallan/staple/issues/414), [PR #415](https://github.com/warwickallan/staple/pull/415): a question withdrawn and then asked again got the old, closed one back with a success code, so nobody saw it.)*
+- **Test two PRs that share a contract together, even when they merge without a conflict.** The second takes in the new main branch and passes its tests there before it merges. *(mabel#109 and mabel#111 each passed alone, then left five tests failing on master. mabel#112 fixed it.)*
+- **After a merge, look for two functions with one name in the same file.** Git shows no conflict, and one silently replaces the other. *(mabel#128, commit 12cb4a0.)*
+- **Before writing an issue, read the file it would change.** *(cap#55: the test runner already did what the issue asked for, so the finished PR was closed unmerged.)*
+- **GitHub closes an issue when merge text says "fix GH-n", even by accident.** Until an issue is proven, write "Part of #n", and don't end a branch name with "fix". *([PR #364](https://github.com/warwickallan/staple/pull/364): a branch ending in "-fix" came just before "GH-361" in the merge text, and that closed [#361](https://github.com/warwickallan/staple/issues/361).)*
+- **A stand-in must refuse what the real service refuses, and be as slow.** Otherwise the tests pass and the real thing fails. *([PR #362](https://github.com/warwickallan/staple/pull/362) for refusing, [PR #385](https://github.com/warwickallan/staple/pull/385) for a false time-out.)*
+- **A feature that needs live settings isn't done when its code merges.** It's done when it's switched on and seen working. *([PR #406](https://github.com/warwickallan/staple/pull/406): the code for [#296](https://github.com/warwickallan/staple/issues/296) merged on 21 December, was never switched on, and nothing said so.)*
+- **A test result covers only the commit it ran on.** Name that commit, and say when it isn't the one being merged. *(mabel#137 and mabel#138: the whole run was on a branch holding both, and each PR says so.)*
+- **Tests remove their own temp folders.** One shared helper can remove them after a pass and keep a failed run's for a day. *(mabel#138.)*
+
 ## 15 December 2026: added by scripts/lessons-gap.mjs
 
 - **reproduce acceptance with real agent keys through `actorMiddleware`, not injected actors.** Some gates read the role, grants and responsible user from the database, and an injected actor skips that. *([PR #165](https://github.com/warwickallan/staple/pull/165), GH-8.)*
