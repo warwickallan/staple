@@ -3,14 +3,15 @@
 //   node scripts/brief.mjs <card> [--json]
 //   node scripts/brief.mjs --agent <name> [--card <card>] [--json]
 //   node scripts/brief.mjs serves <card> <point> "<what I'm about to do>" [--json]
-//   node scripts/brief.mjs finish <card> [--json]
-// Options: [--board <url>] [--company <id>] [--key <file>]
+//   node scripts/brief.mjs finish <card> [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]
+//   node scripts/brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]
+// Options: [--board <url>] [--company <id>] [--key <file>] [--projects-dir <dir>]
 // Auth: --key <file>, STAPLE_BOARD_KEY_FILE, PAPERCLIP_API_KEY_FILE, PAPERCLIP_KEY_FILE,
 //       STAPLE_BOARD_KEY, PAPERCLIP_API_KEY, or <STAPLE_AGENT_ROOT>/<Agent>/claim-response.json.
 // GitHub: STAPLE_GH_TOKEN, or the calling agent's GitHub App (<STAPLE_AGENT_ROOT>/<Agent>/github-app.pem).
 import { createHash, createSign } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_BOARD, parseBoardUrl, readToken } from './board-read.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
@@ -354,7 +355,23 @@ function buildBlockers(card) {
 
 function createDeps(overrides = {}) {
   const env = overrides.env ?? process.env, readFile = overrides.readFile ?? readFileSync, fileExists = overrides.fileExists ?? existsSync;
-  return { env, readFile, fileExists, fetchImpl: overrides.fetchImpl ?? fetch, clock: overrides.clock ?? { now: () => Date.now() }, baseUrl: parseBoardUrl(overrides.board ?? (env.STAPLE_URL?.trim() || env.PAPERCLIP_API_URL?.trim() || DEFAULT_BOARD)), token: overrides.token ?? readBoardToken({ keyFile: overrides.keyFile ?? null, env, readFile, fileExists }), ghApiBase: overrides.ghApiBase ?? null, ghReader: overrides.ghReader ?? null, company: overrides.company ?? null };
+  const projectsDir = String(overrides.projectsDir ?? env.STAPLE_PROJECTS_DIR ?? '').trim() || null;
+  return {
+    env, readFile, fileExists,
+    writeFile: overrides.writeFile ?? writeFileSync,
+    readdir: overrides.readdir ?? readdirSync,
+    lstat: overrides.lstat ?? lstatSync,
+    stat: overrides.stat ?? statSync,
+    realpath: overrides.realpath ?? realpathSync,
+    projectsDir,
+    fetchImpl: overrides.fetchImpl ?? fetch,
+    clock: overrides.clock ?? { now: () => Date.now() },
+    baseUrl: parseBoardUrl(overrides.board ?? (env.STAPLE_URL?.trim() || env.PAPERCLIP_API_URL?.trim() || DEFAULT_BOARD)),
+    token: overrides.token ?? readBoardToken({ keyFile: overrides.keyFile ?? null, env, readFile, fileExists }),
+    ghApiBase: overrides.ghApiBase ?? null,
+    ghReader: overrides.ghReader ?? null,
+    company: overrides.company ?? null,
+  };
 }
 
 const normCompare = s => String(s ?? '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
@@ -407,6 +424,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs) {
   const limitsMismatch = Boolean(!ghFail && ghSec?.limits && cardSec.limits && normCompare(ghSec.limits) !== normCompare(cardSec.limits));
   return {
     ok: true, agent: ctx.agentName, readErrors,
+    _cardDescription: card.description ?? '',
     card: { id: card.id, identifier: card.identifier ?? card.id, title: card.title ?? '', status: card.status ?? 'unknown', updatedAt: card.updatedAt ?? null },
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
     projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
@@ -538,7 +556,7 @@ function fitSummaryList(lines, footer, maxChars = MAX_BRIEF_CHARS) {
   return { text, omitted, overLimit: text.length > maxChars };
 }
 
-const briefToJson = ({ comments: _c, ...publicBrief }) => publicBrief;
+const briefToJson = ({ comments: _c, _cardDescription: _d, ...publicBrief }) => publicBrief;
 
 async function loadSingleCard(cardRef, depsOverrides) {
   const deps = createDeps(depsOverrides), startedMs = deps.clock.now(), ctx = await loadBriefContext(deps);
@@ -607,9 +625,170 @@ export async function runServes(cardRef, pointArg, workText, depsOverrides = {})
   return { ok: true, card: brief.card.identifier, point: matched.number, pointText: matched.text, work: cleanWork, issueFingerprint: brief.taskFor.issueFingerprint, agent: ctx.agentName, timestamp, commentId: posted.body?.id ?? null, text: `Recorded on ${brief.card.identifier}: work serves finish point #${matched.number} (${timestamp}).` };
 }
 
-/** Verify every finish point has concrete proof on the card; refuse if any point lacks proof or reads fail. */
+const escapeRegExp = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Resolve a project's Log.md under projectsDir (direct or 1-level org subfolder), rejecting symlinks/traversal. */
+export function resolveProjectLog(project, depsOrOverrides = {}) {
+  const env = depsOrOverrides.env ?? process.env;
+  const projectsDir = String(depsOrOverrides.projectsDir ?? env.STAPLE_PROJECTS_DIR ?? '').trim() || null;
+  const readdir = depsOrOverrides.readdir ?? readdirSync;
+  const lstat = depsOrOverrides.lstat ?? lstatSync;
+  const stat = depsOrOverrides.stat ?? statSync;
+  const realpath = depsOrOverrides.realpath ?? realpathSync;
+  const projectName = String(project?.name ?? '').trim() || null;
+
+  if (!projectsDir) {
+    return { status: 'unset', logPath: null, projectsDir: null, projectName, message: '--projects-dir / STAPLE_PROJECTS_DIR is unset' };
+  }
+  let rootReal;
+  try {
+    if (!stat(projectsDir).isDirectory()) {
+      return { status: 'dir-missing', logPath: null, projectsDir, projectName, message: `projects directory is not a directory: ${projectsDir}` };
+    }
+    rootReal = realpath(projectsDir);
+  } catch {
+    return { status: 'dir-missing', logPath: null, projectsDir, projectName, message: `projects directory does not exist: ${projectsDir}` };
+  }
+  if (!project || !projectName) {
+    return { status: 'no-project', logPath: null, projectsDir, projectName: null, message: 'card has no project on the board' };
+  }
+  if (projectName === '.' || projectName === '..' || /[/\\\0]/.test(projectName)) {
+    return { status: 'no-log', logPath: null, projectsDir, projectName, message: `invalid project folder name: ${projectName}` };
+  }
+
+  const isSafeChild = candidatePath => {
+    try {
+      if (lstat(candidatePath).isSymbolicLink()) return false;
+      const rel = relative(rootReal, realpath(candidatePath));
+      return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel));
+    } catch { return false; }
+  };
+
+  const findLogsInDir = dirPath => {
+    const found = [];
+    let entries;
+    try { entries = readdir(dirPath, { withFileTypes: true }); } catch { return found; }
+    for (const e of entries) {
+      if (e.isSymbolicLink() || e.name.toLowerCase() !== 'log.md') continue;
+      const p = join(dirPath, e.name);
+      try {
+        if (!lstat(p).isSymbolicLink() && (e.isFile() || lstat(p).isFile()) && isSafeChild(p)) found.push(p);
+      } catch { /* ignore unreadable entry */ }
+    }
+    return found;
+  };
+
+  const needle = projectName.toLowerCase();
+  const candidates = [];
+  let topEntries;
+  try { topEntries = readdir(projectsDir, { withFileTypes: true }); }
+  catch { return { status: 'dir-missing', logPath: null, projectsDir, projectName, message: `cannot read projects directory: ${projectsDir}` }; }
+
+  for (const entry of topEntries) {
+    if (entry.isSymbolicLink()) continue;
+    const entryPath = join(projectsDir, entry.name);
+    let entryStat;
+    try { entryStat = lstat(entryPath); } catch { continue; }
+    if (entryStat.isSymbolicLink() || !entryStat.isDirectory() || !isSafeChild(entryPath)) continue;
+    if (entry.name.toLowerCase() === needle) candidates.push(...findLogsInDir(entryPath));
+    let subEntries;
+    try { subEntries = readdir(entryPath, { withFileTypes: true }); } catch { continue; }
+    for (const sub of subEntries) {
+      if (sub.isSymbolicLink() || sub.name.toLowerCase() !== needle) continue;
+      const subPath = join(entryPath, sub.name);
+      try {
+        const subStat = lstat(subPath);
+        if (!subStat.isSymbolicLink() && subStat.isDirectory() && isSafeChild(subPath)) candidates.push(...findLogsInDir(subPath));
+      } catch { /* ignore unreadable entry */ }
+    }
+  }
+
+  const deduped = [], seenReal = new Set();
+  for (const c of candidates) {
+    try {
+      const r = realpath(c).toLowerCase();
+      if (!seenReal.has(r)) { seenReal.add(r); deduped.push(c); }
+    } catch { /* ignore */ }
+  }
+  if (!deduped.length) {
+    return { status: 'no-log', logPath: null, projectsDir, projectName, message: `no Log.md found for project "${projectName}" in ${projectsDir}` };
+  }
+  if (deduped.length > 1) {
+    return { status: 'ambiguous', logPath: null, matches: deduped, projectsDir, projectName, message: `ambiguous Log.md for project "${projectName}": ${deduped.length} matches (${deduped.join(', ')})` };
+  }
+  return { status: 'found', logPath: deduped[0], projectsDir, projectName, message: `found ${deduped[0]}` };
+}
+
+/** Find a dated log entry matching cardIdentifier as a whole token (PRJ-12 does not match PRJ-120). */
+export function findCardLogEntry(logContent, cardIdentifier) {
+  const id = String(cardIdentifier ?? '').trim();
+  if (!id) return null;
+  const tokenRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(id)}(?![A-Za-z0-9_-])`, 'i');
+  for (const line of String(logContent ?? '').replace(/\r\n?/g, '\n').split('\n')) {
+    if (/^\s*[-*]\s+\d{4}-\d{2}-\d{2}\b/.test(line) && tokenRe.test(line)) return line;
+  }
+  return null;
+}
+
+/** Splice a single new dated log line newest-first without altering any existing line or line ending. */
+export function insertLogEntry(rawContent, logLine) {
+  const raw = String(rawContent ?? '');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const match = /^- \d{4}-\d{2}-\d{2}\s+\|/m.exec(raw);
+  if (match) return `${raw.slice(0, match.index)}${logLine}${eol}${raw.slice(match.index)}`;
+  if (!raw.length) return `${logLine}${eol}`;
+  const needsEol = !raw.endsWith('\n') && !raw.endsWith('\r');
+  return `${raw}${needsEol ? eol : ''}${logLine}${eol}`;
+}
+
+/** Extract concise deduplicated concrete proof references from the card and valid proof comments (never card.status). */
+export function extractProofRefs(brief, report) {
+  const refs = [], seen = new Set(), ghUrlIssues = new Set();
+  const addRef = val => {
+    const v = String(val ?? '').trim();
+    if (!v) return;
+    const k = v.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    refs.push(v);
+  };
+  addRef(brief.card.identifier);
+
+  const scanText = (raw, { allowSha = false } = {}) => {
+    let text = String(raw ?? '');
+    text = text.replace(/https?:\/\/[^\s<>"'`]+/gi, u => {
+      const clean = u.replace(/[.,;:)\]}]+$/, '');
+      const gh = /^https?:\/\/github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9_.-]{1,100})\/(?:issues|pull)\/(\d+)/i.exec(clean);
+      if (gh) ghUrlIssues.add(`${gh[1]}/${gh[2]}#${gh[3]}`.toLowerCase());
+      addRef(clean);
+      return ' ';
+    });
+    text = text.replace(/\b([A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}#\d+)\b/g, (_, ref) => {
+      if (!ghUrlIssues.has(ref.toLowerCase())) addRef(ref);
+      return ' ';
+    });
+    text = text.replace(/\b(?:PR|pull)\s*#?(\d+)\b/gi, (_, n) => { addRef(`PR #${n}`); return ' '; });
+    text = text.replace(/\bGH-(\d+)\b/gi, (_, n) => { addRef(`#${n}`); return ' '; });
+    text = text.replace(/\b(?:point|step|item|comment|cmt|proof|line|row|part)\s*#(\d+)\b/gi, ' ');
+    text = text.replace(/(?<![A-Za-z0-9_\/-])#([1-9]\d*)\b/g, (_, n) => { addRef(`#${n}`); return ' '; });
+    if (allowSha) {
+      for (const m of text.matchAll(/\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*\d)[0-9a-f]*[a-f][0-9a-f]*\b/gi)) {
+        addRef(m[0]);
+      }
+    }
+  };
+
+  for (const pt of report) {
+    for (const pr of pt.proofs ?? []) scanText(pr.text, { allowSha: true });
+  }
+  scanText(brief.card.title, { allowSha: false });
+  scanText(brief._cardDescription, { allowSha: false });
+  return refs.slice(0, 8).join(', ');
+}
+
+/** Verify every finish point has concrete proof on the card; optionally check or write the project Log.md. */
 export async function runFinish(cardRef, depsOverrides = {}) {
-  const { ctx, brief } = await loadSingleCard(cardRef, depsOverrides), points = brief.finishedWhen.points;
+  const { deps, ctx, brief } = await loadSingleCard(cardRef, depsOverrides), points = brief.finishedWhen.points;
   const blockerErr = brief.readErrors?.comments ?? brief.readErrors?.goal ?? brief.readErrors?.project;
   if (blockerErr) return { ok: false, card: brief.card.identifier, reason: blockerErr, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${blockerErr}.` };
   if (!points.length) {
@@ -625,17 +804,188 @@ export async function runFinish(cardRef, depsOverrides = {}) {
     if (proved) for (const pr of bucket.valid) lines.push(`   PROOF (${pr.author}${pr.createdAt ? `, ${pr.createdAt}` : ''}): ${quoteText(pr.text, { maxLines: 2, maxChars: 220 }).replace(/^> /, '')}`);
     else lines.push(`   MISSING PROOF (point #${pt.number}): ${bucket.rejected[0]?.reason ?? 'no proof found on card'}`);
   }
-  const ok = missingPoints.length === 0;
-  lines.push(ok ? "Every point has a proof line. Someone else still has to check that they're true." : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
-  return { ok, card: brief.card.identifier, points: report, missingPoints, text: lines.join('\n') };
+  const proofsOk = missingPoints.length === 0;
+  lines.push(proofsOk ? "Every point has a proof line. Someone else still has to check that they're true." : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
+  if (!proofsOk) return { ok: false, card: brief.card.identifier, points: report, missingPoints, text: lines.join('\n') };
+
+  const hasLog = depsOverrides.log !== undefined && depsOverrides.log !== null;
+  const resolved = resolveProjectLog(brief.projectOutcome.project, deps);
+
+  if (!hasLog) {
+    let logStatus = resolved.status, existingLine = null;
+    if (resolved.status === 'found') {
+      try {
+        existingLine = findCardLogEntry(deps.readFile(resolved.logPath, 'utf8'), brief.card.identifier);
+        if (existingLine) {
+          logStatus = 'present';
+          lines.push(`Project log: entry already present for ${brief.card.identifier} (${resolved.logPath}).`);
+        } else {
+          logStatus = 'missing';
+          lines.push(`Project log: log line missing for ${brief.card.identifier} (${resolved.logPath}). Run: node scripts/brief.mjs finish ${brief.card.identifier} --log "<wanted> | <done> | <still open>"`);
+        }
+      } catch (e) {
+        logStatus = 'read_error';
+        lines.push(`Project log: could not read ${resolved.logPath} (${e?.code || e?.message || e}).`);
+      }
+    } else {
+      lines.push(`Project log: not checked (${resolved.message}).`);
+    }
+    return {
+      ok: true, card: brief.card.identifier, points: report, missingPoints,
+      logStatus, logPath: resolved.logPath ?? null,
+      ...(existingLine ? { logLine: existingLine } : {}),
+      text: lines.join('\n'),
+    };
+  }
+
+  const rawLog = String(depsOverrides.log);
+  const parts = /[\r\n]/.test(rawLog) ? [] : rawLog.split('|').map(s => s.trim());
+  if (parts.length !== 3 || parts.some(p => !p)) {
+    const errText = 'Invalid --log format: expected "<wanted> | <done> | <still open>" (3 non-empty single-line fields separated by "|").';
+    lines.push(`CANNOT LOG ${brief.card.identifier}: ${errText}`);
+    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'invalid_log', reason: 'invalid_log', text: lines.join('\n') };
+  }
+
+  const dateStr = new Date(deps.clock.now()).toISOString().slice(0, 10);
+  const proofsStr = extractProofRefs(brief, report);
+  const logLine = `- ${dateStr} | ${parts[0]} | ${parts[1]} | Proof: ${proofsStr} | Still open: ${parts[2]}`;
+
+  if (resolved.status !== 'found') {
+    lines.push(`CANNOT LOG ${brief.card.identifier}: ${resolved.message}.`);
+    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: resolved.status, logPath: null, logLine, reason: resolved.status, text: lines.join('\n') };
+  }
+
+  let currentLog;
+  try {
+    currentLog = String(deps.readFile(resolved.logPath, 'utf8'));
+  } catch (e) {
+    const why = e?.code || e?.message || String(e);
+    lines.push(`CANNOT LOG ${brief.card.identifier}: could not read ${resolved.logPath} (${why}). Hand this log line to the project lead to add manually:\n${logLine}`);
+    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'read_error', logPath: resolved.logPath, logLine, reason: why, text: lines.join('\n') };
+  }
+
+  const existing = findCardLogEntry(currentLog, brief.card.identifier);
+  if (existing) {
+    lines.push(`CANNOT LOG ${brief.card.identifier}: ${resolved.logPath} already contains a log entry for ${brief.card.identifier} (${existing}).`);
+    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'duplicate', logPath: resolved.logPath, existingLogLine: existing, reason: 'duplicate', text: lines.join('\n') };
+  }
+
+  const updatedLog = insertLogEntry(currentLog, logLine);
+  try {
+    deps.writeFile(resolved.logPath, updatedLog, 'utf8');
+  } catch (e) {
+    const why = e?.code || e?.message || String(e);
+    lines.push(`CANNOT WRITE ${resolved.logPath} (${why}). Hand this log line to the project lead to add manually:\n${logLine}`);
+    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'write_error', logPath: resolved.logPath, logLine, reason: why, text: lines.join('\n') };
+  }
+
+  lines.push(`Project log updated (${resolved.logPath}):\n${logLine}`);
+  return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: 'written', logPath: resolved.logPath, logLine, text: lines.join('\n') };
+}
+
+/** List recently closed cards (status=done) that do not yet have an entry in their project's Log.md (no LLM calls). */
+export async function runUnlogged(depsOverrides = {}) {
+  const deps = createDeps(depsOverrides);
+  const rawDays = depsOverrides.days !== undefined && depsOverrides.days !== null ? depsOverrides.days : 7;
+  const days = typeof rawDays === 'number' ? rawDays : (String(rawDays).trim() ? Number(String(rawDays).trim()) : NaN);
+  if (!Number.isFinite(days) || days <= 0) {
+    const err = `Invalid --days value "${rawDays}": expected a positive number.`;
+    return { ok: false, reason: 'invalid_days', error: err, text: err };
+  }
+  const dirCheck = resolveProjectLog(null, deps);
+  if (dirCheck.status === 'unset' || dirCheck.status === 'dir-missing') {
+    return { ok: false, reason: dirCheck.status, error: dirCheck.message, text: `unlogged refused: ${dirCheck.message}.` };
+  }
+
+  let companyId = String(deps.company ?? deps.env.STAPLE_COMPANY_ID ?? deps.env.PAPERCLIP_COMPANY_ID ?? '').trim();
+  if (!companyId) {
+    const me = (await boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/agents/me`, deps.token)).body;
+    companyId = String(me?.companyId ?? '').trim();
+    if (!companyId) throw new Error('could not determine companyId from /api/agents/me; pass --company <id>');
+  }
+
+  const closedCards = [];
+  for (let offset = 0; ; offset += 100) {
+    const url = `${deps.baseUrl}/api/companies/${encodeURIComponent(companyId)}/issues?status=done&limit=100&offset=${offset}`;
+    const { body, headers } = await boardRequest(deps.fetchImpl, url, deps.token);
+    const items = Array.isArray(body) ? body : (Array.isArray(body?.issues) ? body.issues : (Array.isArray(body?.items) ? body.items : null));
+    if (!items) throw new Error('unexpected Paperclip issues response');
+    closedCards.push(...items);
+    if (headers.get('X-Paperclip-Has-More') === 'false' || (!Array.isArray(body) && body?.hasMore === false) || items.length < 100) break;
+  }
+
+  const cutoffMs = deps.clock.now() - days * 24 * 60 * 60 * 1000;
+  const recent = closedCards
+    .filter(c => c && c.status === 'done' && (() => { const t = Date.parse(c.completedAt ?? c.updatedAt ?? ''); return Number.isFinite(t) && t >= cutoffMs; })())
+    .sort((a, b) => (Date.parse(b.completedAt ?? b.updatedAt ?? 0) || 0) - (Date.parse(a.completedAt ?? a.updatedAt ?? 0) || 0));
+
+  const projectCache = new Map(), logCache = new Map();
+  const getProject = async projectId => {
+    if (projectCache.has(projectId)) return projectCache.get(projectId);
+    const res = await boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/projects/${encodeURIComponent(projectId)}`, deps.token)
+      .then(r => ({ ok: true, project: r.body }))
+      .catch(e => ({ ok: false, error: e?.message ?? String(e) }));
+    projectCache.set(projectId, res);
+    return res;
+  };
+  const readLogCached = logPath => {
+    if (logCache.has(logPath)) return logCache.get(logPath);
+    let res;
+    try { res = { ok: true, content: String(deps.readFile(logPath, 'utf8')) }; }
+    catch (e) { res = { ok: false, error: e?.code || e?.message || String(e) }; }
+    logCache.set(logPath, res);
+    return res;
+  };
+
+  let loggedCount = 0;
+  const unlogged = [];
+  for (const card of recent) {
+    const id = card.identifier ?? card.id ?? 'unknown';
+    const closedAt = card.completedAt ?? card.updatedAt ?? null;
+    let project = card.project ?? null, projErr = null;
+    if (!project && card.projectId) {
+      const pr = await getProject(card.projectId);
+      if (pr.ok) project = pr.project;
+      else projErr = pr.error;
+    }
+    if (project?.companyId && project.companyId !== companyId) {
+      unlogged.push({ id: card.id, identifier: id, title: card.title ?? '', closedAt, projectName: null, reason: 'cross-company', logPath: null, note: 'project belongs to another company' });
+      continue;
+    }
+    if (projErr) {
+      unlogged.push({ id: card.id, identifier: id, title: card.title ?? '', closedAt, projectName: null, reason: 'project-read-error', logPath: null, note: `could not read project (${projErr})` });
+      continue;
+    }
+    const resolved = resolveProjectLog(project, deps);
+    if (resolved.status !== 'found') {
+      unlogged.push({ id: card.id, identifier: id, title: card.title ?? '', closedAt, projectName: project?.name ?? null, reason: resolved.status, logPath: null, note: resolved.message });
+      continue;
+    }
+    const logRes = readLogCached(resolved.logPath);
+    if (!logRes.ok) {
+      unlogged.push({ id: card.id, identifier: id, title: card.title ?? '', closedAt, projectName: project?.name ?? null, reason: 'log-read-error', logPath: resolved.logPath, note: `could not read ${resolved.logPath} (${logRes.error})` });
+      continue;
+    }
+    if (findCardLogEntry(logRes.content, id)) {
+      loggedCount += 1;
+    } else {
+      unlogged.push({ id: card.id, identifier: id, title: card.title ?? '', closedAt, projectName: project?.name ?? null, reason: 'missing-from-log', logPath: resolved.logPath, note: `missing from ${resolved.logPath}` });
+    }
+  }
+
+  const lines = [`Unlogged closed cards (last ${days} day(s)): ${unlogged.length} unlogged (${recent.length} closed card(s) checked)`];
+  if (!unlogged.length) lines.push('All recently closed cards are logged.');
+  else for (const u of unlogged) lines.push(`- ${u.identifier} | ${u.closedAt ?? 'unknown'} | ${u.projectName ?? '(no project)'} | ${u.title} — ${u.note}`);
+  return { ok: true, days, projectsDir: deps.projectsDir, checkedCount: recent.length, loggedCount, unlogged, text: lines.join('\n') };
 }
 
 export function parseCli(argv) {
-  const opts = { json: false }, pos = [], flagMap = { '--agent': 'agent', '--card': 'card', '--board': 'board', '--company': 'company', '--key': 'keyFile' };
+  const opts = { json: false }, pos = [];
+  const flagMap = { '--agent': 'agent', '--card': 'card', '--board': 'board', '--company': 'company', '--key': 'keyFile', '--projects-dir': 'projectsDir', '--log': 'log', '--days': 'days' };
   for (let i = 0; i < argv.length; i++) {
     const w = argv[i];
     if (w === '--json') opts.json = true;
-    else if (flagMap[w] && argv[i + 1]) opts[flagMap[w]] = argv[++i];
+    else if (flagMap[w] && i + 1 < argv.length) opts[flagMap[w]] = argv[++i];
     else if (w.startsWith('--')) throw new Error(`unknown or incomplete option: ${w}`);
     else pos.push(w);
   }
@@ -644,14 +994,15 @@ export function parseCli(argv) {
 
 export async function main(argv, depsOverrides = {}, out = process.stdout, err = process.stderr) {
   const { opts, pos } = parseCli(argv);
-  const deps = { ...depsOverrides, board: opts.board ?? depsOverrides.board, company: opts.company ?? depsOverrides.company, keyFile: opts.keyFile ?? depsOverrides.keyFile };
+  const deps = { ...depsOverrides, board: opts.board ?? depsOverrides.board, company: opts.company ?? depsOverrides.company, keyFile: opts.keyFile ?? depsOverrides.keyFile, ...(opts.projectsDir !== undefined ? { projectsDir: opts.projectsDir } : {}) };
   let res;
   if (opts.card && !opts.agent) throw new Error('usage: --card <card> requires --agent <name>');
   if (opts.agent) { if (pos.length) throw new Error('usage: brief.mjs --agent <name> [--card <card>] [--json]'); res = await runAgentBriefs(opts.agent, { ...deps, card: opts.card ?? deps.card }); }
   else if (pos[0] === 'serves') { if (pos.length < 4) throw new Error('usage: brief.mjs serves <card> <point> "<what I\'m about to do>" [--json]'); res = await runServes(pos[1], pos[2], pos.slice(3).join(' '), deps); }
-  else if (pos[0] === 'finish') { if (pos.length !== 2) throw new Error('usage: brief.mjs finish <card> [--json]'); res = await runFinish(pos[1], deps); }
+  else if (pos[0] === 'finish') { if (pos.length !== 2) throw new Error('usage: brief.mjs finish <card> [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]'); res = await runFinish(pos[1], { ...deps, ...(opts.log !== undefined ? { log: opts.log } : {}) }); }
+  else if (pos[0] === 'unlogged') { if (pos.length !== 1) throw new Error('usage: brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]'); res = await runUnlogged({ ...deps, ...(opts.days !== undefined ? { days: opts.days } : {}) }); }
   else if (pos.length === 1) res = await runBrief(pos[0], deps);
-  else throw new Error('usage: brief.mjs <card> | --agent <name> | serves <card> <point> "<work>" | finish <card> [--json]');
+  else throw new Error('usage: brief.mjs <card> | --agent <name> | serves <card> <point> "<work>" | finish <card> [--log "..."] | unlogged [--days N] [--json]');
   if (opts.json) out.write(`${JSON.stringify(res, null, 2)}\n`);
   else (res.ok ? out : err).write(`${res.text ?? res.error}\n`);
   return res.ok ? 0 : 1;
