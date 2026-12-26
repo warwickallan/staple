@@ -35,3 +35,10 @@ The file is a plain script that sets `window.jarvisLook = ({ canvas, orb, still 
 - `down()`: true while a stopped picture is still settling back. The caption waits for it to be false before it says Ready.
 
 The page's own clock calls these, so a look has no timers or listeners. The look also draws the name JARVIS: while it's in, the page sets `canvas.dataset.name = "on"` and hides its own name and state signs. They come back with the globe. The caption and brain label stay the page's.
+
+## How long each spoken line took
+The screen adds one record for each line it is asked to speak: `{"at": "2026-12-27T09:14:02Z", "first_s": 0.71, "total_s": 2.3, "result": "ok"}`. Times and result only: no words, chat names or ids. It's `voice-times.jsonl` in the screen's own `plugin-data` folder, under the Hermes home the screen is started with (`--hermes-home` or `JARVIS_HERMES_HOME`).
+- `at`: when the line was asked for (UTC). `first_s`: seconds from then to the first sound leaving the Beast, or `null` if there was none. `total_s`: seconds until it ended.
+- `result`: `ok`; `failed` (the voice refused, broke or was cut short); or `stopped` (the page left first: Stop, a newer line, or a browser holding its sound back). A line stopped before any sound is still written.
+
+Records over 30 days old go when the next line is spoken. If a record can't be written, JARVIS still speaks.

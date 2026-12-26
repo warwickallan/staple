@@ -4765,6 +4765,118 @@ with tempfile.TemporaryDirectory() as d:
   if (unreadable) assert.deepEqual(unreadable, nothing);
 });
 
+test('jarvis gui: #457 every spoken line leaves its times and how it ended, never its words, and JARVIS speaks without the record', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, socket, sys, tempfile, threading, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import httpx, uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import Response, StreamingResponse
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+servers = []
+def serve(app):
+    p = port(); srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=p, log_level="critical"))
+    t = threading.Thread(target=srv.run, daemon=True); t.start(); servers.append((srv, t))
+    while not srv.started: time.sleep(0.02)
+    return f"http://127.0.0.1:{p}"
+
+voice = FastAPI()
+@voice.post("/v1/audio/speech")
+async def speech(req: Request):
+    line = (await req.json())["input"]
+    if "refuse" in line: return Response("the voice is out of memory", status_code=500)
+    async def sound():
+        if "wait" in line: await asyncio.sleep(3)
+        await asyncio.sleep(0.3)
+        yield bytes(9600)
+        if "short" in line: return
+        if "break" in line: raise RuntimeError("made up")
+        await asyncio.sleep(3 if "long" in line else 0.3)
+        yield bytes(96000)
+    return StreamingResponse(sound())
+
+with tempfile.TemporaryDirectory() as d:
+    home = Path(d) / "home"; home.mkdir()
+    (home / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    slow = {"auth": 0}
+    async def auth(req):
+        await asyncio.sleep(slow["auth"])
+        return "signed-out" not in req.headers
+    make = lambda url: serve(create_app(hermes_home=home, webapp_url="http://127.0.0.1:9", ws_upstream_url="ws://127.0.0.1:9", voice_url=url, auth_checker=auth))
+    screen, off = make(serve(voice) + "/v1"), make("http://127.0.0.1:9/v1")
+    log = home / "plugin-data" / "jarvis-screen" / "voice-times.jsonl"
+    rows = lambda: [json.loads(x) for x in log.read_text().splitlines()] if log.is_file() else []
+    out = {}
+    def say(text, leave=None, base=screen, headers={}):
+        got = [0, 0]
+        async def go():
+            async with httpx.AsyncClient(timeout=20) as c:
+                async with c.stream("POST", base + "/jarvis-api/voice/tts", json={"text": text, "full": True}, headers=headers) as r:
+                    got[0] = r.status_code
+                    async for b in r.aiter_bytes(): got[1] += len(b)
+        async def run():
+            try: await asyncio.wait_for(go(), leave)
+            except (asyncio.TimeoutError, httpx.HTTPError): pass
+        asyncio.run(run()); return got
+    def line(name, *a, **k):
+        n, t = len(rows()), time.time(); got = say(*a, **k)
+        end = time.time() + 6
+        while len(rows()) == n and time.time() < end: time.sleep(0.05)
+        new = rows()[n:]
+        out[name] = {"got": got, "new": new, "late": [round(datetime.fromisoformat(r["at"].replace("Z", "+00:00")).timestamp() - t, 2) for r in new]}
+    line("whole", "Secretword one")
+    line("no words to say", "...")
+    line("stopped before sound", "Secretword wait", leave=1.2)
+    line("stopped part-way", "Secretword long", leave=1.2)
+    line("voice refuses", "Secretword refuse")
+    line("cut short", "Secretword short " + "and on " * 10)
+    line("voice breaks", "Secretword break")
+    line("voice off", "Secretword", base=off)
+    slow["auth"] = 1
+    line("gone before the sign-in check", "Secretword", leave=0.4)
+    slow["auth"] = 0
+    n = len(rows())
+    out["not lines"] = [say("Secretword", headers={"signed-out": "1"})[0], say("  ")[0]]
+    time.sleep(0.3); out["not lines"].append(len(rows()) - n)
+    out["words kept"] = "ecretword" in log.read_text()
+    out["mode"] = oct(log.stat().st_mode & 0o777)
+    ago = lambda days: json.dumps({"at": (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ"), "first_s": days, "total_s": 1, "result": "ok"}) + "\\n"
+    log.write_text(ago(31) + ago(30.1) + "half a li\\n" + ago(29) + ago(1))
+    say("Secretword"); time.sleep(0.3)
+    out["kept"] = [r["first_s"] for r in rows()][:-1]; out["files"] = sorted(x.name for x in log.parent.iterdir())
+    log.unlink(); log.mkdir()
+    out["no record possible"] = say("Secretword")
+    for srv, t in servers: srv.should_exit = True   # so nothing is still writing when the folder goes
+    for srv, t in servers: t.join(10)
+    print(json.dumps(out))
+`);
+  const sound = 105600, one = (name) => { assert.equal(res[name].new.length, 1, `${name}: one record`); return res[name].new[0]; };
+  for (const [name, result, heard] of [['whole', 'ok', true], ['no words to say', 'ok', true], ['stopped before sound', 'stopped', false], ['stopped part-way', 'stopped', true],
+    ['voice refuses', 'failed', false], ['cut short', 'failed', true], ['voice breaks', 'failed', true], ['voice off', 'failed', false], ['gone before the sign-in check', 'stopped', false]]) {
+    const r = one(name);
+    assert.deepEqual(Object.keys(r), ['at', 'first_s', 'total_s', 'result'], name);
+    assert.equal(r.result, result, name);
+    assert.equal(r.first_s !== null, heard, `${name}: first sound ${r.first_s}`);
+    assert.ok(res[name].late[0] > -1.01 && res[name].late[0] < 0.3, `${name}: the time is when it was asked for, not when it ended (${res[name].late[0]})`);
+  }
+  assert.deepEqual(res.whole.got, [200, sound]);
+  const w = one('whole');
+  assert.ok(w.first_s >= 0.3 && w.first_s < 0.6 && w.total_s >= 0.6 && w.total_s < 1.2, JSON.stringify(w));
+  assert.ok(one('stopped before sound').total_s < 2, 'written when it was stopped');
+  assert.deepEqual(res['not lines'], [401, 400, 0]);
+  assert.equal(res['words kept'], false);
+  assert.equal(res.mode, '0o600');
+  assert.deepEqual(res.kept, [29, 1]);
+  assert.deepEqual(res.files, ['voice-times.jsonl']);
+  assert.deepEqual(res['no record possible'], [200, sound]);
+});
+
 // A stand-in look: it draws nothing, and writes down what it is asked. `bad` names what goes wrong with it, and is read at every call.
 async function private402({ bad = {}, idle = 5, ...opts } = {}) {
   const s = await moving402(opts), calls = [];

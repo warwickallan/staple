@@ -27,6 +27,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 import httpx
 import uvicorn
+from starlette.requests import ClientDisconnect
 import websockets
 import yaml
 
@@ -55,6 +56,8 @@ APP_FILES = {
 
 # A look for the screen that's kept on this machine and never in the repo: <hermes home>/private-look/look.js
 PRIVATE_LOOK_MAX = 512 * 1024
+
+VOICE_TIMES_DAYS = 30
 
 CARD_ID_RE = __import__("re").compile(r"\b([A-Z]{2,6}-\d+)\b")
 _RE = __import__("re")
@@ -614,6 +617,50 @@ def _remember_shortened(hermes_home: Path, active_session_id: str, at: float) ->
         tmp.replace(path)
     except OSError:
         pass   # the page then says the time isn't known
+
+
+def _note_spoken_line(hermes_home: Path, asked: float, first_s: float | None, total_s: float, result: str) -> None:
+    """One record for each spoken line (#457): when it was asked for, how long it took and how it ended. Never its words or its chat."""
+    path = hermes_home / "plugin-data" / "jarvis-screen" / "voice-times.jsonl"
+
+    def stamp(at: float) -> str:
+        return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def is_kept(line: str) -> bool:
+        try:
+            return json.loads(line)["at"] >= oldest
+        except (ValueError, KeyError, TypeError):
+            return False
+
+    def add(to: Path, text: str) -> None:
+        with open(os.open(to, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as f:
+            f.write(text)
+
+    try:
+        oldest = stamp(time.time() - VOICE_TIMES_DAYS * 86400)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            with path.open(encoding="utf-8") as f:
+                due = not is_kept(f.readline())
+            if due:
+                tmp = path.with_suffix(".tmp")
+                tmp.unlink(missing_ok=True)
+                add(tmp, "".join(x for x in path.read_text(encoding="utf-8").splitlines(keepends=True) if is_kept(x)))
+                tmp.replace(path)
+        add(path, json.dumps({"at": stamp(asked), "first_s": first_s, "total_s": total_s, "result": result}) + "\n")
+    except (OSError, ValueError):
+        pass   # JARVIS speaks with or without the record
+
+
+class _SpokenLine(StreamingResponse):
+    """Tells `ended` when the line is over, however it ended: a page can leave before the first sound, or before the sound is even asked for."""
+    ended: Callable[[], None]
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.ended()
 
 
 def _recorded_shortened_at(hermes_home: Path, session_id: str, summary_id: int | None) -> float | None:
@@ -1868,8 +1915,13 @@ def create_app(
 
     @app.post("/jarvis-api/voice/tts")
     async def voice_tts(req: Request) -> StreamingResponse:
+        asked, began = time.time(), time.monotonic()
         await require_api_auth(req)
-        body = await req.json()
+        try:
+            body = await req.json()
+        except ClientDisconnect:   # stopped while the sign-in was being checked
+            _note_spoken_line(home, asked, None, round(time.monotonic() - began, 3), "stopped")
+            raise
         text = str(body.get("text") or "").strip()
         if not text:
             raise HTTPException(400, "Missing text")
@@ -1878,19 +1930,37 @@ def create_app(
         else:
             spoken, remaining = summarize_for_speech(text, max_sentences=3, max_chars=240)
 
-        async def _stream():
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                async with client.stream(
-                    "POST",
-                    f"{voice_url}/audio/speech",
-                    json={"model": "kokoro", "voice": "jarvis", "input": spoken, "response_format": "pcm"},
-                ) as r:
-                    async for chunk in r.aiter_bytes(chunk_size=4096):
-                        if await req.is_disconnected():
-                            break
-                        yield chunk
+        first_s: float | None = None
+        result = "stopped"   # unless the sound gets to its own end
 
-        return StreamingResponse(
+        def since() -> float:
+            return round(time.monotonic() - began, 3)
+
+        async def _stream():
+            nonlocal first_s, result
+            size = 0
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{voice_url}/audio/speech",
+                        json={"model": "kokoro", "voice": "jarvis", "input": spoken, "response_format": "pcm"},
+                    ) as r:
+                        async for chunk in r.aiter_bytes(chunk_size=4096):
+                            if await req.is_disconnected():
+                                return
+                            if first_s is None and r.status_code < 400:
+                                first_s = since()
+                            size += len(chunk)
+                            yield chunk
+                # Too little sound for the words means it was cut short: the page's own rule, at 24,000 two-byte samples a second.
+                short = size / 48000 < sum(c.isalnum() for c in spoken) / 35
+                result = "failed" if r.status_code >= 400 or short else "ok"
+            except Exception:
+                result = "failed"
+                raise
+
+        line = _SpokenLine(
             _stream(),
             media_type="application/octet-stream",
             headers={
@@ -1898,6 +1968,8 @@ def create_app(
                 "X-Jarvis-Spoken-Chars": str(len(spoken)),
             },
         )
+        line.ended = lambda: _note_spoken_line(home, asked, first_s, since(), result)
+        return line
 
     @app.websocket("/api/ws")
     async def proxy_hermes_ws(ws: WebSocket) -> None:
