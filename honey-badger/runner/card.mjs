@@ -24,7 +24,7 @@ export const TIMES = {      // seconds
   start: 15,      // after a restart, jobs already under way get this long to say so before anyone else gets a turn
   idle: 120,      // a called model keeps its turn this long after its last call, if nobody is waiting...
   linger: 5,      // ...and this long if somebody is, so a run of calls doesn't queue for each one...
-  hold: 600,      // ...but after this long new calls go to the back of the line
+  hold: 300,      // ...but after this long new calls go to the back of the line
   wait: 600,      // a call that has waited this long is refused, with the reason
   doubt: 5,       // ...and one is refused after this long if it can't be told what the card is doing
   unused: 120,    // a model in the way that nobody here asked for is unloaded when it hasn't been used for this long...
@@ -128,7 +128,7 @@ export class Card {
     const lost = [[gaming === undefined, 'the game guard'], [loaded === null, 'Ollama'], [free === null, 'the graphics card']].filter(([x]) => x).map(([, n]) => n);
     if (gaming) return ['game', gaming];
     if (lost.length) return ['unknown', `can't read ${lost.join(' and ')}`];
-    const ours = () => this.turn?.model === model;          // the turn is for calls to the ready model
+    const own = (t) => t?.model === model && !t.job, ours = () => own(this.turn);     // the turn is for calls to the ready model; a job for it takes a turn like any other
     if ((here || loading) && (!this.turn || ours()) && free < s.spare_mib) { this.turn = null; return ['jarvis', 'JARVIS is short of room on the card']; }
     // What is in the way of a model that needs this much: everything else on the card, but not a small one there is room beside.
     const inWay = (name, needs) => loaded.filter((m) => m.name !== name && m.name !== model && m.mib > 0 && !(m.mib <= s.small_mib && (free >= needs + s.spare_mib || free + m.mib < needs + s.spare_mib)));
@@ -139,14 +139,14 @@ export class Card {
       const beside = (t) => !t.job && this.small(t.model, s) && (loading || (here && (loaded.some((m) => m.name === t.model) || free >= this.sizes.get(t.model) + s.spare_mib)));
       const line = [...this.turns.values()].filter((t) => !beside(t)).sort((a, b) => a.asked - b.asked);
       const next = line.find((t) => t.going)                  // one that was under way when this restarted goes on
-        ?? line.find((t) => t.model !== model || this.tightAt === null || now - this.tightAt < this.t.tight);
+        ?? line.find((t) => !own(t) || this.tightAt === null || now - this.tightAt < this.t.tight);
       if (next) {
         // The state was already something else last time, so no new call has gone to the ready model since `loaded` was read.
         const clear = !['ready', 'loading', 'off'].includes(this.told.state) && !loading && ![...this.calls].some((c) => c.ready || c.small);
-        const block = next.model === model ? others : inWay(next.model, loaded.some((m) => m.name === next.model) ? 0 : this.sizes.get(next.model) ?? Infinity);
-        const alone = !block.length && (next.model === model || !here);
+        const block = own(next) ? others : inWay(next.model, loaded.some((m) => m.name === next.model) ? 0 : this.sizes.get(next.model) ?? Infinity);
+        const alone = !block.length && (own(next) || !here);
         if (!next.going && now - this.started < this.t.start) return ['job', 'just started: giving a job already under way time to say so'];
-        if (!next.going && !(alone && (clear || next.model === model))) {
+        if (!next.going && !(alone && (clear || own(next)))) {
           this.late(block, now); return ['job', block.length ? `making room for ${next.who}: ${names(block)} is still loaded` : `making room for ${next.who}`];
         }
         this.turn = next; next.granted = now;
@@ -203,7 +203,7 @@ export class Card {
       if (state === 'loading' || now - this.renewed >= this.t.renew) { this.ollama.load(s.model, this.t.lease); this.renewed = now; }
     } else if (ours.size) {
       this.ollama.stopLoading();
-      for (const m of ours) if ((m === want || this.turn?.model !== m) && (!loaded || has(m))) this.ollama.unload(m);
+      for (const m of ours) if (((m === want && !this.turn?.job) || this.turn?.model !== m) && (!loaded || has(m))) this.ollama.unload(m);
     }
     const there = !loaded || [...ours].some(has);
     if (!keep && ['ready', 'loading'].includes(this.told.state)) this.leaving = now;
@@ -241,7 +241,7 @@ export class Card {
     this.turns.delete(t.id);
     if (this.turn !== t) return;
     this.turn = null;
-    if (!this.isReady(t.model) && (t.job || !this.small(t.model, this.told))) this.ollama.unload(t.model);
+    if (t.job || (!this.isReady(t.model) && !this.small(t.model, this.told))) this.ollama.unload(t.model);
   }
 
   // A job that talks to Ollama itself: asking again is how it stays alive. `going` says it's already running.

@@ -169,6 +169,16 @@ test('a job that dies holding the card loses its turn', async (t) => {
   await x.done('A'); await x.done('B'); await x.ready();
 });
 
+test('a job may ask for the ready model itself, and has it alone', async (t) => {
+  const x = await setUp(t); x.o.unload_s = 0.2; await x.ready();
+  await x.until(async () => (await x.turn('A', READY)).go, 3);
+  await send(`${x.o.url}/api/generate`, { model: READY });                                               // the job's own load
+  const beat = setInterval(() => x.turn('A', READY, true), 200); t.after(() => clearInterval(beat));
+  const call = x.call(CODER); await x.never(() => !x.o.has(READY), T.hold); assert.ok(!x.o.has(CODER));
+  clearInterval(beat); await x.done('A'); assert.equal((await call).status, 200);
+  await x.ready(); assert.deepEqual(x.o.clash, []);
+});
+
 test('no turn is given while a game is on', async (t) => {
   const x = await setUp(t); x.game(true);
   await x.until(() => x.gate.card.show().state === 'game');
