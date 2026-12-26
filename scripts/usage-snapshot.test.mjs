@@ -9,22 +9,43 @@ import { defaultUsageDir } from './usage-dir.mjs';
 import {
   DEFAULT_USAGE_DIR, DEFAULT_USAGE_HISTORY, POOLS, PRICES_GBP_PER_MONTH, STALE_AFTER_MS, USAGE_HISTORY_FILENAME,
   appendUsageHistory, buildHistoryEntry, buildSnapshot, parseSnapshotArgs, runSnapshot,
-  usageDir, valueLeftGBP, writeSnapshot,
+  PRICE_CHANGES, pricesOn, usageDir, valueLeftGBP, writeSnapshot,
 } from './usage-snapshot.mjs';
 
 const script = fileURLToPath(new URL('./usage-snapshot.mjs', import.meta.url));
 const repoRoot = dirname(dirname(script));
 const NOW = new Date('2026-12-12T15:00:00.000Z');
 
-test('monthly prices: Claude £200, OpenAI £20, Grok £30, and one £80 Antigravity plan shared by its two allowances', () => {
+test('monthly prices: Claude £200, OpenAI £100, Grok £30, and one £60 Antigravity plan shared by its two allowances', () => {
   assert.equal(PRICES_GBP_PER_MONTH.anthropic, 200);
-  assert.equal(PRICES_GBP_PER_MONTH.openai, 20);
+  assert.equal(PRICES_GBP_PER_MONTH.openai, 100);
   assert.equal(PRICES_GBP_PER_MONTH.grok, 30);
   assert.equal(PRICES_GBP_PER_MONTH['meta-muse'], 0);
-  // google-gemini and google-thirdparty (Claude/GPT) are two allowances on ONE £80 plan: together £80, never £160.
-  assert.equal(PRICES_GBP_PER_MONTH['google-gemini'] + PRICES_GBP_PER_MONTH['google-thirdparty'], 80);
-  assert.equal(PRICES_GBP_PER_MONTH['google-gemini'], 40);
-  assert.equal(PRICES_GBP_PER_MONTH['google-thirdparty'], 40);
+  // google-gemini and google-thirdparty (Claude/GPT) are two allowances on ONE £60 plan: together £60, never £120.
+  assert.equal(PRICES_GBP_PER_MONTH['google-gemini'] + PRICES_GBP_PER_MONTH['google-thirdparty'], 60);
+  assert.equal(PRICES_GBP_PER_MONTH['google-gemini'], 30);
+  assert.equal(PRICES_GBP_PER_MONTH['google-thirdparty'], 30);
+});
+
+test('a day keeps the price it had: OpenAI and Antigravity change on 26 December 2026, and nothing before it moves', () => {
+  const four = (when) => { const p = pricesOn(when); return [p.anthropic, p.openai, p.grok, p['google-gemini'] + p['google-thirdparty']]; };
+  assert.deepEqual(four(new Date('2026-11-01T00:00:00Z')), [200, 20, 30, 80]);
+  assert.deepEqual(four(new Date('2026-12-25T23:59:59.999Z')), [200, 20, 30, 80]);
+  assert.deepEqual(four(Date.parse('2026-12-26T00:00:00Z')), [200, 100, 30, 60]);
+  assert.deepEqual(pricesOn(new Date('2027-02-01T00:00:00Z')), PRICES_GBP_PER_MONTH);
+  for (const c of PRICE_CHANGES) assert.deepEqual(Object.keys(c.prices), Object.keys(PRICES_GBP_PER_MONTH), 'every change prices every plan');
+  assert.deepEqual(PRICE_CHANGES.map((c) => c.from), PRICE_CHANGES.map((c) => c.from).toSorted((a, b) => (a ?? '').localeCompare(b ?? '')), 'oldest first');
+});
+
+test('money left is worked out at the price on the day of the snapshot', () => {
+  for (const [day, price] of [['2026-12-25', 20], ['2026-12-26', 100]]) {
+    const dir = tempDir();
+    try {
+      writeFileSync(join(dir, 'openai.json'), JSON.stringify({ pool: 'openai', source: 'test', fetchedAt: `${day}T11:00:00.000Z`, confidence: 'live', windows: [{ kind: 'seven_day', usedPercent: 50, resetsAt: '2026-12-30T00:00:00.000Z' }] }));
+      const row = pool(buildSnapshot({ dir, now: new Date(`${day}T12:00:00.000Z`) }), 'openai');
+      assert.equal(row.priceGBPPerMonth, price); assert.equal(row.valueLeftGBP, valueLeftGBP(price, 50));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 function tempDir() {

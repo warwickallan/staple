@@ -39,18 +39,24 @@ export const DEFAULT_USAGE_HISTORY = join(DEFAULT_USAGE_DIR, USAGE_HISTORY_FILEN
 export const POOLS = Object.freeze([
   'anthropic', 'openai', 'grok', 'google-gemini', 'google-thirdparty', 'meta-muse',
 ]);
-// Monthly prices (Marley, 16 Dec 2026): Claude £200, OpenAI £20, Grok £30, Antigravity £80. Stated prices, not live quotes.
-// Antigravity is ONE £80 plan with two allowances: google-gemini (Gemini) and google-thirdparty (Claude/GPT). The table
-// is per pool, so the plan is split £40 + £40: each allowance's money left is half the plan's, and adding the two
-// pools never counts £160. Meta Muse is a free plan.
-export const PRICES_GBP_PER_MONTH = Object.freeze({
-  anthropic: 200,
-  openai: 20,
-  grok: 30,
-  'google-gemini': 40,
-  'google-thirdparty': 40,
-  'meta-muse': 0,
-});
+// Monthly prices, each from the day it began (UTC). Stated prices, not live quotes. When a plan changes, add a line; never
+// change an old one, so work done before it keeps the price it had.
+// - Marley, 16 Dec 2026: Claude £200, OpenAI £20, Grok £30, Antigravity £80.
+// - Warwick, 26 Dec 2026: ChatGPT went from Plus to Pro (£100), and £20 comes off Antigravity (£60).
+// Antigravity is ONE plan with two allowances: google-gemini (Gemini) and google-thirdparty (Claude/GPT). The table is per
+// pool, so the plan is split in half: adding the two pools gives the plan's price, never twice it. Meta Muse is a free plan.
+const FIRST_PRICES = { anthropic: 200, openai: 20, grok: 30, 'google-gemini': 40, 'google-thirdparty': 40, 'meta-muse': 0 };
+export const PRICE_CHANGES = Object.freeze([
+  Object.freeze({ from: null, prices: Object.freeze(FIRST_PRICES) }),
+  Object.freeze({ from: '2026-12-26', prices: Object.freeze({ ...FIRST_PRICES, openai: 100, 'google-gemini': 30, 'google-thirdparty': 30 }) }),
+]);
+/** The prices now, for anything that has no day of its own. */
+export const PRICES_GBP_PER_MONTH = PRICE_CHANGES.at(-1).prices;
+/** The prices on a day: a Date or milliseconds. */
+export function pricesOn(when) {
+  const day = new Date(when).toISOString().slice(0, 10);
+  return PRICE_CHANGES.findLast((c) => c.from === null || c.from <= day).prices;
+}
 export const STALE_AFTER_MS = 2 * 60 * 60 * 1000;
 export const WEEKS_PER_MONTH = 4.33;
 const MAX_SOURCE_CHARS = 256 * 1024;
@@ -212,8 +218,8 @@ function readingFrom(input, now) {
     meteredLimits: input.meteredLimits ?? 'unknown',
     stale: staleAt(fetchedMs, resetMs, now),
     window: input.window,
-    priceGBPPerMonth: PRICES_GBP_PER_MONTH[input.pool],
-    valueLeftGBP: weeklyValue(input.window, PRICES_GBP_PER_MONTH[input.pool], input.remainingPercent),
+    priceGBPPerMonth: pricesOn(now)[input.pool],
+    valueLeftGBP: weeklyValue(input.window, pricesOn(now)[input.pool], input.remainingPercent),
     hoursToReset,
     fiveHour,
     bites: fiveBites ? 'five_hour' : input.window,
@@ -299,7 +305,7 @@ function poolFileReading(doc, pool, now) {
     if (meteredLimits === 'unknown' || !meteredLimits.length) return null;
     const fetchedMs = poolFetchedMs;
     return {
-      ...unknownPool(pool),
+      ...unknownPool(pool, now),
       source,
       fetchedAt: fetchedMs === null ? 'unknown' : new Date(fetchedMs).toISOString(),
       confidence,
@@ -363,7 +369,7 @@ function manualReadings(doc, now) {
   return found;
 }
 
-function unknownPool(pool) {
+function unknownPool(pool, now) {
   return {
     pool,
     remainingPercent: 'unknown',
@@ -375,7 +381,7 @@ function unknownPool(pool) {
     meteredLimits: 'unknown',
     stale: false,
     window: 'unknown',
-    priceGBPPerMonth: PRICES_GBP_PER_MONTH[pool],
+    priceGBPPerMonth: pricesOn(now)[pool],
     valueLeftGBP: 'unknown',
     hoursToReset: 'unknown',
     fiveHour: 'unknown',
@@ -434,7 +440,7 @@ export function buildSnapshot({ dir, now }) {
   if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new Error('now must be a valid Date');
   const manual = manualReadings(readJson(dir, 'manual.json'), now);
   const rows = POOLS.map((pool, index) => ({
-    ...(chooseReading(poolFileReading(readJson(dir, `${pool}.json`), pool, now), manual.get(pool)) ?? unknownPool(pool)),
+    ...(chooseReading(poolFileReading(readJson(dir, `${pool}.json`), pool, now), manual.get(pool)) ?? unknownPool(pool, now)),
     index,
   }));
   rows.sort(compareRows);
