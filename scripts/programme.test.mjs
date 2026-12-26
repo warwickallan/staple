@@ -1894,6 +1894,7 @@ test('STA-353: from its start date Codex can be asked, is told how to answer, an
   assert.match(readyCase({ built: 'Rook (GPT-5)', plan: planAt(10) }).go('--to', 'Codex').text, /Codex's verdict wouldn't count here/);
   const cap = readyCase({ repo: CAP, built: 'Percy (Claude)', plan: planAt(10) }).go('--to', 'Codex');
   assert.equal(cap.code, 1); assert.match(cap.text, /wouldn't count here/);
+  for (const name of ['Codex', 'Codex, GPT-6.2 Sol', 'Booboo', 'Beauty, fresh']) for (const v of ['PASS', 'FAIL']) has(checkProblems(capJob({ pr: pr({ body: 'Built by: Percy (Claude)' }), comments: [capSays(name, v, 'marley-wa[bot]')] })), /no checker's verdict yet: (Codex|Booboo|Beauty)'s doesn't count/);
   assert.match(rulesText(), /From 2026-12-26, Codex \(GPT\) may check when Gemini's allowance is out, and from 2027-01-05 it takes over/);
 });
 
