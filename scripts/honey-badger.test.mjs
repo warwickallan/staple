@@ -36,11 +36,11 @@ async function startRunner(dir, installed, usual = '', layers = '') {
   setCard(20e9, 3);
   const aider = path.join(dir, process.platform === 'win32' ? 'aider.cmd' : 'aider');
   fs.writeFileSync(aider, process.platform === 'win32' ? `@echo off\r\n"${PY}" "${stub}" %*\r\n` : `#!/bin/sh\nexec ${PY} "${stub}" "$@"\n`, { mode: 0o755 });
-  const boot = `import sys,threading\nsys.path.insert(0,${JSON.stringify(RUNNER)})\nimport hb_runner as hb\nhb.guard_state=lambda:{"gaming":False}\nimport json\nhb.graphics_card=lambda:json.load(open(${JSON.stringify(card)}))\nthreading.Thread(target=hb.worker,daemon=True).start()\ns=hb.ThreadingHTTPServer(("127.0.0.1",0),hb.H)\nprint(s.server_address[1],flush=True)\ns.serve_forever()`;
+  const boot = `import sys,threading\nsys.path.insert(0,${JSON.stringify(RUNNER)})\nimport hb_runner as hb\nhb.GUARD_STATE=${JSON.stringify(path.join(dir, 'guard-state.json'))}\nhb.CARD_ASKS=${JSON.stringify(path.join(dir, 'asks'))}\nreal=hb.guard_state\nhb.guard_state=lambda:real() or {"gaming":False}\nimport json\nhb.graphics_card=lambda:json.load(open(${JSON.stringify(card)}))\nthreading.Thread(target=hb.worker,daemon=True).start()\ns=hb.ThreadingHTTPServer(("127.0.0.1",0),hb.H)\nprint(s.server_address[1],flush=True)\ns.serve_forever()`;
   const { NODE_TEST_CONTEXT, ...env } = process.env;   // or the job's own `node --test` reports to this run and prints no counts
   const p = spawn(PY, ['-B', '-c', boot], { env: { ...env, HB_HOME: dir, HB_AIDER: aider, SKY_EMBED_URL: ollama.url, HB_TOOL: usual, HB_LAYERS: layers }, stdio: ['ignore', 'pipe', 'inherit'] });
   const port = await new Promise((ok, no) => { p.stdout.once('data', (d) => ok(String(d).trim())); p.once('exit', () => no(new Error('the runner did not start'))); });
-  return { url: `http://127.0.0.1:${port}`, home: dir, loaded, preloads, setCard, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
+  return { url: `http://127.0.0.1:${port}`, ollama: ollama.url, home: dir, loaded, preloads, setCard, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
     // let a job in flight finish, or its git and node outlive the runner and hold the folder open
     for (let n = 0; n < 80; n++) { await new Promise((ok) => setTimeout(ok, 250)); if (!(await (await fetch(`http://127.0.0.1:${port}/health`)).json()).running) break; }
     const gone = new Promise((ok) => p.once('exit', ok)); p.kill(); await gone; ollama.s.close(); ollama.s.closeAllConnections(); } };
@@ -281,6 +281,30 @@ test('a job waits while something else needs the graphics card, says so once, an
   assert.equal((await x.tick()).phase, 'started');
   assert.equal((await x.finish()).ok, true);
   assert.deepEqual([...x.runner.loaded], ['small-model']);
+});
+
+test('beside a model kept ready, a job asks for its turn: the model leaves, the job runs alone, the model comes back', async (t) => {
+  const x = await setUp(t, { cards: [['ONE-1', FIRST]] }), at = (n) => path.join(x.runner.home, n);
+  fs.mkdirSync(at('asks'));
+  fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: 'ready:35b', layers: 24, context: 32768, needs_mib: 13100, spare_mib: 1500 }));
+  fs.writeFileSync(at('game'), '');
+  // A stand-in for the game guard, with the real rule in it.
+  const guard = spawn(PY, ['-B', '-c', `import sys,os,time\nsys.path.insert(0,${JSON.stringify(RUNNER)})\nimport card\ncard.QUIET=1\nk=card.Keeper(${JSON.stringify(at('ready-model.json'))},${JSON.stringify(at('asks'))},card.Ollama(${JSON.stringify(x.runner.ollama)}),lambda:20000)\nwhile True:\n g=os.path.exists(${JSON.stringify(at('game'))})\n card.write_json(${JSON.stringify(at('guard-state.json'))},{"gaming":g,"card":k.tick(g)})\n time.sleep(.2)`], { stdio: ['ignore', 'ignore', 'inherit'] });
+  t.after(() => guard.kill());
+  const until = async (ok) => { for (let n = 0; n < 60 && !ok(); n++) await new Promise((r) => setTimeout(r, 200)); assert.ok(ok(), JSON.stringify([...x.runner.loaded])); };
+  await until(() => fs.existsSync(at('guard-state.json')));
+  assert.equal((await x.tick()).phase, 'deferred', 'a game still comes first');
+  fs.rmSync(at('game'));
+  await until(() => x.runner.loaded.has('ready:35b'));
+  assert.equal((await x.tick()).phase, 'started');
+  assert.deepEqual([...x.runner.loaded].filter((m) => m === 'ready:35b'), [], 'the ready model left first');
+  assert.equal((await x.finish()).ok, true);
+  await until(() => x.runner.loaded.has('ready:35b'));
+  assert.deepEqual([[...x.runner.loaded], fs.readdirSync(at('asks'))], [['ready:35b'], []]);
+});
+
+test('the making-room rule holds with made-up games, jobs, gate calls and restarts', () => {
+  execFileSync(PY, ['-B', path.join(RUNNER, 'test_card.py')], { stdio: ['ignore', 'ignore', 'inherit'] });
 });
 
 test('after an hour the card says again what the job is waiting for, once', async (t) => {

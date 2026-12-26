@@ -16,6 +16,8 @@ Run: python hb_runner.py   (foreground; register as the scheduled task Beast-Hon
 from __future__ import annotations
 import fnmatch, io, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import card as card_rule
 
 # Trust fix: urllib's default on Windows path-builds through the system store to an expired LE cross-sign.
 # Use certifi's current CA bundle instead (FULL verification retained — verification is never disabled).
@@ -245,6 +247,67 @@ def card_busy(model):
     if free < size * 1.2 and others:                           # its files, and the room it works in (measured: 18.6 GB of files takes 21.7)
         return others
     return None
+
+
+# With a model kept ready on the card (GH-457), a job asks the guard for its turn instead of waiting for the card to be empty,
+# which it never would be. The dispatcher asks again every 5 minutes, so the place in the line is kept for 15.
+CARD_ASKS = os.environ.get("HB_CARD_ASKS") or os.path.join(os.path.dirname(GUARD_STATE), "card-asks")
+ASK_KEPT = 900
+_keeping = threading.Event()
+_turns = {}                 # job_id -> [Turn, when /run last asked]
+
+
+def rule_on():
+    st = guard_state()
+    return bool(st and (st.get("card") or {}).get("state") not in (None, "off"))
+
+
+def ask_for_card(job_id, model):
+    """Why the job must wait, or None when the guard has given it the card. It keeps the card until end_turn."""
+    with _lock:
+        kept = _turns.get(job_id)
+        if kept and kept[0].a["model"] != model:
+            _turns.pop(job_id)[0].done()
+            kept = None
+        try:
+            if kept is None:
+                kept = _turns[job_id] = [card_rule.Turn(GUARD_STATE, CARD_ASKS, f"Honey Badger's job {job_id}", model), 0]
+            kept[1] = time.time()
+        except OSError as e:
+            return f"it can't join the line for the graphics card ({type(e).__name__})"
+        if not _keeping.is_set():
+            _keeping.set()
+            threading.Thread(target=keep_turns, daemon=True).start()
+    for _ in range(15):                         # the ready model is gone in seconds; the dispatcher's next round is minutes away
+        go, why = kept[0].status()
+        if go == "go":
+            return None
+        if "a game is on" in why:
+            break
+        time.sleep(1)
+    return why
+
+
+def end_turn(job_id):
+    with _lock:
+        kept = _turns.pop(job_id, None)
+    if kept:
+        kept[0].done()
+
+
+def keep_turns():
+    while True:
+        time.sleep(10)
+        with _lock:
+            turns = [(j, t, asked, (_jobs.get(j) or {}).get("state") in ("queued", "running")) for j, (t, asked) in _turns.items()]
+        for job_id, turn, asked, active in turns:
+            try:
+                if active or time.time() - asked < ASK_KEPT:
+                    turn.beat()
+                else:
+                    end_turn(job_id)
+            except OSError:
+                pass                            # tried again in 10 seconds
 
 
 def layers_on_card(model, free):
@@ -846,7 +909,10 @@ def worker():
             job_id, job = _queue.pop(0)
         with _lock:
             _jobs[job_id]["state"] = "running"
-        run_job(job_id, job)
+        try:
+            run_job(job_id, job)
+        finally:
+            end_turn(job_id)
 
 
 class H(BaseHTTPRequestHandler):
@@ -930,10 +996,12 @@ class H(BaseHTTPRequestHandler):
             problem = choice_problem(body)
             if problem:
                 return self._send(400, {"error": problem})
-            busy = card_busy(_get(body, "model", default=MODEL))
+            job_id, model = _get(body, "ticket", "job", default=f"hb-{int(time.time())}"), _get(body, "model", default=MODEL)
+            with _lock:
+                active = job_id in _jobs and _jobs[job_id]["state"] in ("queued", "running")
+            busy = None if active else ask_for_card(job_id, model) if rule_on() else card_busy(model)
             if busy:
                 return self._send(200, {"state": "deferred", "reason": busy + "; it starts when the card is free"})
-            job_id = _get(body, "ticket", "job", default=f"hb-{int(time.time())}")
             with _lock:
                 if job_id in _jobs and _jobs[job_id]["state"] in ("queued", "running"):
                     return self._send(200, {"job": job_id, "state": _jobs[job_id]["state"]})
