@@ -1864,21 +1864,21 @@ test('GH-407: until Gemini is back, a fresh Veritas verdict counts at any risk; 
   assert.match(rulesText(), /Until 2026-12-27 10:40Z, .*a fresh Veritas chat may check any risk/);
 });
 
-// ---- STA-353: from 5 January 2027 Codex takes over Grok's checks. Made-up dates and rooms; no Codex is run. --------
+// ---- STA-353: Codex checks from the day Warwick said so, and takes over Grok's checks on 5 January 2027. Made-up dates and rooms; no Codex is run. --------
 const FROM = Date.parse(PROGRAMME.next.from), LIMIT = PROGRAMME.next.maxChecksAWeek;
 const onDay = (t, at) => { const was = clock.now; t.after(() => { clock.now = was; }); clock.now = () => at; };
 const planAt = (usedPercent, at = clock.now() - 3_600_000, resetsAt = clock.now() + 3 * 86_400_000) => () => ({ fetchedAt: new Date(at).toISOString(), windows: [{ kind: 'seven_day', usedPercent, resetsAt: new Date(resetsAt).toISOString() }] });
 const codexAsks = n => Array.from({ length: n }, (_, i) => `@Codex ready to check: ${PR_URL(REPO, 100 + i)} at \`${SHA}\`. Risk NORMAL.`);
 
-test('STA-353: before 5 January nothing changes: Codex is refused by date, and everyone else is asked as before', t => {
+test('STA-353: before its start date nothing changes: Codex is refused by date, and everyone else is asked as before', t => {
   onDay(t, FROM - 1000);
   const x = readyCase(), r = x.go('--to', 'Codex');
-  assert.equal(r.code, 1); assert.match(r.text, /Codex starts checking on 2027-01-05, not before; ask Gravity or Carbon/); assert.deepEqual(x.asks, []);
+  assert.equal(r.code, 1); assert.match(r.text, /Codex starts checking on 2026-12-26, not before; ask /); assert.deepEqual(x.asks, []);
   assert.equal(who(readyCase()), 'Gravity');
   assert.doesNotMatch(readyCase().go('--to', 'Rook').text, /Codex/);
 });
 
-test('STA-353: from 5 January Codex can be asked, is told how to answer, and its verdict counts; it is never asked unless named, nor on CAP', t => {
+test('STA-353: from its start date Codex can be asked, is told how to answer, and its verdict counts; it is never asked unless named, nor on CAP', t => {
   onDay(t, FROM);
   for (const risk of ['normal', 'high']) {
     const x = readyCase({ risk, plan: planAt(10) }), r = x.go('--to', 'codex');
@@ -1886,7 +1886,7 @@ test('STA-353: from 5 January Codex can be asked, is told how to answer, and its
     assert.equal(who(readyCase({ risk })), 'Gravity');
     assert.equal(who(readyCase({ risk, built: 'Carbon (Gemini)' })), 'Veritas');
   }
-  for (const name of ['Codex', 'Codex, GPT-6.2 Sol']) {
+  for (const name of ['Codex', 'Codex, GPT-6.2 Sol', 'Booboo', 'Beauty']) {
     const x = { pr: pr({ body: 'Built by: Keel (Opus)' }), files: ['scripts/programme.mjs'], issue: issue(), repo: REPO };
     assert.deepEqual(checkProblems({ ...x, comments: [say(`Cross-family check (${name}, at \`${SHA}\`): **PASS**\nRan: x`)] }), [], name);
     has(checkProblems({ ...x, comments: [say(`Cross-family check (${name}, at \`${SHA}\`): **PASS**\nRan: x`, 'codex-wa[bot]')] }), /no checker's verdict yet/);   // anyone could register that name
@@ -1894,7 +1894,8 @@ test('STA-353: from 5 January Codex can be asked, is told how to answer, and its
   assert.match(readyCase({ built: 'Rook (GPT-5)', plan: planAt(10) }).go('--to', 'Codex').text, /Codex's verdict wouldn't count here/);
   const cap = readyCase({ repo: CAP, built: 'Percy (Claude)', plan: planAt(10) }).go('--to', 'Codex');
   assert.equal(cap.code, 1); assert.match(cap.text, /wouldn't count here/);
-  assert.match(rulesText(), /From 2027-01-05, .*Codex \(GPT\) takes over Grok's checks/);
+  for (const name of ['Codex', 'Codex, GPT-6.2 Sol', 'Booboo', 'Beauty, fresh']) for (const v of ['PASS', 'FAIL']) has(checkProblems(capJob({ pr: pr({ body: 'Built by: Percy (Claude)' }), comments: [capSays(name, v, 'marley-wa[bot]')] })), /no checker's verdict yet: (Codex|Booboo|Beauty)'s doesn't count/);
+  assert.match(rulesText(), /From 2026-12-26, Codex \(GPT\) may check when Gemini's allowance is out, and from 2027-01-05 it takes over/);
 });
 
 test('STA-353: at its weekly limit Codex is refused in plain words that name the next free checker, and nothing is posted', t => {
