@@ -958,6 +958,21 @@ test('GH-24: commercial has its own issues, and a vault PR names one here or in 
   assert.deepEqual([high(C, 'brief.mjs'), high(V, 'Notes/Made up.md')], [false, false]);
 });
 
+test("GH-466: a vault PR can't answer a CAP issue, and no command reads one", () => {
+  const V = 'FusionOSv2/vault', C = 'FusionOSv2/commercial', K = 'FusionOSv2/cap', why = /a vault PR can't answer a CAP issue; put that work in CAP's own repo/;
+  for (const body of [`Part of ${K}#1`, 'closes fusionosv2/CAP#1', `Fixes https://github.com/${K}/issues/1`, `Part of ${C}#1 and part of ${K}#1`, `Part of ${K}#1, and ${REPO}#24`]) {
+    assert.equal(issueRef({ title: 'x', body }, V), null, body); assert.equal(issueRef({ title: 'GH-24: x', body }, V), null, body);
+    const pull = { number: 20, title: 'x', body, head: { sha: 'a'.repeat(40), ref: 'made-up' } }, read = [];
+    const at = repo => ({ repo, get: p => { read.push(`${repo} ${p}`); return p === 'pulls/20' ? pull : assert.fail(p); }, list: p => assert.fail(p) });
+    for (const c of ['pr', 'ready', 'brief', 'merge']) {
+      read.length = 0; const r = quietly(() => main([c, 'vault#20', ...(c === 'ready' ? ['--as', 'Keel'] : [])], at(REPO), at, () => [], () => ({ checks: [], problems: [] }), { room: () => assert.fail(), find: () => assert.fail(), say: () => assert.fail('nothing is sent') }));
+      assert.equal(r.code, 1, c); assert.match(r.logs.join('\n'), why, c); assert.deepEqual(read, [`${V} pulls/20`], c);
+    }
+  }
+  assert.deepEqual(issueRef({ title: 'x', body: `See ${K}#1. Part of ${C}#2` }, V), { repo: C, number: 2 }, 'a mention answers nothing');
+  assert.deepEqual(issueRef({ title: 'x', body: 'Part of #1' }, K), { repo: K, number: 1 }, "CAP's own PRs read as they did");
+});
+
 test('GH-466: every command on a vault PR reads its issue from the repo the PR names', () => {
   const C = 'FusionOSv2/commercial', V = 'FusionOSv2/vault', asked = [];
   const issue = { number: 1, state: 'open', title: 'Made up', body: '## Done when\n1. It works.', labels: ['type:tool', 'risk:normal', 'ready-to-build'].map(name => ({ name })), milestone: { number: 3, title: 'Later', state: 'open' } };

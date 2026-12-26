@@ -92,7 +92,7 @@ export const REPOS = Object.freeze({
   // GH-343: CAP, run as MABEL is, with its own checkers (in the order asked) and its own room for asks and verdicts.
   // `never`: those agents' verdicts are passed over, whoever posts them, and so are the builder's own. CAP material is outside
   // the Grok seats (GH-370), so a checker of the builder's own provider is asked, for a fresh check, unless the risk is high.
-  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok']), base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok']), base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues) and have their cards on our board.
@@ -111,14 +111,22 @@ const rulesFor = repo => REPOS[repo] ?? (() => { throw new Error(`${repo} is not
 // bare "#n" would mean that repo's own issue, so only "GH-<n>:" in the title, a gh-<n>- branch, or an explicit
 // warwickallan/staple reference count. A repo with its own issues (GH-301) reads the title, the branch and "Closes #n"
 // as its own; there, only an explicit warwickallan/staple reference means an issue here.
+const FULL_REFS = /\b(?:part of|closes|fixes)\s+(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:#|\/issues\/)(\d+)(?!\d)/gi;
+// GH-466: CAP keeps its own rules (`ownRules`), so a PR in a repo that may name others can't answer one of its issues.
+export function refusedRef(pr, repo) {
+  if (!REPOS[repo]?.namesOthers) return null;
+  const own = Object.keys(REPOS).filter(r => REPOS[r].ownRules).map(r => r.toLowerCase());
+  return [...(pr.body ?? '').matchAll(FULL_REFS)].some(m => own.includes(m[1].toLowerCase())) ? "a vault PR can't answer a CAP issue; put that work in CAP's own repo" : null;
+}
 const STAPLE_REF = /warwickallan\/staple(?:#|\/issues\/)(\d+)(?!\d)/i;
 export function issueRef(pr, repo = REPO) {
   const at = (r, n) => (n ? { repo: r, number: Number(n) } : null);
   if (repo === REPO) return at(REPO, issueOfPr(pr));
+  if (refusedRef(pr, repo)) return null;
   const named = /^\s*GH-(\d+):/i.exec(pr.title ?? '') ?? /^gh-(\d+)-/i.exec(pr.head?.ref ?? ''), body = pr.body ?? '';
   if (!REPOS[repo]?.ownIssues) {
     // GH-24: in the Vault, the first "Closes|Part of|Fixes" to an issue named in full, here or in a repo that has its own.
-    if (!named && REPOS[repo]?.namesOthers) for (const [, ref, n] of body.matchAll(/\b(?:part of|closes|fixes)\s+(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:#|\/issues\/)(\d+)(?!\d)/gi)) {
+    if (!named && REPOS[repo]?.namesOthers) for (const [, ref, n] of body.matchAll(FULL_REFS)) {
       const r = Object.keys(REPOS).find(x => (x === REPO || REPOS[x].ownIssues) && x.toLowerCase() === ref.toLowerCase()); if (r) return at(r, n);
     }
     return at(REPO, (named ?? STAPLE_REF.exec(body))?.[1]);
@@ -1271,6 +1279,9 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   if (onPr && a && !target) return say([`"${a}" is not a PR here or in ${Object.keys(REPOS).filter(r => r !== REPO).join(' or ')} ("<n>" or "<owner/name>#<n>")`]);
   const g = target && target.repo !== REPO ? ghFor(target.repo) : gh, n = target ? String(target.number) : null;
   const name = target && target.repo !== REPO ? `${target.repo} PR ${n}` : `PR ${n}`;
+  // Before anything else is read, its issue above all.
+  const refused = target && REPOS[target.repo].namesOthers ? refusedRef(g.get(`pulls/${n}`), target.repo) : null;
+  if (refused) return say([refused]);
   if (command === 'brief' && target) {
     const loaded = loadPr(g, n, gh, ghFor), x = { ...loaded, compare: compareTo(g, loaded.pr) }, fail = failToRecheck(x);
     const own = fail ? x.compare(fail.sha) : [];
