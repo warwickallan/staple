@@ -647,7 +647,12 @@ def _note_spoken_line(hermes_home: Path, asked: float, first_s: float | None, to
                 tmp.unlink(missing_ok=True)
                 add(tmp, "".join(x for x in path.read_text(encoding="utf-8").splitlines(keepends=True) if is_kept(x)))
                 tmp.replace(path)
-        add(path, json.dumps({"at": stamp(asked), "first_s": first_s, "total_s": total_s, "result": result}) + "\n")
+        cut = False
+        if path.exists() and path.stat().st_size:
+            with path.open("rb") as f:
+                f.seek(-1, os.SEEK_END)
+                cut = f.read(1) != b"\n"   # the last record was never finished, so start on a new line
+        add(path, ("\n" if cut else "") + json.dumps({"at": stamp(asked), "first_s": first_s, "total_s": total_s, "result": result}) + "\n")
     except (OSError, ValueError):
         pass   # JARVIS speaks with or without the record
 
