@@ -1,3 +1,4 @@
+# Replaced by card.mjs (GH-457). Nothing runs this file; it comes out later.
 """The making-room rule (card.py, GH-457) with made-up jobs: a stand-in guard loop, graphics card and Ollama, and the real rule,
 queue files and HTTP calls. Every wait is about 60 times shorter than in life. No graphics card, model or network needed.
     python -B test_card.py"""

@@ -1,3 +1,4 @@
+# Replaced by card.mjs (GH-457). Nothing runs this file; it comes out later.
 """One local model kept ready on the graphics card, which leaves by itself for a game, JARVIS or a bigger job (GH-457).
 
 Three users, one file:

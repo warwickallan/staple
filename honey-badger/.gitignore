@@ -1,4 +1,7 @@
 settings.json
+gate-settings.json
+guard-settings.json
+ready-model.json
 state.json*
 jobs/
 __pycache__/

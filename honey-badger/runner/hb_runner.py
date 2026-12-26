@@ -16,8 +16,6 @@ Run: python hb_runner.py   (foreground; register as the scheduled task Beast-Hon
 from __future__ import annotations
 import fnmatch, io, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import card as card_rule
 
 # Trust fix: urllib's default on Windows path-builds through the system store to an expired LE cross-sign.
 # Use certifi's current CA bundle instead (FULL verification retained — verification is never disabled).
@@ -249,65 +247,66 @@ def card_busy(model):
     return None
 
 
-# With a model kept ready on the card (GH-457), a job asks the guard for its turn instead of waiting for the card to be empty,
-# which it never would be. The dispatcher asks again every 5 minutes, so the place in the line is kept for 15.
-CARD_ASKS = os.environ.get("HB_CARD_ASKS") or os.path.join(os.path.dirname(GUARD_STATE), "card-asks")
+# With a model kept ready on the card (GH-457), a job asks the Ollama gate for its turn (card.mjs) instead of waiting for the
+# card to be empty, which it never would be. The dispatcher asks again every 5 minutes, so the place in the line is kept for 15.
+# Without HB_CARD_URL, or when the gate doesn't answer or has no ready model, it's card_busy as before: the ready model's lease
+# runs out by itself when the gate stops.
+CARD_URL = os.environ.get("HB_CARD_URL", "").rstrip("/")
 ASK_KEPT = 900
 _keeping = threading.Event()
-_turns = {}                 # job_id -> [Turn, when /run last asked]
+_turns = {}                 # job_id -> [model, when /run last asked]
 
 
-def rule_on():
-    st = guard_state()
-    return bool(st and (st.get("card") or {}).get("state") not in (None, "off"))
+def ask_gate(route, job_id, model=None, going=False):
+    """The gate's answer, or None when it has none."""
+    body = {"id": job_id, "who": f"Honey Badger's job {job_id}", "model": model, "going": going}
+    try:
+        req = urllib.request.Request(f"{CARD_URL}/card/{route}", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.load(r)
+    except Exception:
+        return None
 
 
 def ask_for_card(job_id, model):
-    """Why the job must wait, or None when the guard has given it the card. It keeps the card until end_turn."""
+    """Why the job must wait, or None when it may have the card. It keeps its turn until end_turn."""
+    if not CARD_URL:
+        return card_busy(model)
     with _lock:
-        kept = _turns.get(job_id)
-        if kept and kept[0].a["model"] != model:
-            _turns.pop(job_id)[0].done()
-            kept = None
-        try:
-            if kept is None:
-                kept = _turns[job_id] = [card_rule.Turn(GUARD_STATE, CARD_ASKS, f"Honey Badger's job {job_id}", model), 0]
-            kept[1] = time.time()
-        except OSError as e:
-            return f"it can't join the line for the graphics card ({type(e).__name__})"
+        _turns[job_id] = [model, time.time()]
         if not _keeping.is_set():
             _keeping.set()
             threading.Thread(target=keep_turns, daemon=True).start()
-    for _ in range(15):                         # the ready model is gone in seconds; the dispatcher's next round is minutes away
-        go, why = kept[0].status()
-        if go == "go":
+    for n in range(15):                         # the ready model is gone in seconds; the dispatcher's next round is minutes away
+        told = ask_gate("turn", job_id, model)
+        if not told or not told.get("on"):
+            return card_busy(model)
+        if told["go"]:
             return None
-        if "a game is on" in why:
+        if told["why"] == "a game is on":
             break
         time.sleep(1)
-    return why
+    return told["why"]
 
 
 def end_turn(job_id):
     with _lock:
         kept = _turns.pop(job_id, None)
     if kept:
-        kept[0].done()
+        ask_gate("done", job_id)
 
 
 def keep_turns():
+    """Says every 10 seconds that each job is still here. A running job says so too, so a gate that restarts gives it back its turn."""
     while True:
         time.sleep(10)
         with _lock:
-            turns = [(j, t, asked, (_jobs.get(j) or {}).get("state") in ("queued", "running")) for j, (t, asked) in _turns.items()]
-        for job_id, turn, asked, active in turns:
-            try:
-                if active or time.time() - asked < ASK_KEPT:
-                    turn.beat()
-                else:
-                    end_turn(job_id)
-            except OSError:
-                pass                            # tried again in 10 seconds
+            turns = [(j, model, asked, (_jobs.get(j) or {}).get("state") in ("queued", "running")) for j, (model, asked) in _turns.items()]
+        for job_id, model, asked, active in turns:
+            if active or time.time() - asked < ASK_KEPT:
+                ask_gate("turn", job_id, model, active)
+            else:
+                end_turn(job_id)
 
 
 def layers_on_card(model, free):
@@ -999,7 +998,7 @@ class H(BaseHTTPRequestHandler):
             job_id, model = _get(body, "ticket", "job", default=f"hb-{int(time.time())}"), _get(body, "model", default=MODEL)
             with _lock:
                 active = job_id in _jobs and _jobs[job_id]["state"] in ("queued", "running")
-            busy = None if active else ask_for_card(job_id, model) if rule_on() else card_busy(model)
+            busy = None if active else ask_for_card(job_id, model)
             if busy:
                 return self._send(200, {"state": "deferred", "reason": busy + "; it starts when the card is free"})
             with _lock:
