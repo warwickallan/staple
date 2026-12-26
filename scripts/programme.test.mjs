@@ -958,6 +958,16 @@ test('GH-24: commercial has its own issues, and a vault PR names one here or in 
   assert.deepEqual([high(C, 'brief.mjs'), high(V, 'Notes/Made up.md')], [false, false]);
 });
 
+test('GH-467: in every other repo, files for signing in, keys, set-up and database changes are high risk; notes and styles are not', () => {
+  const high = (r, f) => REPOS[r].high.some(x => x.test(f)), others = Object.keys(REPOS).filter(r => r !== REPO); assert.ok(others.length >= 7);
+  for (const r of others) {
+    for (const f of ['.github/workflows/x.yml', 'src/auth.mjs', 'permissions.json', 'config/secrets.md', 'migrations/1.sql', 'db/Migrations/1.txt', 'login.html', 'src/LoginScreen.kt', 'src/UserSession.kt', 'src/apiToken.mjs', 'web/log-in.mjs', 'lib/signin.mjs', 'lib/session.mjs',
+      'src/user-session.ts', 'sessions/store.mjs', 'lib/credentials.mjs', 'reset_password.mjs', 'oauth.mjs', 'lib/api-token.mjs', '.env', '.env.example', 'app/prod.env', 'keys/x.pem', 'x.key', 'x.jks']) assert.equal(high(r, f), true, `${r} ${f}`);
+    for (const f of ['README.md', 'notes/session-notes.md', 'Sessions/2026-12-26.md', 'web/tokens.css', 'src/obsession.mjs', 'src/environment.mjs', 'src/monkey.mjs', 'src/tokenizer-free.md', 'main.mjs']) assert.equal(high(r, f), false, `${r} ${f}`);
+  }
+  for (const f of ['src/LoginScreen.kt', 'lib/session.mjs']) assert.equal(high(REPO, f), false, 'this repo keeps its own list: ' + f);
+});
+
 test("GH-466: a vault PR can't answer a CAP issue, and no command reads one", () => {
   const V = 'FusionOSv2/vault', C = 'FusionOSv2/commercial', K = 'FusionOSv2/cap', why = /a vault PR can't answer a CAP issue; put that work in CAP's own repo/;
   for (const body of [`Part of ${K}#1`, 'closes fusionosv2/CAP#1', `Fixes https://github.com/${K}/issues/1`, `Part of ${C}#1 and part of ${K}#1`, `Part of ${K}#1, and ${REPO}#24`]) {

@@ -72,28 +72,33 @@ export const BLOCKERS = ['done-when', 'lost data', 'leak', 'now broken', 'no way
 // Changing these can lose data, open access or stop us going back, so the change is always high risk (STA-111).
 const NEVER_LOW = [/^\.github\/workflows\//, /^app\/packages\/db\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i,
   /^scripts\/(staple-|programme)(?!.*\.test\.)/, /^scripts\/ci-gate\.mjs$/];
+// GH-467: high risk in every other repo we govern: signing in, who may do what, keys, set-up files that hold them, and changes to a
+// database's shape. A page of notes or a stylesheet with such a name is neither.
+const GUARDED = Object.freeze([/(^|\/)(auth|permissions?|secrets?)[^/]*/i, /(^|\/)migrations\//i,
+  /(^|[/._-])(log-?ins?|sign-?ins?|sessions?|credentials?|passwords?|oauth|tokens?)(?!.*\.(md|css)$)/i, /[a-z](Log-?[Ii]n|Sign-?[Ii]n|Session|Credential|Password|OAuth|Token)(?!.*\.(md|css)$)/,
+  /(^|\/)[^/]*\.env(\.[^/]*)?$|\.(pem|key|pfx|p12|jks|keystore)$/i]);
 // GH-262: the repos these rules govern. A plain PR number means this repo. A repo's issues live here, in
 // warwickallan/staple, unless it has `ownIssues` (GH-301). The other repos aren't released through milestones (their app ships on its own), so every
 // change there is the product: risk starts at normal. `ci`: 'gate' needs the gate job, 'all' needs every check
 // green, null means the repo has no CI, so the checker's PASS must state its own test run on a "Ran:" line.
 export const REPOS = Object.freeze({
   [REPO]: Object.freeze({ ci: 'gate', released: true, base: 'low', high: NEVER_LOW }),
-  'FusionOSv2/staple-app': Object.freeze({ ci: 'all', released: false, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(auth|permissions?|secrets?|signing|keystore)[^/]*/i] }),
-  'FusionOSv2/brain': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/staple-app': Object.freeze({ ci: 'all', released: false, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(signing|keystore)[^/]*/i, ...GUARDED] }),
+  'FusionOSv2/brain': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
   // GH-449: the cockpit, Warwick's one screen. Its issues live here. `server.mjs` is what drops a sign-in the browser sends it.
-  'FusionOSv2/cockpit': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^server\.mjs$/, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/cockpit': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^server\.mjs$/, ...GUARDED] }),
   // GH-296: MABEL, a second build project run on this process (Warwick, 20 Dec 2026). Private repo, no CI yet.
   // GH-301: its issues live in its own repo, so a bare "#n" in one of its PRs is its own issue, never one of ours.
-  'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'mabel', base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'mabel', base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
   // GH-24: Commercial, with its own issues, as MABEL's are. `ownBoard`: its cards are on its own board, so the sync makes and changes none here.
-  'FusionOSv2/commercial': Object.freeze({ ci: null, released: false, ownIssues: true, ownBoard: true, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)migrations\//i, /\.sql$/i, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/commercial': Object.freeze({ ci: null, released: false, ownIssues: true, ownBoard: true, base: 'normal', high: [/^\.github\/workflows\//, /\.sql$/i, ...GUARDED] }),
   // GH-24: the Vault, the team's notes. It has no issues of its own: its PRs name one here, or in full in a repo that has its own.
   // `namesOthers`: only here may a PR answer an issue in a third repo.
-  'FusionOSv2/vault': Object.freeze({ ci: null, released: false, namesOthers: true, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/vault': Object.freeze({ ci: null, released: false, namesOthers: true, base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
   // GH-343: CAP, run as MABEL is, with its own checkers (in the order asked) and its own room for asks and verdicts.
   // `never`: those agents' verdicts are passed over, whoever posts them, and so are the builder's own. CAP material is outside
   // the Grok seats (GH-370), so a checker of the builder's own provider is asked, for a fresh check, unless the risk is high.
-  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok', 'codex', 'booboo', 'beauty']), base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok', 'codex', 'booboo', 'beauty']), base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues) and have their cards on our board.
