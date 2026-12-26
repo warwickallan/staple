@@ -4,6 +4,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "@playwright/test";
+import { DISABLE_FEATURES } from "./lib/headless-chrome-args.mjs";
 
 const BASE = "http://localhost:6102/iframe.html";
 const PREFIX = "chat-comments-issue-thread-interactions";
@@ -27,7 +28,7 @@ const executablePath = process.env.CHROME_BIN || undefined;
 const browser = await chromium.launch({
   headless: true,
   executablePath,
-  args: ["--no-sandbox", "--headless=new"],
+  args: ["--no-sandbox", "--headless=new", DISABLE_FEATURES],
 });
 try {
   for (const vp of viewports) {

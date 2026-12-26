@@ -3,6 +3,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "@playwright/test";
+import { DISABLE_FEATURES } from "./lib/headless-chrome-args.mjs";
 
 const OUT = process.argv[2] || "screenshots/pap-13112";
 const BASE = "http://localhost:6006/iframe.html";
@@ -21,7 +22,7 @@ const shots = [
 const browser = await chromium.launch({
   headless: true,
   executablePath: process.env.CHROME_PATH || undefined,
-  args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  args: ["--no-sandbox", "--disable-dev-shm-usage", DISABLE_FEATURES],
 });
 try {
   for (const shot of shots) {
