@@ -84,14 +84,19 @@ export const REPOS = Object.freeze({
   // GH-296: MABEL, a second build project run on this process (Warwick, 20 Dec 2026). Private repo, no CI yet.
   // GH-301: its issues live in its own repo, so a bare "#n" in one of its PRs is its own issue, never one of ours.
   'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'mabel', base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  // GH-24: Commercial, with its own issues, as MABEL's are. Its database files are in no migrations
+  // folder. `ownBoard`: its cards are on its own board, so the sync makes and changes none here.
+  'FusionOSv2/commercial': Object.freeze({ ci: null, released: false, ownIssues: true, ownBoard: true, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)migrations\//, /\.sql$/, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  // GH-24: the Vault, the team's notes. It has no issues of its own: its PRs name one here, or in full in a repo that has its own.
+  'FusionOSv2/vault': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
   // GH-343: CAP, run as MABEL is, with its own checkers (in the order asked) and its own room for asks and verdicts.
   // `never`: those agents' verdicts are passed over, whoever posts them, and so are the builder's own. CAP material is outside
   // the Grok seats (GH-370), so a checker of the builder's own provider is asked, for a fresh check, unless the risk is high.
   'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok']), base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
-// GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues).
-export const ISSUE_REPOS = Object.freeze(Object.keys(REPOS).filter(r => r === REPO || REPOS[r].ownIssues));
+// GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues) and have their cards on our board.
+export const ISSUE_REPOS = Object.freeze(Object.keys(REPOS).filter(r => r === REPO || (REPOS[r].ownIssues && !REPOS[r].ownBoard)));
 // "<n>", "<owner/name>#<n>" or "<name>#<n>"; null if it isn't a PR in a governed repo.
 export function parseTarget(arg) {
   const s = String(arg ?? '').trim();
@@ -111,7 +116,14 @@ export function issueRef(pr, repo = REPO) {
   const at = (r, n) => (n ? { repo: r, number: Number(n) } : null);
   if (repo === REPO) return at(REPO, issueOfPr(pr));
   const named = /^\s*GH-(\d+):/i.exec(pr.title ?? '') ?? /^gh-(\d+)-/i.exec(pr.head?.ref ?? ''), body = pr.body ?? '';
-  if (!REPOS[repo]?.ownIssues) return at(REPO, (named ?? STAPLE_REF.exec(body))?.[1]);
+  if (!REPOS[repo]?.ownIssues) {
+    const here = (named ?? STAPLE_REF.exec(body))?.[1]; if (here) return at(REPO, here);
+    // GH-24: else the first issue it names in full in a repo that has its own, such as "Part of FusionOSv2/commercial#1".
+    for (const [, ref, n] of body.matchAll(/\b(?:part of|closes|fixes)\s+(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:#|\/issues\/)(\d+)(?!\d)/gi)) {
+      const r = Object.keys(REPOS).find(x => REPOS[x].ownIssues && x.toLowerCase() === ref.toLowerCase()); if (r) return at(r, n);
+    }
+    return null;
+  }
   if (named) return at(repo, named[1]);
   // The first "Closes|Part of|Fixes" reference to an issue in either repo; else any explicit reference to one here.
   for (const [, ref, n] of body.matchAll(/\b(?:part of|closes|fixes)\s+(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)?(?:#|\/issues\/)(\d+)(?!\d)/gi)) {

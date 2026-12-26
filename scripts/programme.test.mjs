@@ -311,7 +311,7 @@ test('GH-262 Done when 1: brief, pr and merge take "<owner/name>#<n>" for the al
   assert.deepEqual(parseTarget('fusionosv2/Staple-App#3'), { repo: APP, number: 3 });
   assert.deepEqual(parseTarget('brain#7'), { repo: BRAIN, number: 7 });
   for (const bad of ['other/brain#5', 'FusionOSv2/other#1', 'brain#', '#5', 'brain#5x', '../x#1', '']) assert.equal(parseTarget(bad), null, bad);
-  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, 'FusionOSv2/cap', 'FusionOSv2/cockpit', REPO].sort(), 'GH-296 adds MABEL, GH-343 CAP, GH-449 the cockpit; the list is still exact');
+  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, 'FusionOSv2/cap', 'FusionOSv2/cockpit', 'FusionOSv2/commercial', 'FusionOSv2/vault', REPO].sort(), 'GH-296 adds MABEL, GH-343 CAP, GH-449 the cockpit, GH-24 commercial and the vault; the list is still exact');
   // Their issues live in staple: GH-<n> or an explicit staple reference; a bare "#n" there is that repo's own issue.
   assert.equal(issueOf({ title: 'GH-259: rebuild', body: '' }, BRAIN), 259);
   assert.equal(issueOf({ title: 'x', head: { ref: 'gh-261-lens' }, body: '' }, BRAIN), 261);
@@ -934,6 +934,22 @@ test('GH-449: cockpit#n names the cockpit, its issues live here, and its server 
   assert.equal(issueRef({ title: 'One screen', body: 'Closes #3' }, C), null, 'its own #3 is not one of ours');
   const high = f => REPOS[C].high.some(r => r.test(f));
   assert.equal(high('server.mjs'), true); assert.equal(high('public/app.css'), false); assert.equal(REPOS[C].ci, null);
+});
+
+test('GH-24: commercial has its own issues, and a vault PR names one here or in full in a repo that has its own', () => {
+  const C = 'FusionOSv2/commercial', V = 'FusionOSv2/vault', high = (r, f) => REPOS[r].high.some(x => x.test(f));
+  assert.deepEqual([parseTarget('commercial#2'), parseTarget('vault#20')], [{ repo: C, number: 2 }, { repo: V, number: 20 }]);
+  assert.deepEqual([REPOS[C].ci, REPOS[V].ci, REPOS[C].base, REPOS[V].base], [null, null, 'normal', 'normal']);
+  assert.deepEqual(issueRef({ title: 'x', body: 'Part of #1.' }, C), { repo: C, number: 1 });
+  const from = (body, title = 'x') => issueRef({ title, body }, V);
+  assert.deepEqual(from('Part of FusionOSv2/commercial#1. Notes'), { repo: C, number: 1 });
+  assert.deepEqual(from('Closes https://github.com/FusionOSv2/commercial/issues/3'), { repo: C, number: 3 });
+  assert.deepEqual(from('Part of FusionOSv2/commercial#1, and warwickallan/staple#24'), { repo: REPO, number: 24 }, 'one here still comes first');
+  assert.deepEqual(from('Part of FusionOSv2/commercial#1', 'GH-441: names'), { repo: REPO, number: 441 });
+  for (const no of ['Part of #1', 'Part of FusionOSv2/vault#1', 'Part of someone/else#1', 'See FusionOSv2/commercial#1']) assert.equal(from(no), null, no);
+  assert.equal(ISSUE_REPOS.includes(C) || ISSUE_REPOS.includes(V), false, 'neither puts cards on this board');
+  assert.deepEqual(['schema.sql', 'brief.mjs'].map(f => high(C, f)), [true, false]);
+  assert.deepEqual(['Projects/Commercial/Commercial.md', '.github/workflows/x.yml'].map(f => high(V, f)), [false, true]);
 });
 
 test("GH-449: test results a login can't read are not known, never passed, and stop nothing in a repo without CI", () => {
