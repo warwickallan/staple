@@ -1,0 +1,246 @@
+// One local model kept ready on the graphics card, which leaves by itself for a game, JARVIS or another job (GH-457).
+//
+// The rule is written here and nowhere else, and runs inside the Ollama gate (ollama-gate.mjs), the one place that can hold a
+// call back or cut it off. The game guard only says whether a game is on. The gate asks for a turn on behalf of every call; a
+// job that talks to Ollama itself (Honey Badger) asks the gate for one: POST /card/turn, again every 10 seconds or so, and
+// POST /card/done.
+//
+// If this stops, nothing renews the ready model's lease and Ollama drops it by itself (TIMES.lease).
+// Way back: empty "model" in the settings file. The model is unloaded, and the gate does what it did before this existed.
+// Nothing here lifts the gaming pause. It unloads the ready model and models that had a turn, and no others.
+import http from 'node:http';
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+
+export const TIMES = {      // seconds
+  every: 2,       // between looks
+  lease: 110,     // how long Ollama keeps the ready model without word from here: gone within 2 minutes if this dies. A /v1 call
+                  // can't carry a lease and keeps the one already given, but gets 5 minutes if it had to load the model, so the
+                  // lease is renewed after every call too (all seen on the real Ollama 0.40.25, 26 Dec 2026)
+  renew: 30,
+  quiet: 60,      // nothing may have wanted the card for this long before the model comes back
+  silent: 60,     // a job not heard from for this long has lost its turn
+  start: 15,      // after a restart, jobs already under way get this long to say so before anyone else gets a turn
+  idle: 120,      // a called model keeps its turn this long after its last call, if nobody is waiting...
+  linger: 5,      // ...and this long if somebody is, so a run of calls doesn't queue for each one...
+  hold: 600,      // ...but after this long new calls go to the back of the line
+  wait: 600,      // a call that has waited this long is refused, with the reason
+};
+
+// Ollama says "name:latest" for "name", and doesn't mind capitals.
+export const norm = (m) => { const s = String(m).toLowerCase(); return s.slice(s.lastIndexOf('/') + 1).includes(':') ? s : s + ':latest'; };
+
+// Settings that make Ollama load a model again. The ready model's own are built into it (its Modelfile), because the /v1
+// calls can't carry any; so a caller's are left out.
+const RELOADS = ['num_ctx', 'num_batch', 'num_gpu', 'main_gpu', 'use_mmap', 'use_mlock', 'num_thread', 'low_vram', 'numa'];
+export const asReady = (path, body, lease = TIMES.lease) => {
+  if (!path.startsWith('/api/')) return body;
+  const options = { ...body.options };
+  for (const k of RELOADS) delete options[k];
+  return { ...body, options, keep_alive: `${lease}s` };       // a caller can't pin it either
+};
+
+// {"model": "", "needs_mib": 13100, "spare_mib": 1500}: what the model takes on the card, and what must stay free for JARVIS.
+// null when off. Throws when the file is there and can't be understood.
+export const settingsFrom = (file) => () => {
+  if (!file || !existsSync(file)) return null;
+  const s = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  if (s.model === '' || s.model == null) return null;
+  if (typeof s.model !== 'string' || !(s.needs_mib > 0) || !(s.spare_mib >= 0)) throw new Error('settings');
+  return { model: s.model, needs_mib: s.needs_mib, spare_mib: s.spare_mib };
+};
+
+// MiB free on the graphics card, or null when it can't be read.
+export const cardFree = () => new Promise((ok) => execFile('nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'],
+  { timeout: 5000, windowsHide: true }, (e, out) => { const n = parseInt(out, 10); ok(e || !Number.isFinite(n) ? null : n); }));
+
+export class Ollama {
+  constructor(url) { this.url = new URL(url); this.load_ = null; this.unloading = new Set(); }
+
+  ask(path, body, ms, signal) {
+    return new Promise((ok, no) => {
+      const all = signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
+      const q = http.request({ hostname: this.url.hostname, port: this.url.port, path, method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json' }, signal: all }, (r) => {
+        let b = '';
+        r.setEncoding('utf8').on('data', (d) => { b += d; }).on('error', no).on('end', () => { try { r.statusCode === 200 ? ok(JSON.parse(b)) : no(new Error(`Ollama answered ${r.statusCode}`)); } catch (e) { no(e); } });
+      });
+      q.on('error', no); q.end(body && JSON.stringify(body));
+    });
+  }
+
+  async loaded() { try { return (await this.ask('/api/ps', null, 3000)).models.map((m) => norm(m.name)); } catch { return null; } }
+
+  loading() { return this.load_ !== null; }
+
+  // Load it, or renew its lease. Returns at once: a load takes over half a minute, and Ollama drops it if the caller hangs up
+  // (seen on the real one, 26 Dec 2026).
+  load(model, lease) {
+    if (this.load_) return;
+    const mine = this.load_ = new AbortController();
+    this.ask('/api/generate', { model, keep_alive: `${lease}s`, stream: false }, 300000, mine.signal).catch(() => {}).finally(() => { if (this.load_ === mine) this.load_ = null; });
+  }
+
+  stopLoading() { this.load_?.abort(); this.load_ = null; }
+
+  unload(model) {
+    if (this.unloading.has(model)) return;
+    this.unloading.add(model);
+    this.ask('/api/generate', { model, keep_alive: 0, stream: false }, 60000).catch(() => {}).finally(() => this.unloading.delete(model));
+  }
+}
+
+export class Card {
+  // game: async, null for no game, a word for why models are paused, undefined when the guard can't be read.
+  constructor({ settings, game, ollama, free = cardFree, times = {}, now = () => Date.now() / 1000, said = () => {} }) {
+    Object.assign(this, { settings, game, ollama, free, now, said, t: { ...TIMES, ...times } });
+    this.turns = new Map(); this.turn = null; this.calls = new Set();
+    this.mine = null; this.renewed = 0; this.leaving = null; this.left_s = null;
+    this.started = this.busyAt = now();
+    this.told = { state: 'off', reason: 'no ready model is set', since: now(), ready_model: null, loaded: null, free_mib: null };
+  }
+
+  on() { return this.told.state !== 'off'; }
+
+  async run() {
+    while (!this.stopped) { await this.tick(); await new Promise((ok) => { this.timer = setTimeout(ok, this.t.every * 1000); }); }
+  }
+
+  stop() { this.stopped = true; }
+
+  // First match wins. Runs in one go, so no call or job can slip in half way.
+  decide(s, gaming, loaded, free, now) {
+    const model = norm(s.model), here = loaded?.includes(model), loading = this.ollama.loading();
+    const lost = [[gaming === undefined, 'the game guard'], [loaded === null, 'Ollama'], [free === null, 'the graphics card']].filter(([x]) => x).map(([, n]) => n);
+    if (gaming) return ['game', gaming];
+    if (lost.length) return ['unknown', `can't read ${lost.join(' and ')}`];
+    if ((here || loading) && !this.turn && free < s.spare_mib) return ['jarvis', 'JARVIS is short of room on the card'];
+    if (!this.turn) {
+      const line = [...this.turns.values()].sort((a, b) => a.asked - b.asked);
+      const next = line.find((t) => t.going) ?? line[0];      // one that was under way when this restarted goes on
+      if (next) {
+        // The state was already something else last time, so no new call has gone to the ready model since `loaded` was read.
+        const clear = !['ready', 'loading', 'off'].includes(this.told.state) && !loading && ![...this.calls].some((c) => c.ready);
+        const alone = loaded.every((m) => m === next.model) && !loaded.includes(model);
+        if (!next.going && now - this.started < this.t.start) return ['job', 'just started: giving a job already under way time to say so'];
+        if (!next.going && !(clear && alone)) return ['job', `making room for ${next.who}`];
+        this.turn = next; next.granted = now;
+      }
+    }
+    if (this.turn) return ['job', `${this.turn.who} has the card`];
+    const others = loaded.filter((m) => m !== model);
+    if (others.length) return ['job', `${others.join(', ')} is still loaded`];
+    if (here) return ['ready', 'ready'];
+    if (now - this.busyAt < this.t.quiet) return ['resting', 'waiting for the card to stay quiet'];
+    if (!loading && free < s.needs_mib + s.spare_mib) return ['no-room', 'something else is using too much of the card'];
+    return ['loading', 'loading'];
+  }
+
+  // One look at everything, then act on it. Never waits for a load.
+  async tick() {
+    let s = null, state, reason, loaded = null, free = null;
+    try {
+      let bad = false;
+      try { s = this.settings(); } catch { bad = true; }
+      if (!s && !bad && !this.mine && !this.turns.size && !this.on()) {             // off: only note what is loaded
+        this.told.loaded = this.saw(await this.ollama.loaded()); return;
+      }
+      let gaming;
+      [gaming, loaded] = await Promise.all([this.game(), this.ollama.loaded()]);
+      this.saw(loaded);
+      if (s && !gaming) free = await this.free();
+      const now = this.now();
+      this.tidy(now);
+      if (bad) [state, reason] = ['unknown', "can't read the ready model's settings"];
+      else if (!s) [state, reason] = ['off', 'no ready model is set'];
+      else [state, reason] = this.decide(s, gaming, loaded, free, now);
+    } catch (e) { [state, reason] = ['unknown', `the rule failed (${e.name})`]; }
+    const now = this.now(), want = s && norm(s.model), keep = state === 'ready' || state === 'loading';
+    if (['unknown', 'game', 'jarvis', 'job', 'off'].includes(state)) this.busyAt = now;    // 'off' too: switching it on waits for what is running
+    const ours = new Set([this.mine, want].filter(Boolean));
+    if (keep) {
+      this.mine = want;
+      if (state === 'loading' || now - this.renewed >= this.t.renew) { this.ollama.load(s.model, this.t.lease); this.renewed = now; }
+    } else if (ours.size) {
+      this.ollama.stopLoading();
+      for (const m of ours) if (this.turn?.model !== m && (!loaded || loaded.includes(m))) this.ollama.unload(m);
+    }
+    const there = !loaded || [...ours].some((m) => loaded.includes(m));
+    if (!keep && ['ready', 'loading'].includes(this.told.state)) this.leaving = now;
+    if (this.leaving !== null && !there) { this.left_s = Math.round((now - this.leaving) * 10) / 10; this.leaving = null; }
+    if (keep) this.leaving = null; else if (!there) this.mine = null;
+    if (state !== this.told.state) this.said(`${state}: ${reason}`);
+    this.told = { state, reason, since: state === this.told.state ? this.told.since : now, ready_model: s?.model ?? null, loaded, free_mib: free, left_s: this.left_s };
+    // Ollama unloads a model only when it has finished answering, so a long answer would hold the card after a game starts.
+    for (const c of this.calls) if (state === 'game' || (c.ready && ['jarvis', 'unknown'].includes(state))) c.cut(reason);
+  }
+
+  // One log line whenever what Ollama has loaded changes, whoever loaded it.
+  saw(loaded) {
+    const what = loaded ? [...loaded].sort().join(', ') || 'nothing' : "can't tell";
+    if (what !== this.sawLast) this.said(`loaded: ${this.sawLast = what}`);
+    return loaded;
+  }
+
+  tidy(now) {
+    for (const t of this.turns.values()) {
+      const waited = [...this.turns.values()].some((o) => o !== t && o !== this.turn);
+      if (t.job) { if (now - t.beat > this.t.silent) this.end(t); continue; }
+      if (t === this.turn && waited && now - t.granted > this.t.hold) t.full = true;
+      if (!t.calls && (t !== this.turn || t.full || now - t.idle > (waited ? this.t.linger : this.t.idle))) this.end(t);
+    }
+  }
+
+  end(t) {
+    this.turns.delete(t.id);
+    if (this.turn !== t) return;
+    this.turn = null;
+    this.ollama.unload(t.model);
+  }
+
+  // A job that talks to Ollama itself: asking again is how it stays alive. `going` says it's already running.
+  ask({ id, who, model, going }) {
+    if (!this.on()) return { on: false, go: true, why: this.told.reason };
+    let t = this.turns.get(id);
+    if (t && t.model !== norm(model)) { this.end(t); t = null; }
+    if (!t) this.turns.set(id, t = { id, who, model: norm(model), asked: this.now(), job: true });
+    t.beat = this.now(); t.going = going === true;
+    return { on: true, ...this.may(t) };
+  }
+
+  done(id) { const t = this.turns.get(id); if (t?.job) this.end(t); }
+
+  may(t) { return { go: this.told.state === 'job' && this.turn === t, why: this.told.reason }; }
+
+  // A call through the gate. Waits its turn; { leave } when it may go, { why } when it may not. gone(): the caller has hung up.
+  // cut(why) is called if it has to stop part way.
+  async enter(model, cut, gone = () => false) {
+    const name = norm(model), until = this.now() + this.t.wait, call = { cut };
+    let t = null;
+    try {
+      for (;;) {
+        if (gone()) return { why: 'the caller hung up' };
+        if (!this.on()) return { leave: () => {} };
+        if (this.told.state === 'game') return { why: this.told.reason };
+        if (name === norm(this.told.ready_model ?? '')) {
+          if (this.told.state === 'ready') { call.ready = true; this.calls.add(call); return { ready: true, leave: () => { this.calls.delete(call); this.renewed = 0; } }; }
+        } else {
+          if (!t) {
+            t = [...this.turns.values()].find((o) => !o.job && !o.full && o.model === name);
+            if (!t) { t = { id: Symbol(name), who: `a call for ${model}`, model: name, asked: this.now(), calls: 0 }; this.turns.set(t.id, t); }
+            t.calls++;
+          }
+          if (this.may(t).go) {
+            const mine = t; t = null;                 // leave() gives it back, not the finally below
+            this.calls.add(call);
+            return { leave: () => { if (this.calls.delete(call)) { mine.calls--; mine.idle = this.now(); } } };
+          }
+        }
+        if (this.now() >= until) return { why: this.told.reason };
+        await new Promise((ok) => setTimeout(ok, Math.min(200, this.t.every * 500)));
+      }
+    } finally { if (t) { t.calls--; t.idle = this.now(); } }
+  }
+
+  // What GET /card shows: the one place that says what the card is doing and why.
+  show() { return { ...this.told, at: this.now(), turn: this.turn?.who ?? null, waiting: [...this.turns.values()].filter((t) => t !== this.turn).map((t) => t.who) }; }
+}

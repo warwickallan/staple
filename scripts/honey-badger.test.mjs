@@ -9,6 +9,7 @@ import path from 'node:path';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { family, modelFamily } from './programme.mjs';
+import { makeGate } from '../honey-badger/runner/ollama-gate.mjs';
 
 const HB = path.resolve(import.meta.dirname, '..', 'honey-badger'), RUNNER = path.join(HB, 'runner');
 const PY = process.platform === 'win32' ? 'python' : 'python3', KEY = 'test-key-not-a-secret';
@@ -17,7 +18,7 @@ const body = async (req) => { let b = ''; for await (const c of req) b += c; ret
 const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8' }).trim();
 
 // The runner, started without its Windows-only lock. The stand-in for aider writes the fix and notes how it was called.
-async function startRunner(dir, installed, usual = '', layers = '') {
+async function startRunner(dir, installed, usual = '', layers = '', gate = '') {
   const preloads = [], loaded = new Set();   // Ollama's memory: a tool's first request loads its model, and it stays until told to go
   const ollama = await listen(async (q, r) => {
     const b = await body(q);
@@ -36,11 +37,11 @@ async function startRunner(dir, installed, usual = '', layers = '') {
   setCard(20e9, 3);
   const aider = path.join(dir, process.platform === 'win32' ? 'aider.cmd' : 'aider');
   fs.writeFileSync(aider, process.platform === 'win32' ? `@echo off\r\n"${PY}" "${stub}" %*\r\n` : `#!/bin/sh\nexec ${PY} "${stub}" "$@"\n`, { mode: 0o755 });
-  const boot = `import sys,threading\nsys.path.insert(0,${JSON.stringify(RUNNER)})\nimport hb_runner as hb\nhb.guard_state=lambda:{"gaming":False}\nimport json\nhb.graphics_card=lambda:json.load(open(${JSON.stringify(card)}))\nthreading.Thread(target=hb.worker,daemon=True).start()\ns=hb.ThreadingHTTPServer(("127.0.0.1",0),hb.H)\nprint(s.server_address[1],flush=True)\ns.serve_forever()`;
+  const boot = `import sys,threading\nsys.path.insert(0,${JSON.stringify(RUNNER)})\nimport hb_runner as hb\nhb.GUARD_STATE=${JSON.stringify(path.join(dir, 'guard-state.json'))}\nreal=hb.guard_state\nhb.guard_state=lambda:real() or {"gaming":False}\nimport json\nhb.graphics_card=lambda:json.load(open(${JSON.stringify(card)}))\nthreading.Thread(target=hb.worker,daemon=True).start()\ns=hb.ThreadingHTTPServer(("127.0.0.1",0),hb.H)\nprint(s.server_address[1],flush=True)\ns.serve_forever()`;
   const { NODE_TEST_CONTEXT, ...env } = process.env;   // or the job's own `node --test` reports to this run and prints no counts
-  const p = spawn(PY, ['-B', '-c', boot], { env: { ...env, HB_HOME: dir, HB_AIDER: aider, SKY_EMBED_URL: ollama.url, HB_TOOL: usual, HB_LAYERS: layers }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const p = spawn(PY, ['-B', '-c', boot], { env: { ...env, HB_HOME: dir, HB_AIDER: aider, SKY_EMBED_URL: ollama.url, HB_TOOL: usual, HB_LAYERS: layers, HB_CARD_URL: gate }, stdio: ['ignore', 'pipe', 'inherit'] });
   const port = await new Promise((ok, no) => { p.stdout.once('data', (d) => ok(String(d).trim())); p.once('exit', () => no(new Error('the runner did not start'))); });
-  return { url: `http://127.0.0.1:${port}`, home: dir, loaded, preloads, setCard, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
+  return { url: `http://127.0.0.1:${port}`, ollama: ollama.url, home: dir, loaded, preloads, setCard, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/) : []), stop: async () => {
     // let a job in flight finish, or its git and node outlive the runner and hold the folder open
     for (let n = 0; n < 80; n++) { await new Promise((ok) => setTimeout(ok, 250)); if (!(await (await fetch(`http://127.0.0.1:${port}/health`)).json()).running) break; }
     const gone = new Promise((ok) => p.once('exit', ok)); p.kill(); await gone; ollama.s.close(); ollama.s.closeAllConnections(); } };
@@ -50,9 +51,9 @@ const TICKET = { repo: 'demo', base: 'main', scope: 'sum.mjs', out_of_scope: 'no
 const FIRST = { ...TICKET, reviewer: 'Rae' }, STAPLE = { ...TICKET, issue: '7', owner: 'Olive' };
 const block = (t) => Object.entries(t).map(([k, v]) => `${k}: ${v}`).join('\n');
 
-async function setUp(t, { installed = ['qwen3-coder:30b', 'gpt-oss:20b', 'secret-model:1b'], cards, edit = () => {}, hermes, usual, layers } = {}) {
+async function setUp(t, { installed = ['qwen3-coder:30b', 'gpt-oss:20b', 'secret-model:1b'], cards, edit = () => {}, hermes, usual, layers, gate } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-test-')), at = (...p) => path.join(dir, ...p);
-  const runner = await startRunner(at('runner'), installed, usual, layers);
+  const runner = await startRunner(at('runner'), installed, usual, layers, gate);
   if (hermes) fs.writeFileSync(at('runner', 'hermes.json'), JSON.stringify(hermes));
   // Two boards on one address, each its own company, as in real life.
   const issues = cards.map(([identifier, fields, more = {}], n) => ({ id: `id-${identifier}`, identifier, status: 'todo', assigneeAgentId: `hb-${identifier.split('-')[0]}`,
@@ -281,6 +282,35 @@ test('a job waits while something else needs the graphics card, says so once, an
   assert.equal((await x.tick()).phase, 'started');
   assert.equal((await x.finish()).ok, true);
   assert.deepEqual([...x.runner.loaded], ['small-model']);
+});
+
+test('beside a model kept ready, a job asks the gate for its turn: the model leaves, the job runs alone, the model comes back', async (t) => {
+  const door = http.createServer().listen(0, '127.0.0.1'); await new Promise((ok) => door.once('listening', ok));
+  const x = await setUp(t, { cards: [['ONE-1', FIRST], ['ONE-2', FIRST]], gate: `http://127.0.0.1:${door.address().port}` }), at = (n) => path.join(x.runner.home, n);
+  const game = (on) => fs.writeFileSync(at('guard-state.json'), JSON.stringify({ gaming: on, remote_block: false }));
+  const gate = makeGate({ ollama: x.runner.ollama, guard_state: at('guard-state.json'), log_dir: at('gate-log'), manage_key_file: at('none'), models_dir: x.runner.home, ready_model: at('ready-model.json'),
+    times: { every: 0.1, quiet: 1, start: 0.2 } }, { free: async () => 20000 });
+  door.on('request', gate.server.listeners('request')[0]);
+  t.after(() => { gate.card.stop(); door.close(); door.closeAllConnections(); });
+  const until = async (ok) => { for (let n = 0; n < 60 && !ok(); n++) await new Promise((r) => setTimeout(r, 200)); assert.ok(ok(), JSON.stringify([gate.card.show(), [...x.runner.loaded]])); };
+  fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: 'ready:35b', needs_mib: 13100, spare_mib: 1500 }));
+  game(true); gate.card.run();
+  await until(() => gate.card.show().state === 'game');
+  assert.equal((await x.tick()).phase, 'deferred', 'a game still comes first');
+  game(false);
+  await until(() => x.runner.loaded.has('ready:35b'));
+  assert.equal((await x.tick()).phase, 'started');
+  assert.ok(!x.runner.loaded.has('ready:35b'), 'the ready model left first');
+  assert.match(gate.card.show().turn, /Honey Badger/);
+  assert.equal((await x.finish()).ok, true);
+  await until(() => x.runner.loaded.has('ready:35b'));
+  assert.deepEqual([[...x.runner.loaded], gate.card.show().turn], [['ready:35b'], null]);
+  // The gate stops: the job goes by what is on the card, as before there was a rule.
+  gate.card.stop(); door.close(); door.closeAllConnections(); x.runner.setCard(5e9, 3);
+  assert.equal((await x.tick()).phase, 'deferred', 'the ready model is still there');
+  x.runner.loaded.clear(); x.runner.setCard(20e9, 3);        // its lease ran out
+  assert.equal((await x.tick()).phase, 'started');
+  assert.equal((await x.finish()).ok, true);
 });
 
 test('after an hour the card says again what the job is waiting for, once', async (t) => {

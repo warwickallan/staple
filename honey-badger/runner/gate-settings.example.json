@@ -1,0 +1,11 @@
+{
+  "port": 11435,
+  "ollama": "http://127.0.0.1:11434",
+  "guard_state": "<state folder>/guard-state.json",
+  "log_dir": "<log folder>",
+  "manage_key_file": "<file holding the management key>",
+  "models_dir": "<Ollama's model folder>",
+  "ready_model": "<folder>/ready-model.json",
+  "idle_s": 120,
+  "allow_local": false
+}

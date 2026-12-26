@@ -247,6 +247,68 @@ def card_busy(model):
     return None
 
 
+# With a model kept ready on the card (GH-457), a job asks the Ollama gate for its turn (card.mjs) instead of waiting for the
+# card to be empty, which it never would be. The dispatcher asks again every 5 minutes, so the place in the line is kept for 15.
+# Without HB_CARD_URL, or when the gate doesn't answer or has no ready model, it's card_busy as before: the ready model's lease
+# runs out by itself when the gate stops.
+CARD_URL = os.environ.get("HB_CARD_URL", "").rstrip("/")
+ASK_KEPT = 900
+_keeping = threading.Event()
+_turns = {}                 # job_id -> [model, when /run last asked]
+
+
+def ask_gate(route, job_id, model=None, going=False):
+    """The gate's answer, or None when it has none."""
+    body = {"id": job_id, "who": f"Honey Badger's job {job_id}", "model": model, "going": going}
+    try:
+        req = urllib.request.Request(f"{CARD_URL}/card/{route}", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.load(r)
+    except Exception:
+        return None
+
+
+def ask_for_card(job_id, model):
+    """Why the job must wait, or None when it may have the card. It keeps its turn until end_turn."""
+    if not CARD_URL:
+        return card_busy(model)
+    with _lock:
+        _turns[job_id] = [model, time.time()]
+        if not _keeping.is_set():
+            _keeping.set()
+            threading.Thread(target=keep_turns, daemon=True).start()
+    for n in range(15):                         # the ready model is gone in seconds; the dispatcher's next round is minutes away
+        told = ask_gate("turn", job_id, model)
+        if not told or not told.get("on"):
+            return card_busy(model)
+        if told["go"]:
+            return None
+        if told["why"] == "a game is on":
+            break
+        time.sleep(1)
+    return told["why"]
+
+
+def end_turn(job_id):
+    with _lock:
+        kept = _turns.pop(job_id, None)
+    if kept:
+        ask_gate("done", job_id)
+
+
+def keep_turns():
+    """Says every 10 seconds that each job is still here. A running job says so too, so a gate that restarts gives it back its turn."""
+    while True:
+        time.sleep(10)
+        with _lock:
+            turns = [(j, model, asked, (_jobs.get(j) or {}).get("state") in ("queued", "running")) for j, (model, asked) in _turns.items()]
+        for job_id, model, asked, active in turns:
+            if active or time.time() - asked < ASK_KEPT:
+                ask_gate("turn", job_id, model, active)
+            else:
+                end_turn(job_id)
+
+
 def layers_on_card(model, free):
     """How many of the model's layers to put on the card, or None to leave it to Ollama because the whole model fits. Beside
     a voice, Ollama put all of it there and Windows moved what didn't fit, and the voice was at times slow to
@@ -846,7 +908,10 @@ def worker():
             job_id, job = _queue.pop(0)
         with _lock:
             _jobs[job_id]["state"] = "running"
-        run_job(job_id, job)
+        try:
+            run_job(job_id, job)
+        finally:
+            end_turn(job_id)
 
 
 class H(BaseHTTPRequestHandler):
@@ -930,10 +995,12 @@ class H(BaseHTTPRequestHandler):
             problem = choice_problem(body)
             if problem:
                 return self._send(400, {"error": problem})
-            busy = card_busy(_get(body, "model", default=MODEL))
+            job_id, model = _get(body, "ticket", "job", default=f"hb-{int(time.time())}"), _get(body, "model", default=MODEL)
+            with _lock:
+                active = job_id in _jobs and _jobs[job_id]["state"] in ("queued", "running")
+            busy = None if active else ask_for_card(job_id, model)
             if busy:
                 return self._send(200, {"state": "deferred", "reason": busy + "; it starts when the card is free"})
-            job_id = _get(body, "ticket", "job", default=f"hb-{int(time.time())}")
             with _lock:
                 if job_id in _jobs and _jobs[job_id]["state"] in ("queued", "running"):
                     return self._send(200, {"job": job_id, "state": _jobs[job_id]["state"]})

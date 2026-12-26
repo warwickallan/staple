@@ -32,6 +32,18 @@ Gives one small coding job at a time to a local model, and keeps the result only
 - **Install the runner first.** An older runner still takes plain tickets from this dispatcher, and any choice is refused.
 
 ## The graphics card
+**A model kept ready (GH-457).** One local model can stay on the card and leave by itself for a game, for JARVIS or for a job. The rule is in one place, `runner/card.mjs`, and runs inside the Ollama gate (`runner/ollama-gate.mjs`), because every call through the gate can be held or cut off there. The game guard (`runner/game-guard.ps1`) says whether a game is on. The gate takes a turn for each caller. A job here asks it for one when `HB_CARD_URL` names the gate, and must have it set before a ready model is.
+
+- **What the card is doing, and why:** `GET /card` on the gate. `GET /card/log?day=2026-12-27` lists that day's loads, unloads and when a model was working.
+- **Settings:** each file has an `.example.json`. `ready-model.json` names the model. Its own settings (layers on the card, working space) must be built into it, because `/v1` calls can't carry any.
+- **If the gate stops,** nobody renews the ready model's lease and Ollama drops it within 2 minutes.
+- **Way back:** empty `model` in `ready-model.json`. It is unloaded, and everything below is as it was.
+- **Not covered:** a program that calls Ollama directly. The ready model leaves when it sees another one loaded, but for a moment both can be there.
+
+`runner/card.py` and `test_card.py` are the first version, replaced by `card.mjs`. Nothing runs them.
+
+Tests: `node --test scripts/ready-model.test.mjs`. `runner/card-watch.mjs` measures a real game start and a normal day. It only reads.
+
 Nothing stays loaded: when a job ends, however it ends, the runner unloads its model and the receipt says `card_freed`. A job waits only for what ends: work on the card, another service using the same model, or a model Ollama would have to push off to make room. Its card says which, once, says so again after an hour, and the job starts at the first check after. It doesn't wait for something that stays on the card for good, such as JARVIS's voice: if the whole model won't fit beside it, the runner puts as many of its layers on the card as there is room for, and the rest run in ordinary memory, more slowly. The receipt has what was free (`card_free_before`) and the number (`layers_on_card`, empty when all of it fitted). To compare tools or models fairly, set `HB_LAYERS`: every job then gets that number, whatever is free. Left to itself, Ollama put all of it on the card and Windows moved the overflow: jobs took about as long, but the voice was at times slow to answer (3.7 s at worst, against 1.3 s with the layers set).
 
 ## Hermes's box

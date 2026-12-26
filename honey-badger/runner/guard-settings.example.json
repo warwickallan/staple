@@ -1,0 +1,16 @@
+{
+  "games": ["<process name>"],
+  "enabled_flag": "<file that must exist for Ollama to run>",
+  "log": "<log file>",
+  "state_dir": "<state folder>",
+  "library": "<the idle-time library, a .ps1 file>",
+  "monitor_config": "<the monitor's config.json>",
+  "ollama": "http://127.0.0.1:11434",
+  "ollama_port": 11434,
+  "ollama_task": "<scheduled task that starts Ollama>",
+  "runner_port": 8128,
+  "idle_models": ["<small model>"],
+  "game_models": ["<small search model>"],
+  "cpu_ollama_pid_file": "",
+  "allow_models_flag": ""
+}
