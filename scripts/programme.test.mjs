@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck } from './programme.mjs';
+import { mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
@@ -311,7 +311,7 @@ test('GH-262 Done when 1: brief, pr and merge take "<owner/name>#<n>" for the al
   assert.deepEqual(parseTarget('fusionosv2/Staple-App#3'), { repo: APP, number: 3 });
   assert.deepEqual(parseTarget('brain#7'), { repo: BRAIN, number: 7 });
   for (const bad of ['other/brain#5', 'FusionOSv2/other#1', 'brain#', '#5', 'brain#5x', '../x#1', '']) assert.equal(parseTarget(bad), null, bad);
-  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, 'FusionOSv2/cap', REPO].sort(), 'GH-296 adds MABEL, GH-343 CAP; the list is still exact');
+  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, 'FusionOSv2/cap', 'FusionOSv2/cockpit', REPO].sort(), 'GH-296 adds MABEL, GH-343 CAP, GH-449 the cockpit; the list is still exact');
   // Their issues live in staple: GH-<n> or an explicit staple reference; a bare "#n" there is that repo's own issue.
   assert.equal(issueOf({ title: 'GH-259: rebuild', body: '' }, BRAIN), 259);
   assert.equal(issueOf({ title: 'x', head: { ref: 'gh-261-lens' }, body: '' }, BRAIN), 261);
@@ -925,6 +925,29 @@ test('GH-222: exit code 3 is FINDINGS (with agent count from latest reports when
     assert.ok(sMixed.text.indexOf('OVERNIGHT FINDINGS:') < sMixed.text.indexOf('Release 6: Next'));
     assert.match(sMixed.text, /REFUSED/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('GH-449: cockpit#n names the cockpit, its issues live here, and its server is high risk', () => {
+  const C = 'FusionOSv2/cockpit';
+  assert.deepEqual(parseTarget('cockpit#7'), { repo: C, number: 7 });
+  assert.deepEqual(issueRef({ title: 'GH-449: One screen', body: '' }, C), { repo: REPO, number: 449 });
+  assert.equal(issueRef({ title: 'One screen', body: 'Closes #3' }, C), null, 'its own #3 is not one of ours');
+  const high = f => REPOS[C].high.some(r => r.test(f));
+  assert.equal(high('server.mjs'), true); assert.equal(high('public/app.css'), false); assert.equal(REPOS[C].ci, null);
+});
+
+test("GH-449: test results a login can't read are not known, never passed, and stop nothing in a repo without CI", () => {
+  const refused = text => ({ list: () => { throw Object.assign(new Error('Command failed: gh api'), { stderr: text }); } });
+  const ci = ciOn(refused('gh: Resource not accessible by integration (HTTP 403)'), 'a1');
+  assert.deepEqual(ciProblems('FusionOSv2/mabel', ci), []);
+  assert.match(ciProblems(REPO, ci)[0], /^the gate is not known/); assert.match(ciProblems('FusionOSv2/staple-app', ci)[0], /^CI is not known/);
+  assert.equal(ci.runs.some(r => r.status === 'PASS'), false); assert.match(ci.runs[0].name, /can't read/);
+  for (const other of ['gh: API rate limit exceeded (HTTP 403)', 'gh: Not Found (HTTP 404)']) assert.throws(() => ciOn(refused(other), 'a1'), /Command failed/, other);
+});
+
+test("GH-449: a branch name can't close an issue when its PR merges", () => {
+  for (const b of ['gh-443-small-fixes', 'gh-361-wire-fix', 'fixed', 'gh-1-resolve', 'gh-2-Closes']) assert.deepEqual(mergeSubject('9', b), ['--subject', 'Merge pull request #9'], b);
+  for (const b of ['gh-443-fixes-more', 'gh-7-prefix', 'gh-8-disclose', undefined]) assert.deepEqual(mergeSubject('9', b), [], String(b));
 });
 
 // ---- GH-296: MABEL (FusionOSv2/mabel) runs on this process like brain: no CI, so a PASS carries a "Ran:" line ----

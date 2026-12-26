@@ -73,6 +73,8 @@ export const REPOS = Object.freeze({
   [REPO]: Object.freeze({ ci: 'gate', released: true, base: 'low', high: NEVER_LOW }),
   'FusionOSv2/staple-app': Object.freeze({ ci: 'all', released: false, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(auth|permissions?|secrets?|signing|keystore)[^/]*/i] }),
   'FusionOSv2/brain': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  // GH-449: the cockpit, Warwick's one screen. Its issues live here. `server.mjs` is what drops a sign-in the browser sends it.
+  'FusionOSv2/cockpit': Object.freeze({ ci: null, released: false, base: 'normal', high: [/^\.github\/workflows\//, /^server\.mjs$/, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
   // GH-296: MABEL, a second build project run on this process (Warwick, 20 Dec 2026). Private repo, no CI yet.
   // GH-301: its issues live in its own repo, so a bare "#n" in one of its PRs is its own issue, never one of ours.
   'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'mabel', base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
@@ -878,7 +880,7 @@ export function rulesText() {
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. Dispatch work only through
    "programme.mjs dispatch <issue>" (with --gap "<unmet items>" if PRs have already merged); the builder's brief carries the gap line.
    At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
-   Builders: Keel builds Staple (this repo, staple-app and brain); Percy builds MABEL (FusionOSv2/mabel);
+   Builders: Keel builds Staple (this repo, staple-app, brain and cockpit); Percy builds MABEL (FusionOSv2/mabel);
    Travers leads CAP (FusionOSv2/cap) and Antigravity (Gemini) builds it.
 4. CHECK by risk, which the script sets from the files and the type. A label may raise it; only Warwick may lower it.
    Low (nothing in the app changes): automatic tests.
@@ -1045,6 +1047,19 @@ function judgePr(gh, n, staple = gh) {
 
 const checked = (gh, x) => checkProblems({ ...x, compare: compareTo(gh, x.pr) });
 
+// The test results on a commit. Some logins may not read them (Veritas's, on MABEL): that is "not known", never a pass, so a
+// repo with CI is still refused and one without carries on. Any other failure still stops the command.
+export function ciOn(gh, sha) {
+  try { return summariseCi(gh.list(`commits/${sha}/check-runs`)); } catch (e) {
+    if (!/not accessible by (integration|personal access token)/i.test(`${e.stderr ?? ''} ${e.stdout ?? ''} ${e.message}`)) throw e;
+    return { status: "not known: this login can't read the test results", runs: [{ status: 'NOT KNOWN', name: "This login can't read the test results. Don't count them as passed." }] };
+  }
+}
+
+// GitHub's merge message puts the branch name just before the title, so "gh-443-small-fixes" then "GH-443: ..." read as
+// "fixes GH-443" and closed the issue. A branch name ending in one of GitHub's closing words is left out of the message.
+export const mergeSubject = (n, branch) => (/(^|[^a-z])(clos(e|es|ed)|fix(es|ed)?|resolv(e|es|ed))$/i.test(branch ?? '') ? ['--subject', `Merge pull request #${n}`] : []);
+
 // Is the repo's CI green for this commit? A repo with no CI relies on the checker's "Ran:" line instead (checkProblems).
 export function ciProblems(repo, ci) {
   const mode = rulesFor(repo).ci;
@@ -1176,14 +1191,14 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   if (command === 'brief' && target) {
     const loaded = loadPr(g, n, gh), x = { ...loaded, compare: compareTo(g, loaded.pr) }, fail = failToRecheck(x);
     const own = fail ? x.compare(fail.sha) : [];
-    const extra = fail ? { fix: own.length ? own : x.compare(fail.sha, undefined, true), ci: summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`)).runs } : {};
+    const extra = fail ? { fix: own.length ? own : x.compare(fail.sha, undefined, true), ci: ciOn(g, x.pr.head.sha).runs } : {};
     console.log(briefText({ ...x, ...extra }));
     return 0;
   }
   if (command === 'ready' && target) {
     const { to = null, dry = false, bad } = readyArgs(argv.slice(2));
     if (bad) return say(['usage: ready <PR> --as <you> [--to <checker>] [--dry]']);
-    const x = judgePr(g, n, gh), ci = summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`));
+    const x = judgePr(g, n, gh), ci = ciOn(g, x.pr.head.sha);
     const p = readyPlan({ ...x, ci, to, compare: compareTo(g, x.pr) });
     if (p.refuse) return say(p.refuse);
     if (p.done) { console.log(`${name}: ${p.done}`); return 0; }
@@ -1200,14 +1215,14 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   if ((command === 'pr' || command === 'merge') && target) {
     const x = judgePr(g, n, gh);
     if (command === 'pr') return say(x.problems, `${name} follows the programme.`);
-    const ci = summariseCi(g.list(`commits/${x.pr.head.sha}/check-runs`));
+    const ci = ciOn(g, x.pr.head.sha);
     const problems = [...x.problems, ...checked(g, x), ...ciProblems(x.repo, ci)];
     if (x.pr.state !== 'open' || x.pr.draft) problems.push('not an open, finished PR');
     const defaultBranch = x.pr.base?.repo?.default_branch ?? 'main';
     const basePrs = x.pr.base?.ref && x.pr.base.ref !== defaultBranch ? g.list(`pulls?state=all&head=${x.repo.split('/')[0]}:${x.pr.base.ref}`) : [];
     problems.push(...stackProblems({ pr: x.pr, basePrs, defaultBranch }));
     if (problems.length) return say(problems);
-    g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha]);
+    g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha, ...mergeSubject(n, x.pr.head.ref)]);
     console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? ' until this is released' : ''}.`);
     return 0;
   }
