@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck } from './programme.mjs';
+import { mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
@@ -1140,7 +1140,7 @@ test('GH-301: a MABEL PR titled "GH-1:" is not a merged PR of staple\'s #1; a br
 // ---- GH-24: `ready` asks the right checker -------------------------------------------------------------------------
 const PR_URL = (repo, n) => `https://github.com/${repo}/pull/${n}`;
 // One PR in one repo, with everything `ready` reads. Buzz is a list of messages; `say` adds to it.
-function readyCase({ repo = REPO, built = 'Keel (Opus)', risk = 'normal', comments = [], sha = SHA, state = 'open', gate = 'success', compare = [], files = [repo === REPO ? 'carbon-buzz/x.mjs' : 'src/x.js'], body = '', room = [], sayOk = true, issueOver = {} } = {}) {
+function readyCase({ repo = REPO, built = 'Keel (Opus)', risk = 'normal', comments = [], sha = SHA, state = 'open', gate = 'success', compare = [], files = [repo === REPO ? 'carbon-buzz/x.mjs' : 'src/x.js'], body = '', room = [], sayOk = true, issueOver = {}, plan = () => { throw new Error('nobody asked about the plan'); } } = {}) {
   const n = 7, asks = [], full = { number: n, html_url: PR_URL(repo, n), title: 'GH-9: a change', body: `Built by: ${built}\nWay back: revert\n${body}`, state, draft: false, changed_files: files.length, created_at: '2026-12-21T00:00:00Z', head: { sha, ref: 'gh-9-x' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
   const client = r => ({ repo: r,
     get: p => (p === 'pulls/7' ? full : p === 'issues/9' ? issue({ labels: ['type:tool', `risk:${risk}`, 'ready-to-build'], ...issueOver }) : p.startsWith('compare/') ? { files: compare } : null),
@@ -1148,7 +1148,7 @@ function readyCase({ repo = REPO, built = 'Keel (Opus)', risk = 'normal', commen
     write: () => { throw new Error('ready never writes to GitHub'); } });
   const chat = () => ({ find: (name, since, text) => { asks.push(name); return { channel: `id-of-${name}`, messages: room.filter(m => m.includes(text)) }; },
     say: (channel, text) => { asks.push(channel); room.push(text); return { ok: sayOk, msg: sayOk ? '' : 'timeout' }; } });
-  const go = (...more) => { const r = quietly(() => main(['ready', repo === REPO ? '7' : `${repo}#7`, ...more], client(REPO), client, () => [], () => ({ checks: [], problems: [] }), chat)); return { ...r, text: r.logs.join('\n') }; };
+  const go = (...more) => { const r = quietly(() => main(['ready', repo === REPO ? '7' : `${repo}#7`, ...more], client(REPO), client, () => [], () => ({ checks: [], problems: [] }), chat, null, plan)); return { ...r, text: r.logs.join('\n') }; };
   return { go, room, asks };
 }
 const who = c => { const r = c.go(); assert.equal(r.code, 0, r.text); assert.equal(c.room.length, 1, r.text); return /^@(\w+) ready to check/.exec(c.room[0])[1]; };
@@ -1810,4 +1810,97 @@ test('GH-407: until Gemini is back, a fresh Veritas verdict counts at any risk; 
   assert.deepEqual(may(REPO), ['Gravity', 'Veritas', 'Carbon']); assert.deepEqual(may(MABEL), ['Gravity', 'Veritas', 'Carbon']); assert.ok(!may(CAP).includes('Veritas'));
   const x = readyCase({ risk: 'high' }); assert.equal(x.go('--to', 'Veritas').code, 0); assert.match(x.room[0], /^@Veritas ready/); assert.match(x.room[0], /use a new chat and say "fresh"/);
   assert.match(rulesText(), /Until 2026-12-27 10:40Z, .*a fresh Veritas chat may check any risk/);
+});
+
+// ---- STA-353: from 5 January 2027 Codex takes over Grok's checks. Made-up dates and rooms; no Codex is run. --------
+const FROM = Date.parse(PROGRAMME.next.from), LIMIT = PROGRAMME.next.maxChecksAWeek;
+const onDay = (t, at) => { const was = clock.now; t.after(() => { clock.now = was; }); clock.now = () => at; };
+const planAt = (usedPercent, at = clock.now() - 3_600_000, resetsAt = clock.now() + 3 * 86_400_000) => () => ({ fetchedAt: new Date(at).toISOString(), windows: [{ kind: 'seven_day', usedPercent, resetsAt: new Date(resetsAt).toISOString() }] });
+const codexAsks = n => Array.from({ length: n }, (_, i) => `@Codex ready to check: ${PR_URL(REPO, 100 + i)} at \`${SHA}\`. Risk NORMAL.`);
+
+test('STA-353: before 5 January nothing changes: Codex is refused by date, and everyone else is asked as before', t => {
+  onDay(t, FROM - 1000);
+  const x = readyCase(), r = x.go('--to', 'Codex');
+  assert.equal(r.code, 1); assert.match(r.text, /Codex starts checking on 2027-01-05, not before; ask Gravity or Carbon/); assert.deepEqual(x.asks, []);
+  assert.equal(who(readyCase()), 'Gravity');
+  assert.doesNotMatch(readyCase().go('--to', 'Rook').text, /Codex/);
+});
+
+test('STA-353: from 5 January Codex can be asked, is told how to answer, and its verdict counts; it is never asked unless named, nor on CAP', t => {
+  onDay(t, FROM);
+  for (const risk of ['normal', 'high']) {
+    const x = readyCase({ risk, plan: planAt(10) }), r = x.go('--to', 'codex');
+    assert.equal(r.code, 0, r.text); assert.match(x.room[0], /^@Codex ready to check/); assert.match(x.room[0], /no GitHub account here, .*Marley copies it to the PR/);
+    assert.equal(who(readyCase({ risk })), 'Gravity');
+    assert.equal(who(readyCase({ risk, built: 'Carbon (Gemini)' })), 'Veritas');
+  }
+  for (const name of ['Codex', 'Codex, GPT-6.2 Sol']) {
+    const x = { pr: pr({ body: 'Built by: Keel (Opus)' }), files: ['scripts/programme.mjs'], issue: issue(), repo: REPO };
+    assert.deepEqual(checkProblems({ ...x, comments: [say(`Cross-family check (${name}, at \`${SHA}\`): **PASS**\nRan: x`)] }), [], name);
+    has(checkProblems({ ...x, comments: [say(`Cross-family check (${name}, at \`${SHA}\`): **PASS**\nRan: x`, 'codex-wa[bot]')] }), /no checker's verdict yet/);   // anyone could register that name
+  }
+  assert.match(readyCase({ built: 'Rook (GPT-5)', plan: planAt(10) }).go('--to', 'Codex').text, /Codex's verdict wouldn't count here/);
+  const cap = readyCase({ repo: CAP, built: 'Percy (Claude)', plan: planAt(10) }).go('--to', 'Codex');
+  assert.equal(cap.code, 1); assert.match(cap.text, /wouldn't count here/);
+  assert.match(rulesText(), /From 2027-01-05, .*Codex \(GPT\) takes over Grok's checks/);
+});
+
+test('STA-353: at its weekly limit Codex is refused in plain words that name the next free checker, and nothing is posted', t => {
+  onDay(t, FROM + 9 * 86_400_000);
+  const under = readyCase({ room: codexAsks(LIMIT - 1), plan: planAt(10) }); assert.equal(under.go('--to', 'Codex').code, 0);
+  for (const [over, re] of [
+    [{ room: codexAsks(LIMIT), plan: planAt(10) }, new RegExp(`Codex has had ${LIMIT} checks in the last seven days, and ${LIMIT} is its weekly limit`)],
+    [{ plan: planAt(PROGRAMME.next.stopAtPlanUsed) }, /60% of Codex's plan is used this week, and checks stop at 60%/],
+    [{ plan: () => null }, /no reading of Codex's plan/], [{ plan: planAt(1, FROM) }, /no reading of Codex's plan/],
+  ]) {
+    const x = readyCase(over), had = x.room.length, r = x.go('--to', 'Codex');
+    assert.equal(r.code, 1); assert.match(r.text, re); assert.match(r.text, /The next free checker is Gravity: --to Gravity/); assert.equal(x.room.length, had);
+  }
+  // Already asked at this commit: nothing more is used, so the limit isn't what is said.
+  const asked = [...codexAsks(LIMIT), `@Codex ready to check: ${PR_URL(REPO, 7)} at \`${SHA}\`. Risk NORMAL.`];
+  assert.match(readyCase({ room: asked, plan: planAt(99) }).go('--to', 'Codex').text, /Codex was already asked at this commit/);
+  // It failed the PR, so it would be asked first for the re-check. Full, it is passed over for the next.
+  const fail = say(`Cross-family check (Codex, at \`${OLD}\`): **FAIL**\nBlocks: done-when`);
+  const again = o => { const x = readyCase({ comments: [fail], ...o }), before = x.room.length; const r = x.go(); assert.equal(r.code, 0, r.text); return x.room[before]; };
+  assert.match(again({ plan: planAt(10) }), /^@Codex/); assert.match(again({ plan: planAt(90) }), /^@Gravity/);
+});
+
+test('STA-353: a new plan week starts at nothing used, and only the last seven days\' asks are looked for', t => {
+  onDay(t, FROM + 86_400_000);
+  assert.equal(nextFull({ asked: 0, reading: planAt(95, clock.now() - 3_600_000, clock.now() - 60_000)() }), null);
+  const seen = [], full = { number: 7, html_url: PR_URL(REPO, 7), title: 'GH-9: a change', body: 'Built by: Keel (Opus)', state: 'open', draft: false, changed_files: 1, created_at: '2026-12-21T00:00:00Z', head: { sha: SHA, ref: 'gh-9-x' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+  const gh = { repo: REPO, get: p => (p === 'pulls/7' ? full : issue({ labels: ['type:tool', 'risk:normal', 'ready-to-build'] })), list: p => (p.startsWith('pulls/7/files') ? [{ filename: 'carbon-buzz/x.mjs' }] : p.startsWith('commits/') ? [{ name: 'gate', status: 'completed', conclusion: 'success' }] : p.startsWith('pulls?') ? [full] : []) };
+  const chat = () => ({ find: (room, since) => { seen.push([room, since]); return { channel: 'c', messages: [] }; }, say: () => ({ ok: true }) });
+  assert.equal(quietly(() => main(['ready', '7', '--to', 'Codex', '--dry'], gh, () => gh, () => [], () => ({ checks: [], problems: [] }), chat, null, planAt(10))).code, 0);
+  assert.deepEqual(seen, ['staple', 'mabel'].map(room => [room, Math.floor(clock.now() / 1000) - 7 * 86400]));
+});
+
+test('A verdict that says "fresh" after the commit is read as fresh, the same as before it; "not fresh" isn\'t', () => {
+  const x = { pr: pr({ body: 'Built by: Keel (Opus)' }), files: ['carbon-buzz/x.mjs'], issue: issue(), repo: REPO };
+  const by = inside => checkProblems({ ...x, comments: [say(`Cross-family check (${inside}): **PASS**\nRan: x`, 'veritas-wa[bot]')] });
+  for (const ok of [`Veritas, fresh, at \`${SHA}\``, `Veritas, at \`${SHA}\`, fresh`, `Veritas, at \`${SHA}\` fresh`]) assert.deepEqual(by(ok), [], ok);
+  for (const no of [`Veritas, at \`${SHA}\``, `Veritas, at \`${SHA}\`, not fresh`]) has(by(no), /says "fresh"/);
+  const fail = say(`Cross-family check (Gravity, at \`${OLD}\`): **FAIL**\nBlocks: done-when`, 'gravity-wa[bot]'), again = say(`Cross-family check (Gravity, at \`${SHA}\`, fresh): **PASS**\nRan: x`, 'gravity-wa[bot]');
+  assert.deepEqual(checkProblems({ ...x, comments: [fail, again] }), []);
+});
+
+test('mismatches: with nothing asked for, it says what the card sync last found, with no key', () => {
+  const args = [], said = (status, stdout, stderr = '') => (cmd, a) => { args.push(a); return { status, stdout, stderr }; };
+  assert.deepEqual(lastBoardPass(said(0, 'GitHub and the board agree.\n')), { text: 'GitHub and the board agree.', code: 0 });
+  assert.match(args[0][0], /board-sync\.mjs$/); assert.deepEqual(args[0].slice(1), ['--check']);
+  for (const r of [said(1, 'Out of step:\nstaple#5 has no card'), said(1, 'Card sync has never run here.'), said(null, '', 'broken')]) { const p = lastBoardPass(r); assert.equal(p.code, 1); assert.match(p.text, /--key <your board key file>/); }
+  const never = () => { throw new Error('nothing else is read'); };
+  const r = quietly(() => main(['mismatches'], { list: never }, never, undefined, undefined, undefined, null, undefined, () => ({ text: 'as the sync has it', code: 0 })));
+  assert.deepEqual([r.code, r.logs.join()], [0, 'as the sync has it']);
+});
+
+test('mismatches: a work package under its issue\'s card isn\'t a second card, and a card that stands by itself isn\'t a fault', () => {
+  const link = `https://github.com/${REPO}/issues/5`, issuesByRepo = { [REPO]: [{ number: 5, state: 'open', title: 'x' }] };
+  const main5 = { id: 'a', identifier: 'STA-1', status: 'todo', description: link };
+  const below = { id: 'b', identifier: 'STA-2', status: 'todo', parentId: 'a', description: link }, beside = { ...below, parentId: null };
+  assert.deepEqual(findMismatches({ repos: [REPO], issuesByRepo, cards: [main5, below] }), []);
+  assert.equal(findMismatches({ repos: [REPO], issuesByRepo, cards: [main5, beside] })[0].kind, 'duplicate');
+  const alone = { id: 'c', identifier: 'STA-3', status: 'todo', title: 'An ask', description: '' }, gh = { list: () => issuesByRepo[REPO] };
+  const r = quietly(() => main(['mismatches', '--repo', REPO], gh, () => gh, undefined, undefined, undefined, () => [main5, alone]));
+  assert.equal(r.code, 0); assert.match(r.logs.join('\n'), /^No mismatches\.\nOpen cards with no issue \(1\)/);
 });
