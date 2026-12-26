@@ -345,6 +345,7 @@ test('a project is checked for its lead, its goal and its state, but not once it
   assert.deepEqual(at({ goalId: null, goalIds: [] }), [['goal Staple Platform', 'Mack']]);
   const wrong = [['state Staple Platform', 'Mack']];
   assert.deepEqual(at({ status: 'planned' }, [kept('A', { status: 'in_progress' })]), wrong); assert.deepEqual(at({ status: 'planned' }), []);
+  assert.deepEqual(at({ status: 'planned' }, [kept('A', { status: 'done' }), kept('B', { status: 'backlog' })]), [], 'one finished card and the rest in the backlog is planned');
   assert.deepEqual(at({ status: 'completed' }), wrong); assert.deepEqual(at({}, [kept('A', { status: 'done' })]), wrong); assert.deepEqual(at({}, [kept('A', { status: 'backlog' })]), wrong);
   assert.deepEqual([at({ leadAgentId: null, goalId: null, goalIds: [], status: 'planned' }, []), at({ leadAgentId: null, status: 'planned', archivedAt: hoursAgo(1) })], [[], []]);
 });
@@ -362,7 +363,7 @@ function office({ cards, projects = P, agents = [ASLEEP, MARLEY, MACK], issues =
   const write = (what, id, change) => { writes.push([what, id]); const code = refuse(what, id); if (code) throw new Error(`board PATCH /x/${id}: HTTP ${code}`); change(); };
   const board = { cards: async () => cards.map(c => ({ ...c })), projects: async () => projects.map(p => ({ ...p })), agents: async () => agents, comments: async id => comments[id] ?? [], activity: async id => activity[id] ?? [],
     card: async id => ({ ...cards.find(c => c.id === id), ...taken[id] }), create: async body => { const c = kept(`N${cards.length}`, body); cards.push(c); return c; },
-    give: async (id, to) => write('give', id, () => { cards.find(c => c.id === id).assigneeAgentId = to; }), startProject: async id => write('startProject', id, () => { projects.find(p => p.id === id).status = 'in_progress'; }) };
+    give: async (id, to) => write('give', id, () => { cards.find(c => c.id === id).assigneeAgentId = to; }), retitle: async (id, title) => write('retitle', id, () => { cards.find(c => c.id === id).title = title; }), startProject: async id => write('startProject', id, () => { projects.find(p => p.id === id).status = 'in_progress'; }) };
   const github = { branches: () => [], ahead: () => null, prs: r => open[r] ?? [], asks: () => [], checks: () => ({ files: [], comments: [] }), merged: r => merged[r] ?? [] };
   return { cards, projects, writes, run: (extra = {}) => pass({ board, github, repos, apply: true, now: NOW, readIssues: r => all[r], log: () => {}, ...extra }), report: () => report({ board, github, repos, now: NOW, readIssues: r => all[r] }) };
 }
@@ -385,6 +386,22 @@ test('what the board refuses is said once and not tried again, until the project
   await assert.rejects(office({ cards: [kept('A', { assigneeAgentId: null })], refuse: () => 500 }).run(), /HTTP 500/, 'a board that is down is a failure, not a refusal');
 });
 
+test("a pass keeps its own titles the same as their issues', and leaves a title somebody chose", async () => {
+  const issues = { [S]: [issue(1, { title: 'New words' }), issue(2), issue(3), issue(4, { title: 'New words' })] }, on = (id, n, title, extra) => kept(id, { title, description: link(S, n), ...extra });
+  const cards = () => [on('A', 1, 'GH-1: Old words'), on('B', 2, 'My own words'), on('C', 3, 'GH-3: Issue 3'), on('D', 4, 'GH-4: Old', { status: 'blocked', assigneeAgentId: null, assigneeUserId: 'w', unblockDescriptor: { owner: { agentId: 'keel' }, action: 'Waiting' } })];
+  const w = office({ cards: cards(), issues }), r = await w.run();
+  assert.deepEqual(w.writes, [['retitle', 'A'], ['retitle', 'D']]); assert.deepEqual(w.cards.map(c => c.title), ['GH-1: New words', 'My own words', 'GH-3: Issue 3', 'GH-4: New words']);
+  assert.deepEqual(r.found, [], 'nobody is told'); assert.doesNotMatch(r.fixed.join(), /New words/); await w.run(); assert.equal(w.writes.length, 2);
+  const no = office({ cards: cards().slice(0, 3), issues: { [S]: issues[S].slice(0, 3) }, refuse: () => 422 }), first = await no.run(); assert.deepEqual(first.found.map(f => [f.key, f.tell]), [['title A', 'Marley']]);
+  await no.run({ refused: first.refused }); assert.equal(no.writes.length, 1);
+  const taken = office({ cards: cards().slice(0, 3), issues: { [S]: issues[S].slice(0, 3) }, taken: { A: { title: 'Mine now' } } }); await taken.run(); assert.deepEqual(taken.writes, []);
+});
+
+test('a planned project with one finished card and the rest in the backlog is neither moved nor reported', async () => {
+  const w = office({ cards: [kept('A', { status: 'done' }), kept('B', { status: 'backlog' })], projects: [project('p1', 'Staple Platform', { status: 'planned' }), P[1], P[2]] });
+  assert.deepEqual((await w.run()).found, []); assert.deepEqual(w.writes, []);
+});
+
 test("a paused lead's card isn't tried, and a card taken or moved since the list was read is left alone", async () => {
   const paused = office({ cards: [kept('A', { assigneeAgentId: null })], agents: [ASLEEP, { ...MACK, status: 'paused' }] }), r = await paused.run();
   assert.deepEqual(paused.writes, []); assert.match(r.found[0].says, /Mack, is paused/); assert.equal(r.found[0].tell, 'Marley');
@@ -399,8 +416,10 @@ test('a card with a proof line for every point of its issue, or of its own, is f
 
 test('a card that says not started after its work merged is a finding, until somebody moves it, and not while another PR for it is open', async () => {
   const pr = { number: 5, title: 'GH-1: x', body: '', head: { ref: 'gh-1-x' }, merged_at: hoursAgo(30) };
-  const at = async (status, activity = [], open = {}) => (await office({ cards: [kept('A', { status, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [pr] }, open, activity: { A: activity } }).report()).found.map(f => f.key);
+  const at = async (status, activity = [], open = {}, extra = {}) => (await office({ cards: [kept('A', { status, ...extra, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [pr] }, open, activity: { A: activity } }).report()).found.map(f => f.key);
   assert.deepEqual(await at('todo'), ['merged A']); assert.deepEqual(await at('backlog', [moved('todo', 'backlog', hoursAgo(40))]), ['merged A']);
+  const waits = { unblockDescriptor: { owner: { agentId: 'keel' }, action: 'Waiting on Warwick: which day?' } };
+  assert.deepEqual([await at('blocked', [], {}, waits), await at('blocked')], [[], ['blocked A']], 'a card that waits for a date or a release says so by being blocked, with its reason');
   assert.deepEqual([await at('backlog', [moved('in_progress', 'backlog', hoursAgo(2))]), await at('in_progress')], [[], []]);
   const next = { number: 6, title: 'GH-1: the rest', body: '', head: { ref: 'gh-1-rest' }, state: 'open', draft: true }; assert.deepEqual(await at('todo', [], { [S]: [next] }), []);
   assert.deepEqual(await at('todo', [], { [S]: [{ ...next, title: 'GH-2: other', head: { ref: 'gh-2-other' } }] }), ['merged A'], "another issue's PR doesn't count");
