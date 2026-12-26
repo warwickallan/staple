@@ -4830,6 +4830,8 @@ with tempfile.TemporaryDirectory() as d:
         while len(rows()) == n and time.time() < end: time.sleep(0.05)
         new = rows()[n:]
         out[name] = {"got": got, "new": new, "late": [round(datetime.fromisoformat(r["at"].replace("Z", "+00:00")).timestamp() - t, 2) for r in new]}
+    line("first", "Secretword")   # everything is still loading, so this one isn't judged
+    del out["first"]
     line("whole", "Secretword one")
     line("no words to say", "...")
     line("stopped before sound", "Secretword wait", leave=1.2)
@@ -4850,6 +4852,13 @@ with tempfile.TemporaryDirectory() as d:
     log.write_text(ago(31) + ago(30.1) + "half a li\\n" + ago(29) + ago(1))
     say("Secretword"); time.sleep(0.3)
     out["kept"] = [r["first_s"] for r in rows()][:-1]; out["files"] = sorted(x.name for x in log.parent.iterdir())
+    out["after a cut"] = {}
+    def read(x):
+        try: return json.loads(x)["first_s"]
+        except ValueError: return "unreadable"
+    for name, before in (("half a record", ago(2) + ago(1)[:30]), ("no line end", ago(2) + ago(1).rstrip()), ("no line end, and one to clear out", ago(31) + ago(1).rstrip())):
+        log.write_text(before); say("Secretword"); time.sleep(0.3)
+        out["after a cut"][name] = [read(x) for x in log.read_text().splitlines()]
     log.unlink(); log.mkdir()
     out["no record possible"] = say("Secretword")
     for srv, t in servers: srv.should_exit = True   # so nothing is still writing when the folder goes
@@ -4874,6 +4883,8 @@ with tempfile.TemporaryDirectory() as d:
   assert.equal(res.mode, '0o600');
   assert.deepEqual(res.kept, [29, 1]);
   assert.deepEqual(res.files, ['voice-times.jsonl']);
+  const cut = Object.fromEntries(Object.entries(res['after a cut']).map(([k, v]) => [k, v.map((x) => typeof x === 'number' && x < 1 ? 'the new one' : x)]));
+  assert.deepEqual(cut, { 'half a record': [2, 'unreadable', 'the new one'], 'no line end': [2, 1, 'the new one'], 'no line end, and one to clear out': [1, 'the new one'] });
   assert.deepEqual(res['no record possible'], [200, sound]);
 });
 
