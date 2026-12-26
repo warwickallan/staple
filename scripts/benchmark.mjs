@@ -18,6 +18,7 @@ import {
   DEFAULT_USAGE_HISTORY,
   POOLS,
   PRICES_GBP_PER_MONTH,
+  pricesOn,
   WEEKS_PER_MONTH,
 } from './usage-snapshot.mjs';
 
@@ -480,10 +481,11 @@ export function parseUsageHistory(jsonlText, { sinceMs = null, nowMs = null } = 
   const byPool = new Map();
   const snapshotSeries = new Map();
 
-  const addDelta = (map, key, pool, pct) => {
+  const addDelta = (map, key, pool, pct, ts) => {
     if (!key || !Number.isFinite(pct) || pct <= 0) return;
-    const prev = map.get(key) ?? { percentUsed: 0, pool: pool ?? null };
+    const prev = map.get(key) ?? { percentUsed: 0, pool: pool ?? null, uses: [] };
     prev.percentUsed += pct;
+    prev.uses.push({ ts, pct });
     if (!prev.pool && pool) prev.pool = pool;
     map.set(key, prev);
   };
@@ -494,9 +496,9 @@ export function parseUsageHistory(jsonlText, { sinceMs = null, nowMs = null } = 
       .find(v => typeof v === 'number' && Number.isFinite(v));
     if (directPct !== undefined) {
       const pool = validPool(r.pool) ?? inferPool(r.model);
-      if (r.pr != null) addDelta(byPr, Number(r.pr), pool, directPct);
-      if (typeof r.model === 'string' && r.model.trim()) addDelta(byModel, r.model.trim(), pool, directPct);
-      if (pool) addDelta(byPool, pool, pool, directPct);
+      if (r.pr != null) addDelta(byPr, Number(r.pr), pool, directPct, r._ts);
+      if (typeof r.model === 'string' && r.model.trim()) addDelta(byModel, r.model.trim(), pool, directPct, r._ts);
+      if (pool) addDelta(byPool, pool, pool, directPct, r._ts);
       continue;
     }
 
@@ -527,7 +529,7 @@ export function parseUsageHistory(jsonlText, { sinceMs = null, nowMs = null } = 
       const cur = list[i];
       if (prev.resetsAt && cur.resetsAt && prev.resetsAt !== cur.resetsAt) continue;
       const delta = prev.rem - cur.rem;
-      if (delta > 0) addDelta(byPool, cur.pool, cur.pool, delta);
+      if (delta > 0) addDelta(byPool, cur.pool, cur.pool, delta, cur.ts || null);
     }
   }
 
@@ -555,12 +557,20 @@ export function loadUsageHistory(filePath, opts) {
   return { available: true, status: 'ok', path: filePath, data };
 }
 
-function computeAmortisedCost(percentUsed, mergedCount, pool) {
+// What the plan cost a month over the use counted: each use at the price on the day it was read, and one with no day at today's.
+function monthlyPrice(entries, pool) {
+  if (!pool || !(pool in PRICES_GBP_PER_MONTH)) return null;
+  const uses = entries.flatMap(e => e.uses);
+  const all = uses.reduce((n, u) => n + u.pct, 0);
+  if (!(all > 0)) return PRICES_GBP_PER_MONTH[pool];
+  return uses.reduce((n, u) => n + u.pct * (u.ts === null ? PRICES_GBP_PER_MONTH : pricesOn(u.ts))[pool], 0) / all;
+}
+
+function computeAmortisedCost(percentUsed, mergedCount, monthly) {
   if (percentUsed === null || percentUsed === undefined || mergedCount <= 0) {
     return { sharePercentPerMergedPr: null, gbpPerMergedPr: null };
   }
   const sharePercentPerMergedPr = Math.round((percentUsed / mergedCount) * 100) / 100;
-  const monthly = pool && pool in PRICES_GBP_PER_MONTH ? PRICES_GBP_PER_MONTH[pool] : null;
   if (monthly === null) {
     return { sharePercentPerMergedPr, gbpPerMergedPr: null };
   }
@@ -808,18 +818,20 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
 
     if (usageData && usageData.byPr.size > 0) {
       let pctSum = 0;
+      const uses = [];
       let matchedAny = false;
       let pool = c.pool;
       for (const n of c.prNumbers) {
         const entry = usageData.byPr.get(n);
         if (entry) {
           pctSum += entry.percentUsed;
+          uses.push(entry);
           matchedAny = true;
           if (!pool && entry.pool) pool = entry.pool;
         }
       }
       if (matchedAny) {
-        const cost = computeAmortisedCost(pctSum, c.merged, pool);
+        const cost = computeAmortisedCost(pctSum, c.merged, monthlyPrice(uses, pool));
         cellAllowance = { status: 'ok', totalPercentUsed: Math.round(pctSum * 100) / 100, ...cost };
       } else {
         cellAllowance = { status: 'n/a', sharePercentPerMergedPr: null, gbpPerMergedPr: null };
@@ -896,10 +908,12 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
     }
     for (const row of rows.values()) {
       let pct = null;
+      let uses = [];
       let pool = row.pool;
       const total = row.merged + row.abandoned;
       if (usageData.byPr.size > 0) {
         const hits = row.prNumbers.map(n => usageData.byPr.get(n)).filter(Boolean);
+        uses = hits;
         if (hits.length) {
           pct = hits.reduce((sum, e) => sum + e.percentUsed, 0);
           pool ??= hits.find(e => e.pool)?.pool ?? null;
@@ -907,9 +921,11 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
       } else if (usageData.byModel.size > 0) {
         if (row.modelKey !== 'unattributed') {
           const hits = [...usageData.byModel].filter(([name]) => canonicalModel(name).key === row.modelKey).map(([, e]) => e);
+          uses = hits;
           if (hits.length) pct = hits.reduce((sum, e) => sum + e.percentUsed, 0);
         }
       } else if (pool && plans.find(p => p.pool === pool)?.why === null) {
+        uses = [usageData.byPool.get(pool)];
         pct = Math.min(usageData.byPool.get(pool).percentUsed, windowMax) * (total / plans.find(p => p.pool === pool).prs);
       }
       modelAllowance.push({
@@ -918,7 +934,7 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
         merged: row.merged,
         abandoned: row.abandoned,
         totalPercentUsed: pct === null ? null : Math.round(pct * 100) / 100,
-        ...computeAmortisedCost(pct, row.merged, pool),
+        ...computeAmortisedCost(pct, row.merged, monthlyPrice(uses, pool)),
       });
     }
   }

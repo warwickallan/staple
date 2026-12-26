@@ -18,7 +18,7 @@ import {
   redactSecrets,
   run,
 } from './benchmark.mjs';
-import { PRICES_GBP_PER_MONTH, WEEKS_PER_MONTH, runSnapshot } from './usage-snapshot.mjs';
+import { PRICES_GBP_PER_MONTH, WEEKS_PER_MONTH, pricesOn, runSnapshot } from './usage-snapshot.mjs';
 
 const REPO = 'warwickallan/staple';
 
@@ -516,7 +516,7 @@ test('T12: end-to-end usage-snapshot history feeds benchmark Measure 5 across ru
     const gpt = out.usage.byModel.find(m => m.model === 'gpt-5.2');
     assert.equal(gpt.totalPercentUsed, 15);
     assert.equal(gpt.sharePercentPerMergedPr, 15);
-    assert.equal(gpt.gbpPerMergedPr, Math.round(((PRICES_GBP_PER_MONTH.openai / WEEKS_PER_MONTH) * 0.15) * 100) / 100);
+    assert.equal(gpt.gbpPerMergedPr, Math.round(((pricesOn(t4).openai / WEEKS_PER_MONTH) * 0.15) * 100) / 100);
 
     const mdRes = await run(['--fixture', fixturePath, '--usage-history', historyPath], { env: {} });
     assert.equal(mdRes.code, 0, mdRes.stderr);
@@ -766,6 +766,17 @@ const PLAN_USE = usageOf(
   reading('2026-12-20T00:00:00Z', { anthropic: 0, openai: 0, 'google-gemini': 0, grok: 0 }),
   reading('2026-12-26T00:00:00Z', { anthropic: 100, openai: 40, 'google-gemini': 90, grok: 20 }),
 );
+
+test('a plan whose price changed is costed at each day\'s own price', () => {
+  const use = (ts, percentUsed) => JSON.stringify({ ts, timestamp: ts, pool: 'openai', model: 'gpt-5.2', percentUsed });
+  const prs = [{ number: 1, title: 'x', body: 'Built by: GPT-5.2', merged_at: '2026-12-27T10:00:00Z', closed_at: '2026-12-27T10:00:00Z', additions: 1, deletions: 0 }];
+  const pounds = (...lines) => aggregatePrs(prs, { usage: usageOf(...lines), days: 7 }).usage.byModel.find(m => m.pool === 'openai').gbpPerMergedPr;
+  const week = (price, pct) => Math.round((price / WEEKS_PER_MONTH) * (pct / 100) * 100) / 100;
+  assert.equal(pounds(use('2026-12-25T12:00:00Z', 50)), week(20, 50));
+  assert.equal(pounds(use('2026-12-26T12:00:00Z', 50)), week(100, 50));
+  assert.equal(pounds(use('2026-12-25T12:00:00Z', 30), use('2026-12-26T12:00:00Z', 10)), week(40, 40)); // (30 at £20 + 10 at £100) / 40
+  assert.equal(pounds(JSON.stringify({ pool: 'openai', model: 'gpt-5.2', percentUsed: 10 })), week(PRICES_GBP_PER_MONTH.openai, 10), 'a use with no day takes today\'s price');
+});
 
 test('T17: one row per model, whatever its name was written as; a name we can\'t place is counted as unattributed', () => {
   for (const [key, lines] of Object.entries(REAL_LINES)) {
