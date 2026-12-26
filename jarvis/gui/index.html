@@ -393,6 +393,7 @@
   .presence-orb { position: relative; width: 280px; height: 280px; overflow: visible; }
   .presence-svg { overflow: visible; position: relative; }
   #motion { position: absolute; pointer-events: none; }   /* the look: see "globe" in the script */
+  #motion[data-name] + .presence-svg { visibility: hidden; }   /* a private look draws the name, and shows the state its own way */
   .j-name { fill: #ffffff; font-family: var(--font-display); font-size: 15px; font-weight: 700; filter: drop-shadow(0 0 3px var(--live)); }
   /* The state sign sits small under the name. */
   .speak-bar { transform-origin: 0 120px; }
@@ -1353,7 +1354,8 @@
 
   // ---- How JARVIS moves ----
   // app.voiceState is the state, `voice` says how loud the talking is, and `clock` says when to draw. `look` draws it: any
-  // object with fps(state), enter(state) and draw(state, level, seconds). 0 frames a second: nothing to draw in that state.
+  // object with fps(state), enter(state), draw(state, level, seconds), fit() and down(). 0 frames a second: nothing to draw in
+  // that state. A private look, kept on the server and not in the repo, can take the globe's place: see jarvis/README.md.
 
   const voice = {   // a side branch: what's recorded and what's played never pass through it
     tap: null, on: false, loud: 0,
@@ -1502,7 +1504,6 @@
     let V = null, bloomA, bloomB, tint = TINT.idle, state = "idle", settled = false, now = 0;
     const first = Object.fromEntries(NAMES.map((n) => [n, n === "idle" ? 1 : 0])), w = { ...first };   // how much of each state is showing: a change eases in twice, so it starts and ends gently
     const W = (o) => NAMES.reduce((sum, n) => sum + w[n] * (o[n] || 0), 0);
-    const bars = [...document.querySelectorAll(".speak-bar")];
     const turn = { yaw: 0.5, a: 0, b: 0, c: 0, d: 0, prec: 0, sway: 0, light: 0 };
     let L = 0, slow = 0, past = 0;   // how loud; the same, averaged; and how far `heard` has been filled in
     const B = new Float32Array(BANDS), heard = new Float32Array(256);   // low sounds to high; and the loudness of the last four seconds, 60 a second
@@ -1731,7 +1732,8 @@
     }
 
     // The canvas is a little bigger than the rings, and stops short of the caption and the chat.
-    function fit() {
+    function fit(anew) {   // anew: something else has been drawing here
+      if (anew) V = null;
       const size = $("orb").clientWidth, R = size / 2 * 0.985, x = Math.min(R * 1.1, size / 2 + 10), y = Math.min(R * 1.1, size / 2 + 5), dpr = Math.min(window.devicePixelRatio || 1, 2);   // a 3x phone draws at 2x: finer than the eye needs here
       if (!size || V && V.R === R && V.dpr === dpr) return;
       V = { R, x, y, w: x * 2, h: y * 2, dpr };
@@ -1745,8 +1747,7 @@
       if (map?.n !== n) makeMap(n);
       paint();
     }
-    window.addEventListener("resize", fit);
-    canvas.addEventListener("contextrestored", () => V && paint());
+    canvas.addEventListener("contextrestored", () => look === globe && V && paint());
 
     return {
       fit,
@@ -1764,7 +1765,6 @@
         settled = false;
         fit();
         if (!V || !still()) return;
-        for (const el of bars) el.removeAttribute("style");
         for (const n of NAMES) w[n] = first[n] = n === s ? 1 : 0;   // reduced motion: one still picture, at a middling loudness
         tint = TINT[s]; L = slow = 0.45; heard.fill(0.35); B.forEach((_, i) => { B[i] = 0.55 - 0.05 * i; });
         paths = []; from = -1; nextPath = 0;
@@ -1773,7 +1773,6 @@
         if (paths.length) paint();
       },
       draw(s, level, seconds) {
-        const wasDown = globe.down();
         now += seconds;
         let off = 0;
         for (const n of NAMES) {
@@ -1797,38 +1796,85 @@
         turn.light += m * W({ idle: 1, listening: 1, thinking: 2, speaking: 1 });
         search(seconds);
         paint();
-        if (s === "speaking") bars.forEach((el, i) => { el.style.transform = `scaleY(${(0.45 + level * [0.7, 0.6, 0.75, 0.5, 0.65][i]).toFixed(2)})`; });
-        if (wasDown && !globe.down()) render();   // the caption waited for the points
       },
     };
   })();
 
-  const look = globe;
+  let look = globe;
   const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  function ask(what, ...args) {   // a fault in a private look costs only that look
+    if (look !== globe) {
+      try { return look[what](...args); } catch (err) { toGlobe(err); }
+    }
+    return globe[what](...args);
+  }
+  function toGlobe(err) {   // for the rest of this page's life
+    console.warn("The private look stopped, so the globe is back:", err);
+    look = globe;
+    $("motion").removeAttribute("style");
+    delete $("motion").dataset.name;
+    globe.fit(true);   // setting the canvas's size also clears whatever was left on it
+    globe.enter(clock.state);
+  }
+  function takePrivateLook() {
+    if (typeof window.jarvisLook !== "function") return;
+    const canvas = $("motion");
+    try {
+      canvas.removeAttribute("style");
+      canvas.width = canvas.width;   // handed over clean
+      canvas.dataset.name = "on";
+      const made = window.jarvisLook({ canvas, orb: $("orb"), still: () => Boolean(calm?.matches) });
+      for (const what of ["fps", "enter", "draw", "fit", "down"]) if (typeof made?.[what] !== "function") throw new TypeError(`it has no ${what}()`);
+      look = made;
+      canvas.addEventListener("contextrestored", () => { if (look !== globe) { ask("enter", clock.state); clock.set(); } });
+      ask("fit");
+      ask("enter", clock.state);
+    } catch (err) { toGlobe(err); }
+    clock.hurry();   // its first picture is in the very next frame, so there's no gap
+    clock.set();
+  }
+  function findPrivateLook() {   // asked for only once the chat is on the screen, so nothing waits for it
+    if (app.leaving || !window.requestAnimationFrame) return;
+    window.requestAnimationFrame(() => setTimeout(() => {
+      document.body.append(Object.assign(document.createElement("script"), { src: "/jarvis-api/look.js", onload: takePrivateLook }));
+    }));
+  }
   const clock = {
-    running: false, last: 0, state: "", step: "", wait: 0,
-    fps: () => document.hidden || calm?.matches ? 0 : look.fps(clock.state),   // asked every frame, so a look can finish a change before it rests
+    running: false, last: 0, state: "", step: "", wait: 0, late: false,   // late: the caption is waiting for down()
+    fps: () => document.hidden || calm?.matches ? 0 : ask("fps", clock.state),   // asked every frame, so a look can finish a change before it rests
     set() {   // whenever the state, the size or what can be seen changes
       if (!window.requestAnimationFrame) return;
       const changed = clock.state !== app.voiceState;
-      if (changed || calm?.matches && clock.step !== app.step) look.enter(clock.state = app.voiceState);   // a still picture has to be redrawn for a new step
+      if (changed || calm?.matches && clock.step !== app.step) {   // a still picture has to be redrawn for a new step
+        ask("enter", clock.state = app.voiceState);
+        if (calm?.matches) for (const el of document.querySelectorAll(".speak-bar")) el.removeAttribute("style");
+      }
       clock.step = app.step;
-      if (changed && clock.wait) { clearTimeout(clock.wait); clock.wait = 0; clock.running = false; }   // idle draws a few times a second: don't sit out its wait
+      if (changed) clock.hurry();
       if (clock.running || !clock.fps()) return;
       clock.running = true;
       clock.last = performance.now();
       window.requestAnimationFrame(clock.tick);
     },
+    hurry() { if (clock.wait) { clearTimeout(clock.wait); clock.wait = 0; clock.running = false; } },   // idle draws a few times a second: don't sit out its wait
     tick(now) {
       clock.wait = 0;
       const fps = clock.fps();
-      if (!fps) { clock.running = false; return; }
+      if (!fps) {
+        clock.running = false;
+        if (clock.late && !document.hidden) render();
+        return;
+      }
       const seconds = Math.min(0.1, Math.max(0, (now - clock.last) / 1000));
       clock.last = now;
-      look.draw(clock.state, voice.level(seconds), seconds);
+      const level = voice.level(seconds);
+      ask("draw", clock.state, level, seconds);
+      if (clock.state === "speaking") document.querySelectorAll(".speak-bar").forEach((el, i) => { el.style.transform = `scaleY(${(0.45 + level * [0.7, 0.6, 0.75, 0.5, 0.65][i]).toFixed(2)})`; });
+      if (clock.late && !ask("down")) render();
       clock.wait = setTimeout(() => { clock.wait = 0; window.requestAnimationFrame(clock.tick); }, 1000 / fps - 10);   // the frames between cost nothing
     },
   };
+  window.addEventListener("resize", () => ask("fit"));
   if (window.requestAnimationFrame) {
     window.addEventListener("resize", clock.set);
     document.addEventListener("visibilitychange", clock.set);
@@ -2131,7 +2177,8 @@
       interrupted: "Stopped · waiting for you",
     };
     const busy = app.voiceState === "thinking" || app.voiceState === "speaking";
-    if (app.voiceState === "idle" && clock.running && look.down()) captions.idle = captions.interrupted;   // until the points have risen again
+    clock.late = app.voiceState === "idle" && clock.running && ask("down");
+    if (clock.late) captions.idle = captions.interrupted;   // until the points have risen again
     $("presenceLabel").textContent = (app.viewing && busy ? "Current chat: " : "") + (captions[app.voiceState] || captions.idle);
     $("chatBar").hidden = !app.viewing;
     if (app.viewing) $("chatBarText").textContent = app.viewing.ready ? `${app.viewing.title} · ${chatDate(app.viewing.at)}` : "Older chat";
@@ -2784,6 +2831,7 @@
   $("drawerBackdrop").onclick = () => { app.drawer = null; render(); };
 
   app.firstLoad = loadInitialState();
+  app.firstLoad.then(findPrivateLook);
   const lookedAt = /^#chat=(.+)$/.exec(location.hash || "");
   if (app.link) openFromLink();
   else if (lookedAt) lookAt(decodeURIComponent(lookedAt[1]));
