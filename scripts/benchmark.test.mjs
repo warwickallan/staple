@@ -13,6 +13,8 @@ import {
   countMaterialFindings,
   findEscapes,
   parseUsageHistory,
+  aggregatePrs,
+  canonicalModel,
   redactSecrets,
   run,
 } from './benchmark.mjs';
@@ -731,4 +733,102 @@ test('T16: --token-stdin reads GitHub token from stdin, sends Bearer auth, redac
   });
   assert.equal(empty.code, 2);
   assert.match(empty.stderr, /stdin was empty/i);
+});
+
+// ---- one row per model, one plan's cost shared once ------------------------------------------------------------
+
+// Real shapes of "Built by:" lines from this repo's PRs, December 2026.
+const REAL_LINES = {
+  'claude-opus': [
+    'Keel / Claude Code / claude-opus-5-5', 'Keel (Opus)', 'Stark (Claude Opus)', 'Gravity / Antigravity / Claude Opus.',
+    'Gravity / Antigravity / Claude Opus. Pushed by Marley from Gravity\'s bundle.', 'Keel / Claude Code / claude-opus-5-5. Pushed by Marley.',
+    'Keel / Claude Code / Opus 5.6', 'Stark (Claude Opus, in Hermes)', 'Marley (Claude / Opus 5.6 / medium)', 'Keel (Opus). Part of #443.',
+  ],
+  'claude-sonnet': ['Keel / Claude / Sonnet', 'Keel / Claude / sonnet / medium', 'Keel / Claude / Sonnet (seed additions by Opus)'],
+  'gemini-neon': ['Gravity / Antigravity / Gemini 4 Neon (medium)', 'Carbon (Gemini) / Antigravity / Gemini Neon (Medium)', 'Carbon / Antigravity / gemini-4-neon / medium'],
+  'gemini-hydrogen': ['Stark (Gemini 4 Hydrogen)', 'Carbon / Antigravity / Gemini 4 Hydrogen / xhigh'],
+  'gemini-pro': ['Carbon / Antigravity / Gemini Pro'],
+  'gpt-sol': ['Rook / Codex / GPT-6.2 Sol / medium', 'Codex (gpt-6-sol)'],
+  grok: ['Elon / Grok / Grok 4.7'],
+  unattributed: [
+    'Keel / Claude Code / Claude', 'Carbon / Antigravity / Gemini', 'Carbon / Antigravity / Gemini 4 / high', 'Elon', 'Carbon / Antigravity / Carbon / pro',
+    'Carbon / Antigravity / Gemini 4 Hydrogen (high), then Gravity / Antigravity / Gemini 4 Neon (medium)',
+  ],
+};
+const prFor = (number, line, { merged = true, at = '2026-12-20T10:00:00Z' } = {}) => ({
+  number, title: `PR ${number}`, state: 'closed', merged_at: merged ? at : null, closed_at: at, additions: 10, deletions: 5,
+  body: line ? `Built by: ${line}` : 'no line', head: { sha: `s${number}` }, commits: [], firstCommitCheckRuns: [], comments: [],
+});
+const realPrs = () => Object.values(REAL_LINES).flat().map((line, i) => prFor(600 + i, line, { merged: i % 7 !== 3 }));
+const reading = (timestamp, use) => JSON.stringify({ timestamp, pools: Object.entries(use).map(([pool, usedPercent]) => ({ pool, usedPercent, window: 'seven_day', resetsAt: '2026-12-27T16:00:00Z' })) });
+const usageOf = (...lines) => ({ available: true, status: 'ok', data: parseUsageHistory(lines.join('\n')) });
+const PLAN_USE = usageOf(
+  reading('2026-12-20T00:00:00Z', { anthropic: 0, openai: 0, 'google-gemini': 0, grok: 0 }),
+  reading('2026-12-26T00:00:00Z', { anthropic: 100, openai: 40, 'google-gemini': 90, grok: 20 }),
+);
+
+test('T17: one row per model, whatever its name was written as; a name we can\'t place is counted as unattributed', () => {
+  for (const [key, lines] of Object.entries(REAL_LINES)) {
+    for (const line of lines) assert.equal(canonicalModel(parseBuiltBy(`Built by: ${line}`).model, `Built by: ${line}`).key, key, line);
+  }
+  const report = aggregatePrs([...realPrs(), prFor(700, null)]);
+  const names = report.cells.map(c => c.model);
+  assert.equal(new Set(names).size, names.length, 'the same model has two rows');
+  assert.equal(report.cells.reduce((n, c) => n + c.n, 0), realPrs().length + 1, 'a PR was dropped');
+  assert.equal(report.cells.find(c => c.model === 'claude-opus').n, REAL_LINES['claude-opus'].length);
+  assert.deepEqual(report.models.find(m => m.model === 'claude-opus'), { model: 'claude-opus', versions: ['claude-opus-5-5', 'claude-opus-5-6'], someUnversioned: true });
+  // A version is in the row's name only when every PR in the row gave it.
+  assert.deepEqual(aggregatePrs([prFor(1, 'Keel / Claude Code / claude-opus-5-5')]).cells.map(c => c.model), ['claude-opus-5-5']);
+});
+
+test('T18: a plan\'s rows add up to no more than what was used of it, and never more than its price', () => {
+  const placed = realPrs().filter(p => !/Built by: (Elon$|Carbon \/ Antigravity \/ Carbon)/.test(p.body)); // every PR's plan is known
+  for (const usage of [PLAN_USE, usageOf(reading('2026-12-20T00:00:00Z', { anthropic: 0 }), reading('2026-12-21T00:00:00Z', { anthropic: 100 }),
+    reading('2026-12-22T00:00:00Z', { anthropic: 0 }), reading('2026-12-23T00:00:00Z', { anthropic: 100 }))]) {
+    const report = aggregatePrs(placed, { usage, days: 7 });
+    for (const { pool, why } of report.usage.plans.filter(p => p.why === null)) {
+      const rows = report.usage.byModel.filter(m => m.pool === pool);
+      const used = Math.min(100, usage.data.byPool.get(pool).percentUsed);
+      assert.equal(why, null);
+      assert.ok(Math.abs(rows.reduce((n, m) => n + m.totalPercentUsed, 0) - used) < 0.01 * rows.length, `${pool} isn't shared out once`);
+      const pounds = rows.reduce((n, m) => n + (m.gbpPerMergedPr ?? 0) * m.merged, 0);
+      const price = PRICES_GBP_PER_MONTH[pool] / WEEKS_PER_MONTH;
+      assert.ok(pounds > 0 && pounds <= price + 0.005 * placed.length, `${pool}: rows come to £${pounds}, the plan is £${price}`);
+    }
+    assert.equal(report.usage.plans.find(p => p.pool === 'anthropic').why, null);
+  }
+});
+
+test('T19: a cost that can\'t be worked out honestly says so and why, with no number', () => {
+  const reasonFor = (prs, opts) => aggregatePrs(prs, { usage: PLAN_USE, days: 7, ...opts });
+  const opus = prFor(1, 'Keel (Opus)');
+  const cases = [
+    [reasonFor([opus], { onlyThisRepo: true }), /outside this repo/],
+    [reasonFor([opus, prFor(2, null)]), /1 PR doesn't say which plan/],
+    [reasonFor([opus, prFor(3, 'Keel (Opus)', { at: '2026-12-19T10:00:00Z' })]), /older than the first reading/],
+    [aggregatePrs([opus], { usage: usageOf(reading('2026-12-20T00:00:00Z', { openai: 1 })), days: 7 }), /no use was recorded/],
+  ];
+  for (const [report, why] of cases) {
+    assert.match(report.usage.plans.find(p => p.pool === 'anthropic').why, why);
+    for (const m of report.usage.byModel) assert.deepEqual([m.totalPercentUsed, m.sharePercentPerMergedPr, m.gbpPerMergedPr], [null, null, null]);
+  }
+  assert.equal(reasonFor([opus]).usage.byModel[0].totalPercentUsed, 100);
+});
+
+test('T20: a live run shows no cost, because the plans also pay for work it can\'t see', async () => {
+  await withTempDir(async (dir) => {
+    const history = join(dir, 'usage-history.jsonl');
+    writeFileSync(history, [reading('2026-12-20T00:00:00Z', { anthropic: 0 }), reading('2026-12-26T00:00:00Z', { anthropic: 60 })].join('\n'));
+    const pr = prFor(9, 'Keel (Opus)');
+    const answer = url => (/\/pulls\?/.test(url) ? [{ ...pr, updated_at: pr.merged_at }] : /\/pulls\/9$/.test(url) ? pr : /check-runs/.test(url) ? { check_runs: [] } : []);
+    const res = await run(['--usage-history', history, '--days', '7'], { env: {}, now: new Date('2026-12-26T12:00:00Z'), fetch: async url => ({ ok: true, status: 200, json: async () => answer(String(url)) }) });
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /anthropic: can't tell yet, because this plan also paid for work outside this repo/);
+    assert.doesNotMatch(res.stdout, /£\d/);
+  });
+});
+
+test('T21: five-hour readings aren\'t added on top of the weekly ones', () => {
+  const at = (timestamp, week, five) => JSON.stringify({ timestamp, pools: [{ pool: 'openai', window: 'seven_day', usedPercent: week }, { pool: 'openai', window: 'five_hour', usedPercent: five }] });
+  assert.equal(parseUsageHistory([at('2026-12-20T00:00:00Z', 10, 0), at('2026-12-20T03:00:00Z', 15, 60)].join('\n')).byPool.get('openai').percentUsed, 5);
 });

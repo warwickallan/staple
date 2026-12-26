@@ -154,6 +154,46 @@ export function inferPool(model) {
   return null;
 }
 
+// One row per model, however its name was written ("Claude Opus.", "Opus", "claude-opus-5-5"). `key` groups the rows;
+// `id` keeps the version when the line gave one. A name that fits no model, or a line naming two builders' models, is
+// unattributed: counted, never dropped and never guessed.
+const UNPLACED = Object.freeze({ key: 'unattributed', id: 'unattributed' });
+const TIERS = [
+  ['claude', /\b(opus|sonnet|haiku|fable)\b/gi],
+  ['gemini', /\b(neon|hydrogen|flash)\b|\bgemini[\s-]*[\d.]*[\s-]*(pro)\b/gi],
+  ['gpt', /\b(sol|luna|terra|astra)\b/gi],
+];
+
+function modelsNamed(text) {
+  const found = new Set();
+  for (const [maker, re] of TIERS) for (const m of text.matchAll(re)) found.add(`${maker}-${(m[1] ?? m[2]).toLowerCase()}`);
+  if (/\bgrok\b/i.test(text)) found.add('grok');
+  // GPT and nothing else names some of its models by number alone.
+  const gpt = /\bgpt-?\s?(\d+(?:\.\d+)?)/i.exec(text);
+  if (gpt && ![...found].some(k => k.startsWith('gpt-'))) found.add(`gpt-${gpt[1]}`);
+  return [...found];
+}
+
+export function canonicalModel(name, line = '') {
+  const outside = t => String(t ?? '').replace(/\([^)]*\)/g, ' ');
+  if (/\bthen\b/i.test(line) && modelsNamed(outside(line)).length > 1) return UNPLACED;
+  // Brackets hold asides ("Sonnet (seed additions by Opus)"), so they are read only when nothing outside them names a
+  // model. Failing that, the line's first sentence: "Marley (Claude / Opus 5.6 / medium)".
+  const first = String(line).split(/[.;](?:\s|$)/)[0];
+  const text = [outside(name), String(name ?? ''), first].find(t => modelsNamed(t).length) ?? '';
+  const keys = modelsNamed(text);
+  if (keys.length !== 1) return UNPLACED;
+  const [key] = keys;
+  if (/^gpt-\d/.test(key)) return { key, id: key };
+  const word = key.split('-').pop();
+  const version = (new RegExp(`\\b${word}[\\s-]+(\\d+(?:[.-]\\d+)?)(?!\\d|[.-]\\d)`, 'i').exec(text)
+    ?? new RegExp(`(\\d+(?:[.-]\\d+)?)[\\s-]+${word}\\b`, 'i').exec(text))?.[1];
+  if (!version) return { key, id: key };
+  const [maker, tier] = key.split('-');
+  // Written the way each maker writes its own: claude-opus-5-5, gemini-4-neon, gpt-6.2-sol, grok-4.7.
+  return { key, id: maker === 'claude' ? `${key}-${version.replace('.', '-')}` : tier ? `${maker}-${version.replace('-', '.')}-${tier}` : `${maker}-${version.replace('-', '.')}` };
+}
+
 function isTestsCheckName(name) {
   const n = String(name ?? '').trim();
   return /^tests$/i.test(n) || /(?:^|\/|\s)tests$/i.test(n) || /^staple\s+tests$/i.test(n);
@@ -479,6 +519,7 @@ export function parseUsageHistory(jsonlText, { sinceMs = null, nowMs = null } = 
   }
 
   for (const list of snapshotSeries.values()) {
+    if (list[0].win === 'five_hour' && [...WEEKLY_KINDS].some(k => snapshotSeries.has(`${list[0].pool}:${k}`))) continue;
     // Prefer weekly windows when a pool has both; compute non-negative consumption deltas.
     list.sort((a, b) => a.ts - b.ts);
     for (let i = 1; i < list.length; i++) {
@@ -490,7 +531,14 @@ export function parseUsageHistory(jsonlText, { sinceMs = null, nowMs = null } = 
     }
   }
 
-  return { recordCount: records.length, byPr, byModel, byPool };
+  // When each plan's weekly use was first read: work older than that has no cost we know.
+  const firstReading = new Map();
+  for (const list of snapshotSeries.values()) {
+    if (!WEEKLY_KINDS.has(list[0].win)) continue;
+    firstReading.set(list[0].pool, Math.min(firstReading.get(list[0].pool) ?? Infinity, list[0].ts));
+  }
+
+  return { recordCount: records.length, byPr, byModel, byPool, firstReading };
 }
 
 export function loadUsageHistory(filePath, opts) {
@@ -662,7 +710,7 @@ async function fetchBoardDiagnostics(c, env) {
 
 // ---- aggregation --------------------------------------------------------------------------------
 
-export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics = { status: 'n/a' }, repo = DEFAULT_REPO, days = DEFAULT_DAYS, sinceIso = null, nowIso = null, apiCalls = 0 } = {}) {
+export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics = { status: 'n/a' }, repo = DEFAULT_REPO, days = DEFAULT_DAYS, sinceIso = null, nowIso = null, apiCalls = 0, onlyThisRepo = false } = {}) {
   const closedPrs = (prs ?? []).filter(p => Boolean(p.merged_at) || p.state === 'closed');
   const prRecords = closedPrs.map(pr => {
     const builtBy = parseBuiltBy(pr.body);
@@ -671,6 +719,7 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
     const firstPassCi = classifyFirstPassCi(pr.firstCommitCheckRuns ?? pr.check_runs ?? []);
     const rework = computeRework(pr.comments ?? [], pr.commits ?? [], pr.head?.sha ?? '');
     const findings = countMaterialFindings(pr.comments ?? [], pr.head?.sha ?? '');
+    const model = canonicalModel(builtBy.model, builtBy.raw);
     return {
       number: pr.number,
       title: pr.title ?? '',
@@ -681,8 +730,9 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
       deletions: pr.deletions ?? null,
       sizeBucket: bucket,
       builtBy,
-      model: builtBy.model,
-      pool: inferPool(builtBy.model),
+      model: model.key,
+      modelId: model.id,
+      pool: inferPool(builtBy.model) ?? (model.key === 'unattributed' ? null : inferPool(model.key)),
       firstPassCi: firstPassCi.status,
       firstPassCiReason: firstPassCi.reason,
       failVerdicts: rework.failVerdicts,
@@ -693,6 +743,18 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
       checked: findings.checked,
     };
   });
+
+  // A row is called by its version only when every PR in it named that same version ("claude-opus-5-5"). Otherwise it is
+  // the model alone ("claude-opus"), with the versions that were written listed beside it.
+  const idsByKey = new Map();
+  for (const p of prRecords) idsByKey.set(p.model, (idsByKey.get(p.model) ?? new Set()).add(p.modelId));
+  const models = [];
+  for (const [key, ids] of idsByKey) {
+    const label = ids.size === 1 ? [...ids][0] : key;
+    if (ids.size > 1) models.push({ model: label, versions: [...ids].filter(id => id !== key).sort(), someUnversioned: ids.has(key) });
+    for (const p of prRecords) if (p.model === key) p.label = label;
+  }
+  for (const p of prRecords) { p.modelKey = p.model; p.model = p.label; delete p.label; }
 
   const cellMap = new Map();
   for (const r of prRecords) {
@@ -804,46 +866,60 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
     return BUCKET_ORDER.indexOf(a.sizeBucket) - BUCKET_ORDER.indexOf(b.sizeBucket);
   });
 
-  // Model-level allowance summary (includes abandoned PRs in the numerator).
+  // What each plan's use cost, shared once over every PR that plan built (abandoned ones too), so the rows of one plan
+  // never add up to more than that plan. A cost that can't be worked out honestly is null, with the reason in `plans`.
   const modelAllowance = [];
+  const plans = [];
   if (usageData) {
-    const modelsSeen = new Map();
-    for (const r of prRecords) {
-      const cur = modelsSeen.get(r.model) ?? { model: r.model, pool: r.pool, merged: 0, abandoned: 0, prNumbers: [] };
-      if (r.merged) cur.merged++;
-      else cur.abandoned++;
-      cur.prNumbers.push(r.number);
-      modelsSeen.set(r.model, cur);
+    const rows = new Map();
+    for (const p of prRecords) {
+      const key = `${p.model}\0${p.pool ?? ''}`;
+      const row = rows.get(key) ?? { model: p.model, modelKey: p.modelKey, pool: p.pool, merged: 0, abandoned: 0, prNumbers: [] };
+      if (p.merged) row.merged++;
+      else row.abandoned++;
+      row.prNumbers.push(p.number);
+      rows.set(key, row);
     }
-    for (const m of modelsSeen.values()) {
+    const noPlan = prRecords.filter(p => !p.pool).length;
+    const direct = usageData.byPr.size > 0 || usageData.byModel.size > 0;
+    const windowMax = (days / 7) * 100; // a plan can't be used more than fully, every week of the window
+    for (const pool of new Set([...rows.values()].map(row => row.pool).filter(Boolean))) {
+      const built = prRecords.filter(p => p.pool === pool);
+      const firstReading = usageData.firstReading?.get(pool);
+      const why = direct ? null
+        : !usageData.byPool.has(pool) ? 'no use was recorded for this plan'
+          : onlyThisRepo ? 'this plan also paid for work outside this repo, which isn\'t counted here'
+            : noPlan ? `${noPlan} PR${noPlan === 1 ? ' doesn\'t' : 's don\'t'} say which plan built ${noPlan === 1 ? 'it' : 'them'}`
+              : !(firstReading <= Math.min(...built.map(p => Date.parse(p.mergedAt ?? p.closedAt ?? '')))) ? 'some of its PRs are older than the first reading of its use'
+                : null;
+      plans.push({ pool, prs: built.length, why });
+    }
+    for (const row of rows.values()) {
       let pct = null;
-      let pool = m.pool;
+      let pool = row.pool;
+      const total = row.merged + row.abandoned;
       if (usageData.byPr.size > 0) {
-        let sum = 0;
-        let hit = false;
-        for (const n of m.prNumbers) {
-          const e = usageData.byPr.get(n);
-          if (e) { sum += e.percentUsed; hit = true; if (!pool && e.pool) pool = e.pool; }
+        const hits = row.prNumbers.map(n => usageData.byPr.get(n)).filter(Boolean);
+        if (hits.length) {
+          pct = hits.reduce((sum, e) => sum + e.percentUsed, 0);
+          pool ??= hits.find(e => e.pool)?.pool ?? null;
         }
-        if (hit) pct = sum;
-      } else if (usageData.byModel.has(m.model)) {
-        const e = usageData.byModel.get(m.model);
-        pct = e.percentUsed;
-        if (!pool && e.pool) pool = e.pool;
-      } else if (pool && usageData.byPool.has(pool)) {
-        pct = usageData.byPool.get(pool).percentUsed;
+      } else if (usageData.byModel.size > 0) {
+        if (row.modelKey !== 'unattributed') {
+          const hits = [...usageData.byModel].filter(([name]) => canonicalModel(name).key === row.modelKey).map(([, e]) => e);
+          if (hits.length) pct = hits.reduce((sum, e) => sum + e.percentUsed, 0);
+        }
+      } else if (pool && plans.find(p => p.pool === pool)?.why === null) {
+        pct = Math.min(usageData.byPool.get(pool).percentUsed, windowMax) * (total / plans.find(p => p.pool === pool).prs);
       }
-      if (pct !== null) {
-        const cost = computeAmortisedCost(pct, m.merged, pool);
-        modelAllowance.push({
-          model: m.model,
-          pool,
-          merged: m.merged,
-          abandoned: m.abandoned,
-          totalPercentUsed: Math.round(pct * 100) / 100,
-          ...cost,
-        });
-      }
+      modelAllowance.push({
+        model: row.model,
+        pool,
+        merged: row.merged,
+        abandoned: row.abandoned,
+        totalPercentUsed: pct === null ? null : Math.round(pct * 100) / 100,
+        ...computeAmortisedCost(pct, row.merged, pool),
+      });
     }
   }
 
@@ -855,12 +931,14 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
     since: sinceIso,
     generatedAt: nowIso,
     totalPrs: prRecords.length,
+    models,
     cells,
     escapes,
     usage: {
       status: usage?.status ?? 'n/a (pending STA-78)',
       available: usageAvailable,
       byModel: modelAllowance,
+      plans,
     },
     diagnostics,
     apiCalls,
@@ -869,8 +947,10 @@ export function aggregatePrs(prs, { mainCommits = [], usage = null, diagnostics 
 
 // ---- rendering ----------------------------------------------------------------------------------
 
+const CANT_TELL = 'can\'t tell yet';
+
 function fmtAllowanceCell(a, usageStatus) {
-  if (!a || a.sharePercentPerMergedPr === null) return usageStatus === 'ok' ? 'n/a' : usageStatus;
+  if (!a || a.sharePercentPerMergedPr === null) return usageStatus === 'ok' ? CANT_TELL : usageStatus;
   const gbp = a.gbpPerMergedPr === null ? 'n/a' : `£${a.gbpPerMergedPr.toFixed(2)}`;
   return `${a.sharePercentPerMergedPr.toFixed(2)}% (${gbp}/PR)`;
 }
@@ -903,16 +983,27 @@ export function renderMarkdown(report) {
     }
   }
 
+  if (report.cells.some(c => c.model === 'unattributed')) {
+    out.push('', '`unattributed`: the PR doesn\'t say which model built it, or names none we can place. Counted, not dropped.');
+  }
+  for (const m of report.models) out.push('', `\`${m.model}\` is every PR built by that model. Versions named: ${m.versions.join(', ')}${m.someUnversioned ? '; the rest gave none' : ''}.`);
+
   if (report.usage.available && report.usage.byModel.length) {
     out.push('');
     out.push('## Allowance Share & Amortised Cost (by model)');
     out.push('');
+    const unknown = report.usage.plans.filter(p => p.why);
+    for (const p of unknown) out.push(`- ${p.pool}: ${CANT_TELL}, because ${p.why}.`);
+  }
+  if (report.usage.available && report.usage.byModel.some(m => m.totalPercentUsed !== null)) {
+    if (report.usage.plans.some(p => p.why)) out.push('');
+    out.push('A plan\'s cost is shared once over every PR it built, so its rows never add up to more than the plan.', '');
     out.push('| Model | Pool | Merged | Abandoned | Window % used | % / merged PR | Amortised £ / merged PR |');
     out.push('| --- | --- | --- | --- | --- | --- | --- |');
     for (const m of report.usage.byModel) {
-      const share = m.sharePercentPerMergedPr === null ? 'n/a' : `${m.sharePercentPerMergedPr.toFixed(2)}%`;
-      const gbp = m.gbpPerMergedPr === null ? 'n/a' : `£${m.gbpPerMergedPr.toFixed(2)}`;
-      out.push(`| ${m.model} | ${m.pool ?? 'unknown'} | ${m.merged} | ${m.abandoned} | ${m.totalPercentUsed.toFixed(2)}% | ${share} | ${gbp} |`);
+      const share = m.sharePercentPerMergedPr === null ? CANT_TELL : `${m.sharePercentPerMergedPr.toFixed(2)}%`;
+      const gbp = m.gbpPerMergedPr === null ? CANT_TELL : `£${m.gbpPerMergedPr.toFixed(2)}`;
+      out.push(`| ${m.model} | ${m.pool ?? 'unknown'} | ${m.merged} | ${m.abandoned} | ${m.totalPercentUsed === null ? CANT_TELL : `${m.totalPercentUsed.toFixed(2)}%`} | ${share} | ${gbp} |`);
     }
   }
 
@@ -1024,6 +1115,7 @@ export async function benchmark(opts, { fetch: fetchFn = fetch, env = process.en
     sinceIso: new Date(sinceMs).toISOString(),
     nowIso: effectiveNow.toISOString(),
     apiCalls,
+    onlyThisRepo: true, // a live run reads one repo; the plans pay for others, and for chats, too
   });
 }
 
