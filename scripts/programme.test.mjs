@@ -944,12 +944,33 @@ test('GH-24: commercial has its own issues, and a vault PR names one here or in 
   const from = (body, title = 'x') => issueRef({ title, body }, V);
   assert.deepEqual(from('Part of FusionOSv2/commercial#1. Notes'), { repo: C, number: 1 });
   assert.deepEqual(from('Closes https://github.com/FusionOSv2/commercial/issues/3'), { repo: C, number: 3 });
-  assert.deepEqual(from('Part of FusionOSv2/commercial#1, and warwickallan/staple#24'), { repo: REPO, number: 24 }, 'one here still comes first');
+  assert.deepEqual(from('Part of FusionOSv2/commercial#1, and warwickallan/staple#24'), { repo: C, number: 1 }, 'the first it is part of');
+  assert.deepEqual(from('Asked for in warwickallan/staple#24. Part of FusionOSv2/commercial#1'), { repo: C, number: 1 }, 'being mentioned is not being answered');
+  assert.deepEqual(from('Closes warwickallan/staple#24, and part of FusionOSv2/commercial#1'), { repo: REPO, number: 24 });
+  assert.deepEqual(from('See warwickallan/staple#24'), { repo: REPO, number: 24 });
+  for (const r of [BRAIN, APP, 'FusionOSv2/cockpit']) assert.equal(issueRef({ title: 'x', body: 'Part of FusionOSv2/mabel#7' }, r), null, r + ' reads as it did');
   assert.deepEqual(from('Part of FusionOSv2/commercial#1', 'GH-441: names'), { repo: REPO, number: 441 });
   for (const no of ['Part of #1', 'Part of FusionOSv2/vault#1', 'Part of someone/else#1', 'See FusionOSv2/commercial#1']) assert.equal(from(no), null, no);
   assert.equal(ISSUE_REPOS.includes(C) || ISSUE_REPOS.includes(V), false, 'neither puts cards on this board');
-  assert.deepEqual(['schema.sql', 'brief.mjs'].map(f => high(C, f)), [true, false]);
-  assert.deepEqual(['Projects/Commercial/Commercial.md', '.github/workflows/x.yml'].map(f => high(V, f)), [false, true]);
+  const guarded = ['.github/workflows/x.yml', 'src/auth.mjs', 'permissions.json', 'config/secrets.md'];
+  for (const f of [...guarded, 'schema.sql', 'SCHEMA.SQL', 'db/migrations/1.txt', 'db/Migrations/1.txt']) assert.equal(high(C, f), true, f);
+  for (const f of guarded) assert.equal(high(V, f), true, f);
+  assert.deepEqual([high(C, 'brief.mjs'), high(V, 'Notes/Made up.md')], [false, false]);
+});
+
+test('GH-466: every command on a vault PR reads its issue from the repo the PR names', () => {
+  const C = 'FusionOSv2/commercial', V = 'FusionOSv2/vault', asked = [];
+  const issue = { number: 1, state: 'open', title: 'Made up', body: '## Done when\n1. It works.', labels: ['type:tool', 'risk:normal', 'ready-to-build'].map(name => ({ name })), milestone: { number: 3, title: 'Later', state: 'open' } };
+  const pull = { number: 20, title: 'A made-up note', body: `Part of ${C}#1`, state: 'open', changed_files: 1, created_at: '2026-12-26T00:00:00Z', labels: [], user: { login: 'keel-wa[bot]' }, head: { sha: 'a'.repeat(40), ref: 'made-up' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+  const at = repo => ({ repo,
+    get: p => { asked.push(`${repo} ${p}`); if (repo === V && p === 'pulls/20') return pull; if (repo === C && p === 'issues/1') return issue; if (p.startsWith('compare/')) return { files: [] }; throw new Error(`Not Found: ${repo} ${p}`); },
+    list: p => { asked.push(`${repo} ${p}`); return p === 'pulls/20/files' ? [{ filename: 'tool.mjs' }] : p.startsWith('pulls?') ? [pull] : p.startsWith('issues?milestone=') && repo === C ? [issue] : []; } });
+  for (const c of ['pr', 'brief', 'ready', 'merge']) {
+    asked.length = 0; const r = quietly(() => main([c, 'vault#20', ...(c === 'ready' ? ['--as', 'Keel', '--dry'] : [])], at(REPO), at, () => [], () => ({ checks: [], problems: [] }), { room: () => [], find: () => [], say: () => assert.fail('nothing is sent') }));
+    assert.ok(asked.includes(`${C} issues/1`), c); assert.equal(asked.some(x => x === `${V} issues/1` || x === `${REPO} issues/1`), false, c);
+    if (c === 'brief') assert.match(r.logs.join('\n'), /Issue FusionOSv2\/commercial#1: Made up/);
+    else assert.ok(asked.includes(`${C} issues?milestone=3&state=all`), c + ' reads the milestone there too');
+  }
 });
 
 test("GH-449: test results a login can't read are not known, never passed, and stop nothing in a repo without CI", () => {
