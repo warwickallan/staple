@@ -311,7 +311,7 @@ test('GH-262 Done when 1: brief, pr and merge take "<owner/name>#<n>" for the al
   assert.deepEqual(parseTarget('fusionosv2/Staple-App#3'), { repo: APP, number: 3 });
   assert.deepEqual(parseTarget('brain#7'), { repo: BRAIN, number: 7 });
   for (const bad of ['other/brain#5', 'FusionOSv2/other#1', 'brain#', '#5', 'brain#5x', '../x#1', '']) assert.equal(parseTarget(bad), null, bad);
-  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, 'FusionOSv2/cap', 'FusionOSv2/cockpit', REPO].sort(), 'GH-296 adds MABEL, GH-343 CAP, GH-449 the cockpit; the list is still exact');
+  assert.deepEqual(Object.keys(REPOS).sort(), [APP, BRAIN, MABEL, 'FusionOSv2/cap', 'FusionOSv2/cockpit', 'FusionOSv2/commercial', 'FusionOSv2/vault', REPO].sort(), 'GH-296 adds MABEL, GH-343 CAP, GH-449 the cockpit, GH-24 commercial and the vault; the list is still exact');
   // Their issues live in staple: GH-<n> or an explicit staple reference; a bare "#n" there is that repo's own issue.
   assert.equal(issueOf({ title: 'GH-259: rebuild', body: '' }, BRAIN), 259);
   assert.equal(issueOf({ title: 'x', head: { ref: 'gh-261-lens' }, body: '' }, BRAIN), 261);
@@ -934,6 +934,58 @@ test('GH-449: cockpit#n names the cockpit, its issues live here, and its server 
   assert.equal(issueRef({ title: 'One screen', body: 'Closes #3' }, C), null, 'its own #3 is not one of ours');
   const high = f => REPOS[C].high.some(r => r.test(f));
   assert.equal(high('server.mjs'), true); assert.equal(high('public/app.css'), false); assert.equal(REPOS[C].ci, null);
+});
+
+test('GH-24: commercial has its own issues, and a vault PR names one here or in full in a repo that has its own', () => {
+  const C = 'FusionOSv2/commercial', V = 'FusionOSv2/vault', high = (r, f) => REPOS[r].high.some(x => x.test(f));
+  assert.deepEqual([parseTarget('commercial#2'), parseTarget('vault#20')], [{ repo: C, number: 2 }, { repo: V, number: 20 }]);
+  assert.deepEqual([REPOS[C].ci, REPOS[V].ci, REPOS[C].base, REPOS[V].base], [null, null, 'normal', 'normal']);
+  assert.deepEqual(issueRef({ title: 'x', body: 'Part of #1.' }, C), { repo: C, number: 1 });
+  const from = (body, title = 'x') => issueRef({ title, body }, V);
+  assert.deepEqual(from('Part of FusionOSv2/commercial#1. Notes'), { repo: C, number: 1 });
+  assert.deepEqual(from('Closes https://github.com/FusionOSv2/commercial/issues/3'), { repo: C, number: 3 });
+  assert.deepEqual(from('Part of FusionOSv2/commercial#1, and warwickallan/staple#24'), { repo: C, number: 1 }, 'the first it is part of');
+  assert.deepEqual(from('Asked for in warwickallan/staple#24. Part of FusionOSv2/commercial#1'), { repo: C, number: 1 }, 'being mentioned is not being answered');
+  assert.deepEqual(from('Closes warwickallan/staple#24, and part of FusionOSv2/commercial#1'), { repo: REPO, number: 24 });
+  assert.deepEqual(from('See warwickallan/staple#24'), { repo: REPO, number: 24 });
+  for (const r of [BRAIN, APP, 'FusionOSv2/cockpit']) assert.equal(issueRef({ title: 'x', body: 'Part of FusionOSv2/mabel#7' }, r), null, r + ' reads as it did');
+  assert.deepEqual(from('Part of FusionOSv2/commercial#1', 'GH-441: names'), { repo: REPO, number: 441 });
+  for (const no of ['Part of #1', 'Part of FusionOSv2/vault#1', 'Part of someone/else#1', 'See FusionOSv2/commercial#1']) assert.equal(from(no), null, no);
+  assert.equal(ISSUE_REPOS.includes(C) || ISSUE_REPOS.includes(V), false, 'neither puts cards on this board');
+  const guarded = ['.github/workflows/x.yml', 'src/auth.mjs', 'permissions.json', 'config/secrets.md'];
+  for (const f of [...guarded, 'schema.sql', 'SCHEMA.SQL', 'db/migrations/1.txt', 'db/Migrations/1.txt']) assert.equal(high(C, f), true, f);
+  for (const f of guarded) assert.equal(high(V, f), true, f);
+  assert.deepEqual([high(C, 'brief.mjs'), high(V, 'Notes/Made up.md')], [false, false]);
+});
+
+test("GH-466: a vault PR can't answer a CAP issue, and no command reads one", () => {
+  const V = 'FusionOSv2/vault', C = 'FusionOSv2/commercial', K = 'FusionOSv2/cap', why = /a vault PR can't answer a CAP issue; put that work in CAP's own repo/;
+  for (const body of [`Part of ${K}#1`, 'closes fusionosv2/CAP#1', `Fixes https://github.com/${K}/issues/1`, `Part of ${C}#1 and part of ${K}#1`, `Part of ${K}#1, and ${REPO}#24`]) {
+    assert.equal(issueRef({ title: 'x', body }, V), null, body); assert.equal(issueRef({ title: 'GH-24: x', body }, V), null, body);
+    const pull = { number: 20, title: 'x', body, head: { sha: 'a'.repeat(40), ref: 'made-up' } }, read = [];
+    const at = repo => ({ repo, get: p => { read.push(`${repo} ${p}`); return p === 'pulls/20' ? pull : assert.fail(p); }, list: p => assert.fail(p) });
+    for (const c of ['pr', 'ready', 'brief', 'merge']) {
+      read.length = 0; const r = quietly(() => main([c, 'vault#20', ...(c === 'ready' ? ['--as', 'Keel'] : [])], at(REPO), at, () => [], () => ({ checks: [], problems: [] }), { room: () => assert.fail(), find: () => assert.fail(), say: () => assert.fail('nothing is sent') }));
+      assert.equal(r.code, 1, c); assert.match(r.logs.join('\n'), why, c); assert.deepEqual(read, [`${V} pulls/20`], c);
+    }
+  }
+  assert.deepEqual(issueRef({ title: 'x', body: `See ${K}#1. Part of ${C}#2` }, V), { repo: C, number: 2 }, 'a mention answers nothing');
+  assert.deepEqual(issueRef({ title: 'x', body: 'Part of #1' }, K), { repo: K, number: 1 }, "CAP's own PRs read as they did");
+});
+
+test('GH-466: every command on a vault PR reads its issue from the repo the PR names', () => {
+  const C = 'FusionOSv2/commercial', V = 'FusionOSv2/vault', asked = [];
+  const issue = { number: 1, state: 'open', title: 'Made up', body: '## Done when\n1. It works.', labels: ['type:tool', 'risk:normal', 'ready-to-build'].map(name => ({ name })), milestone: { number: 3, title: 'Later', state: 'open' } };
+  const pull = { number: 20, title: 'A made-up note', body: `Part of ${C}#1`, state: 'open', changed_files: 1, created_at: '2026-12-26T00:00:00Z', labels: [], user: { login: 'keel-wa[bot]' }, head: { sha: 'a'.repeat(40), ref: 'made-up' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+  const at = repo => ({ repo,
+    get: p => { asked.push(`${repo} ${p}`); if (repo === V && p === 'pulls/20') return pull; if (repo === C && p === 'issues/1') return issue; if (p.startsWith('compare/')) return { files: [] }; throw new Error(`Not Found: ${repo} ${p}`); },
+    list: p => { asked.push(`${repo} ${p}`); return p === 'pulls/20/files' ? [{ filename: 'tool.mjs' }] : p.startsWith('pulls?') ? [pull] : p.startsWith('issues?milestone=') && repo === C ? [issue] : []; } });
+  for (const c of ['pr', 'brief', 'ready', 'merge']) {
+    asked.length = 0; const r = quietly(() => main([c, 'vault#20', ...(c === 'ready' ? ['--as', 'Keel', '--dry'] : [])], at(REPO), at, () => [], () => ({ checks: [], problems: [] }), { room: () => [], find: () => [], say: () => assert.fail('nothing is sent') }));
+    assert.ok(asked.includes(`${C} issues/1`), c); assert.equal(asked.some(x => x === `${V} issues/1` || x === `${REPO} issues/1`), false, c);
+    if (c === 'brief') assert.match(r.logs.join('\n'), /Issue FusionOSv2\/commercial#1: Made up/);
+    else assert.ok(asked.includes(`${C} issues?milestone=3&state=all`), c + ' reads the milestone there too');
+  }
 });
 
 test("GH-449: test results a login can't read are not known, never passed, and stop nothing in a repo without CI", () => {

@@ -84,14 +84,19 @@ export const REPOS = Object.freeze({
   // GH-296: MABEL, a second build project run on this process (Warwick, 20 Dec 2026). Private repo, no CI yet.
   // GH-301: its issues live in its own repo, so a bare "#n" in one of its PRs is its own issue, never one of ours.
   'FusionOSv2/mabel': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'mabel', base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  // GH-24: Commercial, with its own issues, as MABEL's are. `ownBoard`: its cards are on its own board, so the sync makes and changes none here.
+  'FusionOSv2/commercial': Object.freeze({ ci: null, released: false, ownIssues: true, ownBoard: true, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)migrations\//i, /\.sql$/i, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  // GH-24: the Vault, the team's notes. It has no issues of its own: its PRs name one here, or in full in a repo that has its own.
+  // `namesOthers`: only here may a PR answer an issue in a third repo.
+  'FusionOSv2/vault': Object.freeze({ ci: null, released: false, namesOthers: true, base: 'normal', high: [/^\.github\/workflows\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
   // GH-343: CAP, run as MABEL is, with its own checkers (in the order asked) and its own room for asks and verdicts.
   // `never`: those agents' verdicts are passed over, whoever posts them, and so are the builder's own. CAP material is outside
   // the Grok seats (GH-370), so a checker of the builder's own provider is asked, for a fresh check, unless the risk is high.
-  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok']), base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
+  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok']), base: 'normal', high: [/^\.github\/workflows\//, /^migrations\//, /(^|\/)(auth|permissions?|secrets?)[^/]*/i] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
-// GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues).
-export const ISSUE_REPOS = Object.freeze(Object.keys(REPOS).filter(r => r === REPO || REPOS[r].ownIssues));
+// GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues) and have their cards on our board.
+export const ISSUE_REPOS = Object.freeze(Object.keys(REPOS).filter(r => r === REPO || (REPOS[r].ownIssues && !REPOS[r].ownBoard)));
 // "<n>", "<owner/name>#<n>" or "<name>#<n>"; null if it isn't a PR in a governed repo.
 export function parseTarget(arg) {
   const s = String(arg ?? '').trim();
@@ -106,12 +111,26 @@ const rulesFor = repo => REPOS[repo] ?? (() => { throw new Error(`${repo} is not
 // bare "#n" would mean that repo's own issue, so only "GH-<n>:" in the title, a gh-<n>- branch, or an explicit
 // warwickallan/staple reference count. A repo with its own issues (GH-301) reads the title, the branch and "Closes #n"
 // as its own; there, only an explicit warwickallan/staple reference means an issue here.
+const FULL_REFS = /\b(?:part of|closes|fixes)\s+(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:#|\/issues\/)(\d+)(?!\d)/gi;
+// GH-466: CAP keeps its own rules (`ownRules`), so a PR in a repo that may name others can't answer one of its issues.
+export function refusedRef(pr, repo) {
+  if (!REPOS[repo]?.namesOthers) return null;
+  const own = Object.keys(REPOS).filter(r => REPOS[r].ownRules).map(r => r.toLowerCase());
+  return [...(pr.body ?? '').matchAll(FULL_REFS)].some(m => own.includes(m[1].toLowerCase())) ? "a vault PR can't answer a CAP issue; put that work in CAP's own repo" : null;
+}
 const STAPLE_REF = /warwickallan\/staple(?:#|\/issues\/)(\d+)(?!\d)/i;
 export function issueRef(pr, repo = REPO) {
   const at = (r, n) => (n ? { repo: r, number: Number(n) } : null);
   if (repo === REPO) return at(REPO, issueOfPr(pr));
+  if (refusedRef(pr, repo)) return null;
   const named = /^\s*GH-(\d+):/i.exec(pr.title ?? '') ?? /^gh-(\d+)-/i.exec(pr.head?.ref ?? ''), body = pr.body ?? '';
-  if (!REPOS[repo]?.ownIssues) return at(REPO, (named ?? STAPLE_REF.exec(body))?.[1]);
+  if (!REPOS[repo]?.ownIssues) {
+    // GH-24: in the Vault, the first "Closes|Part of|Fixes" to an issue named in full, here or in a repo that has its own.
+    if (!named && REPOS[repo]?.namesOthers) for (const [, ref, n] of body.matchAll(FULL_REFS)) {
+      const r = Object.keys(REPOS).find(x => (x === REPO || REPOS[x].ownIssues) && x.toLowerCase() === ref.toLowerCase()); if (r) return at(r, n);
+    }
+    return at(REPO, (named ?? STAPLE_REF.exec(body))?.[1]);
+  }
   if (named) return at(repo, named[1]);
   // The first "Closes|Part of|Fixes" reference to an issue in either repo; else any explicit reference to one here.
   for (const [, ref, n] of body.matchAll(/\b(?:part of|closes|fixes)\s+(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)?(?:#|\/issues\/)(\d+)(?!\d)/gi)) {
@@ -969,7 +988,7 @@ export function rulesText() {
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
    The same rules govern ${Object.keys(REPOS).filter(r => r !== REPO).join(' and ')}: "brief|pr|ready|merge <owner/name>#<PR>".
-   Issues live here, except MABEL's and CAP's: in a MABEL PR, "#n" is MABEL's own issue (CAP's likewise) and "${REPO}#n" is one here.
+   Issues live here, except MABEL's, CAP's and Commercial's: in a MABEL PR, "#n" is MABEL's own issue (theirs likewise) and "${REPO}#n" is one here.
    Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
    "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
 7. RELEASE the app only when Warwick wants one, recorded as "Wanted:" on the milestone. Say once that work is ready, then don't ask again.
@@ -1060,10 +1079,11 @@ function filesOf(gh, pr) {
   return files;
 }
 
-// gh reads the PR's own repo; staple reads this repo. The issue is read from the repo the PR's reference means.
-function loadPr(gh, n, staple = gh) {
+// gh reads the PR's own repo; staple reads this repo; ghFor opens any other. The issue is read from the repo the PR's reference means.
+const readerOf = (repo, gh, staple, ghFor) => (repo === REPO ? staple : repo === (gh.repo ?? REPO) ? gh : ghFor(repo));
+function loadPr(gh, n, staple = gh, ghFor) {
   const repo = gh.repo ?? REPO, pr = gh.get(`pulls/${n}`), files = filesOf(gh, pr), ref = issueRef(pr, repo);
-  let issue = ref ? (ref.repo === REPO ? staple : gh).get(`issues/${ref.number}`) : null;
+  let issue = ref ? readerOf(ref.repo, gh, staple, ghFor).get(`issues/${ref.number}`) : null;
   if (issue?.pull_request) issue = null;
   return { pr, files, issue, issueRepo: ref?.repo ?? null, comments: gh.list(`issues/${n}/comments`), repo };
 }
@@ -1097,9 +1117,9 @@ export function withoutBase({ files, before, brought }) {
 
 const recentPrs = gh => gh.list('pulls?state=all&sort=created&direction=desc').filter(p => p.created_at >= RULES.start && (p.state === 'open' || p.merged_at));
 
-function judgePr(gh, n, staple = gh) {
-  const x = loadPr(gh, n, staple);
-  const siblings = x.issue?.milestone ? issuesIn(x.issueRepo === REPO ? staple : gh, x.issue.milestone) : null;
+function judgePr(gh, n, staple = gh, ghFor) {
+  const x = loadPr(gh, n, staple, ghFor);
+  const siblings = x.issue?.milestone ? issuesIn(readerOf(x.issueRepo, gh, staple, ghFor), x.issue.milestone) : null;
   const same = p => { const r = issueRef(p, x.repo); return r?.repo === x.issueRepo && r.number === x.issue.number; };
   const issuePrs = x.issue ? recentPrs(gh).filter(same).length : 0;
   return { ...x, problems: prProblems({ ...x, issuePrs, siblings }) };
@@ -1259,8 +1279,11 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   if (onPr && a && !target) return say([`"${a}" is not a PR here or in ${Object.keys(REPOS).filter(r => r !== REPO).join(' or ')} ("<n>" or "<owner/name>#<n>")`]);
   const g = target && target.repo !== REPO ? ghFor(target.repo) : gh, n = target ? String(target.number) : null;
   const name = target && target.repo !== REPO ? `${target.repo} PR ${n}` : `PR ${n}`;
+  // Before anything else is read, its issue above all.
+  const refused = target && REPOS[target.repo].namesOthers ? refusedRef(g.get(`pulls/${n}`), target.repo) : null;
+  if (refused) return say([refused]);
   if (command === 'brief' && target) {
-    const loaded = loadPr(g, n, gh), x = { ...loaded, compare: compareTo(g, loaded.pr) }, fail = failToRecheck(x);
+    const loaded = loadPr(g, n, gh, ghFor), x = { ...loaded, compare: compareTo(g, loaded.pr) }, fail = failToRecheck(x);
     const own = fail ? x.compare(fail.sha) : [];
     const extra = fail ? { fix: own.length ? own : x.compare(fail.sha, undefined, true), ci: ciOn(g, x.pr.head.sha).runs } : {};
     console.log(briefText({ ...x, ...extra }));
@@ -1269,7 +1292,7 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   if (command === 'ready' && target) {
     const { to = null, dry = false, bad } = readyArgs(argv.slice(2));
     if (bad) return say(['usage: ready <PR> --as <you> [--to <checker>] [--dry]']);
-    const x = judgePr(g, n, gh), ci = ciOn(g, x.pr.head.sha);
+    const x = judgePr(g, n, gh, ghFor), ci = ciOn(g, x.pr.head.sha);
     let b = null;
     const full = () => {
       const N = RULES.next, start = `@${N.checker} ready to check: `, since = Math.floor(clock.now() / 1000) - 7 * 86400;
@@ -1292,7 +1315,7 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     return 0;
   }
   if ((command === 'pr' || command === 'merge') && target) {
-    const x = judgePr(g, n, gh);
+    const x = judgePr(g, n, gh, ghFor);
     if (command === 'pr') return say(x.problems, `${name} follows the programme.`);
     const ci = ciOn(g, x.pr.head.sha);
     const problems = [...x.problems, ...checked(g, x), ...ciProblems(x.repo, ci)];
