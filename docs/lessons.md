@@ -140,3 +140,8 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## Try a layout with long content (GH-394)
 - **Try a new layout with long content at every size, before the check.** *(24 Dec: JARVIS's new look was only tried with a short chat. On the desktop and the open Fold, a long one ran under the message bar and couldn't be scrolled.)*
+
+## Headless Chrome on Windows makes a failed sign-in (GH-447)
+- **A headless Chrome with a new profile makes one failed Windows sign-in as it starts,** unless `AutofillAiWalletPrivatePasses` and `AutofillAmbientAutofill` are off. Enough starts lock the account. *(26 Dec: one real start of Chrome 159 with both off left Windows' count of failed sign-ins at 0. Mack found the fault.)*
+- **Chrome reads only the last `--disable-features`, so join the lists and never add a second.** Puppeteer joins yours to its own. Playwright doesn't: yours replaces its 16. *([PR #446](https://github.com/warwickallan/staple/pull/446), closed; the joined list is on its branch, `chrome-setting`.)*
+- **Run Paperclip's own browser tests in WSL or Linux, never on a Windows PC.** They start Chrome without the setting.

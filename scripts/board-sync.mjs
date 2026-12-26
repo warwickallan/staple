@@ -219,8 +219,14 @@ export function outOfStep(plan) {
 
 export const QUIET_HOURS = 48;
 const statusWords = s => (s === 'todo' ? 'to do' : s.replace('_', ' '));
-/** A blocked card says on whom when it names who can unblock it and what they must do, or waits on a card that isn't finished. */
-export const saysOnWhom = c => Boolean((c.unblockDescriptor?.owner && String(c.unblockDescriptor.action ?? '').trim()) || (c.blockedBy ?? []).some(b => !finished.has(b.status)));
+/** What the card's own holder wrote on it, for one whose key can't fill the board's field in: "Unblock owner: Silas. Waiting on Warwick: which
+ *  day?". Nobody else's comment counts, nor one from an earlier time it was blocked (an hour's grace, for saying so and then moving it). */
+export const holderSays = (c, comments) => (comments ?? []).some(x => !x.deletedAt && /^\W*unblock owner:\W*\w[^\n]*?\bwaiting on [^:\n]*\w[^:\n]*:\W*\w/i.test(x.body ?? '')
+  && Boolean(x.authorAgentId ? x.authorAgentId === c.assigneeAgentId : x.authorUserId && x.authorUserId === c.assigneeUserId)
+  && !(Date.parse(x.createdAt) < Date.parse(c.blockedTransitionAt) - 3_600_000));
+/** A blocked card says on whom when it names who can unblock it and what they must do, in the board's field or its holder's comment, or waits on
+ *  a card that isn't finished. */
+export const saysOnWhom = c => Boolean(c.holderSays || (c.unblockDescriptor?.owner && String(c.unblockDescriptor.action ?? '').trim()) || (c.blockedBy ?? []).some(b => !finished.has(b.status)));
 
 /** What a project's state should be, going by its cards: null when it is right, else why it is wrong. */
 export function projectState(project, cards) {
@@ -286,7 +292,7 @@ export function audit({ issuesByRepo, cards, projects, agents, refused = {}, rep
       const quiet = now - Date.parse(c.updatedAt);
       if (quiet > QUIET_HOURS * 3_600_000) card('quiet', c, `has had no change or comment for ${Math.floor(quiet / 86_400_000)} days`);
     }
-    if (c.status === 'blocked' && !saysOnWhom(c)) card('blocked', c, `doesn't say what it waits for. Name yourself as its unblock owner (the board lets an agent name nobody else) and give the action, such as "Waiting on Warwick:" and the question`);
+    if (c.status === 'blocked' && !saysOnWhom(c)) card('blocked', c, `doesn't say what it waits for. Name yourself as its unblock owner (the board lets an agent name nobody else) and give the action, such as "Waiting on Warwick:" and the question. If your key can't, start a comment on the card with "Unblock owner: ${owner(c) ?? 'your name'}. Waiting on Warwick:" and the question`);
   }
   for (const p of projects.filter(x => !x.archivedAt)) {
     const its = cards.filter(c => c.projectId === p.id), active = its.some(c => !finished.has(c.status)) || (['planned', 'in_progress'].includes(p.status) && its.length > 0), wrong = projectState(p, its);
@@ -308,7 +314,10 @@ export async function lookCloser({ board, github: gh, issuesByRepo, cards, repos
     const h = homeOf(c.description, repos), issue = h && issuesByRepo[h.repo]?.find(i => i.number === h.number);
     let points = parseSections(issue?.body).finishPoints, whole = null;
     if (c.status === 'blocked' || (!points.length && c.descriptionTruncated)) whole = await board.card(c.id);
-    if (c.status === 'blocked') add(c, { unblockDescriptor: whole.unblockDescriptor, blockedBy: whole.blockedBy });
+    if (c.status === 'blocked') {
+      const waits = { unblockDescriptor: whole.unblockDescriptor, blockedBy: whole.blockedBy };
+      add(c, saysOnWhom(waits) ? waits : { ...waits, holderSays: holderSays({ ...c, blockedTransitionAt: whole.blockedTransitionAt }, await board.comments(c.id)) });
+    }
     if (!points.length) points = parseSections((whole ?? c).description).finishPoints;
     if (!points.length) continue;
     const proofs = extractPointProofs(await board.comments(c.id), points);
