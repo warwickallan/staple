@@ -44,10 +44,11 @@ export const RULES = Object.freeze({
   // GH-407, Warwick, 24 Dec 2026: "temporarily relax the checks by another provider rule - route all checks to veritas once
   // Gemini runs out. Do not stop building." It ends by itself when Gemini's weekly allowance resets. CAP keeps its own checkers.
   relief: Object.freeze({ checker: 'veritas', from: '2026-12-24T14:45:00Z', until: '2026-12-27T10:40:00Z' }),
-  // STA-353, Warwick, 26 Dec 2026: "Grok can be replaced by Codex/Gpt on pro 100 sub when the Grok sub ends." Nothing changes
+  // STA-353, Warwick, 26 Dec 2026: "Grok can be replaced by Codex/Gpt on pro 100 sub when the Grok sub ends." Later that
+  // day, sooner: "If Gemini runs out you may use beauty and booboo on sensible model." Those two are Codex. Nothing changes
   // before `from`. The plan is Warwick's own GPT's too, so checks get a weekly share of it: at most maxChecksAWeek asks in any
   // seven days, and none once the plan's week is stopAtPlanUsed percent gone, whoever used it.
-  next: Object.freeze({ checker: 'Codex', from: '2027-01-05T00:00:00Z', maxChecksAWeek: 10, stopAtPlanUsed: 60, readingHours: 26 }),
+  next: Object.freeze({ checker: 'Codex', from: '2026-12-26T21:26:00Z', maxChecksAWeek: 10, stopAtPlanUsed: 60, readingHours: 26 }),
 });
 export const clock = { now: () => Date.now() };   // tests set it, so none of them depends on today's date
 const relieved = (repo, who, at) => !rulesFor(repo).checkers && agentsNamed(who).join() === RULES.relief.checker
@@ -97,7 +98,7 @@ export const REPOS = Object.freeze({
   // GH-343: CAP, run as MABEL is, with its own checkers (in the order asked) and its own room for asks and verdicts.
   // `never`: those agents' verdicts are passed over, whoever posts them, and so are the builder's own. CAP material is outside
   // the Grok seats (GH-370), so a checker of the builder's own provider is asked, for a fresh check, unless the risk is high.
-  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok']), base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
+  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok', 'codex', 'booboo', 'beauty']), base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues) and have their cards on our board.
@@ -825,13 +826,13 @@ function parseMismatchesArgs(args) {
 // The agents who check, in the order they're asked (AGENTS.md names Gravity and Veritas; Carbon is the spare).
 export const CHECKERS = Object.freeze(['Gravity', 'Veritas', 'Carbon']);
 export const checkersFor = repo => rulesFor(repo).checkers ?? CHECKERS;
-// Who `ready` may ask: from RULES.next.from, the January checker too, last. It has no GitHub account of its own, so Marley copies
+// Who `ready` may ask: from RULES.next.from, Codex too, last. It has no GitHub account of its own, so Marley copies
 // its verdict to the PR. A repo that names its own checkers (CAP) keeps them.
 const nextIn = repo => !rulesFor(repo).checkers && clock.now() >= Date.parse(RULES.next.from);
 const askable = repo => (nextIn(repo) ? [...checkersFor(repo), RULES.next.checker] : checkersFor(repo));
 const isNext = name => String(name ?? '').toLowerCase() === RULES.next.checker.toLowerCase();
 
-/** Why the January checker can't take another check now, or null. asked: its asks in the last seven days. reading: its plan's usage file. */
+/** Why Codex can't take another check now, or null. asked: its asks in the last seven days. reading: its plan's usage file. */
 export function nextFull({ asked, reading, now = clock.now() }) {
   const N = RULES.next, week = reading?.windows?.find(w => ['seven_day', 'weekly', 'week'].includes(w.kind));
   if (asked >= N.maxChecksAWeek) return `${N.checker} has had ${asked} checks in the last seven days, and ${N.maxChecksAWeek} is its weekly limit`;
@@ -971,7 +972,8 @@ export function rulesText() {
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
    Until ${R.relief.until.slice(0, 16).replace('T', ' ')}Z, while Gemini is short, a fresh Veritas chat may check any risk, whoever built it, except on
    CAP (Warwick, 24 Dec 2026). Ask with "--to Veritas" once Gravity is out.
-   From ${R.next.from.slice(0, 10)}, when the Grok subscription ends, ${R.next.checker} (GPT) takes over Grok's checks (Warwick, 26 Dec 2026).
+   From ${R.next.from.slice(0, 10)}, ${R.next.checker} (GPT) may check when Gemini's allowance is out, and from 2027-01-05 it takes over
+   Grok's checks (Warwick, 26 Dec 2026). Booboo and Beauty are its two seats: they answer on their own cards, by name.
    Ask with "--to ${R.next.checker}". It shares its plan with Warwick's own GPT, so it takes at most ${R.next.maxChecksAWeek} checks in any seven days
    and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. It never checks CAP.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
