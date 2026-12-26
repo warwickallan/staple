@@ -21,3 +21,17 @@ HERMES_HOME=~/.hermes/profiles/jarvis python3 jarvis/usage_report.py
 ```
 
 Restart `hermes-gateway` after installing `jarvis-guard` so the live Webapp/gateway process loads the plugin.
+
+## A private look for the screen
+The screen draws a globe. To draw something else on this machine only, put one file at `<hermes home>/private-look/look.js` (live: `~/.hermes/profiles/jarvis/private-look/look.js`) and reload the page. **It is never committed here.** Take it away and reload to get the globe back. It runs inside the signed-in page, so only put our own code there.
+
+`GET /jarvis-api/look.js` serves it to a signed-in page. A file that is missing, unreadable, empty, over 512 KB or a link out of that folder gives 204, and the globe stays. The globe also comes back, for the rest of that page's life, if the look lacks a function or throws.
+
+The file is a plain script that sets `window.jarvisLook = ({ canvas, orb, still }) => look`. `canvas` arrives blank and is for 2D drawing only (the globe has already used it), `orb.clientWidth` is the size to fill, and `still()` is true when reduced motion is on. `look` has all five of:
+- `fps(state)`: pictures wanted a second now; 0 when there is nothing left to draw. States: `idle`, `listening`, `thinking`, `speaking`, `interrupted`.
+- `enter(state)`: the state changed, or the same one needs drawing again. With reduced motion, draw one still picture here: `draw` is never called.
+- `draw(state, level, seconds)`: one picture. `level` (0 to 1) is the voice, so use it only when listening or speaking. `seconds` since the last picture is never more than 0.1.
+- `fit()`: called before the first `enter` and when the window changes. Set the canvas's size and place, and draw again if that cleared it.
+- `down()`: true while a stopped picture is still settling back. The caption waits for it to be false before it says Ready.
+
+The page's own clock calls these, so a look has no timers or listeners. The look also draws the name JARVIS: while it's in, the page sets `canvas.dataset.name = "on"` and hides its own name and state signs. They come back with the globe. The caption and brain label stay the page's.

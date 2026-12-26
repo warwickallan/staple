@@ -53,6 +53,9 @@ APP_FILES = {
     "icon-maskable-512.png": "image/png",
 }
 
+# A look for the screen that's kept on this machine and never in the repo: <hermes home>/private-look/look.js
+PRIVATE_LOOK_MAX = 512 * 1024
+
 CARD_ID_RE = __import__("re").compile(r"\b([A-Z]{2,6}-\d+)\b")
 _RE = __import__("re")
 _URL_RE = _RE.compile(r"(?:https?|file)://[^\s)\]>\"']+")
@@ -1517,6 +1520,20 @@ class _SharedScreenHub:
             await self.close_if_idle()
 
 
+def _read_private_look(home: Path) -> bytes:
+    """The private look, or nothing if it's missing, unreadable, empty, too big or a link to somewhere else."""
+    try:
+        folder = home.resolve() / "private-look"
+        path = (folder / "look.js").resolve(strict=True)
+        if not path.is_relative_to(folder) or not path.is_file():
+            return b""
+        with path.open("rb") as f:
+            code = f.read(PRIVATE_LOOK_MAX + 1)
+    except (OSError, RuntimeError):
+        return b""
+    return code if len(code) <= PRIVATE_LOOK_MAX else b""
+
+
 def create_app(
     *,
     hermes_home: Path | None = None,
@@ -1602,6 +1619,13 @@ def create_app(
 
     for name, media_type in APP_FILES.items():
         app.add_api_route(f"/{name}", serve_app_file(name, media_type), methods=["GET"], response_model=None)
+
+    @app.get("/jarvis-api/look.js")
+    async def private_look(req: Request) -> Response:
+        await require_api_auth(req)
+        code = await asyncio.to_thread(_read_private_look, home)
+        headers = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
+        return Response(code, media_type="text/javascript", headers=headers) if code else Response(status_code=204, headers=headers)
 
     @app.get("/jarvis-api/health")
     async def health() -> JSONResponse:
