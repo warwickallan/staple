@@ -27,6 +27,7 @@ function world(issues, cards, { failOn, branches = {}, activity = {}, agents = [
     if (path === '/companies/co/agents') return reply(200, agents);
     if (path === '/companies/co/labels') { if (method === 'POST') labels.push({ id: `L${labels.length}`, ...JSON.parse(init.body) }); return reply(method === 'POST' ? 201 : 200, method === 'POST' ? labels.at(-1) : labels); }
     const history = /^\/issues\/(.+)\/activity$/.exec(path); if (history) return reply(200, activity[history[1]] ?? []);
+    if (/^\/issues\/.+\/comments$/.test(path) && method === 'GET') return reply(200, []);
     if (path === '/companies/co/projects') return reply(200, [{ id: 'p1', name: 'Staple Platform' }, { id: 'p2', name: 'MABEL' }, { id: 'p3', name: 'CAP' }]);
     if (path === '/companies/co/issues' && method === 'GET') { const o = Number(u.searchParams.get('offset')); return reply(200, cards.slice(o, o + 100).map(c => (c.full ? { ...c, description: c.description, descriptionTruncated: true, full: undefined } : c))); }
     if (path === '/companies/co/issues') { const c = { id: `N${cards.length}`, identifier: `N${cards.length}`, parentId: null, ...JSON.parse(init.body) }; cards.push(c); return reply(201, c); }
@@ -412,6 +413,17 @@ test('a card with a proof line for every point of its issue, or of its own, is f
   const body = '## Done when\n1. It opens.\n2. It shuts.\n', proof = n => ({ body: `Proof #${n}: opened https://github.com/warwickallan/staple/pull/1 on the test copy and saw the page open`, createdAt: hoursAgo(1) });
   const at = async (card, comments) => (await office({ cards: [kept('A', card)], issues: { [S]: card.description === body ? [] : [issue(1, { body })] }, comments: { A: comments } }).report()).found.map(f => f.key);
   for (const card of [{ description: link(S, 1) }, { description: body }]) { assert.deepEqual(await at(card, [proof(1), proof(2)]), ['proven A']); assert.deepEqual(await at(card, [proof(1)]), []); assert.deepEqual(await at(card, [{ body: 'All done!' }]), []); }
+});
+
+test("a blocked card whose holder's key can't fill the field in says on whom in the holder's own comment, and nobody else's counts", async () => {
+  const words = 'Unblock owner: Keel. Waiting on Warwick: which day?', by = (body, x = {}) => ({ body, authorAgentId: 'keel', createdAt: hoursAgo(5), ...x });
+  const at = async (comments, card = {}) => (await office({ cards: [kept('A', { status: 'blocked', blockedTransitionAt: hoursAgo(6), ...card })], comments: { A: comments } }).report()).found.map(f => f.key);
+  assert.deepEqual(await at([by('Started.'), by(words), by('Still waiting.', { createdAt: hoursAgo(1) })]), []);
+  assert.deepEqual(await at([by('**Unblock owner:** Keel. **Waiting on Warwick:** which day?')]), []);
+  assert.deepEqual(await at([by(words, { createdAt: hoursAgo(6.5) })]), [], 'said, then blocked');
+  assert.deepEqual(await at([by(words, { authorAgentId: null, authorUserId: 'w' })], { assigneeAgentId: null, assigneeUserId: 'w' }), [], 'a person who holds the card');
+  for (const [why, list] of [['nothing said', []], ["somebody else's", [by(words, { authorAgentId: 'mack' })]], ['no author', [by(words, { authorAgentId: null })]], ['from the last time it was blocked', [by(words, { createdAt: hoursAgo(9) })]], ['deleted', [by(words, { deletedAt: hoursAgo(4) })]],
+    ['no reason', [by('Unblock owner: Keel. Waiting on Warwick:')]], ['on nobody', [by('Unblock owner: Keel.')]], ['only quoted', [by(`I should write "${words}"`)]]]) assert.deepEqual(await at(list), ['blocked A'], why);
 });
 
 test('a card that says not started after its work merged is a finding, until somebody moves it, and not while another PR for it is open', async () => {

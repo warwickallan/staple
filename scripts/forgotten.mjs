@@ -16,6 +16,7 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
+import { holderSays } from './board-sync.mjs';
 
 const OUT = 'C:/Paperclip/Agents/Marley/forgotten';
 export const FEW_WORDS = 4, STILL_DAYS = 2, SHOWN = 700;
@@ -87,7 +88,12 @@ export async function readChats({ root, since, names = {} }) {
 export async function stoppedCards(cards, { now, comments }) {
   const still = [], blocked = [], theirs = [];
   for (const c of cards) {
-    if (c.status === 'blocked') { blocked.push(c); continue; }
+    if (c.status === 'blocked') {
+      // Its holder may only have been able to say so in a comment: the same comment board-sync takes, so the two lists agree.
+      const said = !c.unblockDescriptor?.action && (c.assigneeAgentId || c.assigneeUserId) ? (await comments(c)).findLast(m => holderSays(c, [m])) : null;
+      blocked.push(said ? { ...c, unblockDescriptor: { action: /\bwaiting on [^\n]*/i.exec(said.body)[0] } } : c);
+      continue;
+    }
     if (c.assigneeUserId && ['todo', 'in_progress', 'in_review'].includes(c.status)) { theirs.push(c); continue; }
     if (c.status !== 'in_progress') continue;
     let moved = Date.parse(c.updatedAt);

@@ -61,6 +61,16 @@ test('a card is still only when nobody has touched it, whatever the board did to
   assert.deepEqual(asked, ['a', 'b']);
 });
 
+test("a blocked card says who it waits on in its holder's comment too, by board-sync's rule", async () => {
+  const card = { id: 'g', identifier: 'STA-8', title: 'Pond', status: 'blocked', assigneeAgentId: 'h', updatedAt: ago(HOUR), blockedTransitionAt: ago(2 * HOUR), unblockDescriptor: null };
+  const list = async (m) => report({ chats: [], unread: [], now: NOW, hours: 24, board: await stoppedCards([card], { now: NOW, comments: async () => m }) }).text;
+  const said = (o = {}) => ({ authorAgentId: 'h', createdAt: ago(HOUR), body: 'Unblock owner: Fern. Waiting on Warwick: which day?', ...o });
+  assert.match(await list([said()]), /STA-8 Pond \| waits on WARWICK: which day\?/);
+  assert.match(await list([said({ body: 'Unblock owner: Moss. Waiting on Moss: the liner' })]), /STA-8 Pond \| waits on an agent: Waiting on Moss: the liner/);
+  assert.match(await list([said(), said({ body: 'Unblock owner: Fern. Waiting on Warwick: how deep?' })]), /WARWICK: how deep\?/, 'the last one said');
+  for (const m of [[], [said({ authorAgentId: 'x' })], [said({ deletedAt: ago(0) })], [said({ createdAt: ago(9 * HOUR) })]]) assert.match(await list(m), /STA-8 Pond \| who it waits on is not filled in/);
+});
+
 function world(t) {
   const dir = mkdtempSync(join(tmpdir(), 'forgotten-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
