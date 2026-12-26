@@ -441,13 +441,17 @@ class H(http.server.BaseHTTPRequestHandler):
         self.say({"usage": {"prompt_tokens": int(len(raw) / 2.85), "completion_tokens": 32768 if b"FILL" in raw else 5}})
 s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); print(s.server_address[1], flush=True); s.serve_forever()`;
 
+// The box shows /usr and what the settings name. A node that lives anywhere else, such as a home folder, has to be named, as it is
+// in a real hermes.json, or the job's own tests can't start in there.
+const nodeFolder = () => { const at = path.posix.dirname(inLinux('sh', '-c', 'readlink -f "$(command -v node)"')); return at.startsWith('/usr/') ? [] : [at]; };
+
 async function setUpHermes(t) {
   const home = inLinux('sh', '-c', 'd=$(mktemp -d "$HOME/hb-test-XXXXXX"); mkdir -p "$d/code/venv/bin"; echo "{\\"packages\\":{\\"venv\\":{\\"environment\\":\\"$d/code/venv\\"}}}" > "$d/code/facts.json"; echo KEY=x > "$d/.env"; echo "$d"');
   execFileSync(LINUX[0], [...LINUX.slice(1), 'sh', '-c', 'cat > "$0/code/venv/bin/hermes"; chmod +x "$0/code/venv/bin/hermes"', home], { input: HERMES });
   const p = spawn(LINUX[0], [...LINUX.slice(1), 'python3', '-c', OLLAMA], { stdio: ['ignore', 'pipe', 'inherit'] });
   const port = await new Promise((ok) => p.stdout.once('data', (d) => ok(Number(String(d).trim()))));
   t.after(() => { p.kill(); inLinux('sh', '-c', `pkill -f "seen = \\[\\]" ; rm -rf "${home}"; true`); });
-  const hermes = { command: LINUX, hermes: `${home}/code/facts.json`, show: [`${home}/code`], ollama: `http://127.0.0.1:${port}` };
+  const node = nodeFolder(), hermes = { command: LINUX, hermes: `${home}/code/facts.json`, show: [`${home}/code`, ...node], path: node, ollama: `http://127.0.0.1:${port}` };
   return { hermes, home, port, seen: () => JSON.parse(inLinux('python3', '-c', `import urllib.request as u; print(u.urlopen("http://127.0.0.1:${port}/seen").read().decode())`)) };
 }
 // Ask the box directly, as the runner does.
