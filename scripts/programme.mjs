@@ -4,7 +4,8 @@
 //
 //   node scripts/programme.mjs rules                print the procedure
 //   node scripts/programme.mjs status               every open release, its items, and anything out of place
-//   node scripts/programme.mjs mismatches [--repo <owner/name>] [--board <url>] [--company <id>] [--key <file>]  where GitHub and the board disagree (read-only)
+//   node scripts/programme.mjs mismatches            where GitHub and the board disagree, from the card sync's last pass; no key needed
+//   node scripts/programme.mjs mismatches --key <file> [--repo <owner/name>] [--board <url>] [--company <id>]  the same, read from the board now
 //   node scripts/programme.mjs overnight            overnight scheduled checks on the HP and their last run
 //   node scripts/programme.mjs setup                create or repair the labels
 //   node scripts/programme.mjs pr <n>               may this PR be built and merged under the rules? (the gate runs this)
@@ -21,7 +22,7 @@
 // so this never acts as Warwick. `ready` needs only the caller's name: `--as <you>`, or the one
 // STAPLE_GH already holds. From it come the GitHub identity and the Buzz identity file in the caller's own folder. For a
 // machine laid out differently: STAPLE_GH, STAPLE_AGENT_ROOT, STAPLE_BUZZ_IDENTITY and STAPLE_BUZZ_DIR. Exit 0 ok, 1 refused by a rule, 2 could not tell (also a refusal).
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -30,6 +31,7 @@ import { issueOfPr, parseVerdict, summariseCi, traceLine } from './trace.mjs';
 import { DISK, diskCheck } from './disk-room.mjs';
 import { EXIT_FINDINGS, REPORT_DIR } from './memory-routine.mjs';
 import { firstIssueNumber, plan as cardSyncPlan } from './github-card-sync.mjs';
+import { DEFAULT_USAGE_DIR } from './usage-dir.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -42,6 +44,10 @@ export const RULES = Object.freeze({
   // GH-407, Warwick, 24 Dec 2026: "temporarily relax the checks by another provider rule - route all checks to veritas once
   // Gemini runs out. Do not stop building." It ends by itself when Gemini's weekly allowance resets. CAP keeps its own checkers.
   relief: Object.freeze({ checker: 'veritas', from: '2026-12-24T14:45:00Z', until: '2026-12-27T10:40:00Z' }),
+  // STA-353, Warwick, 26 Dec 2026: "Grok can be replaced by Codex/Gpt on pro 100 sub when the Grok sub ends." Nothing changes
+  // before `from`. The plan is Warwick's own GPT's too, so checks get a weekly share of it: at most maxChecksAWeek asks in any
+  // seven days, and none once the plan's week is stopAtPlanUsed percent gone, whoever used it.
+  next: Object.freeze({ checker: 'Codex', from: '2027-01-05T00:00:00Z', maxChecksAWeek: 10, stopAtPlanUsed: 60, readingHours: 26 }),
 });
 export const clock = { now: () => Date.now() };   // tests set it, so none of them depends on today's date
 const relieved = (repo, who, at) => !rulesFor(repo).checkers && agentsNamed(who).join() === RULES.relief.checker
@@ -122,7 +128,7 @@ const TRUSTED = new Set(['warwickallan', ...['marley-wa', 'mack-wa', 'keel-wa', 
 const MODELS = [['qwen', /\bqwen/i], ['claude', /claude|opus|sonnet|haiku|fable/i], ['gemini', /gemini|gemma/i], ['gpt', /\bgpt|codex/i], ['grok', /grok/i], ['meta', /\bmuse|llama/i], ['kimi', /\bkimi/i]];
 const LEVELS = ['low', 'normal', 'high'];
 // The provider of each agent, by name (Warwick, 19 Dec 2026: Veritas is Claude's QA agent, Gravity is Gemini's).
-const NAMES = { marley: 'claude', mack: 'claude', keel: 'claude', pax: 'claude', silas: 'claude', carbon: 'gemini', gravity: 'gemini', veritas: 'claude', elon: 'grok', kimbal: 'grok', gpt: 'gpt', booboo: 'gpt', beauty: 'gpt', rook: 'gpt', crumpet: 'meta' };
+const NAMES = { marley: 'claude', mack: 'claude', keel: 'claude', pax: 'claude', silas: 'claude', carbon: 'gemini', gravity: 'gemini', veritas: 'claude', elon: 'grok', kimbal: 'grok', gpt: 'gpt', codex: 'gpt', booboo: 'gpt', beauty: 'gpt', rook: 'gpt', crumpet: 'meta' };
 
 // GH-222: overnight scheduled tasks on the HP (kept in one place).
 export const OVERNIGHT_TASKS = Object.freeze([
@@ -488,7 +494,15 @@ const passedOver = (repo, who, poster, pr) => {
 };
 // The agents who built a PR. Antigravity is the program Carbon works in, so on its own that name means Carbon.
 const buildersOf = pr => { const built = builtBy(pr), named = agentsNamed(built); return named.length ? named : /\bantigravity\b/i.test(built) ? ['carbon'] : []; };
-export const agentsNamed = who => [...new Set((String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? []).filter(w => Object.hasOwn(NAMES, w)))];
+export const agentsNamed = who => {
+  const all = [...new Set((String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? []).filter(w => Object.hasOwn(NAMES, w)))];
+  return all.includes('codex') ? all.filter(w => w !== 'gpt') : all;   // "Codex, GPT-6.2 Sol" is one checker and its model
+};
+// Who a verdict says it is from: what its "(...)" holds before the commit. "fresh" counts on either side of the commit.
+const whoOf = body => {
+  const m = /check\s*\(([^)]*?)(?:,\s*at\b([^)]*)\)|\)|,\s*at\b)/i.exec(body ?? ''), who = m?.[1] ?? '';
+  return !/\bfresh\b/i.test(who) && /`\s*,?\s*(?:a\s+)?fresh\b/i.test(m?.[2] ?? '') ? `${who}, fresh` : who;
+};
 
 // GH-310: the last FAIL, unless a later PASS counted when it was given. A PASS that was refused, or would have been, changes
 // nothing: until GH-310 it wiped the FAIL out, and the next PASS went through as a first check.
@@ -509,7 +523,7 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     if (ruling && c.user.login === 'marley-wa[bot]' && verdicts.filter(v => v.verdict === 'FAIL').length >= RULES.checksBeforeRuling && head.startsWith(ruling[1].toLowerCase())) return [];
     const v = parseVerdict(c, head);
     if (!v) continue;
-    const who = /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(c.body)?.[1] ?? '', poster = agentOf(c.user.login);
+    const who = whoOf(c.body), poster = agentOf(c.user.login);
     const barred = passedOver(repo, who, poster, pr);
     if (barred) { over = barred; continue; }
     verdicts.push({ ...v, at, given: c.created_at, body: c.body, poster, who, blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
@@ -695,8 +709,17 @@ export function findMismatches({ repos = ISSUE_REPOS, issuesByRepo = {}, cards =
   const byId = new Map(cards.map(c => [c.id, c]));
   const cardLabel = id => byId.get(id)?.identifier || id;
   const out = [];
+  // A work package under its own issue's card is part of that card, as the card sync has it (GH-405), not a second one.
+  const under = (card, repo) => {
+    const n = firstIssueNumber(card.description, repo), seen = new Set([card.id]);
+    for (let p = byId.get(card.parentId); p && !seen.has(p.id); p = byId.get(p.parentId)) {
+      seen.add(p.id);
+      if (p.status !== 'cancelled' && homeOf(p) === repo && firstIssueNumber(p.description, repo) === n) return true;
+    }
+    return false;
+  };
   for (const repo of repos) {
-    const actions = cardSyncPlan(issuesByRepo[repo] ?? [], cards.filter(c => homeOf(c) === repo), { repo });
+    const actions = cardSyncPlan(issuesByRepo[repo] ?? [], cards.filter(c => homeOf(c) === repo && !under(c, repo)), { repo });
     for (const a of actions) {
       if (a.type === 'duplicate') {
         out.push({ kind: 'duplicate', repo, number: a.number, cards: a.cards.map(cardLabel) });
@@ -719,17 +742,19 @@ export function findMismatches({ repos = ISSUE_REPOS, issuesByRepo = {}, cards =
 }
 
 export function formatMismatches({ repos = ISSUE_REPOS, cardsCount = 0, mismatches = [] }) {
+  const unlinked = mismatches.filter(m => m.kind === 'no-issue'), real = mismatches.length - unlinked.length;
   if (!mismatches.length) return `No mismatches (${repos.join(', ')}; ${cardsCount} cards).`;
   const ref = m => (m.repo === REPO ? `#${m.number}` : `${m.repo}#${m.number}`);
-  const lines = [`MISMATCHES (${mismatches.length}):`];
-  for (const m of mismatches) {
+  const lines = [real ? `MISMATCHES (${real}):` : 'No mismatches.'];
+  for (const m of [...mismatches.filter(m => m.kind !== 'no-issue'), ...unlinked]) {
+    if (m === unlinked[0]) lines.push(`Open cards with no issue (${unlinked.length}). A card may stand by itself, so these aren't faults:`);
     if (m.kind === 'closed-issue') lines.push(`  - closed issue, open card: ${ref(m)} is closed (${m.desired}), but ${m.card} is ${m.status}${m.assigned ? ' (assigned to a person)' : ''} — ${m.title}`);
     else if (m.kind === 'open-issue') lines.push(`  - open issue, finished card: ${ref(m)} is open, but ${m.card} is ${m.status} — ${m.title}`);
     else if (m.kind === 'duplicate') lines.push(`  - duplicate cards: ${ref(m)} has ${m.cards.length} live cards (${m.cards.join(', ')})`);
     else if (m.kind === 'no-issue') lines.push(`  - no issue link: ${m.card} [${m.status}] ${m.title}`);
   }
-  if (mismatches.some(m => m.kind === 'no-issue')) {
-    lines.push('For cards that properly have no issue (operations, research), add "No issue: <reason>" to the description or label them "no-issue".');
+  if (unlinked.length) {
+    lines.push('To leave one off this list, add "No issue: <reason>" to the description or label them "no-issue".');
   }
   return lines.join('\n');
 }
@@ -746,6 +771,13 @@ export function readBoard(opts = {}, env = process.env, run = exec, exists = exi
   }
   if (keyFile) args.push('--key', keyFile);
   return JSON.parse(run(process.execPath, args));
+}
+
+// With nothing asked for, `mismatches` says what the card sync's own last pass found: today's rule, and no board key needed.
+export function lastBoardPass(run = spawnSync) {
+  const r = run(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'board-sync.mjs'), '--check'], { encoding: 'utf8' });
+  const text = `${r.stdout ?? ''}`.trim() || `could not read the last pass: ${String(r.stderr || r.error?.message || 'no answer').trim().slice(0, 200)}`;
+  return { text: r.status === 0 ? text : `${text}\nTo read the board now: mismatches --key <your board key file>`, code: r.status === 0 ? 0 : 1 };
 }
 
 function parseMismatchesArgs(args) {
@@ -769,12 +801,28 @@ function parseMismatchesArgs(args) {
 // The agents who check, in the order they're asked (AGENTS.md names Gravity and Veritas; Carbon is the spare).
 export const CHECKERS = Object.freeze(['Gravity', 'Veritas', 'Carbon']);
 export const checkersFor = repo => rulesFor(repo).checkers ?? CHECKERS;
+// Who `ready` may ask: from RULES.next.from, the January checker too, last. It has no GitHub account of its own, so Marley copies
+// its verdict to the PR. A repo that names its own checkers (CAP) keeps them.
+const nextIn = repo => !rulesFor(repo).checkers && clock.now() >= Date.parse(RULES.next.from);
+const askable = repo => (nextIn(repo) ? [...checkersFor(repo), RULES.next.checker] : checkersFor(repo));
+const isNext = name => String(name ?? '').toLowerCase() === RULES.next.checker.toLowerCase();
+
+/** Why the January checker can't take another check now, or null. asked: its asks in the last seven days. reading: its plan's usage file. */
+export function nextFull({ asked, reading, now = clock.now() }) {
+  const N = RULES.next, week = reading?.windows?.find(w => ['seven_day', 'weekly', 'week'].includes(w.kind));
+  if (asked >= N.maxChecksAWeek) return `${N.checker} has had ${asked} checks in the last seven days, and ${N.maxChecksAWeek} is its weekly limit`;
+  if (typeof week?.usedPercent !== 'number' || !(now - Date.parse(reading.fetchedAt) < N.readingHours * 3_600_000)) return `there is no reading of ${N.checker}'s plan from the last ${N.readingHours} hours, so it can't be told how much is left`;
+  if (Date.parse(week.resetsAt) <= now) return null;   // the week it describes is over
+  return week.usedPercent >= N.stopAtPlanUsed ? `${Math.round(week.usedPercent)}% of ${N.checker}'s plan is used this week, and checks stop at ${N.stopAtPlanUsed}%` : null;
+}
+export const readPlan = (file = join(DEFAULT_USAGE_DIR, 'openai.json')) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
+
 export const roomFor = repo => rulesFor(repo).room ?? 'staple';
 const verdictRoom = repo => rulesFor(repo).verdictRoom ?? 'staple';
 const named = who => `${who[0].toUpperCase()}${who.slice(1)}`;
 const hasGitHub = name => TRUSTED.has(`${name.toLowerCase()}-wa[bot]`);
 const verdictsOn = ({ pr, comments = [], repo = REPO }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login) })).filter(x => x.v)
-  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: /check\s*\(([^)]*?)(?:,\s*at\b|\))/i.exec(x.body)?.[1] ?? '' })).filter(x => !passedOver(repo, x.who, x.poster, pr));
+  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: whoOf(x.body) })).filter(x => !passedOver(repo, x.who, x.poster, pr));
 const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
 
 // Who could give a PASS that counts? Each checker's PASS is tried against checkProblems itself, so the asking and the
@@ -791,7 +839,7 @@ export function whoMayCheck(x, checkers = checkersFor(x.repo ?? REPO)) {
 }
 
 // What to do about a PR its builder calls ready: { refuse: [why] }, { done: why nobody need be asked }, or { ask: [names], ... }.
-export function readyPlan({ problems = [], ci, to = null, checkers, ...x }) {
+export function readyPlan({ problems = [], ci, to = null, checkers, full = () => null, ...x }) {
   const { pr, files, issue, comments, repo = REPO } = x, risk = riskOf({ files, issue, comments, repo });
   const refuse = [...problems, ...ciProblems(repo, ci)];
   if (pr.state !== 'open' || pr.draft) refuse.push('not an open, finished PR');
@@ -802,7 +850,15 @@ export function readyPlan({ problems = [], ci, to = null, checkers, ...x }) {
   if (last && !last.stale && verdictsOn(x).at(-1).verdict === 'FAIL') return { refuse: open };
   if (last && fails >= RULES.checksBeforeRuling) return { refuse: [`failed ${fails} times: Marley fixes it, drops it from the release, or rules`] };
   if (!family(builtBy(pr))) return { refuse: ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'] };
-  const can = whoMayCheck(x, checkers), own = rulesFor(repo).checkers && (checkers ?? checkersFor(repo));
+  let can = whoMayCheck(x, checkers ?? askable(repo));
+  const own = rulesFor(repo).checkers && (checkers ?? checkersFor(repo));
+  if (isNext(to) && !rulesFor(repo).checkers && !nextIn(repo)) return { refuse: [`${RULES.next.checker} starts checking on ${RULES.next.from.slice(0, 10)}, not before; ask ${can.join(' or ') || 'Marley'}`] };
+  // Its share of the plan is looked at only when it would be the one asked.
+  const why = can.some(isNext) && (to ? isNext(to) : isNext(can[0])) ? full() : null;
+  if (why) {
+    can = can.filter(n => !isNext(n));
+    if (to || !can.length) return { refuse: [`${why}. ${can.length ? `The next free checker is ${can[0]}: --to ${can[0]}` : 'No other checker may check this one, so ask Marley'}`] };
+  }
   if (!can.length && own) return { ask: ['Marley'], nobody: `Nobody may check this: it is ${risk} risk and built by ${family(builtBy(pr))}, and the checkers for ${repo} are ${own.map(n => `${n} (${family(n)}${buildersOf(pr).includes(n.toLowerCase()) ? ', the builder' : ''})`).join(' and ')}. Marley decides who does.`, risk, room: roomFor(repo), recheck: false, confirm: null, needs: open };
   if (!can.length) return { refuse: ['no checker\'s verdict would count here: ask Marley'] };
   if (to && !can.some(n => n.toLowerCase() === to.toLowerCase())) return { refuse: [`${to}'s verdict wouldn't count here (${risk} risk, built by ${builtBy(pr).replace(/@/g, '')}); ask ${can.join(' or ')}`] };
@@ -825,6 +881,7 @@ export function askText({ name, pr, repo = REPO, risk, recheck, confirm, nobody 
       : recheck ? ['This is a RE-CHECK of a FAIL: use a new chat and say "fresh" in the verdict, or it won\'t count.']
       : family(name) === family(builtBy(pr)) && !nobody ? ['You and the builder have the same provider: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
     ...(nobody || rulesFor(repo).ci ? [] : ['This repo has no CI: put your own test run on a "Ran:" line.']),
+    ...(isNext(name) && !nobody ? [`You have no GitHub account here, so give your verdict in #${verdictRoom(repo)} and Marley copies it to the PR. Name yourself as "${RULES.next.checker}".`] : []),
     ...(rulesFor(repo).verdictRoom && !nobody ? [`Give your verdict in #${verdictRoom(repo)} only${hasGitHub(name) ? ', and on the PR' : '. Your own GitHub account isn\'t counted, so Marley copies it to the PR'}.`] : []),
     `Brief: node scripts/programme.mjs brief ${repo === REPO ? '' : `${repo}#`}${pr.number}`].join('\n');
 }
@@ -890,8 +947,11 @@ export function rulesText() {
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
    Until ${R.relief.until.slice(0, 16).replace('T', ' ')}Z, while Gemini is short, a fresh Veritas chat may check any risk, whoever built it, except on
    CAP (Warwick, 24 Dec 2026). Ask with "--to Veritas" once Gravity is out.
+   From ${R.next.from.slice(0, 10)}, when the Grok subscription ends, ${R.next.checker} (GPT) takes over Grok's checks (Warwick, 26 Dec 2026).
+   Ask with "--to ${R.next.checker}". It shares its plan with Warwick's own GPT, so it takes at most ${R.next.maxChecksAWeek} checks in any seven days
+   and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. It never checks CAP.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
-   own instructions, not here. A fresh one says "fresh": Marley asks the usual checker to start a new chat, never a
+   own instructions, not here. A fresh one says "fresh", before or after the commit: Marley asks the usual checker to start a new chat, never a
    one-off run. The builder asks with "programme.mjs ready <PR> --as <you>": it picks a checker whose verdict will count and
    mentions them in Buzz (#mabel for MABEL, #cap for CAP, else #staple), once for each commit. The checker @mentions Marley in Buzz #staple with the verdict.
    CAP is checked by ${checkersFor('FusionOSv2/cap').join(', or by ')} if ${checkersFor('FusionOSv2/cap')[0]} built it, in a fresh chat when the builder is Gemini too. The builder,
@@ -1120,21 +1180,22 @@ function readyArgs(rest) {
 // GitHub says 404 for a repo that doesn't exist yet or that this login can't open. Any other failure isn't this.
 const cantOpen = e => /HTTP 404|Not Found/i.test(`${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`);
 
-export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = opts => readBoard(opts)) {
+export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = null, plan = readPlan, lastPass = lastBoardPass) {
   const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
   if (command === 'mismatches') {
+    if (argv.length === 1 && !board) { const { text, code } = lastPass(); console.log(text); return code; }
     const parsed = parseMismatchesArgs(argv.slice(1));
     if (parsed.bad) return say([parsed.bad]);
     const repos = parsed.repos.length ? parsed.repos : [...ISSUE_REPOS];
     const clients = {};
     const client = r => (r === REPO ? gh : (clients[r] ??= ghFor(r)));
     const issuesByRepo = Object.fromEntries(repos.map(r => [r, client(r).list('issues?state=all').filter(i => !i.pull_request)]));
-    const cards = board({ board: parsed.board, company: parsed.company, keyFile: parsed.keyFile });
+    const cards = (board ?? readBoard)({ board: parsed.board, company: parsed.company, keyFile: parsed.keyFile });
     const mismatches = findMismatches({ repos, issuesByRepo, cards });
     console.log(formatMismatches({ repos, cardsCount: cards.length, mismatches }));
-    return mismatches.length ? 1 : 0;
+    return mismatches.some(m => m.kind !== 'no-issue') ? 1 : 0;
   }
   if (command === 'overnight') {
     const report = overnight();
@@ -1209,12 +1270,20 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     const { to = null, dry = false, bad } = readyArgs(argv.slice(2));
     if (bad) return say(['usage: ready <PR> --as <you> [--to <checker>] [--dry]']);
     const x = judgePr(g, n, gh), ci = ciOn(g, x.pr.head.sha);
-    const p = readyPlan({ ...x, ci, to, compare: compareTo(g, x.pr) });
+    let b = null;
+    const full = () => {
+      const N = RULES.next, start = `@${N.checker} ready to check: `, since = Math.floor(clock.now() / 1000) - 7 * 86400;
+      b ??= chat();
+      const asks = [...new Set([...new Set(Object.keys(REPOS).filter(r => !rulesFor(r).checkers).map(roomFor))].flatMap(room => b.find(room, since, start).messages).filter(m => m.startsWith(start)))];
+      return asks.some(m => m.startsWith(askStart(N.checker, x.pr))) ? null : nextFull({ asked: asks.length, reading: plan() });   // asked already: nothing more is used
+    };
+    const p = readyPlan({ ...x, ci, to, full, compare: compareTo(g, x.pr) });
     if (p.refuse) return say(p.refuse);
     if (p.done) { console.log(`${name}: ${p.done}`); return 0; }
     const text = askText({ name: p.ask[0], ...x, ...p });
     if (dry) { console.log(`Would post in #${p.room}:\n${text}`); return 0; }
-    const b = chat(), { channel, messages } = b.find(p.room, Math.floor(Date.parse(x.pr.created_at) / 1000), x.pr.head.sha);
+    b ??= chat();
+    const { channel, messages } = b.find(p.room, Math.floor(Date.parse(x.pr.created_at) / 1000), x.pr.head.sha);
     const asked = p.ask.find(who => messages.some(m => m.startsWith(askStart(who, x.pr))));
     if (asked) { console.log(`${name}: ${asked} was already asked at this commit, in #${p.room}. Nothing posted. Still waiting for: ${p.needs.join('; ')}`); return 0; }
     const sent = b.say(channel, text);
