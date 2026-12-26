@@ -1022,6 +1022,40 @@ test('GH-296: dispatch mabel#n reads the MABEL issue and its PRs, not staple\'s'
   assert.match(usage.logs.join('\n'), /mabel#n/);
 });
 
+test('GH-449: a repo that can\'t be opened is named by dispatch and stops nothing else', () => {
+  const COCKPIT = 'FusionOSv2/cockpit';
+  const client = (repo, issues = {}) => ({
+    repo,
+    get: p => issues[Number(/^issues\/(\d+)$/.exec(p)?.[1])] ?? null,
+    list: () => [],
+    write: () => { throw new Error('dispatch must never write'); },
+  });
+  const fails = text => () => { throw new Error(text); };
+  const broken = text => ({ repo: COCKPIT, get: fails(text), list: fails(text), write: fails(text) });
+  const staple = client(REPO, { 450: issue({ number: 450 }) }), mabel = client(MABEL, { 4: issue({ number: 4 }) });
+  const go = (what, text, own = staple) => quietly(() => main(['dispatch', what], own, r => (r === COCKPIT ? broken(text) : r === MABEL ? mabel : client(r))));
+  for (const text of ["marley-wa isn't installed on FusionOSv2/cockpit: HTTP 404", 'gh: Not Found (HTTP 404)', 'Not Found']) for (const what of ['450', 'mabel#4']) {
+    const r = go(what, text), said = r.logs.join('\n');
+    assert.equal(r.code, 0, said);
+    assert.match(said, /Not read: FusionOSv2\/cockpit\./);
+    assert.match(said, /READY to dispatch/);
+  }
+  assert.throws(() => go('450', 'HTTP 502: Bad Gateway'), /502/, 'any other failure still stops it');
+  assert.throws(() => go('cockpit#1', 'Not Found'), /Not Found/, 'its own repo must be readable');
+  const blind = { ...client(REPO), list: fails('Not Found') };
+  assert.throws(() => go('mabel#4', 'Not Found', blind), /Not Found/, 'Staple is never skipped');
+  assert.throws(() => quietly(() => main(['merge', 'cockpit#1'], staple, () => broken('Not Found'))), /Not Found/, 'merge there still refuses');
+  assert.doesNotMatch(quietly(() => main(['dispatch', '450'], staple, r => client(r))).logs.join('\n'), /Not read/);
+});
+
+test('GH-449: status, and ready on another repo, never open a repo that isn\'t there', () => {
+  const opened = [], never = r => { opened.push(r); throw new Error('Not Found'); };
+  const staple = { repo: REPO, get: () => null, list: () => [], write: () => { throw new Error('no writes'); } };
+  quietly(() => main(['status'], staple, never, () => [], () => ({ checks: [], problems: [] })));
+  assert.deepEqual(opened, []);
+  for (const repo of [REPO, MABEL]) { const c = readyCase({ repo }), r = c.go(); assert.equal(r.code, 0, r.text); }
+});
+
 test('GH-296: the rules name both builders, Keel for Staple and Percy for MABEL, once each', () => {
   const r = rulesText();
   assert.match(r, /Keel builds Staple/);

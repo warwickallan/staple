@@ -1117,6 +1117,9 @@ function readyArgs(rest) {
   return out;
 }
 
+// GitHub says 404 for a repo that doesn't exist yet or that this login can't open. Any other failure isn't this.
+const cantOpen = e => /HTTP 404|Not Found/i.test(`${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`);
+
 export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = opts => readBoard(opts)) {
   const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
@@ -1148,9 +1151,16 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     const issue = client(target.repo).get(`issues/${target.number}`);
     if (!issue || issue.pull_request) return say([`${target.repo === REPO ? '' : `${target.repo} `}#${target.number} is not an issue`]);
     const repos = [target.repo, ...Object.keys(REPOS).filter(r => r !== target.repo)];
-    const prsByRepo = repos.map(r => ({ repo: r, prs: client(r).list('pulls?state=closed&sort=updated&direction=desc') }));
+    // The issue's own repo must be readable. Another that can't be opened is named, and doesn't stop this one's work.
+    const unread = [], prsByRepo = repos.map(r => {
+      try { return { repo: r, prs: client(r).list('pulls?state=closed&sort=updated&direction=desc') }; } catch (e) {
+        if (r === target.repo || r === REPO || !cantOpen(e)) throw e;
+        unread.push(r); return { repo: r, prs: [] };
+      }
+    });
     const merged = mergedForIssue({ repo: target.repo, number: target.number, prsByRepo });
     console.log(dispatchText({ repo: target.repo, issue, merged, gap }));
+    if (unread.length) console.log(`Not read: ${unread.join(', ')}. It isn't there yet, or this login can't open it, so anything merged there for this issue isn't counted.`);
     return say(dispatchProblems({ issue, merged, gap }), 'READY to dispatch.');
   }
   if (command === 'setup') {
