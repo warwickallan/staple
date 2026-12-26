@@ -4240,7 +4240,7 @@ async function openLink404(url, { net = 'up', state = 200, ticket = 200, refuse 
     }
   }
   const navigator = nav ?? { mediaDevices: { getUserMedia: async () => { p.mic += 1; throw new Error('not allowed'); } }, permissions: { query: async () => { p.mic += 1; } } };
-  const document = Object.assign(doc, { visibilityState: 'visible', addEventListener: doc.addEventListener ?? (() => {}), getElementById: $, createElement: (tag) => tag === 'canvas' && sheet ? sheet() : new El(''), createElementNS: () => new El(''), body: new El('body') });
+  const document = Object.assign(doc, { visibilityState: 'visible', addEventListener: doc.addEventListener ?? (() => {}), getElementById: $, createElement: (tag) => tag === 'canvas' && sheet ? sheet() : new El(''), createElementNS: () => new El(''), body: p.body = new El('body') });
   new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', 'performance', 'setTimeout', 'clearTimeout', script)(document, Object.assign(win, { addEventListener: win.addEventListener ?? (() => {}), innerWidth: win.innerWidth ?? 390 }), fetch, WebSocket, location, history, navigator, time.performance, time.setTimeout, time.clearTimeout);
   p.event = (type, payload = {}) => p.sock.onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) });
   p.made = () => p.sent.filter((m) => m.method === 'session.create').length;
@@ -4465,7 +4465,7 @@ async function moving402({ width = 1536, calm = false, noTap = false, noCanvas =
     const o = new Proxy(does, { get: (all, k) => all[k] ?? (() => {}) });
     return o;
   };
-  const canvas = () => { const c = { style: {}, addEventListener() {}, getContext: () => noCanvas ? null : c.paper ??= paper(c) }; return c; };
+  const canvas = () => { const c = { style: {}, dataset: {}, removeAttribute() { this.style = {}; }, addEventListener() {}, getContext: () => noCanvas ? null : c.paper ??= paper(c) }; return c; };
   s.canvas = canvas();
   const win = { innerWidth: width, devicePixelRatio: 1, addEventListener: on, AudioContext, matchMedia: () => ({ matches: calm, addEventListener: on }), requestAnimationFrame: (fn) => { s.frames.push(fn); } };
   s.stream = { getTracks: () => [{ stop() {} }] };
@@ -4678,7 +4678,7 @@ test('jarvis gui: #402 the look sends nothing and fetches nothing, and its point
   }
   assert.deepEqual(asked[0], asked[1]);
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
-  const look = html.slice(html.indexOf('const globe = '), html.indexOf('const look = globe'));
+  const look = html.slice(html.indexOf('const globe = '), html.indexOf('let look = globe'));
   assert.ok(look.length > 5000);
   assert.doesNotMatch(look, /fetch|rpcCall|app\.(messages|board|sources)|localStorage|Math\.random/);
 });
@@ -4715,4 +4715,254 @@ test('jarvis gui: #402 text scrolled past the top fades, and nothing is dimmed a
   assert.match(strip, /pointer-events: none/);   // taps, selecting and scrolling go through it
   assert.match(strip, /position: sticky/);
   assert.doesNotMatch(css, /\.thread-wrap[^:{]*\{[^}]*(mask|filter)/);   // on the chat itself, either makes every idle frame dearer
+});
+
+test('jarvis gui: #402 a private look is served only to a signed-in page, and anything wrong with it is an empty answer', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, os, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+with tempfile.TemporaryDirectory() as d:
+    home, away = Path(d) / "home", Path(d) / "away.js"
+    home.mkdir()
+    (home / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    page = lambda ok: TestClient(create_app(hermes_home=home, webapp_url="http://127.0.0.1:9", ws_upstream_url="ws://127.0.0.1:9", auth_checker=lambda r: ok), raise_server_exceptions=False)
+    signed_in, out = page(True), {}
+    def ask(name, who=signed_in, url="/jarvis-api/look.js"):
+        r = who.get(url)
+        out[name] = [r.status_code, len(r.content), r.headers.get("cache-control"), r.headers.get("content-type", "").split(";")[0]]
+        return r
+    ask("missing")
+    folder = home / "private-look"; look = folder / "look.js"
+    folder.mkdir(); ask("no file")
+    look.write_bytes(b""); ask("empty")
+    look.write_text("made up"); out["body"] = ask("good").text
+    ask("asked for another", url="/jarvis-api/look.js?path=../config.yaml")
+    ask("signed out", page(False))
+    look.write_bytes(b"x" * 512 * 1024); ask("largest")
+    look.write_bytes(b"x" * (512 * 1024 + 1)); ask("too big")
+    look.unlink(); ask("taken away")
+    look.mkdir(); ask("a folder"); look.rmdir()
+    away.write_text("made up"); look.symlink_to(away); ask("link out")
+    look.unlink(); (folder / "v2.js").write_text("made up"); look.symlink_to("v2.js"); ask("link inside")
+    look.unlink(); look.symlink_to("look.js"); ask("link to itself")
+    look.unlink(); look.write_text("made up"); look.chmod(0)
+    if os.geteuid(): ask("unreadable")
+    look.unlink(); (folder / "v2.js").unlink(); folder.rmdir()
+    (Path(d) / "other").mkdir(); (Path(d) / "other" / "look.js").write_text("made up"); folder.symlink_to(Path(d) / "other"); ask("folder links out")
+    print(json.dumps(out))
+`);
+  const { body, unreadable, 'signed out': out, ...rest } = res;
+  assert.equal(out[0], 401);
+  assert.equal(body, 'made up');
+  const served = (size) => [200, size, 'no-store', 'text/javascript'], nothing = [204, 0, 'no-store', ''];
+  assert.deepEqual(rest, {
+    missing: nothing, 'no file': nothing, empty: nothing, good: served(7), 'asked for another': served(7), largest: served(512 * 1024), 'too big': nothing, 'taken away': nothing,
+    'a folder': nothing, 'link out': nothing, 'link inside': served(7), 'link to itself': nothing, 'folder links out': nothing,
+  });
+  if (unreadable) assert.deepEqual(unreadable, nothing);
+});
+
+// A stand-in look: it draws nothing, and writes down what it is asked. `bad` names what goes wrong with it, and is read at every call.
+async function private402({ bad = {}, idle = 5, ...opts } = {}) {
+  const s = await moving402(opts), calls = [];
+  const look = { fps: (state) => state === 'interrupted' ? 0 : idle, enter: () => {}, draw: () => { s.canvas.style.transform = 'rotate(9deg)'; }, fit: () => { s.canvas.width = s.canvas.height = 77; s.canvas.style.width = '77px'; }, down: () => false };
+  Object.assign(s, { calls, bad, look, said: (what) => calls.filter((c) => c[0] === what), script: () => s.p.body.children.filter((c) => c.src === '/jarvis-api/look.js') });
+  s.make = (given) => {
+    s.given = given; s.named = given.canvas.dataset.name;
+    if (bad.make) throw new Error('made up');
+    return Object.fromEntries(Object.keys(look).filter((what) => what !== bad.lacks).map((what) => [what, (...a) => { calls.push([what, ...a]); if (bad[what]) throw new Error('made up'); return look[what](...a); }]));
+  };
+  s.arrive = async (make = s.make) => {
+    await s.run(100);
+    assert.equal(s.script().length, 1, 'asked for once');
+    s.win.jarvisLook = make;
+    s.script()[0].onload();
+  };
+  s.globeIsBack = async (why) => {
+    const before = calls.length;
+    s.pictures.length = 0;
+    await s.run(1000);
+    assert.ok(s.pictures.length > 2, `${why}: the globe draws`);
+    assert.equal(calls.length, before, `${why}: the look is left alone`);
+    assert.deepEqual([s.canvas.style.transform, s.canvas.width === 77, s.canvas.style.width === '77px'], [undefined, false, false], `${why}: the canvas is put right`);
+    assert.equal('name' in s.canvas.dataset, false, `${why}: the page shows its own name and state signs`);
+  };
+  const warn = console.warn;
+  s.quietly = async (fn) => { console.warn = () => {}; try { await fn(); } finally { console.warn = warn; } };
+  return s;
+}
+
+test('jarvis gui: #402 a page with no private look asks once, after the chat is on the screen, and keeps its globe', async () => {
+  for (const ending of ['empty', 'failed']) {
+    const s = await private402();
+    assert.equal(s.script().length, 0, 'not before the first picture');
+    assert.match(s.p.thread(), /Answer today/);
+    await s.run(100);
+    assert.equal(s.script().length, 1);
+    if (ending === 'empty') s.script()[0].onload(); else s.script()[0].onerror?.();
+    await s.globeIsBack(ending);
+    await s.speak();
+    await s.run(500);
+    assert.match(s.bars[2].style.transform, /^scaleY\(/);
+    assert.equal(s.script().length, 1);
+  }
+});
+
+test('jarvis gui: #402 a private look takes the globe\'s place and is told the state, the loudness and the time', async () => {
+  const s = await private402();
+  await s.arrive();
+  assert.deepEqual([s.given.canvas === s.canvas, s.given.orb.clientWidth, s.given.still()], [true, 540, false]);
+  assert.deepEqual(s.calls.slice(0, 2), [['fit'], ['enter', 'idle']]);
+  assert.deepEqual([s.named, s.canvas.dataset.name], ['on', 'on'], 'it draws the name, and is told so before it is made');
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  assert.match(html, /#motion\[data-name\] \+ \.presence-svg \{ visibility: hidden; \}/);
+  assert.match(html, /<canvas id="motion"[^>]*><\/canvas>\s*<svg class="presence-svg"/, 'the rule needs them side by side');
+  await s.run(20);
+  assert.equal(s.said('draw').length, 1, 'drawn in the very next frame, so there is no gap');
+  s.pictures.length = 0;
+  await s.run(1000);
+  assert.ok(s.said('draw').length >= 4 && s.said('draw').length <= 7, 'as often as it asks');
+  for (const fn of s.heard.resize) fn();
+  assert.equal(s.said('fit').length, 2);
+  const last = () => s.said('draw').at(-1);
+  await s.talk();
+  s.sound = 0.1; await s.run(800);
+  assert.equal(last()[1], 'listening');
+  const loud = last()[2];
+  s.sound = 0; await s.run(1500);
+  assert.ok(loud > 0.7 && loud <= 1 && last()[2] < 0.05, `${loud}, then ${last()[2]}`);
+  assert.ok(last()[3] > 0 && last()[3] <= 0.1);
+  await s.p.$('btnTalkStop').onclick();
+  await s.speak();
+  s.sound = 0.1; await s.run(800);
+  assert.equal(last()[1], 'speaking');
+  assert.match(s.bars[2].style.transform, /^scaleY\(1\./, 'the page still moves its own speaking bars');
+  s.p.event('message.start'); await s.run(300);
+  assert.equal(last()[1], 'thinking');
+  s.p.event('turn.stopped'); await s.run(300);
+  assert.deepEqual(s.said('enter').at(-1), ['enter', 'interrupted']);
+  const drew = s.said('draw').length;
+  await s.run(500);
+  assert.equal(s.said('draw').length, drew, 'nothing to draw');
+  assert.equal(s.pictures.length, 0, 'and the globe never drew over it');
+});
+
+test('jarvis gui: #402 the caption waits for a private look to settle, and never for one that has finished or failed', async () => {
+  const stopped = async (more) => {
+    const s = await private402(more);
+    await s.arrive();
+    s.look.down = () => true;
+    s.p.event('message.start'); s.p.event('turn.stopped');
+    await s.run(300);
+    s.p.event('session.reset', {});
+    return s;
+  };
+  let s = await stopped();
+  await s.run(300);
+  assert.match(s.p.label(), /^Stopped/);
+  s.look.down = () => false;
+  await s.run(300);
+  assert.match(s.p.label(), /^Ready/);
+  s = await stopped();
+  s.look.fps = () => 0;   // it has nothing more to draw, whatever down() says
+  await s.run(300);
+  assert.match(s.p.label(), /^Ready/);
+  for (const what of ['fps', 'draw', 'down']) {
+    s = await stopped();
+    assert.match(s.p.label(), /^Stopped/);
+    s.bad[what] = true;
+    await s.quietly(() => s.run(3000));
+    assert.match(s.p.label(), /^Ready/, what);
+    await s.globeIsBack(what);
+  }
+});
+
+test('jarvis gui: #402 a private look that is not whole, or cannot be made, leaves the globe', async () => {
+  for (const bad of [{ make: true }, ...['fps', 'enter', 'draw', 'fit', 'down'].map((lacks) => ({ lacks }))]) {
+    const s = await private402({ bad });
+    await s.quietly(() => s.arrive());
+    assert.equal(s.calls.length, 0);
+    await s.globeIsBack(JSON.stringify(bad));
+    await s.p.say('Still there?');
+    assert.ok(s.p.sent.some((m) => m.method === 'prompt.submit'), 'chat goes on');
+  }
+  for (const made of [undefined, null, 7]) {
+    const s = await private402();
+    await s.quietly(() => s.arrive(() => made));
+    await s.globeIsBack(String(made));
+  }
+});
+
+test('jarvis gui: #402 a private look that fails later gives way to the globe, in the state the page is in, and everything else goes on', async () => {
+  for (const what of ['fps', 'enter', 'draw', 'fit']) {
+    const s = await private402();
+    await s.arrive();
+    await s.run(500);
+    assert.ok(s.said('draw').length, 'it was working');
+    s.bad[what] = true;
+    await s.quietly(async () => {
+      if (what === 'fit') for (const fn of s.heard.resize) fn();
+      s.p.event('message.start');
+      await s.run(300);
+    });
+    assert.match(s.p.label(), /^Thinking/);
+    await s.globeIsBack(what);
+    s.p.event('turn.stopped');
+    await s.run(2500);
+    assert.ok(s.seen().highest > 0.2, `${what}: the globe shows Stopped`);
+    await s.talk();
+    await s.run(1500);
+    assert.match(s.p.label(), /^Listening/);
+    assert.deepEqual([s.seen().above, s.seen().beside], [false, true], `${what}: the globe shows listening`);
+    await s.p.$('btnTalkStop').onclick();
+    await s.speak();
+    await s.run(300);
+    assert.match(s.bars[2].style.transform, /^scaleY\(/);
+  }
+  const s = await private402();   // it fails while nothing is being drawn: the clock has to start again
+  await s.arrive();
+  s.p.event('message.start'); s.p.event('turn.stopped');
+  await s.run(500);
+  s.bad.fit = true;
+  await s.quietly(async () => { for (const fn of s.heard.resize) fn(); });
+  await s.globeIsBack('at rest');
+  await s.run(2000);
+  assert.ok(s.seen().highest > 0.2);
+});
+
+test('jarvis gui: #402 with reduced motion a private look is only asked for still pictures, and a fault gets the globe\'s', async () => {
+  const s = await private402({ calm: true });
+  await s.arrive();
+  assert.equal(s.given.still(), true);
+  s.p.event('message.start');
+  s.p.event('turn.stopped');
+  await s.run(500);
+  assert.deepEqual(s.said('enter').map((c) => c[1]), ['idle', 'thinking', 'interrupted']);
+  assert.equal(s.said('draw').length, 0);
+  s.bad.enter = true; s.pictures.length = 0;
+  await s.quietly(async () => s.p.event('message.start'));
+  assert.ok(s.pictures.length >= 1);
+  const drew = s.pictures.length;
+  await s.run(500);
+  assert.equal(s.pictures.length, drew, 'still');
+  assert.match(s.p.label(), /^Thinking/);
+});
+
+test('jarvis gui: #402 a hidden page draws nothing with a private look', async () => {
+  const s = await private402();
+  s.doc.hidden = true;
+  await s.arrive();
+  await s.run(500);
+  assert.equal(s.said('draw').length, 0);
+  s.doc.hidden = false; s.heard.visibilitychange.forEach((fn) => fn());
+  await s.run(500);
+  assert.ok(s.said('draw').length > 1);
+  s.doc.hidden = true; s.heard.visibilitychange.forEach((fn) => fn());
+  await s.run(300);
+  const drew = s.said('draw').length;
+  await s.run(500);
+  assert.equal(s.said('draw').length, drew);
 });
