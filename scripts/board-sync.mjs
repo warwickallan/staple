@@ -310,10 +310,12 @@ export async function lookCloser({ board, github: gh, issuesByRepo, cards, repos
   if (gh) for (const repo of repos) {
     const here = openCards({ issuesByRepo, cards, repos }).filter(x => x.repo === repo && ['backlog', 'todo'].includes(x.card.status));
     if (!here.length) continue;
-    const merged = new Map();
+    const merged = new Map(), stillOpen = new Set();
     for (const from of repos) for (const pr of gh.merged(from)) { const ref = issueRef(pr, from); if (ref?.repo === repo && pr.merged_at > (merged.get(ref.number) ?? '')) merged.set(ref.number, pr.merged_at); }
+    // With another PR for it still open, more work is on its way: that is for syncStarted to show, not a card somebody forgot.
+    for (const from of repos) for (const pr of gh.prs(from)) { const ref = issueRef(pr, from); if (ref?.repo === repo) stillOpen.add(ref.number); }
     // Somebody who moved the card after the merge has already said where it stands.
-    for (const { number, card } of here) if (merged.has(number) && movedAt(await board.activity(card.id)) < Date.parse(merged.get(number))) add(card, { mergedAt: merged.get(number) });
+    for (const { number, card } of here) if (merged.has(number) && !stillOpen.has(number) && movedAt(await board.activity(card.id)) < Date.parse(merged.get(number))) add(card, { mergedAt: merged.get(number) });
   }
   return cards.map(c => ({ ...c, ...more.get(c.id) }));
 }

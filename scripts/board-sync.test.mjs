@@ -356,14 +356,14 @@ test('a card nobody owns is given only where it can wake nobody and the board wo
 });
 
 // A board that takes the two changes a pass may make, and refuses where it's told to.
-function office({ cards, projects = P, agents = [ASLEEP, MARLEY, MACK], issues = {}, refuse = () => null, taken = {}, comments = {}, merged = {}, activity = {} }) {
+function office({ cards, projects = P, agents = [ASLEEP, MARLEY, MACK], issues = {}, refuse = () => null, taken = {}, comments = {}, merged = {}, open = {}, activity = {} }) {
   const writes = [], all = { [S]: [issue(900, { state: 'closed' })], [M]: [issue(901, { state: 'closed' })], [C]: [issue(902, { state: 'closed' })] };
   for (const r of repos) all[r].push(...(issues[r] ?? []));
   const write = (what, id, change) => { writes.push([what, id]); const code = refuse(what, id); if (code) throw new Error(`board PATCH /x/${id}: HTTP ${code}`); change(); };
   const board = { cards: async () => cards.map(c => ({ ...c })), projects: async () => projects.map(p => ({ ...p })), agents: async () => agents, comments: async id => comments[id] ?? [], activity: async id => activity[id] ?? [],
     card: async id => ({ ...cards.find(c => c.id === id), ...taken[id] }), create: async body => { const c = kept(`N${cards.length}`, body); cards.push(c); return c; },
     give: async (id, to) => write('give', id, () => { cards.find(c => c.id === id).assigneeAgentId = to; }), startProject: async id => write('startProject', id, () => { projects.find(p => p.id === id).status = 'in_progress'; }) };
-  const github = { branches: () => [], ahead: () => null, prs: () => [], asks: () => [], checks: () => ({ files: [], comments: [] }), merged: r => merged[r] ?? [] };
+  const github = { branches: () => [], ahead: () => null, prs: r => open[r] ?? [], asks: () => [], checks: () => ({ files: [], comments: [] }), merged: r => merged[r] ?? [] };
   return { cards, projects, writes, run: (extra = {}) => pass({ board, github, repos, apply: true, now: NOW, readIssues: r => all[r], log: () => {}, ...extra }), report: () => report({ board, github, repos, now: NOW, readIssues: r => all[r] }) };
 }
 
@@ -397,11 +397,13 @@ test('a card with a proof line for every point of its issue, or of its own, is f
   for (const card of [{ description: link(S, 1) }, { description: body }]) { assert.deepEqual(await at(card, [proof(1), proof(2)]), ['proven A']); assert.deepEqual(await at(card, [proof(1)]), []); assert.deepEqual(await at(card, [{ body: 'All done!' }]), []); }
 });
 
-test('a card that says not started after its work merged is a finding, until somebody moves it', async () => {
+test('a card that says not started after its work merged is a finding, until somebody moves it, and not while another PR for it is open', async () => {
   const pr = { number: 5, title: 'GH-1: x', body: '', head: { ref: 'gh-1-x' }, merged_at: hoursAgo(30) };
-  const at = async (status, activity = []) => (await office({ cards: [kept('A', { status, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [pr] }, activity: { A: activity } }).report()).found.map(f => f.key);
+  const at = async (status, activity = [], open = {}) => (await office({ cards: [kept('A', { status, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [pr] }, open, activity: { A: activity } }).report()).found.map(f => f.key);
   assert.deepEqual(await at('todo'), ['merged A']); assert.deepEqual(await at('backlog', [moved('todo', 'backlog', hoursAgo(40))]), ['merged A']);
   assert.deepEqual([await at('backlog', [moved('in_progress', 'backlog', hoursAgo(2))]), await at('in_progress')], [[], []]);
+  const next = { number: 6, title: 'GH-1: the rest', body: '', head: { ref: 'gh-1-rest' }, state: 'open', draft: true }; assert.deepEqual(await at('todo', [], { [S]: [next] }), []);
+  assert.deepEqual(await at('todo', [], { [S]: [{ ...next, title: 'GH-2: other', head: { ref: 'gh-2-other' } }] }), ['merged A'], "another issue's PR doesn't count");
 });
 
 test('each person is told once, Marley once more a day later, and it never says agree while a finding stands', () => {
@@ -409,6 +411,7 @@ test('each person is told once, Marley once more a day later, and it never says 
   const at = (h, x) => { const r = nextStatus(s, { now: hoursAgo(-h), ...x }); s = r.status; return r.post; };
   assert.match(at(0, { found: f }), /@Keel\n- A is quiet\n\n@Marley\n- B has no owner/); assert.equal(s.agreedAt, null); assert.match(checkStatus(s, NOW), /Out of step/);
   assert.equal(at(1, { found: [{ ...f[0], says: 'A is still quiet' }, f[1]] }), null, 'new words for the same thing are not news'); assert.equal(at(23, { found: f }), null);
+  const three = [...f, { key: 'blocked C', says: 'C is blocked', tell: 'Mack' }]; assert.match(at(23, { found: three }), /:\n\n@Mack\n- C is blocked$/, 'only the new one is named'); assert.equal(at(23, { found: three }), null);
   assert.equal(at(24, { found: f }), '@Marley still there a day later:\n- A is quiet', 'what Marley already heard is not repeated'); assert.equal(at(25, { found: f }), null);
   assert.equal(at(26, { error: 'x' }), null); assert.equal(at(27, { found: f }), null, 'a failed pass forgets nothing');
   assert.equal(at(28, { found: [f[1]] }), null); assert.match(at(29, { found: [] }), /agree again/); assert.match(at(30, { found: f }), /@Keel/, 'and one that comes back is told again');
