@@ -9,8 +9,8 @@
 //                                          --key <file> reads the board with that key instead of the running agent's
 //   node scripts/board-sync.mjs --check    exit 1 if the last pass that agreed is more than 20 minutes old
 //
-// GH-443: a pass also looks for what an audit of issues, cards and projects would find. It gives a card nobody owns to its project's lead
-// and starts a planned project whose work has started. Anything else it tells once to the card's owner or the project's lead, and once to
+// GH-443: a pass also looks for what an audit of issues, cards and projects would find. It gives a card nobody owns to its project's lead,
+// starts a planned project whose work has started, and keeps the titles it wrote the same as their issues'. Anything else it tells once to the card's owner or the project's lead, and once to
 // Marley if it is still there a day later. It never closes a card on its own judgement.
 //
 // It replaces the github-card-sync plugin on live, which had no GitHub key for the private repos, waited for a `card` label,
@@ -230,7 +230,8 @@ export function projectState(project, cards) {
     if (cards.length && !live.length) return 'says in progress, but every card on it is finished';
     return live.length && live.every(c => c.status === 'backlog') ? 'says in progress, but every open card on it is in the backlog' : null;
   }
-  if (!begun) return null;
+  // One finished card and the rest in the backlog is planned as much as begun, so it is left as it says.
+  if (!begun || (live.length && live.every(c => c.status === 'backlog'))) return null;
   return live.length ? `says ${project.status}, but work on it has started` : `says ${project.status}, but every card on it is finished`;
 }
 /** The one wrong state with only one right answer. */
@@ -246,6 +247,11 @@ export function ownerFor({ card, project, agents, refused = {} }) {
   return { kind: card.status === 'backlog' || staysAsleep(lead) ? 'give' : 'would-wake', lead };
 }
 const NO_OWNER = { give: l => `. A pass gives it to its project's lead, ${l.name}`, paused: l => `, and the seat of its project's lead, ${l.name}, is paused`, refused: l => `, and the board refused to give it to its project's lead, ${l.name}`, 'would-wake': l => `, and giving it to its project's lead could wake ${l.name}`, 'no-lead': () => ', and its project has no lead' };
+/** The title a pass gave this card, put right to what its issue is called now; null when it is right, or somebody chose their own. */
+export function titleFor(card, issue, repo) {
+  const start = `${short(repo)}${issue.number}: `, title = start + issue.title.trim();
+  return card.title?.startsWith(start) && card.title.trim() !== title ? title : null;
+}
 const LEAD = 'Marley'; // Who hears what has nobody else to go to, and what is still there a day later.
 
 /** Everything an audit of issues, cards and projects would find. Pure, and no model reads anything. Each finding says which check, what,
@@ -267,8 +273,9 @@ export function audit({ issuesByRepo, cards, projects, agents, refused = {}, rep
     // A pass leaves a card under its issue's own card alone, so a closed issue could keep one open and nobody would hear.
     if (i?.state === 'closed' && !told.has(c.identifier)) card('issue', c, `is open, but its issue ${refOf(h.repo, h.number)} is closed`);
     if (h && !i) card('issue', c, `links ${refOf(h.repo, h.number)}, which isn't an issue there`);
-    // Only a title a pass wrote: one somebody chose for the card is theirs.
-    if (i) { const start = `${short(h.repo)}${h.number}: `; if (c.title?.startsWith(start) && c.title.slice(start.length).trim() !== i.title.trim()) card('title', c, `still has the old title of its issue, ${refOf(h.repo, h.number)}`); }
+    // A pass puts an old title right, so it is only for somebody to look at when the board refused that.
+    const title = i && titleFor(c, i, h.repo), no = title && refused[`title ${c.id}`] === title;
+    if (title) card('title', c, `still has the old title of its issue, ${refOf(h.repo, h.number)}${no ? ', and the board refused to change it' : '. A pass puts it right'}`, no ? LEAD : undefined);
     if (!owned(c)) { const o = ownerFor({ card: c, project: its, agents, refused }); card('owner', c, `has no owner${NO_OWNER[o.kind](o.lead)}`, o.kind === 'give' ? o.lead.name : LEAD); }
     if (!its) card('project', c, 'is in no project');
     else if (h && h.repo !== REPO && its.name !== PROJECTS[h.repo]) card('project', c, `is in ${its.name}, but its issue is ${PROJECTS[h.repo]}'s`);
@@ -279,7 +286,7 @@ export function audit({ issuesByRepo, cards, projects, agents, refused = {}, rep
       const quiet = now - Date.parse(c.updatedAt);
       if (quiet > QUIET_HOURS * 3_600_000) card('quiet', c, `has had no change or comment for ${Math.floor(quiet / 86_400_000)} days`);
     }
-    if (c.status === 'blocked' && !saysOnWhom(c)) card('blocked', c, `doesn't say who can unblock it and how`);
+    if (c.status === 'blocked' && !saysOnWhom(c)) card('blocked', c, `doesn't say what it waits for. Name yourself as its unblock owner (the board lets an agent name nobody else) and give the action, such as "Waiting on Warwick:" and the question`);
   }
   for (const p of projects.filter(x => !x.archivedAt)) {
     const its = cards.filter(c => c.projectId === p.id), active = its.some(c => !finished.has(c.status)) || (['planned', 'in_progress'].includes(p.status) && its.length > 0), wrong = projectState(p, its);
@@ -320,9 +327,9 @@ export async function lookCloser({ board, github: gh, issuesByRepo, cards, repos
   return cards.map(c => ({ ...c, ...more.get(c.id) }));
 }
 
-/** Puts right only what has one right answer: a card nobody owns goes to its project's lead, and a planned project whose work has started
- *  is in progress. What the board refuses is remembered, so it isn't tried again every pass. Changes `cards` and `projects` to match. */
-export async function putRight({ board, cards, projects, agents, refused = {}, log = console.log }) {
+/** Puts right only what has one right answer: a card nobody owns goes to its project's lead, a planned project whose work has started
+ *  is in progress, and a title a pass wrote says what its issue is called now. What the board refuses is remembered, so it isn't tried again every pass. Changes `cards` and `projects` to match. */
+export async function putRight({ board, cards, projects, agents, issuesByRepo = {}, repos = ISSUE_REPOS, refused = {}, log = console.log }) {
   const fixed = [], no = {}, attempt = async (id, value, line, act) => {
     try { await act(); fixed.push(line); log(line); return true; } catch (e) { if (!/HTTP 4(03|09|22)$/.test(e.message)) throw e; no[id] = value; return false; }
   };
@@ -340,6 +347,14 @@ export async function putRight({ board, cards, projects, agents, refused = {}, l
     if (!shouldStart(p, cards.filter(c => c.projectId === p.id))) continue;
     if (refused[p.id]) no[p.id] = refused[p.id];
     else if (await attempt(p.id, 'in_progress', `${p.name} said planned, but its work has started, so it says in progress`, () => board.startProject(p.id))) p.status = 'in_progress';
+  }
+  for (const c of cards.filter(x => !finished.has(x.status))) {
+    const h = homeOf(c.description, repos), i = h && issuesByRepo[h.repo]?.find(x => x.number === h.number && !x.pull_request), title = i && titleFor(c, i, h.repo), id = `title ${c.id}`;
+    if (!title) continue;
+    if (refused[id] === title) { no[id] = title; continue; }
+    // Somebody may have given it a title of their own since the list was read.
+    if ((await board.card(c.id)).title !== c.title) continue;
+    if (await attempt(id, title, `${c.identifier} had the old title of ${refOf(h.repo, h.number)}, so it has the new one`, () => board.retitle(c.id, title))) c.title = title;
   }
   return { fixed, refused: no };
 }
@@ -395,6 +410,7 @@ export function boardClient({ base, company, token, fetchImpl = fetch }) {
     create: body => call('POST', `/companies/${company}/issues`, body),
     finish: (id, status) => call('PATCH', `/issues/${id}`, { status }),
     give: (id, assigneeAgentId) => call('PATCH', `/issues/${id}`, { assigneeAgentId }),
+    retitle: (id, title) => call('PATCH', `/issues/${id}`, { title }),
     comments: id => call('GET', `/issues/${id}/comments`),
     startProject: id => call('PATCH', `/projects/${id}`, { status: 'in_progress' }),
     start: id => call('PATCH', `/issues/${id}`, { status: 'in_progress' }),
@@ -445,7 +461,7 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
     await board.finish(a.card, a.status);
     done.push(a.identifier);
   }
-  const after = await board.cards(), right = await putRight({ board, cards: after, projects, agents, refused, log }), work = await started(after);
+  const after = await board.cards(), right = await putRight({ board, cards: after, projects, agents, issuesByRepo, repos, refused, log }), work = await started(after);
   for (const c of after) if (work.moved.includes(c.identifier)) c.status = 'in_progress';
   return { lines: outOfStep(planAll({ issuesByRepo, cards: after, repos })), made, finished: done, ...right, ...work, found: await audited(after, projects, agents, right.refused) };
 }
