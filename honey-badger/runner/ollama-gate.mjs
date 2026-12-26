@@ -62,9 +62,9 @@ export function makeGate(set, { free = cardFree } = {}) {
   const card = new Card({
     settings: settingsFrom(set.ready_model), ollama: new Ollama(set.ollama), times: { idle: set.idle_s ?? 120, ...set.times }, said: (what) => log(`card ${what}`),
     free,
-    game: async () => {          // a guard that has stopped leaves its last word behind, so its age counts too
+    game: async () => {          // a guard that has stopped leaves its last word behind, so its age counts too, and so does a date in the future
       const why = await paused();
-      try { if (Date.now() - statSync(set.guard_state).mtimeMs > (set.times?.stale ?? 30) * 1000) return undefined; } catch { return undefined; }
+      try { if (Math.abs(Date.now() - statSync(set.guard_state).mtimeMs) > (set.times?.stale ?? 30) * 1000) return undefined; } catch { return undefined; }
       return why === 'unreadable' ? undefined : why === 'game' ? 'a game is on' : why === 'remote' ? 'the remote block is on' : null;
     },
   });

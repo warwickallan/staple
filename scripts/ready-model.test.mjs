@@ -13,31 +13,34 @@ import { norm } from '../honey-badger/runner/card.mjs';
 import { gameTimer, daySummary, historyFrom, during } from '../honey-badger/runner/card-watch.mjs';
 
 const RUNNER = path.resolve(import.meta.dirname, '..', 'honey-badger', 'runner');
-const READY = 'ready:35b', CODER = 'coder:30b', SMALL = 'small:4b', SIZE = { [READY]: 13000, [CODER]: 19000, [SMALL]: 4000 };
-const T = { every: 0.05, lease: 1.5, renew: 0.3, quiet: 0.6, silent: 0.8, start: 0.3, idle: 0.3, linger: 0.1, hold: 1.5, wait: 6 };
+const READY = 'ready:35b', CODER = 'coder:30b', SMALL = 'small:4b', TINY = 'search:300m', SIZE = { [READY]: 13000, [CODER]: 19000, [SMALL]: 4000, [TINY]: 900 };
+const T = { every: 0.05, lease: 1.5, renew: 0.3, quiet: 0.6, silent: 0.8, start: 0.3, idle: 0.3, linger: 0.1, hold: 1.5, wait: 6, doubt: 0.3, unused: 1, overstay: 2.5, tight: 0.3 };
 const sleep = (s) => new Promise((ok) => setTimeout(ok, s * 1000));
 const secs = () => Date.now() / 1000;
 const send = (url, b, more = {}) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b), ...more });
 
 // What the rule relies on in Ollama, each seen on the real one on 26 Dec 2026: a load takes time and is dropped if its caller
 // hangs up; a lease runs out; a call without a lease keeps the old one, or gets 5 minutes if it loaded the model; a model told
-// to go finishes its answer first. `clash` notes every moment when two models were loaded or loading together.
+// to go finishes its answer first and takes `unload_s` to leave. `clash` notes every moment when two models were loaded or loading together,
+// not counting the tiny one.
 async function fakeOllama(t) {
-  const o = { load_s: 0.2, loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true };
-  const both = () => { const m = new Set([...o.loaded.keys(), ...o.loading]); if (m.size > 1) o.clash.push([...m]); };
+  const o = { load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true };
+  const both = () => { const m = new Set([...o.loaded.keys(), ...o.loading].filter((n) => n !== TINY)); if (m.size > 1) o.clash.push([...m]); };
   const drop = (list, m) => list.splice(list.indexOf(m), 1);
   o.sweep = () => { for (const [m, v] of o.loaded) if (v.until < secs() && !o.answering.includes(m)) o.loaded.delete(m); };
+  const began = []; o.loadsOf = (m) => began.filter((n) => n === m).length;
   o.has = (m) => { o.sweep(); return o.loaded.has(m); };
   const s = http.createServer(async (q, r) => {
     let text = ''; for await (const c of q) text += c;
     const say = (v, code = 200) => { r.writeHead(code, { 'Content-Type': 'application/json' }); r.end(JSON.stringify(v)); };
     if (!o.up) return say({}, 503);
     o.sweep();
-    if (q.method === 'GET') return say({ models: [...o.loaded.keys()].map((name) => ({ name, size_vram: 1e9 })) });
+    if (q.method === 'GET') return say({ models: [...o.loaded.keys()].map((name) => ({ name, size_vram: (SIZE[name] ?? 1000) * 2 ** 20, expires_at: String(o.loaded.get(name).until) })) });
     const b = JSON.parse(text), m = norm(b.model); o.calls.push({ path: q.url, ...b });
-    if (b.keep_alive === 0) { while (o.answering.includes(m)) await sleep(0.01); o.loaded.delete(m); return say({}); }
+    if (b.keep_alive === 0) { while (o.answering.includes(m)) await sleep(0.01); if (!o.going.has(m)) o.going.set(m, sleep(o.unload_s).then(() => { o.loaded.delete(m); o.going.delete(m); })); await o.going.get(m); return say({}); }
+    await o.going.get(m);
     if (!o.loaded.has(m)) {
-      o.loading.push(m); both();
+      o.loading.push(m); began.push(m); both();
       const end = secs() + o.load_s; while (secs() < end && o.up && !r.destroyed) await sleep(0.01);
       drop(o.loading, m);
       if (r.destroyed || !o.up) return r.destroy();
@@ -123,7 +126,7 @@ test('a game cuts a long answer short, whichever model is giving it, and the cal
 
 test('JARVIS short of room sends the model away, and it stays away while there is none', async (t) => {
   const x = await setUp(t); await x.ready();
-  x.other = 11000;
+  x.other = 11000;                                           // the voice and more
   await x.until(() => !x.o.has(READY), 1);
   assert.ok(x.seen.includes('jarvis'));
   await x.never(x.here, 1.2);
@@ -133,7 +136,7 @@ test('JARVIS short of room sends the model away, and it stays away while there i
 
 // 2. Other jobs
 test('two jobs take turns, never together, and the model comes back', async (t) => {
-  const x = await setUp(t); await x.ready();
+  const x = await setUp(t); x.o.unload_s = 0.3; await x.ready();
   await x.turn('A'); await sleep(0.02); await x.turn('B', SMALL);
   await x.until(async () => (await x.turn('A')).go);
   assert.ok(!x.here());
@@ -174,9 +177,9 @@ test('no turn is given while a game is on', async (t) => {
   await x.until(async () => (await x.turn('A')).go);
 });
 
-test('a model loaded by somebody who never asked is left alone, and ours goes', async (t) => {
+test('a model loaded by somebody who never asked is left alone at first, and ours goes', async (t) => {
   const x = await setUp(t); await x.ready();
-  await send(`${x.o.url}/api/generate`, { model: SMALL, keep_alive: '1.2s' });
+  await send(`${x.o.url}/api/generate`, { model: SMALL, keep_alive: '0.8s' });
   await x.until(() => !x.o.has(READY), 1);
   assert.ok(x.o.has(SMALL));
   await x.ready();
@@ -184,7 +187,7 @@ test('a model loaded by somebody who never asked is left alone, and ours goes', 
 });
 
 test('calls through the gate never have two models loaded, and all are answered', async (t) => {
-  const x = await setUp(t, { times: { wait: 30 } }); await x.ready();
+  const x = await setUp(t, { times: { wait: 30 } }); x.o.unload_s = 0.3; await x.ready();
   const caller = async (m, n) => { for (let i = 0; i < n; i++) { const r = await x.call(m, { keep_alive: -1, answer_s: 0.03 }); assert.equal(r.status, 200); await r.text(); } };
   await Promise.all([caller(CODER, 5), caller(SMALL, 5), caller(READY, 5), caller(READY, 5), caller(CODER, 5)]);
   assert.deepEqual(x.o.clash, []);
@@ -227,6 +230,92 @@ test('a call that waits too long is told why, and one whose caller hangs up leav
   assert.ok(!x.o.calls.some((c) => c.model === 'other:1b'));
 });
 
+test('a model left loaded from outside is unloaded when unused for a while, and then the line moves', async (t) => {
+  const x = await setUp(t); await x.ready();
+  await send(`${x.o.url}/api/generate`, { model: SMALL, keep_alive: -1 }); const left = secs();      // pinned, never asking the gate
+  await x.until(() => !x.o.has(READY), 1);
+  const r = await x.call(CODER); assert.equal(r.status, 200);
+  assert.ok(secs() - left >= T.unused, 'it had its time'); assert.ok(!x.o.has(SMALL));
+  assert.match(fs.readFileSync(x.at(`log/gate-${new Date().toISOString().slice(0, 10)}.log`), 'utf8'), /card left over: unloading small:4b/);
+  await x.ready();
+});
+
+test('a model somebody keeps using past the gate goes too, after longer', async (t) => {
+  const x = await setUp(t); await x.ready();
+  const outside = () => send(`${x.o.url}/api/generate`, { model: SMALL, keep_alive: -1 });
+  await outside(); const began = secs(), use = setInterval(() => { if (x.o.has(SMALL)) outside(); }, 200); t.after(() => clearInterval(use));
+  await x.never(() => !x.o.has(SMALL), T.overstay - 0.4);
+  await x.until(() => !x.o.has(SMALL), 1); assert.ok(secs() - began >= T.overstay - 0.1);
+});
+
+test('a gate that starts beside a pinned model gets past it', async (t) => {
+  const x = await setUp(t, { model: '' });
+  await x.call(CODER, { keep_alive: -1 }); x.stop(); x.set(READY); await x.start();
+  assert.equal((await x.call(SMALL)).status, 200); assert.ok(!x.o.has(CODER));
+});
+
+test('a small model stays beside the ready one and beside a job, is never unloaded, and makes nobody wait', async (t) => {
+  const x = await setUp(t); await x.ready();
+  await send(`${x.o.url}/api/generate`, { model: TINY, keep_alive: -1 });
+  await x.never(() => !x.o.has(READY) || !x.o.has(TINY), T.overstay + 0.5);
+  await (await x.call(CODER)).text(); await x.until(() => x.gate.card.show().state === 'ready');       // seen once, so its size is known
+  const asked = secs(); assert.equal((await x.call(CODER)).status, 200);
+  assert.ok(secs() - asked < T.unused, 'it did not wait for the small one'); assert.ok(x.o.has(TINY));
+  await x.ready(); assert.ok(x.o.has(TINY));
+});
+
+test('a small model with no room beside it is left over like any other', async (t) => {
+  const x = await setUp(t); x.other = 24576 - 13100 - 1500 - 400;                                         // room for the ready one, not both
+  await x.ready(); x.o.loaded.delete(READY);
+  await send(`${x.o.url}/api/generate`, { model: TINY, keep_alive: -1 });
+  await x.until(() => !x.o.has(TINY), T.unused + 1); await x.ready();
+});
+
+test('calls for a small model go in beside the ready one, which stays', async (t) => {
+  const x = await setUp(t); await x.ready();
+  await send(`${x.o.url}/api/generate`, { model: TINY, keep_alive: '0.1s' }); await x.until(() => x.gate.card.sizes.has(TINY)); await x.until(() => !x.o.has(TINY));
+  await x.until(() => !x.gate.card.show().loaded.includes(TINY));
+  for (let i = 0; i < 5; i++) { assert.equal((await x.call(TINY)).status, 200); assert.ok(x.o.has(READY)); await sleep(0.1); }
+  assert.ok(!x.seen.includes('job'));
+  x.game(true); await x.until(() => !x.o.has(READY), 1);
+});
+
+test('calls for a small model all day do not keep the ready one away', async (t) => {
+  const x = await setUp(t); x.game(true); await x.until(() => x.gate.card.show().state === 'game');
+  await send(`${x.o.url}/api/generate`, { model: TINY }); await x.until(() => x.gate.card.sizes.has(TINY)); x.game(false);
+  let on = true; const calls = (async () => { while (on) { await (await x.call(TINY)).text(); await sleep(0.25); } })();
+  await x.ready(); on = false; await calls; assert.equal(x.o.loadsOf(READY), 1, 'and no call calls a load off');
+});
+
+test("calls for the ready model join the line, so another model's calls cannot starve them", async (t) => {
+  const x = await setUp(t, { times: { wait: 5 } }); x.o.unload_s = 0.1; await x.ready();
+  let on = true; const flood = (async () => { while (on) await (await x.call(CODER, { answer_s: 0.05 })).text(); })();
+  await x.until(() => x.o.has(CODER));
+  for (let i = 0; i < 3; i++) {                              // and the other way about: both keep getting their turn
+    const asked = secs(); assert.equal((await x.call(READY)).status, 200); assert.ok(secs() - asked < 4);
+    const n = x.o.calls.filter((c) => c.model === CODER).length; await x.until(() => x.o.calls.filter((c) => c.model === CODER).length > n, 4);
+  }
+  on = false; await flood; assert.deepEqual(x.o.clash, []);
+});
+
+test('a call for the ready model does not wait for a quiet spell, and a run of them stays together', async (t) => {
+  const x = await setUp(t, { times: { quiet: 30, linger: 0.4 } });
+  assert.equal((await x.call(READY)).status, 200);
+  await x.call(CODER); const loads = () => x.o.loadsOf(READY), one = loads(), asked = secs();
+  const other = sleep(0.5).then(() => x.call(CODER));
+  for (let i = 0; i < 5; i++) { assert.equal((await x.call(READY, { answer_s: 0.1 })).status, 200); }
+  assert.ok(secs() - asked < 5); assert.equal(loads(), one + 1, 'loaded once for all five');
+  assert.equal((await other).status, 200); assert.deepEqual(x.o.clash, []);
+});
+
+test('calls for the ready model do not hold up others while JARVIS leaves it no room', async (t) => {
+  const x = await setUp(t, { times: { wait: 3 } }); await x.ready(); x.other = 11000;
+  await x.until(() => x.gate.card.show().state === 'no-room');
+  const call = x.call(READY); await sleep(0.1);
+  const asked = secs(); assert.equal((await x.call(SMALL)).status, 200); assert.ok(secs() - asked < 2);
+  x.other = 700; assert.equal((await call).status, 200);
+});
+
 // 3 and 4. Restarts, and not being able to tell
 test('Ollama restarting brings the model back, but not during a game', async (t) => {
   const x = await setUp(t), restart = async () => { x.o.up = false; x.o.loaded.clear(); await sleep(0.3); x.o.up = true; };
@@ -247,7 +336,29 @@ test("a card, guard or setting that can't be read unloads it, keeps it off, and 
     await x.ready(); breaks();
     await x.until(() => !x.here(), 3); await x.never(x.here, 1);
     const said = await (await fetch(`${x.url}/card`)).json();
-    assert.deepEqual([said.state, said.reason], ['unknown', words]); mends();
+    assert.deepEqual([said.state, said.reason], ['unknown', words]);
+    const asked = secs(), r = await x.call(CODER); assert.equal(r.status, 503); assert.ok(secs() - asked < 1.5, 'refused soon'); if (!words.includes('guard')) assert.match((await r.json()).error, new RegExp(words));
+    mends();
+  }
+});
+
+test('one look that fails refuses nobody', async (t) => {
+  const x = await setUp(t, { times: { doubt: 1 } }); await x.ready(); x.blind = true;
+  await x.until(() => x.gate.card.show().state === 'unknown');
+  const call = x.call(CODER); await sleep(0.2); x.blind = false; assert.equal((await call).status, 200);
+});
+
+test('a guard file dated in the future is stale', async (t) => {
+  const x = await setUp(t); await x.ready();
+  const ahead = new Date(Date.now() + 3600e3); fs.utimesSync(x.at('guard-state.json'), ahead, ahead);
+  await x.until(() => !x.o.has(READY), 2); assert.equal(x.gate.card.show().reason, "can't read the game guard");
+});
+
+test('a blank settings file means off', async (t) => {
+  const x = await setUp(t); await x.ready();
+  for (const blank of ['', ' \r\n', '\uFEFF']) {
+    fs.writeFileSync(x.at('ready-model.json'), blank);
+    await x.until(() => !x.o.has(READY) && x.gate.card.show().state === 'off', 1); x.set(READY); await x.ready();
   }
 });
 
@@ -351,10 +462,21 @@ test("a day's summary compares no model, idle and working, and passes only what 
   assert.match(day([...none, ...idle, ...working, ...run(130, 1, null, 'failed')]).verdict, /a line failed/);
   const stopped = day([...none, ...idle, ...working, ...run(130, 1, null, 'stopped')]);
   assert.deepEqual([stopped.verdict, stopped.stopped_lines, stopped.failed_lines], [good.verdict, 1, 0]);
+  const hung = day([...none, ...idle, ...working, { ...run(130, 1, null, 'stopped')[0], total_s: 40 }]);
+  assert.match(hung.verdict, /NOT SHOWN: 1 stopped after a long silence/); assert.deepEqual([hung.stopped_after_long_silence, stopped.stopped_after_long_silence], [1, 0]);
   assert.match(day([...none, ...idle]).verdict, /NOT SHOWN: too few lines with model working/);
   assert.match(day([...idle, ...working]).verdict, /NOT SHOWN: too few lines with no model/);
   assert.match(day([...none, ...idle, ...working], []).verdict, /NOT SHOWN/);
   assert.match(day([]).verdict, /NOT SHOWN: no spoken lines/);
+});
+
+test('days before the gate had a log count for "no model" when another log says so, and for nothing else', () => {
+  const s = (n) => new Date(T0 + n * 1000).toISOString(), line = (n) => ({ at: s(n), first_s: 1 });
+  const earlier = [`${s(0)} card loaded: nothing`, `${s(20)} card loaded: a:1b + b:2b`, `${s(40)} card loaded: nothing`, `${s(90)} card loaded: can't tell`];
+  const h = historyFrom([`${s(60)} gate starting`, `${s(61)} card loaded: a:1b`], earlier);
+  assert.deepEqual([-5, 5, 25, 45, 65, 95].map((n) => during(h, line(n))), [null, 'none', null, 'none', 'idle', 'idle'], "the gate's own log wins once it starts");
+  const lines = Array.from({ length: 6 }, (_, i) => line(5 + i)), sum = (more) => daySummary({ samples: [], lines, log: [], from: T0 + 60e3, to: T0 + 90e3, ...more }).first_sound.no_model.lines;
+  assert.deepEqual([sum({}), sum({ earlier })], [0, 5]);                  // the first of them is after a rest
 });
 
 test('a line is placed only when the log is sure', () => {
@@ -383,8 +505,8 @@ test('the gate starts from its own file, keeps the model, and the model leaves w
   await x.until(async () => (await card()).state === 'ready');
   assert.equal((await send(`${g.url}/v1/chat/completions`, { model: READY })).status, 200);
   // The day script on its own, reading that gate's log and a record with one line in it, asked for a moment ago.
-  await sleep(1.1); fs.writeFileSync(x.at('lines.jsonl'), JSON.stringify({ at: new Date().toISOString(), first_s: 0.5, total_s: 1, result: 'ok' }) + '\nhalf a li');
-  const w = run(t, process.execPath, [path.join(RUNNER, 'card-watch.mjs'), 'day', g.url, x.at('day.jsonl'), '--lines', x.at('lines.jsonl'), '--hours', '0.0005']);
+  await sleep(1.1); fs.writeFileSync(x.at('lines.jsonl'), JSON.stringify({ at: new Date().toISOString(), first_s: 0.5, total_s: 1, result: 'ok' }) + '\nhalf a li'); fs.writeFileSync(x.at('earlier.log'), `${new Date(0).toISOString()} card loaded: nothing\n`);
+  const w = run(t, process.execPath, [path.join(RUNNER, 'card-watch.mjs'), 'day', g.url, x.at('day.jsonl'), '--lines', x.at('lines.jsonl'), '--log', x.at('earlier.log'), '--hours', '0.0005']);
   await new Promise((ok) => w.once('close', ok)); const day = JSON.parse(fs.readFileSync(x.at('day.jsonl'), 'utf8'));
   assert.deepEqual([day.looks, day.lines + day.first_lines_after_a_rest, day.gaps], [1, 0, 'not measured'], w.text);
   const h = historyFrom((await (await fetch(`${g.url}/card/log?day=${new Date().toISOString().slice(0, 10)}`)).json()).lines);

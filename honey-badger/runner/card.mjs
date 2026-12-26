@@ -7,7 +7,8 @@
 //
 // If this stops, nothing renews the ready model's lease and Ollama drops it by itself (TIMES.lease).
 // Way back: empty "model" in the settings file. The model is unloaded, and the gate does what it did before this existed.
-// Nothing here lifts the gaming pause. It unloads the ready model and models that had a turn, and no others.
+// Nothing here lifts the gaming pause. It unloads the ready model, models that had a turn, and models left over from outside the
+// gate (TIMES.unused, TIMES.overstay). A small model may stay beside others while there is room.
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -25,6 +26,10 @@ export const TIMES = {      // seconds
   linger: 5,      // ...and this long if somebody is, so a run of calls doesn't queue for each one...
   hold: 600,      // ...but after this long new calls go to the back of the line
   wait: 600,      // a call that has waited this long is refused, with the reason
+  doubt: 5,       // ...and one is refused after this long if it can't be told what the card is doing
+  unused: 120,    // a model in the way that nobody here asked for is unloaded when it hasn't been used for this long...
+  overstay: 300,  // ...or has been in the way for this long, used or not. Ollama lets it finish its answer first
+  tight: 10,      // calls for the ready model let others go first when there has been no room for it for this long
 };
 
 // Ollama says "name:latest" for "name", and doesn't mind capitals.
@@ -40,14 +45,20 @@ export const asReady = (path, body, lease = TIMES.lease) => {
   return { ...body, options, keep_alive: `${lease}s` };       // a caller can't pin it either
 };
 
-// {"model": "", "needs_mib": 13100, "spare_mib": 1500}: what the model takes on the card, and what must stay free for JARVIS.
-// null when off. Throws when the file is there and can't be understood.
+// Ollama counts a model's own memory; the card loses about this much more (measured on four small models, 26 Dec 2026), in MiB.
+const EXTRA = 270;
+
+// {"model": "", "needs_mib": 13100, "spare_mib": 1500, "small_mib": 2000}: what the model takes on the card, what must stay free
+// for JARVIS, and the most another model may take and still count as small (0: none does).
+// null when off: no file, a blank one, or no model. Throws when the file is there and can't be understood.
 export const settingsFrom = (file) => () => {
   if (!file || !existsSync(file)) return null;
-  const s = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  if (!text.trim()) return null;
+  const s = JSON.parse(text), small_mib = s.small_mib ?? 2000;
   if (s.model === '' || s.model == null) return null;
-  if (typeof s.model !== 'string' || !(s.needs_mib > 0) || !(s.spare_mib >= 0)) throw new Error('settings');
-  return { model: s.model, needs_mib: s.needs_mib, spare_mib: s.spare_mib };
+  if (typeof s.model !== 'string' || !(s.needs_mib > 0) || !(s.spare_mib >= 0) || !(small_mib >= 0)) throw new Error('settings');
+  return { model: s.model, needs_mib: s.needs_mib, spare_mib: s.spare_mib, small_mib };
 };
 
 // MiB free on the graphics card, or null when it can't be read.
@@ -68,7 +79,8 @@ export class Ollama {
     });
   }
 
-  async loaded() { try { return (await this.ask('/api/ps', null, 3000)).models.map((m) => norm(m.name)); } catch { return null; } }
+  // `until` moves each time a model is used, pinned or not (seen on the real one, 26 Dec 2026).
+  async loaded() { try { return (await this.ask('/api/ps', null, 3000)).models.map((m) => ({ name: norm(m.name), mib: m.size_vram > 0 ? m.size_vram / 2 ** 20 + EXTRA : 0, until: m.expires_at })); } catch { return null; } }
 
   loading() { return this.load_ !== null; }
 
@@ -89,11 +101,14 @@ export class Ollama {
   }
 }
 
+const names = (list) => list.map((m) => m.name).join(', ');
+
 export class Card {
   // game: async, null for no game, a word for why models are paused, undefined when the guard can't be read.
   constructor({ settings, game, ollama, free = cardFree, times = {}, now = () => Date.now() / 1000, said = () => {} }) {
     Object.assign(this, { settings, game, ollama, free, now, said, t: { ...TIMES, ...times } });
     this.turns = new Map(); this.turn = null; this.calls = new Set();
+    this.sizes = new Map(); this.over = new Map(); this.adding = null; this.tightAt = null;
     this.mine = null; this.renewed = 0; this.leaving = null; this.left_s = null;
     this.started = this.busyAt = now();
     this.told = { state: 'off', reason: 'no ready model is set', since: now(), ready_model: null, loaded: null, free_mib: null };
@@ -109,30 +124,54 @@ export class Card {
 
   // First match wins. Runs in one go, so no call or job can slip in half way.
   decide(s, gaming, loaded, free, now) {
-    const model = norm(s.model), here = loaded?.includes(model), loading = this.ollama.loading();
+    const model = norm(s.model), here = loaded?.some((m) => m.name === model), loading = this.ollama.loading();
     const lost = [[gaming === undefined, 'the game guard'], [loaded === null, 'Ollama'], [free === null, 'the graphics card']].filter(([x]) => x).map(([, n]) => n);
     if (gaming) return ['game', gaming];
     if (lost.length) return ['unknown', `can't read ${lost.join(' and ')}`];
-    if ((here || loading) && !this.turn && free < s.spare_mib) return ['jarvis', 'JARVIS is short of room on the card'];
+    const ours = () => this.turn?.model === model;          // the turn is for calls to the ready model
+    if ((here || loading) && (!this.turn || ours()) && free < s.spare_mib) { this.turn = null; return ['jarvis', 'JARVIS is short of room on the card']; }
+    // What is in the way of a model that needs this much: everything else on the card, but not a small one there is room beside.
+    const inWay = (name, needs) => loaded.filter((m) => m.name !== name && m.name !== model && m.mib > 0 && !(m.mib <= s.small_mib && (free >= needs + s.spare_mib || free + m.mib < needs + s.spare_mib)));
+    const others = inWay(model, here ? 0 : s.needs_mib);
+    if (here || loading || others.length || free >= s.needs_mib + s.spare_mib) this.tightAt = null; else this.tightAt ??= now;
     if (!this.turn) {
-      const line = [...this.turns.values()].sort((a, b) => a.asked - b.asked);
-      const next = line.find((t) => t.going) ?? line[0];      // one that was under way when this restarted goes on
+      // A small model's calls wait for a load to finish and then go in beside it, or each one would call the load off.
+      const beside = (t) => !t.job && this.small(t.model, s) && (loading || (here && (loaded.some((m) => m.name === t.model) || free >= this.sizes.get(t.model) + s.spare_mib)));
+      const line = [...this.turns.values()].filter((t) => !beside(t)).sort((a, b) => a.asked - b.asked);
+      const next = line.find((t) => t.going)                  // one that was under way when this restarted goes on
+        ?? line.find((t) => t.model !== model || this.tightAt === null || now - this.tightAt < this.t.tight);
       if (next) {
         // The state was already something else last time, so no new call has gone to the ready model since `loaded` was read.
-        const clear = !['ready', 'loading', 'off'].includes(this.told.state) && !loading && ![...this.calls].some((c) => c.ready);
-        const alone = loaded.every((m) => m === next.model) && !loaded.includes(model);
+        const clear = !['ready', 'loading', 'off'].includes(this.told.state) && !loading && ![...this.calls].some((c) => c.ready || c.small);
+        const block = next.model === model ? others : inWay(next.model, loaded.some((m) => m.name === next.model) ? 0 : this.sizes.get(next.model) ?? Infinity);
+        const alone = !block.length && (next.model === model || !here);
         if (!next.going && now - this.started < this.t.start) return ['job', 'just started: giving a job already under way time to say so'];
-        if (!next.going && !(clear && alone)) return ['job', `making room for ${next.who}`];
+        if (!next.going && !(alone && (clear || next.model === model))) {
+          this.late(block, now); return ['job', block.length ? `making room for ${next.who}: ${names(block)} is still loaded` : `making room for ${next.who}`];
+        }
         this.turn = next; next.granted = now;
       }
     }
-    if (this.turn) return ['job', `${this.turn.who} has the card`];
-    const others = loaded.filter((m) => m !== model);
-    if (others.length) return ['job', `${others.join(', ')} is still loaded`];
+    if (this.turn && !ours()) { this.over.clear(); return ['job', `${this.turn.who} has the card`]; }
+    this.late(others, now);
+    if (others.length) return ['job', `${names(others)} is still loaded`];
     if (here) return ['ready', 'ready'];
-    if (now - this.busyAt < this.t.quiet) return ['resting', 'waiting for the card to stay quiet'];
-    if (!loading && free < s.needs_mib + s.spare_mib) return ['no-room', 'something else is using too much of the card'];
+    if (!this.turn && now - this.busyAt < this.t.quiet) return ['resting', 'waiting for the card to stay quiet'];
+    if (!loading && free < s.needs_mib + s.spare_mib) { this.turn = null; return ['no-room', 'something else is using too much of the card']; }
     return ['loading', 'loading'];
+  }
+
+  // Models in the way that nobody here asked for: noted when first seen, and told to go when their time is up.
+  late(block, now) {
+    for (const name of this.over.keys()) if (!block.some((m) => m.name === name)) this.over.delete(name);
+    for (const m of block) {
+      const o = this.over.get(m.name) ?? { since: now, used: now, until: m.until };
+      if (m.until !== o.until) { o.until = m.until; o.used = now; }
+      this.over.set(m.name, o);
+      if (now - o.used < this.t.unused && now - o.since < this.t.overstay) continue;
+      if (!o.told) { o.told = true; this.said(`left over: unloading ${m.name}`); }
+      this.ollama.unload(m.name);
+    }
   }
 
   // One look at everything, then act on it. Never waits for a load.
@@ -142,51 +181,59 @@ export class Card {
       let bad = false;
       try { s = this.settings(); } catch { bad = true; }
       if (!s && !bad && !this.mine && !this.turns.size && !this.on()) {             // off: only note what is loaded
-        this.told.loaded = this.saw(await this.ollama.loaded()); return;
+        this.told.loaded = this.saw(await this.ollama.loaded())?.map((m) => m.name) ?? null; return;
       }
       let gaming;
       [gaming, loaded] = await Promise.all([this.game(), this.ollama.loaded()]);
       this.saw(loaded);
       if (s && !gaming) free = await this.free();
       const now = this.now();
+      for (const m of loaded ?? []) this.sizes.set(m.name, Math.max(m.mib, this.sizes.get(m.name) ?? 0));
       this.tidy(now);
       if (bad) [state, reason] = ['unknown', "can't read the ready model's settings"];
       else if (!s) [state, reason] = ['off', 'no ready model is set'];
       else [state, reason] = this.decide(s, gaming, loaded, free, now);
     } catch (e) { [state, reason] = ['unknown', `the rule failed (${e.name})`]; }
-    const now = this.now(), want = s && norm(s.model), keep = state === 'ready' || state === 'loading';
-    if (['unknown', 'game', 'jarvis', 'job', 'off'].includes(state)) this.busyAt = now;    // 'off' too: switching it on waits for what is running
+    const now = this.now(), want = s && norm(s.model), keep = state === 'ready' || state === 'loading', has = (m) => loaded.some((l) => l.name === m);
+    // A small model's turn doesn't count: one called all day would keep the ready model away.
+    if (['unknown', 'game', 'jarvis', 'job', 'off'].includes(state) && !(state === 'job' && s && this.turn && this.small(this.turn.model, s))) this.busyAt = now;    // 'off' too: switching it on waits for what is running
     const ours = new Set([this.mine, want].filter(Boolean));
     if (keep) {
       this.mine = want;
       if (state === 'loading' || now - this.renewed >= this.t.renew) { this.ollama.load(s.model, this.t.lease); this.renewed = now; }
     } else if (ours.size) {
       this.ollama.stopLoading();
-      for (const m of ours) if (this.turn?.model !== m && (!loaded || loaded.includes(m))) this.ollama.unload(m);
+      for (const m of ours) if ((m === want || this.turn?.model !== m) && (!loaded || has(m))) this.ollama.unload(m);
     }
-    const there = !loaded || [...ours].some((m) => loaded.includes(m));
+    const there = !loaded || [...ours].some(has);
     if (!keep && ['ready', 'loading'].includes(this.told.state)) this.leaving = now;
     if (this.leaving !== null && !there) { this.left_s = Math.round((now - this.leaving) * 10) / 10; this.leaving = null; }
     if (keep) this.leaving = null; else if (!there) this.mine = null;
     if (state !== this.told.state) this.said(`${state}: ${reason}`);
-    this.told = { state, reason, since: state === this.told.state ? this.told.since : now, ready_model: s?.model ?? null, loaded, free_mib: free, left_s: this.left_s };
+    this.told = { state, reason, since: state === this.told.state ? this.told.since : now, ready_model: s?.model ?? null, small_mib: s?.small_mib ?? 0, spare_mib: s?.spare_mib ?? 0, loaded: loaded?.map((m) => m.name) ?? null, free_mib: free, left_s: this.left_s };
     // Ollama unloads a model only when it has finished answering, so a long answer would hold the card after a game starts.
     for (const c of this.calls) if (state === 'game' || (c.ready && ['jarvis', 'unknown'].includes(state))) c.cut(reason);
   }
 
   // One log line whenever what Ollama has loaded changes, whoever loaded it.
   saw(loaded) {
-    const what = loaded ? [...loaded].sort().join(', ') || 'nothing' : "can't tell";
+    const what = loaded ? loaded.map((m) => m.name).sort().join(', ') || 'nothing' : "can't tell";
     if (what !== this.sawLast) this.said(`loaded: ${this.sawLast = what}`);
     return loaded;
   }
+
+  // By what it took on the card when last seen there: a file's size says little, as the working space can be many times bigger.
+  small(name, s) { return this.sizes.has(name) && this.sizes.get(name) <= s.small_mib; }
+
+  isReady(name) { return this.on() && name === norm(this.told.ready_model ?? ''); }
 
   tidy(now) {
     for (const t of this.turns.values()) {
       const waited = [...this.turns.values()].some((o) => o !== t && o !== this.turn);
       if (t.job) { if (now - t.beat > this.t.silent) this.end(t); continue; }
       if (t === this.turn && waited && now - t.granted > this.t.hold) t.full = true;
-      if (!t.calls && (t !== this.turn || t.full || now - t.idle > (waited ? this.t.linger : this.t.idle))) this.end(t);
+      const short = waited || this.isReady(t.model) || this.small(t.model, this.told);     // these may stay loaded after their turn
+      if (!t.calls && (t !== this.turn || t.full || now - t.idle > (short ? this.t.linger : this.t.idle))) this.end(t);
     }
   }
 
@@ -194,7 +241,7 @@ export class Card {
     this.turns.delete(t.id);
     if (this.turn !== t) return;
     this.turn = null;
-    this.ollama.unload(t.model);
+    if (!this.isReady(t.model) && (t.job || !this.small(t.model, this.told))) this.ollama.unload(t.model);
   }
 
   // A job that talks to Ollama itself: asking again is how it stays alive. `going` says it's already running.
@@ -221,15 +268,31 @@ export class Card {
         if (gone()) return { why: 'the caller hung up' };
         if (!this.on()) return { leave: () => {} };
         if (this.told.state === 'game') return { why: this.told.reason };
-        if (name === norm(this.told.ready_model ?? '')) {
-          if (this.told.state === 'ready') { call.ready = true; this.calls.add(call); return { ready: true, leave: () => { this.calls.delete(call); this.renewed = 0; } }; }
-        } else {
+        if (this.told.state === 'unknown' && this.now() - this.told.since >= this.t.doubt) return { why: this.told.reason };
+        const ready = this.isReady(name), up = this.told.state === 'ready';
+        // The ready model is there and it's its turn, or nobody has one. (With a place in the line already, wait for it to come up.)
+        if (ready && up && (this.turn ? !this.turn.full && (!t || t === this.turn) : !t)) {
+          const mine = t ?? this.turn; if (mine && !t) mine.calls++;
+          t = null; call.ready = true; this.calls.add(call);
+          return { ready: true, leave: () => { if (!this.calls.delete(call)) return; this.renewed = 0; if (mine) { mine.calls--; mine.idle = this.now(); } } };
+        }
+        // A small model that fits beside the ready one goes straight in, one new one at a time.
+        if (!ready && up && (!t || t !== this.turn) && this.small(name, this.told)) {
+          const here = this.told.loaded.includes(name);
+          if (here || (!this.adding && this.told.free_mib >= this.sizes.get(name) + this.told.spare_mib)) {
+            if (!here) this.adding = call;
+            if (t) { t.calls--; t.idle = this.now(); t = null; }
+            call.small = true; this.calls.add(call);
+            return { leave: () => { this.calls.delete(call); if (this.adding === call) this.adding = null; } };
+          }
+        }
+        {
           if (!t) {
             t = [...this.turns.values()].find((o) => !o.job && !o.full && o.model === name);
             if (!t) { t = { id: Symbol(name), who: `a call for ${model}`, model: name, asked: this.now(), calls: 0 }; this.turns.set(t.id, t); }
             t.calls++;
           }
-          if (this.may(t).go) {
+          if (!ready && this.may(t).go) {
             const mine = t; t = null;                 // leave() gives it back, not the finally below
             this.calls.add(call);
             return { leave: () => { if (this.calls.delete(call)) { mine.calls--; mine.idle = this.now(); } } };
