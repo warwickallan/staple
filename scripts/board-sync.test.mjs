@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHECKING, aheadAt, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, pass, planAll, staysAsleep, takeLock, wantsCard } from './board-sync.mjs';
+import { CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, wantsCard } from './board-sync.mjs';
 
 const S = 'warwickallan/staple', M = 'FusionOSv2/mabel', C = 'FusionOSv2/cap', repos = [S, M, C];
 const link = (repo, n) => `https://github.com/${repo}/issues/${n}`;
@@ -38,7 +38,7 @@ function world(issues, cards, { failOn, branches = {}, activity = {}, agents = [
   const board = boardClient({ base: 'http://board', company: 'co', token: 'k', fetchImpl });
   // branches: { repo: { name: when its newest work that isn't on main was done, or null when main has it all } }
   const github = { branches: r => Object.keys(branches[r] ?? {}).map(name => ({ name, commit: { sha: name } })), ahead: (r, sha) => branches[r]?.[sha] ?? null,
-    prs: r => prs[r] ?? [], asks: (r, pr) => { if (buzzDown) throw new Error('Buzz did not finish answering'); return asks.filter(m => m.includes(pr.head.sha)); }, checks: (r, pr) => ({ files: ['scripts/x.mjs'], comments: comments[pr.number] ?? [] }) };
+    prs: r => prs[r] ?? [], merged: () => [], asks: (r, pr) => { if (buzzDown) throw new Error('Buzz did not finish answering'); return asks.filter(m => m.includes(pr.head.sha)); }, checks: (r, pr) => ({ files: ['scripts/x.mjs'], comments: comments[pr.number] ?? [] }) };
   return { cards, writes, all, agents, branches, activity, prs, asks, comments, labels, run: (apply = true) => pass({ board, github, repos, apply, readIssues: r => all[r], log: () => {} }) };
 }
 
@@ -293,4 +293,126 @@ test('if Buzz can\'t be read no label changes and the rest of the pass still cou
 test('without --apply a label is listed, on and off, and nothing is written', async () => {
   const w = asked(); assert.deepEqual((await w.run(false)).left, [`staple#5 (A, in progress): it's being checked, but the card has no "${CHECKING}" label yet`]); assert.deepEqual(w.writes, []);
   const off = asked({ labels: [{ id: 'L1', name: CHECKING }] }, { asks: [] }); assert.deepEqual((await off.run(false)).left, [`staple#5 (A, in progress): it isn't being checked now, but the card still has the "${CHECKING}" label`]); assert.deepEqual(off.writes, []);
+});
+
+// GH-443: what an audit of issues, cards and projects would find.
+const NOW = Date.parse('2026-12-26T12:00:00Z'), hoursAgo = h => new Date(NOW - h * 3_600_000).toISOString();
+const MARLEY = { ...ASLEEP, id: 'marley', name: 'Marley' }, MACK = { ...ASLEEP, id: 'mack', name: 'Mack' };
+const project = (id, name, extra = {}) => ({ id, name, status: 'in_progress', leadAgentId: 'mack', leadUserId: null, goalId: 'g', goalIds: ['g'], archivedAt: null, ...extra });
+const P = [project('p1', 'Staple Platform'), project('p2', 'MABEL'), project('p3', 'CAP')];
+const kept = (id, extra = {}) => ({ id, identifier: id, title: id, description: '', status: 'todo', projectId: 'p1', parentId: null, assigneeAgentId: 'keel', assigneeUserId: null, updatedAt: hoursAgo(1), ...extra });
+const look = (cards, { issues = {}, projects = P, agents = [ASLEEP, MARLEY, MACK], refused } = {}) => audit({ issuesByRepo: { [S]: [], [M]: [], [C]: [], ...issues }, cards, projects, agents, refused, repos, now: NOW }).found;
+const kinds = found => found.map(f => [f.key, f.tell]);
+
+test('cards, issues and projects that agree give no finding, and the report says so with its counts', () => {
+  const r = audit({ issuesByRepo: { [S]: [issue(1)], [M]: [], [C]: [] }, cards: [kept('A', { description: link(S, 1) })], projects: P, agents: [ASLEEP, MACK], repos, now: NOW });
+  assert.deepEqual(r.found, []);
+  assert.match(reportText(r), /^Compared 1 cards \(1 open\), 1 issues \(1 open\) and 3 projects\.[^]*GitHub and the board agree\.$/);
+});
+
+test('each thing an audit looks for is found once, on cards with no issue too, and goes to the right person', () => {
+  const one = (extra, opts) => kinds(look([kept('A', extra)], opts));
+  assert.deepEqual(one({ assigneeAgentId: null }), [['owner A', 'Mack']]);
+  assert.deepEqual(one({ assigneeAgentId: null, assigneeUserId: 'w' }), [], 'a person can own a card');
+  assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(49) }), [['quiet A', 'Keel']]); assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(47) }), []);
+  assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(49), lastActivityAt: hoursAgo(1) }), [['quiet A', 'Keel']], "the board's own retries don't count");
+  assert.deepEqual(one({ status: 'blocked' }), [['blocked A', 'Keel']]); assert.deepEqual(one({ status: 'blocked', unblockDescriptor: { owner: { agentId: 'mack' }, action: ' ' } }), [['blocked A', 'Keel']]);
+  assert.deepEqual(one({ status: 'blocked', unblockDescriptor: { owner: { agentId: 'mack' }, action: 'Waiting on the key' } }), []);
+  assert.deepEqual(one({ status: 'blocked', blockedBy: [{ status: 'todo' }] }), []); assert.deepEqual(one({ status: 'blocked', blockedBy: [{ status: 'done' }] }), [['blocked A', 'Keel']]);
+  assert.deepEqual(one({ projectId: null }), [['project A', 'Keel']]);
+  assert.deepEqual(one({ description: link(M, 1) }, { issues: { [M]: [issue(1)] } }), [['project A', 'Keel']], "MABEL's issue in Staple's project");
+  assert.deepEqual(one({ proven: true }), [['proven A', 'Keel']]); assert.deepEqual(one({ mergedAt: hoursAgo(30) }), [['merged A', 'Keel']]);
+  assert.deepEqual(one({ description: link(S, 9) }), [['issue A', 'Keel']], 'a link to nothing');
+  assert.deepEqual(kinds(look([kept('A', { status: 'done', assigneeAgentId: null, updatedAt: hoursAgo(999) }), kept('B')])), [], 'finished cards are left alone');
+});
+
+test('an old title is only a finding when a pass wrote it, and it never repeats the title', () => {
+  const at = title => look([kept('A', { title, description: link(S, 1) })], { issues: { [S]: [issue(1, { title: 'Private new words' })] } });
+  assert.deepEqual(kinds(at('GH-1: Old words')), [['title A', 'Keel']]); assert.doesNotMatch(at('GH-1: Old words')[0].says, /Private/);
+  assert.deepEqual([at('GH-1: Private new words'), at('My own words')], [[], []]);
+});
+
+test('issues and cards that disagree are findings, and so is an open card under the finished card of a closed issue', () => {
+  const closed = { issues: { [S]: [issue(1, { state: 'closed' })] } }, on = { description: link(S, 1) };
+  assert.deepEqual(kinds(look([kept('A', { ...on, status: 'done' })], { issues: { [S]: [issue(1)] } }).filter(f => f.key.startsWith('issue'))), [['issue staple#1', 'Keel']]);
+  assert.deepEqual(kinds(look([kept('A', { ...on, status: 'done' }), kept('B', { ...on, parentId: 'A' })], closed)), [['issue B', 'Keel']]);
+  assert.deepEqual(look([kept('A', { ...on, activeRun: { id: 'r' } })], closed), [], 'an agent finishing its run is normal');
+});
+
+test('a project is checked for its lead, its goal and its state, but not once it is archived or before anything is on it', () => {
+  const at = (extra, cards = [kept('A')]) => kinds(look(cards, { projects: [project('p1', 'Staple Platform', extra)] }));
+  assert.deepEqual(at({ leadAgentId: null }), [['lead Staple Platform', 'Marley']]); assert.deepEqual(at({ leadAgentId: null, leadUserId: 'w' }), []);
+  assert.deepEqual(at({ goalId: null, goalIds: [] }), [['goal Staple Platform', 'Mack']]);
+  const wrong = [['state Staple Platform', 'Mack']];
+  assert.deepEqual(at({ status: 'planned' }, [kept('A', { status: 'in_progress' })]), wrong); assert.deepEqual(at({ status: 'planned' }), []);
+  assert.deepEqual(at({ status: 'completed' }), wrong); assert.deepEqual(at({}, [kept('A', { status: 'done' })]), wrong); assert.deepEqual(at({}, [kept('A', { status: 'backlog' })]), wrong);
+  assert.deepEqual([at({ leadAgentId: null, goalId: null, goalIds: [], status: 'planned' }, []), at({ leadAgentId: null, status: 'planned', archivedAt: hoursAgo(1) })], [[], []]);
+});
+
+test('a card nobody owns is given only where it can wake nobody and the board would allow it', () => {
+  const awake = { id: 'mack', name: 'Mack', status: 'idle', runtimeConfig: {} }, kind = (status, lead, refused) => ownerFor({ card: { id: 'A', status }, project: P[0], agents: lead ? [lead] : [], refused }).kind;
+  assert.deepEqual([kind('backlog', awake), kind('todo', awake), kind('todo', MACK), kind('backlog', { ...MACK, status: 'paused' }), kind('backlog', MACK, { A: 'mack' }), kind('backlog', MACK, { A: 'keel' }), kind('backlog')],
+    ['give', 'would-wake', 'give', 'paused', 'refused', 'give', 'no-lead']);
+});
+
+// A board that takes the two changes a pass may make, and refuses where it's told to.
+function office({ cards, projects = P, agents = [ASLEEP, MARLEY, MACK], issues = {}, refuse = () => null, taken = {}, comments = {}, merged = {}, open = {}, activity = {} }) {
+  const writes = [], all = { [S]: [issue(900, { state: 'closed' })], [M]: [issue(901, { state: 'closed' })], [C]: [issue(902, { state: 'closed' })] };
+  for (const r of repos) all[r].push(...(issues[r] ?? []));
+  const write = (what, id, change) => { writes.push([what, id]); const code = refuse(what, id); if (code) throw new Error(`board PATCH /x/${id}: HTTP ${code}`); change(); };
+  const board = { cards: async () => cards.map(c => ({ ...c })), projects: async () => projects.map(p => ({ ...p })), agents: async () => agents, comments: async id => comments[id] ?? [], activity: async id => activity[id] ?? [],
+    card: async id => ({ ...cards.find(c => c.id === id), ...taken[id] }), create: async body => { const c = kept(`N${cards.length}`, body); cards.push(c); return c; },
+    give: async (id, to) => write('give', id, () => { cards.find(c => c.id === id).assigneeAgentId = to; }), startProject: async id => write('startProject', id, () => { projects.find(p => p.id === id).status = 'in_progress'; }) };
+  const github = { branches: () => [], ahead: () => null, prs: r => open[r] ?? [], asks: () => [], checks: () => ({ files: [], comments: [] }), merged: r => merged[r] ?? [] };
+  return { cards, projects, writes, run: (extra = {}) => pass({ board, github, repos, apply: true, now: NOW, readIssues: r => all[r], log: () => {}, ...extra }), report: () => report({ board, github, repos, now: NOW, readIssues: r => all[r] }) };
+}
+
+test('a pass gives ownerless cards to the lead, the one it just made too, starts the planned project, and then has nothing left to do', async () => {
+  const w = office({ cards: [kept('A', { assigneeAgentId: null }), kept('B', { status: 'in_progress' })], projects: [project('p1', 'Staple Platform', { status: 'planned' }), P[1], P[2]], issues: { [S]: [issue(1)] } });
+  const before = await w.report(); assert.equal(before.found.length, 3); assert.deepEqual(w.writes, [], 'the report writes nothing');
+  await w.run({ apply: false }); assert.deepEqual(w.writes, [], 'and neither does a pass without --apply');
+  const r = await w.run(); assert.deepEqual(w.writes, [['give', 'A'], ['give', 'N2'], ['startProject', 'p1']]); assert.equal(r.fixed.length, 3); assert.deepEqual(r.found, []);
+  assert.deepEqual((await w.run()).fixed, []); assert.equal(w.writes.length, 3);
+});
+
+test('what the board refuses is said once and not tried again, until the project has another lead', async () => {
+  const w = office({ cards: [kept('A', { assigneeAgentId: null })], projects: [project('p1', 'Staple Platform'), P[1], P[2]], refuse: () => 409 });
+  const r = await w.run(); assert.deepEqual(r.refused, { A: 'mack' }); assert.match(r.found[0].says, /the board refused/); assert.equal(r.found[0].tell, 'Marley');
+  const again = await w.run({ refused: r.refused }); assert.equal(w.writes.length, 1); assert.deepEqual(again.refused, r.refused);
+  w.projects[0].leadAgentId = 'marley'; await w.run({ refused: r.refused }); assert.equal(w.writes.length, 2);
+  const planned = office({ cards: [kept('A', { status: 'in_progress' })], projects: [project('p1', 'Staple Platform', { status: 'planned' }), P[1], P[2]], refuse: () => 403 }), no = await planned.run();
+  assert.equal(no.found[0].tell, 'Marley'); assert.deepEqual((await planned.run({ refused: no.refused })).refused, no.refused); assert.equal(planned.writes.length, 1);
+  await assert.rejects(office({ cards: [kept('A', { assigneeAgentId: null })], refuse: () => 500 }).run(), /HTTP 500/, 'a board that is down is a failure, not a refusal');
+});
+
+test("a paused lead's card isn't tried, and a card taken or moved since the list was read is left alone", async () => {
+  const paused = office({ cards: [kept('A', { assigneeAgentId: null })], agents: [ASLEEP, { ...MACK, status: 'paused' }] }), r = await paused.run();
+  assert.deepEqual(paused.writes, []); assert.match(r.found[0].says, /Mack, is paused/); assert.equal(r.found[0].tell, 'Marley');
+  for (const taken of [{ assigneeAgentId: 'keel' }, { assigneeUserId: 'w' }, { status: 'in_progress' }, { status: 'done' }]) { const w = office({ cards: [kept('A', { assigneeAgentId: null, status: 'backlog' })], taken: { A: taken } }); await w.run(); assert.deepEqual(w.writes, []); }
+});
+
+test('a card with a proof line for every point of its issue, or of its own, is finished but not closed', async () => {
+  const body = '## Done when\n1. It opens.\n2. It shuts.\n', proof = n => ({ body: `Proof #${n}: opened https://github.com/warwickallan/staple/pull/1 on the test copy and saw the page open`, createdAt: hoursAgo(1) });
+  const at = async (card, comments) => (await office({ cards: [kept('A', card)], issues: { [S]: card.description === body ? [] : [issue(1, { body })] }, comments: { A: comments } }).report()).found.map(f => f.key);
+  for (const card of [{ description: link(S, 1) }, { description: body }]) { assert.deepEqual(await at(card, [proof(1), proof(2)]), ['proven A']); assert.deepEqual(await at(card, [proof(1)]), []); assert.deepEqual(await at(card, [{ body: 'All done!' }]), []); }
+});
+
+test('a card that says not started after its work merged is a finding, until somebody moves it, and not while another PR for it is open', async () => {
+  const pr = { number: 5, title: 'GH-1: x', body: '', head: { ref: 'gh-1-x' }, merged_at: hoursAgo(30) };
+  const at = async (status, activity = [], open = {}) => (await office({ cards: [kept('A', { status, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [pr] }, open, activity: { A: activity } }).report()).found.map(f => f.key);
+  assert.deepEqual(await at('todo'), ['merged A']); assert.deepEqual(await at('backlog', [moved('todo', 'backlog', hoursAgo(40))]), ['merged A']);
+  assert.deepEqual([await at('backlog', [moved('in_progress', 'backlog', hoursAgo(2))]), await at('in_progress')], [[], []]);
+  const next = { number: 6, title: 'GH-1: the rest', body: '', head: { ref: 'gh-1-rest' }, state: 'open', draft: true }; assert.deepEqual(await at('todo', [], { [S]: [next] }), []);
+  assert.deepEqual(await at('todo', [], { [S]: [{ ...next, title: 'GH-2: other', head: { ref: 'gh-2-other' } }] }), ['merged A'], "another issue's PR doesn't count");
+});
+
+test('each person is told once, Marley once more a day later, and it never says agree while a finding stands', () => {
+  let s = null; const f = [{ key: 'quiet A', says: 'A is quiet', tell: 'Keel' }, { key: 'owner B', says: 'B has no owner', tell: 'Marley' }];
+  const at = (h, x) => { const r = nextStatus(s, { now: hoursAgo(-h), ...x }); s = r.status; return r.post; };
+  assert.match(at(0, { found: f }), /@Keel\n- A is quiet\n\n@Marley\n- B has no owner/); assert.equal(s.agreedAt, null); assert.match(checkStatus(s, NOW), /Out of step/);
+  assert.equal(at(1, { found: [{ ...f[0], says: 'A is still quiet' }, f[1]] }), null, 'new words for the same thing are not news'); assert.equal(at(23, { found: f }), null);
+  const three = [...f, { key: 'blocked C', says: 'C is blocked', tell: 'Mack' }]; assert.match(at(23, { found: three }), /:\n\n@Mack\n- C is blocked$/, 'only the new one is named'); assert.equal(at(23, { found: three }), null);
+  assert.equal(at(24, { found: f }), '@Marley still there a day later:\n- A is quiet', 'what Marley already heard is not repeated'); assert.equal(at(25, { found: f }), null);
+  assert.equal(at(26, { error: 'x' }), null); assert.equal(at(27, { found: f }), null, 'a failed pass forgets nothing');
+  assert.equal(at(28, { found: [f[1]] }), null); assert.match(at(29, { found: [] }), /agree again/); assert.match(at(30, { found: f }), /@Keel/, 'and one that comes back is told again');
 });
