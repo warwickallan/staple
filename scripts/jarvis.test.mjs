@@ -132,6 +132,76 @@ print(json.dumps(sorted(ALLOWED_TOOLS)))
   ]);
 });
 
+test('jarvis-guard thread_recall: finds what shortening took out of this chat, the last word wins, and no other chat is read (#321)', () => {
+  const res = runPythonTest(`
+import json, sqlite3, sys, tempfile, types
+from pathlib import Path
+sys.path.insert(0, "jarvis/plugins/jarvis-guard")
+# Hermes isn't on GitHub's test machine: these stand in for its two helpers.
+agent = types.ModuleType("agent"); cc = types.ModuleType("agent.context_compressor")
+cc._redact_compaction_text = lambda text: text.replace("sk-made-up", "[hidden]")
+cc._synthetic_user_row = lambda text: False
+sys.modules["agent"] = agent; sys.modules["agent.context_compressor"] = cc
+import thread_recall
+from thread_recall import recall
+
+# The time limit is for the live screen; a slow test machine must not fail this.
+thread_recall.time = types.SimpleNamespace(monotonic=lambda: 0.0)
+
+def ask(question, rows, sid="a", profile="jarvis"):
+    with tempfile.TemporaryDirectory() as d:
+        home = Path(d) / "jarvis"; home.mkdir()
+        c = sqlite3.connect(home / "state.db")
+        c.executescript("""create table sessions(id text primary key, profile_name text, archived int, rewind_count int);
+        create table messages(id integer primary key, session_id text, content text, role text, active int, compacted int, _compressed_summary int, display_kind text);""")
+        c.executemany("insert into sessions values (?,?,0,0)", [("a", profile), ("b", "jarvis")])
+        for text, in_view, session in rows:
+            c.execute("insert into messages values (NULL,?,?,'user',?,?,0,NULL)", (session, text, int(in_view), int(not in_view)))
+        c.commit(); c.close()
+        return recall(home, sid, question)
+
+OLD, VIEW = False, True
+bus = "When does the hired minibus leave?"
+first = ("The hired minibus leaves at 17:35.", OLD, "a")
+out = {
+    "found": ask(bus, [first]),
+    "in_view_only": ask(bus, [(first[0], VIEW, "a")]),
+    "other_chat": ask(bus, [(first[0], OLD, "b")]),
+    "other_profile": ask(bus, [first], profile="stark"),
+    "never_said": ask("Where is the lunar atlas?", [first]),
+    "correction": ask(bus, [first, ("Correction: the hired minibus leaves at 18:10.", OLD, "a")]),
+    "correction_in_view": ask(bus, [first, ("Correction: the hired minibus leaves at 18:10.", VIEW, "a")]),
+    "ordinary_words": ask(bus, [first, ("The hired minibus now leaves at 18:10.", OLD, "a")]),
+    "changed_in_view": ask("How much is the band paid?", [("The band is paid 240 pounds.", OLD, "a"), ("The band gets 300 pounds now.", VIEW, "a")]),
+    "older_in_view": ask(bus, [("The hired minibus is blue.", VIEW, "a"), first]),
+    "re_inserted_first": ask(bus, [("The hired minibus leaves at 16:00.", OLD, "a"), ("The hired minibus now leaves at 17:35.", OLD, "a"), ("The hired minibus leaves at 16:00.", VIEW, "a")]),
+    "re_inserted_final": ask(bus, [("The hired minibus was rescheduled to 16:00.", OLD, "a"), ("The hired minibus now leaves at 17:35.", OLD, "a"), ("The hired minibus was rescheduled to 16:00.", VIEW, "a")]),
+    "passing_mention": ask(bus, [first, ("The hired minibus needs a wash.", VIEW, "a")]),
+    "do_not_forget": ask(bus, [first, ("Do not forget the hired minibus is blue.", OLD, "a")]),
+    "withdrawn": ask("Who runs the tombola stall?", [("Mr Quill runs the tombola stall.", OLD, "a"), ("Forget what I said about the tombola stall, nobody runs it.", OLD, "a")]),
+    "redacted": ask(bus, [("Key sk-made-up. " + first[0], OLD, "a")]),
+}
+print(json.dumps(out))
+`);
+  const before = (text, a, b) => text.includes(a) && text.includes(b) && text.indexOf(a) < text.indexOf(b);
+
+  assert.match(res.found, /17:35/);
+  for (const k of ['in_view_only', 'other_chat', 'other_profile', 'never_said', 'correction_in_view', 'redacted']) assert.equal(res[k], '', k);
+  assert.match(res.correction, /18:10/);
+  assert.doesNotMatch(res.correction, /17:35/);
+  assert.ok(before(res.ordinary_words, '17:35', '18:10'), res.ordinary_words);
+  assert.ok(before(res.changed_in_view, '240', '300'), res.changed_in_view);
+  assert.doesNotMatch(res.older_in_view, /blue/);   // said before the old line, so it isn't the later word
+  assert.match(res.re_inserted_first, /17:35/);
+  assert.doesNotMatch(res.re_inserted_first, /16:00/);
+  assert.match(res.re_inserted_final, /17:35/);
+  assert.doesNotMatch(res.re_inserted_final, /16:00/);
+  assert.ok(before(res.passing_mention, '17:35', 'wash'), res.passing_mention);
+  assert.match(res.do_not_forget, /17:35/);
+  assert.match(res.withdrawn, /nobody runs it/);
+  assert.doesNotMatch(res.withdrawn, /Mr Quill/);
+});
+
 test('jarvis-guard usage_guard: tracks JSONL usage, refuses paid routes and caps', () => {
   const res = runPythonTest(`
 import json, sys, tempfile, time

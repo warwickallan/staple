@@ -290,6 +290,15 @@ def register(ctx) -> None:
             )
         if budget_msg:
             note = f"{note}\n[{budget_msg}]"
+        # Look back in this same chat for what shortening took out of view (#321). No extra model call,
+        # and a failure here only means nothing is added.
+        try:
+            from .thread_recall import recall
+            evidence = recall(_hermes_home(), session_id, clean_text)
+            if evidence:
+                note += "\n" + evidence
+        except Exception as exc:
+            logger.warning("JARVIS recall unavailable (%s)", type(exc).__name__)
         return {"context": note}
 
     def on_pre_tool_call(*, tool_name: str = "", args: dict | None = None, **_: Any) -> dict[str, Any] | None:
