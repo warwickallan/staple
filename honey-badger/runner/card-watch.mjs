@@ -48,7 +48,7 @@ export function historyFrom(logLines, earlier = [], alive = -Infinity) {
     const said = Date.parse(l.split(' ')[0]), at = Math.max(said, seen); let m;
     if (!Number.isFinite(said)) return { loads: [], works: [], twice: [] };
     if (said < seen) twice.push({ from: said, to: seen });
-    if (/^\S+ gate starting/.test(l)) { for (const w of open.values()) w.to = at; open.clear(); lost(seen); loads.push({ at, models: null }); }
+    if (/^\S+ gate starting/.test(l)) { for (const w of open.values()) { w.to = at; w.unconfirmed = true; } open.clear(); lost(seen); loads.push({ at, models: null }); }
     else if ((m = l.match(/^\S+ card loaded: (.*)$/))) loads.push({ at, models: m[1] === "can't tell" ? null : m[1] === 'nothing' ? 0 : 1, what: m[1] });
     else if ((m = l.match(/^\S+ work (began|ended) (\d+) /))) {
       if (m[1] === 'began') { const w = { from: at, to: Infinity }; works.push(w); open.set(m[2], w); } else if (open.has(m[2])) { open.get(m[2]).to = at; open.delete(m[2]); }
@@ -65,7 +65,7 @@ export function during({ loads, works, twice }, line) {
   const from = Date.parse(line.at), to = from + 1000 * (1 + (line.first_s ?? line.total_s ?? 0));
   const before = loads.filter((l) => l.at <= from).at(-1);
   if (!before || before.models === null || loads.some((l) => l.at > from && l.at <= to)) return null;
-  if (works.some((w) => w.from <= to && w.to === Infinity) || twice.some((t) => t.from <= to && t.to >= from)) return null;
+  if (works.some((w) => w.from <= to && w.to >= from && (w.to === Infinity || w.unconfirmed)) || twice.some((t) => t.from <= to && t.to >= from)) return null;
   if (works.some((w) => w.from <= to && w.to >= from)) return 'working';
   return before.models ? 'idle' : 'none';
 }
@@ -80,11 +80,12 @@ export function daySummary({ samples, lines, log, earlier, from, to }) {
   const states = {}; let changes = 0, last = null;
   for (const s of samples) { const k = s.card ?? 'gate not answering'; states[k] = (states[k] || 0) + 1; if (last !== null && k !== last) changes++; last = k; }
   const down = (k) => samples.filter((s) => !s[k]).length;
-  // The clock set back with nothing written in the log: `ran` is a timer that can't be set, so it shows it. A second or less is let be.
-  const back = samples.map((s, i) => { const p = samples[i - 1], by = p ? (s.ran - p.ran) - (s.at - p.at) : 0; return by > 1000 ? by : 0; });
-  const again = back.flatMap((by, i) => (by ? [{ from: samples[i - 1].at - by, to: samples[i].at + by }] : []));
+  // Use elapsed time for silence. Only setbacks above a second make speech timestamps ambiguous here. A clock that ran ahead of the
+  // timer (the computer slept) still counts as silence.
+  const shifts = samples.map((s, i) => { const p = samples[i - 1]; return p && Number.isFinite(s.ran) && Number.isFinite(p.ran) ? (s.ran - p.ran) - (s.at - p.at) : 0; });
+  const again = shifts.flatMap((by, i) => (by > 1000 ? [{ from: samples[i - 1].at - by, to: samples[i].at + by }] : []));
   // Longest time without a good answer, so a watcher that slept, or an address never given, counts as silence too.
-  const silent = (k) => { let most = 0, last = from; samples.forEach((s, i) => { last -= back[i]; most = Math.max(most, s.at - last); if (s[k]) last = s.at; }); return Math.max(most, to - last) / 1000; };
+  const silent = (k) => { let most = 0, last = from; samples.forEach((s, i) => { last -= Math.max(0, shifts[i]); most = Math.max(most, s.at - last); if (s[k]) last = s.at; }); return Math.max(most, to - last) / 1000; };
   const silence = { gate: silent('card'), voice: silent('voice'), ears: silent('ears') }, away = Object.keys(silence).filter((k) => silence[k] > SILENT);
   const all = lines.filter((l) => Date.parse(l.at) <= to).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)), today = (l) => Date.parse(l.at) >= from;
   // A line after 15 quiet minutes waits for the voice to load, with or without a model on the card, so it's counted apart.

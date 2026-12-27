@@ -551,6 +551,20 @@ test("a clock set back with nothing in the log can't pass a day", () => {
   const quiet = day(looks(0.9, (m) => ({ voice: m < 240 || m >= 241 }))); assert.match(quiet.verdict, /not seen answering all day: voice$/); assert.ok(quiet.longest_silence_s.voice >= 60);
 });
 
+test("a computer that slept for part of the day can't pass it", () => {
+  // Asleep for two hours: the clock moved on, and on Linux the timer that can't be set stood still.
+  const samples = Array.from({ length: 4320 }, (_, i) => ({ at: T0 + i * 20e3, ran: (i < 1000 ? i : i - 360) * 20e3, card: 'ready', voice: true, ears: true })).filter((_, i) => i < 1000 || i >= 1360);
+  const r = judged(jobLog(BEGAN, ENDED), [...spoken(-30, five(0.7)), ...spoken(120, five(0.8)), ...spoken(201, five(0.8))], samples);
+  assert.equal(r.verdict, 'NOT SHOWN: not seen answering all day: gate, voice, ears'); assert.ok(r.longest_silence_s.gate >= 7200);
+});
+
+test("Beauty's last two: a restart can't finish a job for the log, and a small setback can't hide a silence", () => {
+  const restarted = judged([...jobLog(BEGAN), `${when(400)} card loaded: ready:35b`, `${when(410)} gate starting`, `${when(410)} card loaded: ready:35b`], [...spoken(-30, five(0.7)), ...spoken(120, five(0.8)), ...spoken(300, five(0.8))]);
+  assert.match(restarted.verdict, /too few lines with .*model working/); assert.equal(restarted.first_sound.model_working.lines, 0);
+  const looks = [[0, 0, true], [15, 15.3, false], [30, 30.6, true]].map(([at, ran, voice]) => ({ at: T0 + at * 1000, ran: ran * 1000, card: 'ready', voice, ears: true }));
+  assert.equal(judged([], [], looks, T0 + 31e3).verdict, 'NOT SHOWN: not seen answering all day: voice');
+});
+
 test('the watcher itself notices the clock being set back', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'day-')); after(t, () => fs.rmSync(dir, { recursive: true, force: true }));
   // Four seconds back, between the first look and the second, five seconds later.
@@ -603,7 +617,7 @@ test('days before the gate had a log count for "no model" when another log says 
 test('a line is placed only when the log is sure', () => {
   const s = (n) => new Date(T0 + n * 1000).toISOString(), line = (n) => ({ at: s(n), first_s: 1 });
   const h = historyFrom([`${s(0)} card loaded: nothing`, `${s(10)} card loaded: a:1b`, `${s(20)} work began 1 a:1b`, `${s(28)} work began 2 a:1b`, `${s(30)} gate starting`, `${s(35)} card loaded: a:1b`, `${s(60)} card loaded: can't tell`]);
-  assert.deepEqual([-5, 2, 9, 12, 19, 25, 31, 40, 65].map((n) => during(h, line(n))), [null, 'none', null, 'idle', 'working', 'working', null, 'idle', null]);
+  assert.deepEqual([-5, 2, 9, 12, 19, 25, 31, 40, 65].map((n) => during(h, line(n))), [null, 'none', null, 'idle', null, null, null, 'idle', null]);
 });
 
 // The real files' own start-up
