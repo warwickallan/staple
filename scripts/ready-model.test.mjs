@@ -512,6 +512,39 @@ test("a day's summary compares no model, idle and working, and passes only what 
   assert.equal(seen([]), 'NOT SHOWN: not seen answering all day: gate, voice, ears');
 });
 
+// The four edge cases Beauty found on PR 482.
+const spoken = (from, times) => [13, ...times].map((first_s, i) => ({ at: when(from + i), first_s, total_s: 2, result: 'ok' }));     // the first is after a rest
+const judged = (log, lines, samples = allDay(), to = T0 + 864e5) => daySummary({ samples, lines, log, from: T0, to });
+const five = (n) => Array(5).fill(n), jobLog = (...work) => [`${when(-60)} gate starting`, `${when(-60)} card loaded: nothing`, `${when(100)} card loaded: ready:35b`, ...work];
+const BEGAN = `${when(200)} work began 7 ready:35b`, ENDED = `${when(230)} work ended 7 ready:35b`;
+
+test("a job whose end is missing or out of order in the log doesn't turn idle lines into working ones", () => {
+  const lines = [...spoken(-30, five(0.7)), ...spoken(120, five(0.8)), ...spoken(300, five(0.8))];
+  const working = (...work) => { const r = judged(jobLog(...work), lines); assert.match(r.verdict, /^NOT SHOWN: too few lines with .*model working/); return r.first_sound.model_working.lines; };
+  assert.deepEqual([working(BEGAN, ENDED), working(BEGAN), working(ENDED, BEGAN)], [0, 0, 0]);
+});
+
+test('a silence just over the limit is not rounded away', () => {
+  const quietFor = (s) => judged([], [], [0, s, s + 5].map((n) => ({ at: T0 + n * 1000, card: 'ready', voice: true, ears: true })), T0 + (s + 5) * 1000).verdict;
+  assert.match(quietFor(30), /no spoken lines/); assert.equal(quietFor(30.1), 'NOT SHOWN: not seen answering all day: gate, voice, ears');
+});
+
+test('a slowdown just over the limit is not rounded away', () => {
+  const slower = (none, working) => judged(jobLog(BEGAN, ENDED), [...spoken(-30, none), ...spoken(120, five(0.6)), ...spoken(201, working)]).verdict;
+  assert.match(slower([0.501, 0.501, 0.501, 0.502, 0.502, 0.502], five(0.752)), /slower with model working$/);       // 0.2505
+  assert.equal(slower(five(0.502), five(0.752)), 'voice is inside 0.25 s and no line failed');                        // 0.25
+});
+
+test('time spent reading the log after the day is over is not silence', async (t) => {
+  // The day script itself, with everything answering, and a clock that jumps 40 seconds at each day's log it reads.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'day-')); after(t, () => fs.rmSync(dir, { recursive: true, force: true }));
+  const slow = `const now = Date.now; let late = 0; Date.now = () => now() + late;
+    globalThis.fetch = async (url) => { if (url.includes('/card/log')) late += 40e3; return Response.json(url.includes('/card/log') ? { lines: [] } : { state: 'ready' }); };`;
+  const w = run(t, process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(slow)}`, path.join(RUNNER, 'card-watch.mjs'), 'day', 'http://gate', path.join(dir, 'day.jsonl'), '--voice', 'http://voice', '--ears', 'http://ears', '--hours', '0.0005']);
+  await new Promise((ok) => w.once('close', ok)); const day = JSON.parse(fs.readFileSync(path.join(dir, 'day.jsonl'), 'utf8'));
+  assert.equal(day.verdict, 'NOT SHOWN: no spoken lines recorded', w.text); assert.ok(day.longest_silence_s.gate < 30);
+});
+
 test('silence in a log counts only while whoever writes it is known to be running', () => {
   const s = (n) => new Date(T0 + n * 1000).toISOString(), at = (h) => (n) => during(h, { at: s(n), first_s: 1 });
   const nothing = [`${s(0)} card loaded: nothing`, `${s(20)} card loaded: nothing`];
