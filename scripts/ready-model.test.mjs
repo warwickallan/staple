@@ -524,6 +524,43 @@ test("a job whose end is missing or out of order in the log doesn't turn idle li
   assert.deepEqual([working(BEGAN, ENDED), working(BEGAN), working(ENDED, BEGAN)], [0, 0, 0]);
 });
 
+test('a clock set back a little leaves only that moment unknown', () => {
+  const s = (n) => new Date(T0 + n * 1000).toISOString(), at = (h) => (n) => during(h, { at: s(n), first_s: 1 });
+  const log = [`${s(0)} gate starting`, `${s(0)} card loaded: ready:35b`, `${s(100)} work began 1 ready:35b`, `${s(130)} work ended 1 ready:35b`];
+  // Six thousandths of a second early, then nothing more to say for hours.
+  const h = at(historyFrom([...log, `${s(200)} work began 2 ready:35b`, `${s(199.994)} work ended 2 ready:35b`], [], T0 + 864e5));
+  assert.deepEqual([50, 110, 150, 199, 210, 3800, 80000].map(h), ['idle', 'working', 'idle', null, 'idle', 'idle', 'idle']);
+  // Longer: everything from the early line's time to the latest already seen may have happened twice, however many lines it takes.
+  const back = [...log, `${s(300)} work began 2 ready:35b`, `${s(240)} work ended 2 ready:35b`, `${s(250)} card loaded: nothing`];
+  assert.deepEqual([235, 239, 245, 270, 299, 302, 3900].map(at(historyFrom(back, [], T0 + 864e5))), ['idle', null, null, null, null, 'none', 'none']);
+  assert.deepEqual([150, 245, 310].map(at(historyFrom([...log, `${s(300)} card loaded: ready:35b`, `${s(240)} gate starting`], [], T0 + 864e5))), ['idle', null, null], 'started again');
+  assert.deepEqual([5, 25, 35].map(at(historyFrom([`${s(60)} gate starting`], [`${s(0)} card loaded: nothing`, `${s(30)} card loaded: nothing`, `${s(20)} card loaded: nothing`, `${s(50)} card loaded: nothing`]))), ['none', null, 'none'], 'in an earlier log too');
+  // A day with such a line keeps its answer, good or bad.
+  const day = (working) => judged([...jobLog(BEGAN, ENDED), `${when(500)} work began 8 ready:35b`, `${when(499.9999)} work ended 8 ready:35b`], [...spoken(-30, five(0.7)), ...spoken(201, five(working)), ...spoken(560, five(0.8))]);
+  assert.equal(day(0.9).verdict, 'voice is inside 0.25 s and no line failed'); assert.equal(day(0.9).first_sound.model_idle.lines, 5);
+  assert.match(day(1).verdict, /slower with model working$/);
+});
+
+test("a clock set back with nothing in the log can't pass a day", () => {
+  // `ran` keeps going while the clock (`at`) goes back `by` minutes at minute 240.
+  const looks = (by, but = () => ({})) => Array.from({ length: 4320 + Math.ceil(by * 3) }, (_, i) => { const m = i / 3; return { at: T0 + (m > 240 ? m - by : m) * 60e3, ran: i * 20e3, card: 'ready', voice: true, ears: true, ...but(m) }; });
+  const day = (samples) => judged(jobLog(BEGAN, ENDED), [...spoken(-30, five(0.7)), ...spoken(120, five(0.8)), ...spoken(201, five(0.8))], samples);
+  assert.equal(day(looks(0)).verdict, 'voice is inside 0.25 s and no line failed');
+  const r = day(looks(39.5)); assert.match(r.verdict, /too few lines with .*model working/); assert.equal(r.first_sound.model_working.lines, 0);
+  // A minute without the voice, while the clock goes back most of a minute.
+  const quiet = day(looks(0.9, (m) => ({ voice: m < 240 || m >= 241 }))); assert.match(quiet.verdict, /not seen answering all day: voice$/); assert.ok(quiet.longest_silence_s.voice >= 60);
+});
+
+test('the watcher itself notices the clock being set back', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'day-')); after(t, () => fs.rmSync(dir, { recursive: true, force: true }));
+  // Four seconds back, between the first look and the second, five seconds later.
+  const back = `const now = Date.now; let by = 0; Date.now = () => now() - by; setTimeout(() => { by = 4000; }, 2500);
+    globalThis.fetch = async (url) => Response.json(url.includes('/card/log') ? { lines: [] } : { state: 'ready' });`;
+  const w = run(t, process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(back)}`, path.join(RUNNER, 'card-watch.mjs'), 'day', 'http://gate', path.join(dir, 'day.jsonl'), '--voice', 'http://voice', '--ears', 'http://ears', '--hours', '0.0005']);
+  await new Promise((ok) => w.once('close', ok)); const day = JSON.parse(fs.readFileSync(path.join(dir, 'day.jsonl'), 'utf8'));
+  assert.equal(day.looks, 2, w.text); assert.ok(day.longest_silence_s.gate > 4.5, `${day.longest_silence_s.gate}`);
+});
+
 test('a silence just over the limit is not rounded away', () => {
   const quietFor = (s) => judged([], [], [0, s, s + 5].map((n) => ({ at: T0 + n * 1000, card: 'ready', voice: true, ears: true })), T0 + (s + 5) * 1000).verdict;
   assert.match(quietFor(30), /no spoken lines/); assert.equal(quietFor(30.1), 'NOT SHOWN: not seen answering all day: gate, voice, ears');

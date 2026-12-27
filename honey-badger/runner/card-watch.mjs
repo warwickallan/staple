@@ -39,13 +39,15 @@ export function gameTimer(limit = 15) {
 
 // The gate's log lines as a history: what was loaded, and which calls were being worked on, at any moment. A line is written only
 // when something changes, so silence means "no change" only while the gate is known to have been running: up to its next line, or
-// up to `alive`, when it last answered. Between a gate's last line and the next start, nothing is known.
+// up to `alive`, when it last answered. Between a gate's last line and the next start, nothing is known. A line earlier than one
+// before it means the clock was set back: the times in between may have happened twice, so nothing is known there either.
 export function historyFrom(logLines, earlier = [], alive = -Infinity) {
-  const loads = [], works = [], open = new Map(); let seen = -Infinity;
+  const loads = [], works = [], twice = [], open = new Map(); let seen = -Infinity;
   const lost = (at) => { if (loads.length) loads.push({ at, models: null }); };
   for (const l of logLines) {          // in the order written
-    const at = Date.parse(l.split(' ')[0]); let m;
-    if (!Number.isFinite(at) || at < seen) return { loads: [], works: [] };
+    const said = Date.parse(l.split(' ')[0]), at = Math.max(said, seen); let m;
+    if (!Number.isFinite(said)) return { loads: [], works: [], twice: [] };
+    if (said < seen) twice.push({ from: said, to: seen });
     if (/^\S+ gate starting/.test(l)) { for (const w of open.values()) w.to = at; open.clear(); lost(seen); loads.push({ at, models: null }); }
     else if ((m = l.match(/^\S+ card loaded: (.*)$/))) loads.push({ at, models: m[1] === "can't tell" ? null : m[1] === 'nothing' ? 0 : 1, what: m[1] });
     else if ((m = l.match(/^\S+ work (began|ended) (\d+) /))) {
@@ -54,16 +56,16 @@ export function historyFrom(logLines, earlier = [], alive = -Infinity) {
     seen = at;
   }
   lost(Math.max(seen, alive));
-  const old = earlier.length ? historyFrom(earlier).loads.map((l) => ({ ...l, models: l.models === 0 ? 0 : null })) : [];
-  return { loads: [...old, ...loads], works };
+  const old = earlier.length ? historyFrom(earlier) : { loads: [], twice: [] };
+  return { loads: [...old.loads.map((l) => ({ ...l, models: l.models === 0 ? 0 : null })), ...loads], works, twice: [...old.twice, ...twice] };
 }
 
 // 'none', 'idle', 'working', or null when the log can't say or what is loaded changed around then. The record is to the second.
-export function during({ loads, works }, line) {
+export function during({ loads, works, twice }, line) {
   const from = Date.parse(line.at), to = from + 1000 * (1 + (line.first_s ?? line.total_s ?? 0));
   const before = loads.filter((l) => l.at <= from).at(-1);
   if (!before || before.models === null || loads.some((l) => l.at > from && l.at <= to)) return null;
-  if (works.some((w) => w.from <= to && w.to === Infinity)) return null;
+  if (works.some((w) => w.from <= to && w.to === Infinity) || twice.some((t) => t.from <= to && t.to >= from)) return null;
   if (works.some((w) => w.from <= to && w.to >= from)) return 'working';
   return before.models ? 'idle' : 'none';
 }
@@ -78,14 +80,17 @@ export function daySummary({ samples, lines, log, earlier, from, to }) {
   const states = {}; let changes = 0, last = null;
   for (const s of samples) { const k = s.card ?? 'gate not answering'; states[k] = (states[k] || 0) + 1; if (last !== null && k !== last) changes++; last = k; }
   const down = (k) => samples.filter((s) => !s[k]).length;
+  // The clock set back with nothing written in the log: `ran` is a timer that can't be set, so it shows it. A second or less is let be.
+  const back = samples.map((s, i) => { const p = samples[i - 1], by = p ? (s.ran - p.ran) - (s.at - p.at) : 0; return by > 1000 ? by : 0; });
+  const again = back.flatMap((by, i) => (by ? [{ from: samples[i - 1].at - by, to: samples[i].at + by }] : []));
   // Longest time without a good answer, so a watcher that slept, or an address never given, counts as silence too.
-  const silent = (k) => { let most = 0, last = from; for (const at of [...samples.filter((s) => s[k]).map((s) => s.at), to]) { most = Math.max(most, at - last); last = at; } return most / 1000; };
+  const silent = (k) => { let most = 0, last = from; samples.forEach((s, i) => { last -= back[i]; most = Math.max(most, s.at - last); if (s[k]) last = s.at; }); return Math.max(most, to - last) / 1000; };
   const silence = { gate: silent('card'), voice: silent('voice'), ears: silent('ears') }, away = Object.keys(silence).filter((k) => silence[k] > SILENT);
   const all = lines.filter((l) => Date.parse(l.at) <= to).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)), today = (l) => Date.parse(l.at) >= from;
   // A line after 15 quiet minutes waits for the voice to load, with or without a model on the card, so it's counted apart.
   let before = 0; const cold = new Set();
   for (const l of all) { const at = Date.parse(l.at); if (at - before > 14.5 * 60000) cold.add(l); before = at; }
-  const history = historyFrom(log, earlier, samples.filter((s) => s.card).at(-1)?.at), first = { none: [], idle: [], working: [] }; let unclear = 0;
+  const history = historyFrom(log, earlier, samples.filter((s) => s.card).at(-1)?.at); history.twice.push(...again); const first = { none: [], idle: [], working: [] }; let unclear = 0;
   for (const l of all) {
     if (typeof l.first_s !== 'number' || cold.has(l)) continue;
     const g = during(history, l);
@@ -121,8 +126,8 @@ async function main([mode, gate, out, ...rest]) {
   const from = Date.now(), end = from + Number(opt('hours', 24)) * 3600e3, samples = [];
   const up = async (n) => (opt(n) ? !!(await get(`${opt(n)}/health`)) : null);
   while (Date.now() < end) {
-    const at = Date.now(), [card, voice, ears] = await Promise.all([get(`${gate}/card`), up('voice'), up('ears')]);
-    samples.push({ at, card: card?.state ?? null, voice, ears });
+    const at = Date.now(), ran = performance.now(), [card, voice, ears] = await Promise.all([get(`${gate}/card`), up('voice'), up('ears')]);
+    samples.push({ at, ran, card: card?.state ?? null, voice, ears });
     await sleep(5000);
   }
   // The log for every day from the one before the first line, as a day with no change has no log line: at most 32.
