@@ -48,7 +48,8 @@ function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
 
 function isSignedInBoardSession(actor: Request["actor"]): boolean {
   if (actor.type !== "board" || actor.keyId) return false;
-  return actor.source === "session" || actor.source === "cloud_tenant" || actor.source === "local_implicit";
+  // Not the built-in local board: that is anyone at the machine, and nobody signed in.
+  return actor.source === "session" || actor.source === "cloud_tenant";
 }
 
 /**

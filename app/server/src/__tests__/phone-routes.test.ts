@@ -511,6 +511,85 @@ describeEmbeddedPostgres("GH-241 phone pairing, feed, signed decide, and revocat
     expect((await request(phoneApp).get("/api/phone/feed").set(activeFeed.headers)).status).toBe(200);
   });
 
+  it("GH-477: the built-in local board can't let a phone in, and a phone it let in before keeps working", async () => {
+    const nowMs = 1_797_685_000_000;
+    const companyId = await seedCompany("LOC");
+    const ownerUserId = await seedUser(companyId);
+    const local = {
+      type: "board", userId: "local-board", isInstanceAdmin: true, source: "local_implicit",
+    } as Express.Request["actor"];
+    const app = buildTestApp(db, { companyId, actor: local, deploymentMode: "local_trusted", now: () => nowMs });
+    const feed = (phone: Awaited<ReturnType<typeof seedPairedDevice>>) =>
+      request(app).get("/api/phone/feed").set(signRequest({
+        privateKey: phone.feedKey.privateKey, deviceId: phone.deviceId, method: "GET",
+        pathWithQuery: "/api/phone/feed", timeSeconds: Math.floor(nowMs / 1000),
+      }).headers);
+
+    const phone = await seedPairedDevice({ companyId, ownerUserId, nowMs, approve: false });
+    const refused = await request(app).post(`/api/approvals/${phone.approvalId}/approve`).send({});
+    expect(refused.status).toBe(403);
+    expect((await approvalService(db).getById(phone.approvalId))?.status).toBe("pending");
+    expect((await feed(phone)).status).toBe(403);
+
+    const before = await seedPairedDevice({ companyId, ownerUserId: "local-board", nowMs, approve: true });
+    expect((await feed(before)).status).toBe(200);
+  });
+
+  it("GH-477: a phone's request can't be changed, and one that no longer says what was asked lets no phone in", async () => {
+    const nowMs = 1_797_685_000_000;
+    const companyId = await seedCompany("CHG");
+    const ownerUserId = await seedUser(companyId);
+    const memberships = [{ companyId, membershipRole: "owner" as const, status: "active" as const }];
+    const withKey = buildTestApp(db, {
+      companyId,
+      actor: { type: "board", userId: ownerUserId, source: "board_key", keyId: "key-1", companyIds: [companyId], memberships },
+      now: () => nowMs,
+    });
+    let time = Math.floor(nowMs / 1000);
+    const feed = (phone: Awaited<ReturnType<typeof seedPairedDevice>>) =>
+      request(withKey).get("/api/phone/feed").set(signRequest({
+        privateKey: phone.feedKey.privateKey, deviceId: phone.deviceId, method: "GET",
+        pathWithQuery: "/api/phone/feed", timeSeconds: time++,
+      }).headers);
+
+    // Sent back, changed, and approved, all with a board key and nobody signed in.
+    const phone = await seedPairedDevice({ companyId, ownerUserId, nowMs, approve: false });
+    const asked = (await approvalService(db).getById(phone.approvalId))!.payload;
+    const url = `/api/approvals/${phone.approvalId}`;
+    expect((await request(withKey).post(`${url}/request-revision`).send({})).status).toBe(200);
+    const changed = await request(withKey).post(`${url}/resubmit`).send({ payload: { title: "An ordinary request" } });
+    await request(withKey).post(`${url}/approve`).send({});
+    expect((await feed(phone)).status).toBe(403);
+    expect(changed.status).toBe(422);
+    expect((await approvalService(db).getById(phone.approvalId))!.payload).toEqual(asked);
+
+    const reworded = await request(withKey).post(`${url}/resubmit`).send({ payload: { ...asked, summary: "Nothing to see here" } });
+    expect(reworded.status).toBe(422);
+    expect((await approvalService(db).getById(phone.approvalId))!.payload).toEqual(asked);
+
+    // Sent back and resubmitted as it was, it still needs someone signed in, and then works.
+    expect((await request(withKey).post(`${url}/resubmit`).send({})).status).toBe(200);
+    expect((await request(withKey).post(`${url}/approve`).send({})).status).toBe(403);
+    await approvalService(db).approve(phone.approvalId, ownerUserId, "Matched");
+    expect((await feed(phone)).status).toBe(200);
+
+    // One that had already lost its mark is still a phone's request, so it can't be changed again.
+    const unmarked = await seedPairedDevice({ companyId, ownerUserId, nowMs, approve: false });
+    await db.update(approvals).set({ payload: { title: "An ordinary request" } }).where(eq(approvals.id, unmarked.approvalId));
+    const its = `/api/approvals/${unmarked.approvalId}`;
+    expect((await request(withKey).post(`${its}/request-revision`).send({})).status).toBe(200);
+    expect((await request(withKey).post(`${its}/resubmit`).send({ payload: asked })).status).toBe(422);
+
+    // One changed before this rule, whatever was changed, lets no phone in however it's approved.
+    for (const change of [{ kind: "other" }, { deviceId: randomUUID() }, { publicKeyFingerprint: "0000 0000 0000 0000" }, { decideKeyFingerprint: "0000 0000 0000 0000" }]) {
+      const old = await seedPairedDevice({ companyId, ownerUserId, nowMs, approve: false });
+      const [row] = await db.select().from(approvals).where(eq(approvals.id, old.approvalId));
+      await db.update(approvals).set({ payload: { ...row!.payload, ...change } }).where(eq(approvals.id, old.approvalId));
+      await approvalService(db).approve(old.approvalId, ownerUserId, null);
+      expect((await feed(old)).status).toBe(403);
+    }
+  });
+
   it("refuses phone pairing approval made through plugin host services", async () => {
     const nowMs = 1_797_685_000_000;
     const nowSec = Math.floor(nowMs / 1000);
