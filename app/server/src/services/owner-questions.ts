@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { activityLog, agents, authUsers, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import {
   isUuidLike,
@@ -410,7 +410,12 @@ export function ownerQuestionService(db: Db) {
       if (input.words !== undefined && !input.words.trim()) throw badRequest("Your own words can't be empty");
       const [row] = await readRows(
         db,
-        and(eq(issueThreadInteractions.id, input.id), await answerable(companyId, owner, true)),
+        and(
+          eq(issueThreadInteractions.id, input.id),
+          await answerable(companyId, owner, true),
+          // To a screen, a private card's question is one that isn't there: the same reply, from the same reading.
+          screen === undefined ? undefined : ne(issues.visibility, "private"),
+        ),
         [asc(issueThreadInteractions.createdAt)],
         1,
       );

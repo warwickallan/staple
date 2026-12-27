@@ -372,6 +372,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
         companyId: approvals.companyId,
         status: approvals.status,
         decidedByUserId: approvals.decidedByUserId,
+        payload: approvals.payload,
       })
       .from(approvals)
       .where(
@@ -393,6 +394,14 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     const ownerUserId = device.pairedByUserId?.trim() || pairingApproval.decidedByUserId?.trim() || null;
     if (!ownerUserId) {
       throw forbidden("Phone device has no approving user");
+    }
+    // A screen counts as approved only by a person who signed in, and only if what they approved still said what it was.
+    if (isAnswerScreen(device)) {
+      const { kind, answersOnly, publicKeyFingerprint } = pairingApproval.payload;
+      const asAsked = kind === "phone_pair" && answersOnly === true && publicKeyFingerprint === device.publicKeyFingerprint;
+      if (!asAsked || ownerUserId === "local-board" || ownerUserId === "board") {
+        throw forbidden("A person signed in to the board has to approve this screen");
+      }
     }
 
     // Verify strictly against the key designated for this endpoint:
