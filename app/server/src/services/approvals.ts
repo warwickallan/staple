@@ -112,6 +112,9 @@ export function approvalRecords(db: Db) {
       if (existing.status !== "revision_requested") {
         throw unprocessable("Only revision requested approvals can be resubmitted");
       }
+      if (payload && existing.payload.kind === "phone_pair") {
+        throw unprocessable("A phone's pairing request can't be changed; pair the phone again");
+      }
 
       const now = new Date();
       return writeApprovalChange(db, existing.companyId, tx => tx
