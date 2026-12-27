@@ -354,6 +354,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
         companyId: approvals.companyId,
         status: approvals.status,
         decidedByUserId: approvals.decidedByUserId,
+        payload: approvals.payload,
       })
       .from(approvals)
       .where(
@@ -370,6 +371,16 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     }
     if (pairingApproval.status !== "approved") {
       throw forbidden("Phone device is waiting for approval on the board");
+    }
+    // A yes counts only for this phone and these keys, so only while the request still says what was asked.
+    const asked = pairingApproval.payload;
+    if (
+      asked.kind !== "phone_pair" ||
+      asked.deviceId !== device.id ||
+      asked.publicKeyFingerprint !== device.publicKeyFingerprint ||
+      asked.decideKeyFingerprint !== device.decideKeyFingerprint
+    ) {
+      throw forbidden("Phone device pairing request was changed; pair the phone again");
     }
 
     const ownerUserId = device.pairedByUserId?.trim() || pairingApproval.decidedByUserId?.trim() || null;

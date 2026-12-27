@@ -502,8 +502,10 @@ def has_dotdot_path(raw_path: str) -> bool:
     return any(seg == ".." or ".." in seg for seg in norm.split("/"))
 
 
-def mcp_board_call(board_url: str, token: str, tool_name: str, arguments: dict[str, Any] | None = None) -> Any:
-    """Call read-only jarvis-board MCP directly (zero local board copy)."""
+def mcp_board_call(
+    board_url: str, token: str, tool_name: str, arguments: dict[str, Any] | None = None, *, read: Callable[[str], Any] | None = None,
+) -> Any:
+    """Call read-only jarvis-board MCP directly (zero local board copy). `read` takes the raw answer in place of the usual reading."""
     if not token:
         raise RuntimeError("STAPLE_READ_TOKEN missing")
     body = json.dumps({
@@ -524,6 +526,8 @@ def mcp_board_call(board_url: str, token: str, tool_name: str, arguments: dict[s
     )
     with urllib.request.urlopen(req, timeout=8) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
+    if read is not None:
+        return read(raw)
     payload = None
     for line in raw.splitlines():
         if line.startswith("data: "):
@@ -1612,10 +1616,10 @@ def create_app(
     hub.is_empty = lambda chat_id: _chat_is_empty(home, chat_id)
     hub.on_shortened = lambda stored_id, at: _remember_shortened(home, stored_id, at)
 
-    def call_board(tool_name: str, args: dict[str, Any] | None = None) -> Any:
+    def call_board(tool_name: str, args: dict[str, Any] | None = None, read: Callable[[str], Any] | None = None) -> Any:
         if board_caller is not None:
             return board_caller(tool_name, args or {})
-        return mcp_board_call(board_url, board_token, tool_name, args)
+        return mcp_board_call(board_url, board_token, tool_name, args, read=read)
 
     def require_same_origin_http(req: Request) -> None:
         if req.method == "POST":
@@ -1867,11 +1871,12 @@ def create_app(
     async def questions_waiting(req: Request) -> JSONResponse:
         """The questions waiting for Warwick. Reading only."""
         await require_api_auth(req)
-        try:
-            answer = await asyncio.to_thread(call_board, "waiting_questions", {})
-        except Exception:
-            answer = None
-        return JSONResponse({"can_save": bool(relay.board), **waiting_questions.for_screen(answer)})
+        asked, cards = await asyncio.gather(
+            asyncio.to_thread(call_board, "waiting_approvals", {}, waiting_questions.read_result),
+            asyncio.to_thread(call_board, "waiting_questions", {}, waiting_questions.read_result),
+            return_exceptions=True,
+        )
+        return JSONResponse({"read_only": not relay.board, **waiting_questions.for_screen(asked, cards)})
 
     @app.post("/jarvis-api/questions/{what}")
     async def pass_on_answer(req: Request, what: str) -> JSONResponse:

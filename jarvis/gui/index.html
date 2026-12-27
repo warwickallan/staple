@@ -1150,6 +1150,7 @@
         render();
       }
       loadInitialState({ refreshUsageOnly: true });
+      loadQuestions();
       return;
     }
     if (evtType === "session.shorten" && payload && typeof payload === "object") {
@@ -2150,8 +2151,9 @@
     renderDrawer();
   }
 
-  // The questions waiting for Warwick. Read again whenever the page comes back, so the number beside "Waiting" is never an old one.
+  // The questions waiting for Warwick. Read again whenever the page comes back and after each reply, so the number beside "Waiting" is never an old one.
   async function loadQuestions() {
+    const before = JSON.stringify(app.questions);
     let got;
     try {
       got = (await apiJson("/jarvis-api/questions")).data;
@@ -2159,8 +2161,9 @@
       got = {};
     }
     app.questions = got.ok && Array.isArray(got.questions) ? got : { ok: false, error: got.error || "Couldn't read your questions. Try again in a minute." };
-    $("btnOpenWaiting").textContent = got.ok && app.questions.questions.length ? `Waiting ${app.questions.questions.length}` : "Waiting";
-    if (app.drawer === "waiting") renderDrawer();
+    const count = app.questions.ok ? app.questions.questions.length + (got.more || 0) : 0;
+    $("btnOpenWaiting").textContent = count ? `Waiting ${count}` : "Waiting";
+    if (app.drawer === "waiting" && JSON.stringify(app.questions) !== before) renderDrawer();   // the same list stays put while it's being read
   }
 
   // Saving an answer (STA-275). This browser makes its own key. The private half can't be copied out of it, by this page either.
@@ -2306,15 +2309,17 @@
 
   function renderQuestions(body) {
     const got = app.questions, savable = (q) => q.ordinary && q.choices.length > 0 && q.choices.every((c) => c.id);
-    const saving = !!(got && got.ok && got.can_save && canKeepKey && got.questions.some(savable));
+    const saving = !!(got && got.ok && got.read_only === false && canKeepKey && got.questions.some(savable));
     body.innerHTML = "";
+    const more = (got && got.more) || 0;
+    if (got && got.note) body.appendChild(make("div", "thread-note", got.note));
     if (app.askNote) {
       const said = make("div", "panel-box", app.askNote);
       said.setAttribute("role", "status");
       body.appendChild(said);
     }
     if (saving) renderScreenKey(body);
-    const note = !got ? "Reading your questions…" : !got.ok ? got.error : got.questions.length ? (hasStapleApp || saving ? "" : "Answer these in the Staple App on your phone.") : "Nothing is waiting for you here.";
+    const note = !got ? "Reading your questions…" : !got.ok ? got.error : got.questions.length ? (hasStapleApp || saving ? "" : "Answer these in the Staple App on your phone.") : more || got.note ? "" : "Nothing is waiting for you here.";
     if (note) body.appendChild(make("div", "thread-note", note));
     for (const q of (got && got.questions) || []) {
       const box = make("div", "panel-box", "");
@@ -2337,11 +2342,17 @@
       if (saving && !savable(q) && !hasStapleApp) box.appendChild(make("p", "ask-foot", "Answer this one in the Staple App on your phone."));
       if (hasStapleApp) {
         const link = make("a", "action-btn ask-link", "Answer in the Staple App");
-        link.href = `staple-app://question/${encodeURIComponent(q.id)}`;
+        // The app's links reach question cards only, so an approval just opens the app.
+        link.href = `staple-app://question/${q.approval ? "" : encodeURIComponent(q.id)}`;
+        const stuck = make("p", "ask-foot", "If the Staple App didn't open, open it from your home screen.");
+        link.onclick = () => setTimeout(() => {   // an older app doesn't know this link, and Android says nothing
+          if (document.visibilityState === "visible") box.appendChild(stuck);
+        }, 2000);
         box.appendChild(link);
       }
       body.appendChild(box);
     }
+    if (more) body.appendChild(make("div", "thread-note", `${more} ${got.questions.length ? "more" : "waiting"} in the Staple App.`));
     if (got && got.ok) body.appendChild(make("div", "thread-note", "Private questions are only in the Staple App."));
   }
 
