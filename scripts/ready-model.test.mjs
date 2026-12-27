@@ -474,15 +474,17 @@ test('the game timer times the next real start, and says when it could not', () 
 });
 
 const T0 = Date.parse('2026-12-27T00:00:00Z'), when = (m) => new Date(T0 + m * 60000).toISOString();
+// A look every 20 seconds, all day. `but` changes what is seen from one minute to another.
+const allDay = (from = 0, to = 0, but = {}) => Array.from({ length: 4320 }, (_, i) => ({ at: T0 + i * 20e3, card: 'ready', voice: true, ears: true, ...(i >= from * 3 && i < to * 3 ? but : {}) }));
 test("a day's summary compares no model, idle and working, and passes only what it saw", () => {
   // Minutes from midnight. Loaded from 100; calls worked on at 200 to 230.
   const log = [`${when(-60)} gate starting`, `${when(-60)} card loaded: nothing`, `${when(100)} card loaded: ready:35b`, `${when(200)} work began 7 ready:35b`, `${when(230)} work ended 7 ready:35b`];
   const run = (from, n, first_s, result = 'ok') => Array.from({ length: n }, (_, i) => ({ at: when(from + i), first_s, total_s: 2, result }));
-  const day = (lines, l = log) => daySummary({ samples: [{ card: 'ready', voice: true, ears: true }, { card: 'game', voice: false, ears: null }], lines, log: l, from: T0, to: T0 + 864e5 });
+  const day = (lines, l = log) => daySummary({ samples: allDay(), lines, log: l, from: T0, to: T0 + 864e5 });
   const none = [...run(-30, 1, 13), ...run(-29, 6, 0.7)], idle = [...run(120, 1, 13), ...run(121, 6, 0.8)], working = [...run(201, 1, 13), ...run(202, 6, 0.9)];
   const good = day([...none, ...idle, ...working]);
   assert.equal(good.verdict, 'voice is inside 0.25 s and no line failed');
-  assert.deepEqual([good.lines, good.first_lines_after_a_rest, good.voice_not_answering_looks, good.gaps], [14, 2, 1, 'not measured']);
+  assert.deepEqual([good.lines, good.first_lines_after_a_rest, good.voice_not_answering_looks, good.gaps], [14, 2, 0, 'not measured']);
   assert.deepEqual([good.first_sound.no_model.lines, good.first_sound.model_idle.later_s, good.first_sound.model_working.later_s], [6, 0.1, 0.2]);
   assert.match(day([...none, ...idle, ...run(201, 7, 1)]).verdict, /slower with model working$/);
   assert.match(day([...none, ...idle, ...working, ...run(130, 1, null, 'failed')]).verdict, /a line failed/);
@@ -494,12 +496,119 @@ test("a day's summary compares no model, idle and working, and passes only what 
   assert.match(day([...idle, ...working]).verdict, /NOT SHOWN: too few lines with no model/);
   assert.match(day([...none, ...idle, ...working], []).verdict, /NOT SHOWN/);
   assert.match(day([]).verdict, /NOT SHOWN: no spoken lines/);
+  assert.equal(day([...none, ...run(300, 7, 0.8), ...working]).verdict, good.verdict, "lines after the log's last one count, as the gate still answers");
+  // With an even number of lines, the middle is half way between the two middle ones.
+  const half = day([...none, ...idle, ...run(201, 1, 13), ...run(202, 3, 0.7), ...run(205, 3, 1.3)]);
+  assert.deepEqual([half.first_sound.model_working.middle_s, half.first_sound.model_working.later_s], [1, 0.3]); assert.match(half.verdict, /slower with model working$/);
+  assert.deepEqual(half.first_sound.model_working.all_s, [0.7, 0.7, 0.7, 1.3, 1.3, 1.3]);
+  // Voice, ears and gate have to be seen answering right through.
+  const seen = (samples) => daySummary({ samples, lines: [...none, ...idle, ...working], log, from: T0, to: T0 + 864e5 }).verdict;
+  for (const [but, who] of [[{ voice: false }, 'voice'], [{ ears: false }, 'ears'], [{ ears: null }, 'ears']]) {
+    assert.equal(seen(allDay(600, 602, but)), `NOT SHOWN: not seen answering all day: ${who}`);
+    assert.equal(seen(allDay(0, 1440, but)), `NOT SHOWN: not seen answering all day: ${who}`);
+  }
+  assert.equal(seen(allDay(600, 602, { card: null })), 'NOT SHOWN: not seen answering all day: gate');
+  assert.equal(seen(allDay().filter((_, i) => i < 1800 || i > 1900)), 'NOT SHOWN: not seen answering all day: gate, voice, ears', 'the watcher itself was asleep');
+  assert.equal(seen([]), 'NOT SHOWN: not seen answering all day: gate, voice, ears');
+});
+
+// The four edge cases Beauty found on PR 482.
+const spoken = (from, times) => [13, ...times].map((first_s, i) => ({ at: when(from + i), first_s, total_s: 2, result: 'ok' }));     // the first is after a rest
+const judged = (log, lines, samples = allDay(), to = T0 + 864e5) => daySummary({ samples, lines, log, from: T0, to });
+const five = (n) => Array(5).fill(n), jobLog = (...work) => [`${when(-60)} gate starting`, `${when(-60)} card loaded: nothing`, `${when(100)} card loaded: ready:35b`, ...work];
+const BEGAN = `${when(200)} work began 7 ready:35b`, ENDED = `${when(230)} work ended 7 ready:35b`;
+
+test("a job whose end is missing or out of order in the log doesn't turn idle lines into working ones", () => {
+  const lines = [...spoken(-30, five(0.7)), ...spoken(120, five(0.8)), ...spoken(300, five(0.8))];
+  const working = (...work) => { const r = judged(jobLog(...work), lines); assert.match(r.verdict, /^NOT SHOWN: too few lines with .*model working/); return r.first_sound.model_working.lines; };
+  assert.deepEqual([working(BEGAN, ENDED), working(BEGAN), working(ENDED, BEGAN)], [0, 0, 0]);
+});
+
+test('a clock set back a little leaves only that moment unknown', () => {
+  const s = (n) => new Date(T0 + n * 1000).toISOString(), at = (h) => (n) => during(h, { at: s(n), first_s: 1 });
+  const log = [`${s(0)} gate starting`, `${s(0)} card loaded: ready:35b`, `${s(100)} work began 1 ready:35b`, `${s(130)} work ended 1 ready:35b`];
+  // Six thousandths of a second early, then nothing more to say for hours.
+  const h = at(historyFrom([...log, `${s(200)} work began 2 ready:35b`, `${s(199.994)} work ended 2 ready:35b`], [], T0 + 864e5));
+  assert.deepEqual([50, 110, 150, 199, 210, 3800, 80000].map(h), ['idle', 'working', 'idle', null, 'idle', 'idle', 'idle']);
+  // Longer: everything from the early line's time to the latest already seen may have happened twice, however many lines it takes.
+  const back = [...log, `${s(300)} work began 2 ready:35b`, `${s(240)} work ended 2 ready:35b`, `${s(250)} card loaded: nothing`];
+  assert.deepEqual([235, 239, 245, 270, 299, 302, 3900].map(at(historyFrom(back, [], T0 + 864e5))), ['idle', null, null, null, null, 'none', 'none']);
+  assert.deepEqual([150, 245, 310].map(at(historyFrom([...log, `${s(300)} card loaded: ready:35b`, `${s(240)} gate starting`], [], T0 + 864e5))), ['idle', null, null], 'started again');
+  assert.deepEqual([5, 25, 35].map(at(historyFrom([`${s(60)} gate starting`], [`${s(0)} card loaded: nothing`, `${s(30)} card loaded: nothing`, `${s(20)} card loaded: nothing`, `${s(50)} card loaded: nothing`]))), ['none', null, 'none'], 'in an earlier log too');
+  // A day with such a line keeps its answer, good or bad.
+  const day = (working) => judged([...jobLog(BEGAN, ENDED), `${when(500)} work began 8 ready:35b`, `${when(499.9999)} work ended 8 ready:35b`], [...spoken(-30, five(0.7)), ...spoken(201, five(working)), ...spoken(560, five(0.8))]);
+  assert.equal(day(0.9).verdict, 'voice is inside 0.25 s and no line failed'); assert.equal(day(0.9).first_sound.model_idle.lines, 5);
+  assert.match(day(1).verdict, /slower with model working$/);
+});
+
+test("a clock set back with nothing in the log can't pass a day", () => {
+  // `ran` keeps going while the clock (`at`) goes back `by` minutes at minute 240.
+  const looks = (by, but = () => ({})) => Array.from({ length: 4320 + Math.ceil(by * 3) }, (_, i) => { const m = i / 3; return { at: T0 + (m > 240 ? m - by : m) * 60e3, ran: i * 20e3, card: 'ready', voice: true, ears: true, ...but(m) }; });
+  const day = (samples) => judged(jobLog(BEGAN, ENDED), [...spoken(-30, five(0.7)), ...spoken(120, five(0.8)), ...spoken(201, five(0.8))], samples);
+  assert.equal(day(looks(0)).verdict, 'voice is inside 0.25 s and no line failed');
+  const r = day(looks(39.5)); assert.match(r.verdict, /too few lines with .*model working/); assert.equal(r.first_sound.model_working.lines, 0);
+  // A minute without the voice, while the clock goes back most of a minute.
+  const quiet = day(looks(0.9, (m) => ({ voice: m < 240 || m >= 241 }))); assert.match(quiet.verdict, /not seen answering all day: voice$/); assert.ok(quiet.longest_silence_s.voice >= 60);
+});
+
+test("a computer that slept for part of the day can't pass it", () => {
+  // Asleep for two hours: the clock moved on, and on Linux the timer that can't be set stood still.
+  const samples = Array.from({ length: 4320 }, (_, i) => ({ at: T0 + i * 20e3, ran: (i < 1000 ? i : i - 360) * 20e3, card: 'ready', voice: true, ears: true })).filter((_, i) => i < 1000 || i >= 1360);
+  const r = judged(jobLog(BEGAN, ENDED), [...spoken(-30, five(0.7)), ...spoken(120, five(0.8)), ...spoken(201, five(0.8))], samples);
+  assert.equal(r.verdict, 'NOT SHOWN: not seen answering all day: gate, voice, ears'); assert.ok(r.longest_silence_s.gate >= 7200);
+});
+
+test("Beauty's last two: a restart can't finish a job for the log, and a small setback can't hide a silence", () => {
+  const restarted = judged([...jobLog(BEGAN), `${when(400)} card loaded: ready:35b`, `${when(410)} gate starting`, `${when(410)} card loaded: ready:35b`], [...spoken(-30, five(0.7)), ...spoken(120, five(0.8)), ...spoken(300, five(0.8))]);
+  assert.match(restarted.verdict, /too few lines with .*model working/); assert.equal(restarted.first_sound.model_working.lines, 0);
+  const looks = [[0, 0, true], [15, 15.3, false], [30, 30.6, true]].map(([at, ran, voice]) => ({ at: T0 + at * 1000, ran: ran * 1000, card: 'ready', voice, ears: true }));
+  assert.equal(judged([], [], looks, T0 + 31e3).verdict, 'NOT SHOWN: not seen answering all day: voice');
+});
+
+test('the watcher itself notices the clock being set back', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'day-')); after(t, () => fs.rmSync(dir, { recursive: true, force: true }));
+  // Four seconds back, between the first look and the second, five seconds later.
+  const back = `const now = Date.now; let by = 0; Date.now = () => now() - by; setTimeout(() => { by = 4000; }, 2500);
+    globalThis.fetch = async (url) => Response.json(url.includes('/card/log') ? { lines: [] } : { state: 'ready' });`;
+  const w = run(t, process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(back)}`, path.join(RUNNER, 'card-watch.mjs'), 'day', 'http://gate', path.join(dir, 'day.jsonl'), '--voice', 'http://voice', '--ears', 'http://ears', '--hours', '0.0005']);
+  await new Promise((ok) => w.once('close', ok)); const day = JSON.parse(fs.readFileSync(path.join(dir, 'day.jsonl'), 'utf8'));
+  assert.equal(day.looks, 2, w.text); assert.ok(day.longest_silence_s.gate > 4.5, `${day.longest_silence_s.gate}`);
+});
+
+test('a silence just over the limit is not rounded away', () => {
+  const quietFor = (s) => judged([], [], [0, s, s + 5].map((n) => ({ at: T0 + n * 1000, card: 'ready', voice: true, ears: true })), T0 + (s + 5) * 1000).verdict;
+  assert.match(quietFor(30), /no spoken lines/); assert.equal(quietFor(30.1), 'NOT SHOWN: not seen answering all day: gate, voice, ears');
+});
+
+test('a slowdown just over the limit is not rounded away', () => {
+  const slower = (none, working) => judged(jobLog(BEGAN, ENDED), [...spoken(-30, none), ...spoken(120, five(0.6)), ...spoken(201, working)]).verdict;
+  assert.match(slower([0.501, 0.501, 0.501, 0.502, 0.502, 0.502], five(0.752)), /slower with model working$/);       // 0.2505
+  assert.equal(slower(five(0.502), five(0.752)), 'voice is inside 0.25 s and no line failed');                        // 0.25
+});
+
+test('time spent reading the log after the day is over is not silence', async (t) => {
+  // The day script itself, with everything answering, and a clock that jumps 40 seconds at each day's log it reads.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'day-')); after(t, () => fs.rmSync(dir, { recursive: true, force: true }));
+  const slow = `const now = Date.now; let late = 0; Date.now = () => now() + late;
+    globalThis.fetch = async (url) => { if (url.includes('/card/log')) late += 40e3; return Response.json(url.includes('/card/log') ? { lines: [] } : { state: 'ready' }); };`;
+  const w = run(t, process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(slow)}`, path.join(RUNNER, 'card-watch.mjs'), 'day', 'http://gate', path.join(dir, 'day.jsonl'), '--voice', 'http://voice', '--ears', 'http://ears', '--hours', '0.0005']);
+  await new Promise((ok) => w.once('close', ok)); const day = JSON.parse(fs.readFileSync(path.join(dir, 'day.jsonl'), 'utf8'));
+  assert.equal(day.verdict, 'NOT SHOWN: no spoken lines recorded', w.text); assert.ok(day.longest_silence_s.gate < 30);
+});
+
+test('silence in a log counts only while whoever writes it is known to be running', () => {
+  const s = (n) => new Date(T0 + n * 1000).toISOString(), at = (h) => (n) => during(h, { at: s(n), first_s: 1 });
+  const nothing = [`${s(0)} card loaded: nothing`, `${s(20)} card loaded: nothing`];
+  assert.deepEqual([5, 40].map(at(historyFrom(nothing))), ['none', null], 'nothing after the last line');
+  assert.deepEqual([40, 95].map(at(historyFrom(nothing, [], T0 + 90e3))), ['none', null], 'up to when it last answered');
+  assert.deepEqual([5, 40, 70].map(at(historyFrom([...nothing, `${s(60)} gate starting`, `${s(61)} card loaded: nothing`], [], T0 + 90e3))), ['none', null, 'none'], 'it may have died long before it was started again');
+  assert.deepEqual([5, 40, 70].map(at(historyFrom([`${s(60)} card loaded: nothing`], nothing, T0 + 90e3))), ['none', null, 'none'], 'the join with an earlier log');
 });
 
 test('days before the gate had a log count for "no model" when another log says so, and for nothing else', () => {
   const s = (n) => new Date(T0 + n * 1000).toISOString(), line = (n) => ({ at: s(n), first_s: 1 });
   const earlier = [`${s(0)} card loaded: nothing`, `${s(20)} card loaded: a:1b + b:2b`, `${s(40)} card loaded: nothing`, `${s(90)} card loaded: can't tell`];
-  const h = historyFrom([`${s(60)} gate starting`, `${s(61)} card loaded: a:1b`], earlier);
+  const h = historyFrom([`${s(60)} gate starting`, `${s(61)} card loaded: a:1b`], earlier, T0 + 100e3);
   assert.deepEqual([-5, 5, 25, 45, 65, 95].map((n) => during(h, line(n))), [null, 'none', null, 'none', 'idle', 'idle'], "the gate's own log wins once it starts");
   const lines = Array.from({ length: 6 }, (_, i) => line(5 + i)), sum = (more) => daySummary({ samples: [], lines, log: [], from: T0 + 60e3, to: T0 + 90e3, ...more }).first_sound.no_model.lines;
   assert.deepEqual([sum({}), sum({ earlier })], [0, 5]);                  // the first of them is after a rest
@@ -507,8 +616,8 @@ test('days before the gate had a log count for "no model" when another log says 
 
 test('a line is placed only when the log is sure', () => {
   const s = (n) => new Date(T0 + n * 1000).toISOString(), line = (n) => ({ at: s(n), first_s: 1 });
-  const h = historyFrom([`${s(0)} card loaded: nothing`, `${s(10)} card loaded: a:1b`, `${s(20)} work began 1 a:1b`, `${s(30)} gate starting`, `${s(35)} card loaded: a:1b`, `${s(60)} card loaded: can't tell`]);
-  assert.deepEqual([-5, 2, 9, 12, 19, 25, 31, 40, 65].map((n) => during(h, line(n))), [null, 'none', null, 'idle', 'working', 'working', null, 'idle', null]);
+  const h = historyFrom([`${s(0)} card loaded: nothing`, `${s(10)} card loaded: a:1b`, `${s(20)} work began 1 a:1b`, `${s(28)} work began 2 a:1b`, `${s(30)} gate starting`, `${s(35)} card loaded: a:1b`, `${s(60)} card loaded: can't tell`]);
+  assert.deepEqual([-5, 2, 9, 12, 19, 25, 31, 40, 65].map((n) => during(h, line(n))), [null, 'none', null, 'idle', null, null, null, 'idle', null]);
 });
 
 // The real files' own start-up
@@ -568,8 +677,8 @@ test('the gate starts from its own file, keeps the model, and the model leaves w
   const w = run(t, process.execPath, [path.join(RUNNER, 'card-watch.mjs'), 'day', g.url, x.at('day.jsonl'), '--lines', x.at('lines.jsonl'), '--log', x.at('earlier.log'), '--hours', '0.0005']);
   await new Promise((ok) => w.once('close', ok)); const day = JSON.parse(fs.readFileSync(x.at('day.jsonl'), 'utf8'));
   assert.deepEqual([day.looks, day.lines + day.first_lines_after_a_rest, day.gaps], [1, 0, 'not measured'], w.text);
-  const h = historyFrom((await (await fetch(`${g.url}/card/log?day=${new Date().toISOString().slice(0, 10)}`)).json()).lines);
-  assert.equal(during(h, { at: new Date(Date.now() - 500).toISOString(), first_s: 0 }), 'idle');
+  const h = historyFrom((await (await fetch(`${g.url}/card/log?day=${new Date().toISOString().slice(0, 10)}`)).json()).lines, [], Date.now());
+  assert.equal(during(h, { at: new Date(Date.now() - 1200).toISOString(), first_s: 0 }), 'idle');
   g.p.kill('SIGKILL'); await x.until(() => !x.o.has(READY), T.lease + 0.5);
 });
 
