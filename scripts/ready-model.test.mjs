@@ -474,15 +474,17 @@ test('the game timer times the next real start, and says when it could not', () 
 });
 
 const T0 = Date.parse('2026-12-27T00:00:00Z'), when = (m) => new Date(T0 + m * 60000).toISOString();
+// A look every 20 seconds, all day. `but` changes what is seen from one minute to another.
+const allDay = (from = 0, to = 0, but = {}) => Array.from({ length: 4320 }, (_, i) => ({ at: T0 + i * 20e3, card: 'ready', voice: true, ears: true, ...(i >= from * 3 && i < to * 3 ? but : {}) }));
 test("a day's summary compares no model, idle and working, and passes only what it saw", () => {
   // Minutes from midnight. Loaded from 100; calls worked on at 200 to 230.
   const log = [`${when(-60)} gate starting`, `${when(-60)} card loaded: nothing`, `${when(100)} card loaded: ready:35b`, `${when(200)} work began 7 ready:35b`, `${when(230)} work ended 7 ready:35b`];
   const run = (from, n, first_s, result = 'ok') => Array.from({ length: n }, (_, i) => ({ at: when(from + i), first_s, total_s: 2, result }));
-  const day = (lines, l = log) => daySummary({ samples: [{ card: 'ready', voice: true, ears: true }, { card: 'game', voice: false, ears: null }], lines, log: l, from: T0, to: T0 + 864e5 });
+  const day = (lines, l = log) => daySummary({ samples: allDay(), lines, log: l, from: T0, to: T0 + 864e5 });
   const none = [...run(-30, 1, 13), ...run(-29, 6, 0.7)], idle = [...run(120, 1, 13), ...run(121, 6, 0.8)], working = [...run(201, 1, 13), ...run(202, 6, 0.9)];
   const good = day([...none, ...idle, ...working]);
   assert.equal(good.verdict, 'voice is inside 0.25 s and no line failed');
-  assert.deepEqual([good.lines, good.first_lines_after_a_rest, good.voice_not_answering_looks, good.gaps], [14, 2, 1, 'not measured']);
+  assert.deepEqual([good.lines, good.first_lines_after_a_rest, good.voice_not_answering_looks, good.gaps], [14, 2, 0, 'not measured']);
   assert.deepEqual([good.first_sound.no_model.lines, good.first_sound.model_idle.later_s, good.first_sound.model_working.later_s], [6, 0.1, 0.2]);
   assert.match(day([...none, ...idle, ...run(201, 7, 1)]).verdict, /slower with model working$/);
   assert.match(day([...none, ...idle, ...working, ...run(130, 1, null, 'failed')]).verdict, /a line failed/);
@@ -494,12 +496,35 @@ test("a day's summary compares no model, idle and working, and passes only what 
   assert.match(day([...idle, ...working]).verdict, /NOT SHOWN: too few lines with no model/);
   assert.match(day([...none, ...idle, ...working], []).verdict, /NOT SHOWN/);
   assert.match(day([]).verdict, /NOT SHOWN: no spoken lines/);
+  assert.equal(day([...none, ...run(300, 7, 0.8), ...working]).verdict, good.verdict, "lines after the log's last one count, as the gate still answers");
+  // With an even number of lines, the middle is half way between the two middle ones.
+  const half = day([...none, ...idle, ...run(201, 1, 13), ...run(202, 3, 0.7), ...run(205, 3, 1.3)]);
+  assert.deepEqual([half.first_sound.model_working.middle_s, half.first_sound.model_working.later_s], [1, 0.3]); assert.match(half.verdict, /slower with model working$/);
+  assert.deepEqual(half.first_sound.model_working.all_s, [0.7, 0.7, 0.7, 1.3, 1.3, 1.3]);
+  // Voice, ears and gate have to be seen answering right through.
+  const seen = (samples) => daySummary({ samples, lines: [...none, ...idle, ...working], log, from: T0, to: T0 + 864e5 }).verdict;
+  for (const [but, who] of [[{ voice: false }, 'voice'], [{ ears: false }, 'ears'], [{ ears: null }, 'ears']]) {
+    assert.equal(seen(allDay(600, 602, but)), `NOT SHOWN: not seen answering all day: ${who}`);
+    assert.equal(seen(allDay(0, 1440, but)), `NOT SHOWN: not seen answering all day: ${who}`);
+  }
+  assert.equal(seen(allDay(600, 602, { card: null })), 'NOT SHOWN: not seen answering all day: gate');
+  assert.equal(seen(allDay().filter((_, i) => i < 1800 || i > 1900)), 'NOT SHOWN: not seen answering all day: gate, voice, ears', 'the watcher itself was asleep');
+  assert.equal(seen([]), 'NOT SHOWN: not seen answering all day: gate, voice, ears');
+});
+
+test('silence in a log counts only while whoever writes it is known to be running', () => {
+  const s = (n) => new Date(T0 + n * 1000).toISOString(), at = (h) => (n) => during(h, { at: s(n), first_s: 1 });
+  const nothing = [`${s(0)} card loaded: nothing`, `${s(20)} card loaded: nothing`];
+  assert.deepEqual([5, 40].map(at(historyFrom(nothing))), ['none', null], 'nothing after the last line');
+  assert.deepEqual([40, 95].map(at(historyFrom(nothing, [], T0 + 90e3))), ['none', null], 'up to when it last answered');
+  assert.deepEqual([5, 40, 70].map(at(historyFrom([...nothing, `${s(60)} gate starting`, `${s(61)} card loaded: nothing`], [], T0 + 90e3))), ['none', null, 'none'], 'it may have died long before it was started again');
+  assert.deepEqual([5, 40, 70].map(at(historyFrom([`${s(60)} card loaded: nothing`], nothing, T0 + 90e3))), ['none', null, 'none'], 'the join with an earlier log');
 });
 
 test('days before the gate had a log count for "no model" when another log says so, and for nothing else', () => {
   const s = (n) => new Date(T0 + n * 1000).toISOString(), line = (n) => ({ at: s(n), first_s: 1 });
   const earlier = [`${s(0)} card loaded: nothing`, `${s(20)} card loaded: a:1b + b:2b`, `${s(40)} card loaded: nothing`, `${s(90)} card loaded: can't tell`];
-  const h = historyFrom([`${s(60)} gate starting`, `${s(61)} card loaded: a:1b`], earlier);
+  const h = historyFrom([`${s(60)} gate starting`, `${s(61)} card loaded: a:1b`], earlier, T0 + 100e3);
   assert.deepEqual([-5, 5, 25, 45, 65, 95].map((n) => during(h, line(n))), [null, 'none', null, 'none', 'idle', 'idle'], "the gate's own log wins once it starts");
   const lines = Array.from({ length: 6 }, (_, i) => line(5 + i)), sum = (more) => daySummary({ samples: [], lines, log: [], from: T0 + 60e3, to: T0 + 90e3, ...more }).first_sound.no_model.lines;
   assert.deepEqual([sum({}), sum({ earlier })], [0, 5]);                  // the first of them is after a rest
@@ -507,7 +532,7 @@ test('days before the gate had a log count for "no model" when another log says 
 
 test('a line is placed only when the log is sure', () => {
   const s = (n) => new Date(T0 + n * 1000).toISOString(), line = (n) => ({ at: s(n), first_s: 1 });
-  const h = historyFrom([`${s(0)} card loaded: nothing`, `${s(10)} card loaded: a:1b`, `${s(20)} work began 1 a:1b`, `${s(30)} gate starting`, `${s(35)} card loaded: a:1b`, `${s(60)} card loaded: can't tell`]);
+  const h = historyFrom([`${s(0)} card loaded: nothing`, `${s(10)} card loaded: a:1b`, `${s(20)} work began 1 a:1b`, `${s(28)} work began 2 a:1b`, `${s(30)} gate starting`, `${s(35)} card loaded: a:1b`, `${s(60)} card loaded: can't tell`]);
   assert.deepEqual([-5, 2, 9, 12, 19, 25, 31, 40, 65].map((n) => during(h, line(n))), [null, 'none', null, 'idle', 'working', 'working', null, 'idle', null]);
 });
 
@@ -568,8 +593,8 @@ test('the gate starts from its own file, keeps the model, and the model leaves w
   const w = run(t, process.execPath, [path.join(RUNNER, 'card-watch.mjs'), 'day', g.url, x.at('day.jsonl'), '--lines', x.at('lines.jsonl'), '--log', x.at('earlier.log'), '--hours', '0.0005']);
   await new Promise((ok) => w.once('close', ok)); const day = JSON.parse(fs.readFileSync(x.at('day.jsonl'), 'utf8'));
   assert.deepEqual([day.looks, day.lines + day.first_lines_after_a_rest, day.gaps], [1, 0, 'not measured'], w.text);
-  const h = historyFrom((await (await fetch(`${g.url}/card/log?day=${new Date().toISOString().slice(0, 10)}`)).json()).lines);
-  assert.equal(during(h, { at: new Date(Date.now() - 500).toISOString(), first_s: 0 }), 'idle');
+  const h = historyFrom((await (await fetch(`${g.url}/card/log?day=${new Date().toISOString().slice(0, 10)}`)).json()).lines, [], Date.now());
+  assert.equal(during(h, { at: new Date(Date.now() - 1200).toISOString(), first_s: 0 }), 'idle');
   g.p.kill('SIGKILL'); await x.until(() => !x.o.has(READY), T.lease + 0.5);
 });
 
