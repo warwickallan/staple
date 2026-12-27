@@ -563,11 +563,22 @@ describeEmbeddedPostgres("GH-241 phone pairing, feed, signed decide, and revocat
     expect(changed.status).toBe(422);
     expect((await approvalService(db).getById(phone.approvalId))!.payload).toEqual(asked);
 
+    const reworded = await request(withKey).post(`${url}/resubmit`).send({ payload: { ...asked, summary: "Nothing to see here" } });
+    expect(reworded.status).toBe(422);
+    expect((await approvalService(db).getById(phone.approvalId))!.payload).toEqual(asked);
+
     // Sent back and resubmitted as it was, it still needs someone signed in, and then works.
     expect((await request(withKey).post(`${url}/resubmit`).send({})).status).toBe(200);
     expect((await request(withKey).post(`${url}/approve`).send({})).status).toBe(403);
     await approvalService(db).approve(phone.approvalId, ownerUserId, "Matched");
     expect((await feed(phone)).status).toBe(200);
+
+    // One that had already lost its mark is still a phone's request, so it can't be changed again.
+    const unmarked = await seedPairedDevice({ companyId, ownerUserId, nowMs, approve: false });
+    await db.update(approvals).set({ payload: { title: "An ordinary request" } }).where(eq(approvals.id, unmarked.approvalId));
+    const its = `/api/approvals/${unmarked.approvalId}`;
+    expect((await request(withKey).post(`${its}/request-revision`).send({})).status).toBe(200);
+    expect((await request(withKey).post(`${its}/resubmit`).send({ payload: asked })).status).toBe(422);
 
     // One changed before this rule, whatever was changed, lets no phone in however it's approved.
     for (const change of [{ kind: "other" }, { deviceId: randomUUID() }, { publicKeyFingerprint: "0000 0000 0000 0000" }, { decideKeyFingerprint: "0000 0000 0000 0000" }]) {

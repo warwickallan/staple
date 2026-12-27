@@ -5,7 +5,7 @@ import { notifyHireApproved } from "./hire-hook.js";
 
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { approvalComments, approvals } from "@paperclipai/db";
+import { approvalComments, approvals, phoneDevices } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
@@ -112,8 +112,12 @@ export function approvalRecords(db: Db) {
       if (existing.status !== "revision_requested") {
         throw unprocessable("Only revision requested approvals can be resubmitted");
       }
-      if (payload && existing.payload.kind === "phone_pair") {
-        throw unprocessable("A phone's pairing request can't be changed; pair the phone again");
+      if (payload) {
+        // The phone's own record says which request is its own, whatever that request says by now.
+        const [phone] = await db.select({ id: phoneDevices.id }).from(phoneDevices).where(eq(phoneDevices.approvalId, id)).limit(1);
+        if (phone || existing.payload.kind === "phone_pair") {
+          throw unprocessable("A phone's pairing request can't be changed; pair the phone again");
+        }
       }
 
       const now = new Date();
