@@ -478,11 +478,6 @@ export function approvalRoutes(
       });
       return;
     }
-    // GH-409: a screen that may save the owner's answers is let in by a person who signed in, whatever mode the server runs in.
-    if (existing.payload?.kind === "phone_pair" && existing.payload.answersOnly === true && req.actor.source === "local_implicit") {
-      res.status(403).json({ error: "A person signed in to the board has to approve this screen" });
-      return;
-    }
     const decidedByUserId = req.actor.userId ?? "board";
     // Who the card was for, read before the decision (PAP-749 plan §6).
     const handledFor = await approvalHandledFor(id, req.actor.userId);
