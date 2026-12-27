@@ -5109,7 +5109,8 @@ test('jarvis waiting questions: only what the board said is shown, private ones 
 import json, sys
 sys.path.insert(0, "jarvis")
 from waiting_questions import for_screen
-print(json.dumps({k: for_screen(v) for k, v in json.loads(${ask}).items()}))
+none = {"waiting": []}
+print(json.dumps({**{k: for_screen(none, v) for k, v in json.loads(${ask}).items()}, "both_down": for_screen(OSError("down"), OSError("down")), "approvals_down": for_screen("The board could not be reached.", json.loads(${ask})["fine"])}))
 `);
   assert.equal(res.fine.ok, true);
   assert.deepEqual(res.fine.questions, [
@@ -5117,12 +5118,57 @@ print(json.dumps({k: for_screen(v) for k, v in json.loads(${ask}).items()}))
       choices: [{ label: 'The big one', detail: 'It leaks', pick: true }, { label: 'The small one', detail: '', pick: false }] },
     { id: QUESTION_275.id, card: '', asked_by: '', question: 'Bare?', because: '', needed_by: '', choices: [] },
   ]);
-  assert.deepEqual(res.none, { ok: true, questions: [] });
-  for (const k of ['old_board', 'old_reader']) assert.match(res[k].error, /can't list your questions yet/, k);
-  for (const k of ['down', 'refused', 'nothing', 'odd', 'list']) { assert.equal(res[k].ok, false, k); assert.match(res[k].error, /Couldn't read your questions/, k); }
+  assert.deepEqual(res.none, { ok: true, questions: [], more: 0, note: '' });
+  for (const k of ['old_board', 'old_reader']) assert.deepEqual(res[k], res.none, `${k}: a list that isn't there yet is no fault`);
+  for (const k of ['down', 'refused', 'nothing', 'odd', 'list']) assert.match(res[k].note, /couldn't be read just now/, k);
+  assert.equal(res.approvals_down.questions.length, 2);
+  assert.match(res.approvals_down.note, /couldn't be read just now/);
+  assert.equal(res.both_down.ok, false);
+  assert.match(res.both_down.error, /Couldn't read your questions/);
 });
 
-test('jarvis gui: STA-275 the questions address needs a sign-in, asks the board for that one thing, and survives it being down', { skip: SCREEN_SKIP }, () => {
+test('jarvis waiting questions: an approval is shown only when the reader says it is not private, counted otherwise, and never shown twice (STA-275)', () => {
+  const ok = { type: 'request_board_approval', title: 'Paint the shed?', asked_by: 'Marley', id: '0b5f7a52-6a0e-4a55-9b1f-2f6f0f3f0a09', card: 'STA-1', private: false, why: 'It peels.\n\nCard: STA-1', suggested: 'Yes' };
+  const { private: _p, id: _i, card: _c, why: _w, ...titleOnly } = ok;
+  const input = JSON.stringify(JSON.stringify({
+    list: [ok, titleOnly, { ...ok, private: true }, { ...ok, private: undefined }, { ...ok, id: 'x' }, { ...ok, asked_by: null }, { ...ok, title: 'Sell it?', card: 'STA-12', why: 'Card: STA-1', suggested: 'Say yes or no.' }],
+    twin: { ...QUESTION_275, question: 'paint the shed?' },
+  }));
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis")
+from waiting_questions import for_screen
+d = json.loads(${input})
+print(json.dumps({"one": for_screen({"waiting": d["list"]}, "The board answered HTTP 404."), "twice": for_screen({"waiting": d["list"][:1]}, {"waiting": [d["twin"]]})}))
+`);
+  assert.deepEqual(res.one, { ok: true, more: 5, note: '', questions: [
+    { id: ok.id, card: 'STA-1', asked_by: 'Marley', question: ok.title, because: 'It peels.\n\nSuggested: Yes', needed_by: '', choices: [], approval: true },
+    { id: ok.id, card: 'STA-12', asked_by: 'Marley', question: 'Sell it?', because: 'Card: STA-1', needed_by: '', choices: [], approval: true },
+  ] });
+  assert.deepEqual(res.twice.questions.map((q) => [q.id, q.approval]), [[QUESTION_275.id, undefined]]);
+});
+
+test('jarvis gui: STA-275 an approval opens the app itself, the ones not shown are counted, and a link that does nothing says what to do', async () => {
+  let now = { ok: true, more: 2, questions: [{ ...QUESTION_275, choices: [], approval: true }] };
+  const p = await openPage393({ questions: () => now, nav: ANDROID });
+  assert.equal(p.$('btnOpenWaiting').textContent, 'Waiting 3');
+  p.$('btnOpenWaiting').onclick(); await p.wait();
+  const link = all275(p.$('drawerBody')).find((e) => e.href);
+  assert.equal(link.href, 'staple-app://question/');
+  assert.match(p.$('drawerBody').textContent, /2 more in the Staple App\./);
+  assert.doesNotMatch(p.$('drawerBody').textContent, /home screen/);
+  link.onclick();
+  await new Promise((r) => setTimeout(r, 2100));
+  assert.match(p.$('drawerBody').textContent, /If the Staple App didn't open, open it from your home screen\./);
+  p.$('btnOpenWaiting').onclick();
+  now = { ok: true, more: 2, questions: [], note: 'Some are missing.' };
+  p.$('btnOpenWaiting').onclick(); await p.wait();
+  assert.equal(p.$('btnOpenWaiting').textContent, 'Waiting 2');
+  assert.match(p.$('drawerBody').textContent, /Some are missing\. 2 waiting in the Staple App\./);
+  assert.doesNotMatch(p.$('drawerBody').textContent, /Nothing is waiting/);
+});
+
+test('jarvis gui: STA-275 the questions address needs a sign-in, asks the board for those two lists only, and survives it being down', { skip: SCREEN_SKIP }, () => {
   const res = runPythonTest(`
 import json, sys, tempfile
 from pathlib import Path
@@ -5133,7 +5179,7 @@ from gui.server import create_app
 calls = []
 def board(tool, args):
     calls.append([tool, args])
-    if len(calls) > 1: raise OSError("down")
+    if len(calls) > 2: raise OSError("down")
     return {"waiting": []}
 with tempfile.TemporaryDirectory() as d:
     td = Path(d)
@@ -5145,10 +5191,10 @@ with tempfile.TemporaryDirectory() as d:
 `);
   assert.equal(res.signed_out, 401);
   assert.equal(res.before, 0);
-  assert.deepEqual(res.none, { read_only: true, ok: true, questions: [] });
+  assert.deepEqual(res.none, { read_only: true, ok: true, questions: [], more: 0, note: '' });
   assert.equal(res.down.ok, false);
   assert.match(res.down.error, /isn't answering/);
-  assert.deepEqual(res.calls, [['waiting_questions', {}], ['waiting_questions', {}]]);
+  assert.deepEqual(res.calls.map(([tool, args]) => [tool, args]).sort(), [['waiting_approvals', {}], ['waiting_approvals', {}], ['waiting_questions', {}], ['waiting_questions', {}]]);
 });
 
 const ANDROID = { userAgent: 'Mozilla/5.0 (Linux; Android 16) Chrome/130 Mobile', maxTouchPoints: 5 };

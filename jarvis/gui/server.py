@@ -1865,11 +1865,12 @@ def create_app(
     async def questions_waiting(req: Request) -> JSONResponse:
         """The questions waiting for Warwick. Reading only: Warwick answers in the Staple App."""
         await require_api_auth(req)
-        try:
-            answer = await asyncio.to_thread(call_board, "waiting_questions", {})
-        except Exception:
-            answer = None
-        return JSONResponse({"read_only": True, **waiting_questions.for_screen(answer)})
+        asked, cards = await asyncio.gather(
+            asyncio.to_thread(call_board, "waiting_approvals", {}),
+            asyncio.to_thread(call_board, "waiting_questions", {}),
+            return_exceptions=True,
+        )
+        return JSONResponse({"read_only": True, **waiting_questions.for_screen(asked, cards)})
 
     @app.get("/jarvis-api/card/{card_id}")
     async def read_board_card(req: Request, card_id: str) -> JSONResponse:
