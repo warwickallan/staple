@@ -34,10 +34,11 @@ _CUT = re.compile(r"(?<=[.!?])(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\
 def _words(text):
     return set(re.findall(r"[^\W_]{3,}",text.casefold())) - _STOP
 def _stem(w):
-    if len(w)>4 and re.search(r"(s|x|z|ch|sh)es$",w): w=w[:-2]
-    return w[:-1] if len(w)>3 and w.endswith("s") and not w.endswith(("ss","us")) else w
+    if len(w)>3 and w.endswith("s") and not w.endswith(("ss","us")): w=w[:-1]
+    if len(w)>3 and w.endswith("e"): w=w[:-1]
+    return w[:-1]+"i" if w.endswith("y") else w
 def _terms(text):
-    # "leave"/"leaves" and "minibus"/"minibuses" are the same word when looking for a line.
+    # "leave"/"leaves", "house"/"houses", "minibus"/"minibuses" and "party"/"parties" are the same word when looking for a line.
     return {_stem(w) for w in _words(text)}
 
 def recall(home, sid, question):
