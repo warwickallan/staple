@@ -45,6 +45,7 @@ export function historyFrom(logLines, earlier = [], alive = -Infinity) {
   const lost = (at) => { if (loads.length) loads.push({ at, models: null }); };
   for (const l of logLines) {          // in the order written
     const at = Date.parse(l.split(' ')[0]); let m;
+    if (!Number.isFinite(at) || at < seen) return { loads: [], works: [] };
     if (/^\S+ gate starting/.test(l)) { for (const w of open.values()) w.to = at; open.clear(); lost(seen); loads.push({ at, models: null }); }
     else if ((m = l.match(/^\S+ card loaded: (.*)$/))) loads.push({ at, models: m[1] === "can't tell" ? null : m[1] === 'nothing' ? 0 : 1, what: m[1] });
     else if ((m = l.match(/^\S+ work (began|ended) (\d+) /))) {
@@ -62,12 +63,13 @@ export function during({ loads, works }, line) {
   const from = Date.parse(line.at), to = from + 1000 * (1 + (line.first_s ?? line.total_s ?? 0));
   const before = loads.filter((l) => l.at <= from).at(-1);
   if (!before || before.models === null || loads.some((l) => l.at > from && l.at <= to)) return null;
+  if (works.some((w) => w.from <= to && w.to === Infinity)) return null;
   if (works.some((w) => w.from <= to && w.to >= from)) return 'working';
   return before.models ? 'idle' : 'none';
 }
 
-const thousandths = (n) => Math.round(n * 1000) / 1000;
-const middleOf = (v) => { if (!v.length) return null; const s = [...v].sort((a, b) => a - b), n = s.length; return thousandths((s[(n - 1) >> 1] + s[n >> 1]) / 2); };
+const roundDelta = (n) => Math.round(n * 10000) / 10000;
+const middleOf = (v) => { if (!v.length) return null; const s = [...v].sort((a, b) => a - b), n = s.length; return (s[(n - 1) >> 1] + s[n >> 1]) / 2; };
 const LIMIT = 0.25, FEW = 5;       // seconds later than with no model; fewer lines than this show nothing
 const HUNG = 10;                   // stopped after this many seconds with no sound: perhaps a voice that hung
 const SILENT = 30;                 // the gate, voice or ears not seen answering for longer than this: the day isn't shown to be good
@@ -77,7 +79,7 @@ export function daySummary({ samples, lines, log, earlier, from, to }) {
   for (const s of samples) { const k = s.card ?? 'gate not answering'; states[k] = (states[k] || 0) + 1; if (last !== null && k !== last) changes++; last = k; }
   const down = (k) => samples.filter((s) => !s[k]).length;
   // Longest time without a good answer, so a watcher that slept, or an address never given, counts as silence too.
-  const silent = (k) => { let most = 0, last = from; for (const at of [...samples.filter((s) => s[k]).map((s) => s.at), to]) { most = Math.max(most, at - last); last = at; } return Math.round(most / 1000); };
+  const silent = (k) => { let most = 0, last = from; for (const at of [...samples.filter((s) => s[k]).map((s) => s.at), to]) { most = Math.max(most, at - last); last = at; } return most / 1000; };
   const silence = { gate: silent('card'), voice: silent('voice'), ears: silent('ears') }, away = Object.keys(silence).filter((k) => silence[k] > SILENT);
   const all = lines.filter((l) => Date.parse(l.at) <= to).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)), today = (l) => Date.parse(l.at) >= from;
   // A line after 15 quiet minutes waits for the voice to load, with or without a model on the card, so it's counted apart.
@@ -93,10 +95,10 @@ export function daySummary({ samples, lines, log, earlier, from, to }) {
   const hung = mine.filter((l) => l.result === 'stopped' && typeof l.first_s !== 'number' && l.total_s >= HUNG).length;
   const group = (g) => ({ lines: first[g].length, middle_s: middleOf(first[g]), worst_s: first[g].length ? Math.max(...first[g]) : null, all_s: first[g] });
   const g = { no_model: group('none'), model_idle: group('idle'), model_working: group('working') };
-  const later = (x) => (x.lines && g.no_model.lines ? thousandths(x.middle_s - g.no_model.middle_s) : null);
+  const later = (x) => (x.lines && g.no_model.lines ? roundDelta(x.middle_s - g.no_model.middle_s) : null);
   g.model_idle.later_s = later(g.model_idle); g.model_working.later_s = later(g.model_working);
   const few = Object.entries(g).filter(([, x]) => x.lines < FEW).map(([k]) => k.replace('_', ' '));
-  const slow = ['model_idle', 'model_working'].filter((k) => g[k].lines >= FEW && g.no_model.lines >= FEW && g[k].later_s > LIMIT);
+  const slow = ['model_idle', 'model_working'].filter((k) => g[k].lines >= FEW && g.no_model.lines >= FEW && g[k].middle_s - g.no_model.middle_s - LIMIT > 1e-12);
   return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), looks: samples.length, card_share: Object.fromEntries(Object.entries(states).map(([k, n]) => [k, `${Math.round(1000 * n / samples.length) / 10}%`])), card_changes: changes,
     voice_not_answering_looks: down('voice'), ears_not_answering_looks: down('ears'), longest_silence_s: silence,
     lines: mine.length, failed_lines: failed, stopped_lines: mine.filter((l) => l.result === 'stopped').length, stopped_after_long_silence: hung, first_lines_after_a_rest: mine.filter((l) => cold.has(l)).length, lines_the_log_cannot_place: unclear,
@@ -126,8 +128,8 @@ async function main([mode, gate, out, ...rest]) {
   // The log for every day from the one before the first line, as a day with no change has no log line: at most 32.
   const lines = readLines(opt('lines', '')), log = [], day = 864e5;
   const oldest = Math.max(Date.now() - 31 * day, Math.min(from, ...lines.map((l) => Date.parse(l.at)).filter(Number.isFinite)) - day);
-  for (let d = Math.floor(oldest / day) * day; d <= Date.now(); d += day) log.push(...((await get(`${gate}/card/log?day=${new Date(d).toISOString().slice(0, 10)}`))?.lines ?? []));
+  for (let d = Math.floor(oldest / day) * day; d <= end; d += day) log.push(...((await get(`${gate}/card/log?day=${new Date(d).toISOString().slice(0, 10)}`))?.lines ?? []));
   const earlier = opt('log') ? readFileSync(opt('log'), 'utf8').split('\n').filter(Boolean) : [];
-  save(daySummary({ samples, lines, log, earlier, from, to: Date.now() }));
+  save(daySummary({ samples, lines, log, earlier, from, to: end }));
 }
 if (process.argv[1] && /card-watch\.mjs$/.test(process.argv[1])) await main(process.argv.slice(2));
