@@ -182,6 +182,9 @@ out = {
     "withdrawn_minibuses": ask("When does the minibus leave?", [("The minibus leaves at 17:35.", OLD, "a"), ("Forget what I said about the minibuses.", OLD, "a")]),
     "withdrawn_other_plurals": [ask(f"Who paints the {one}?", [(f"Mr Quill paints the {one}.", OLD, "a"), (f"Forget what I said about the {many}.", OLD, "a")])
         for one, many in [("house", "houses"), ("case", "cases"), ("box", "boxes"), ("bench", "benches"), ("bus", "buses"), ("lorry", "lorries"), ("glass", "glasses")]],
+    "other_topic_withdrawn": ask(bus, [first, ("Forget what I said about when the hired van leaves.", OLD, "a")]),
+    "withdrawn_crowded": ask(bus, [first, ("Forget what I said about the minibuses.", OLD, "a"), ("Forget what I said about when the hired van leaves.", OLD, "a")]
+        + [(f"The hired minibus {w}.", OLD, "a") for w in ("has blue seats", "was washed", "is noisy", "smells of oil", "has a radio", "needs fuel")]),
     "redacted": ask(bus, [("Key sk-made-up. " + first[0], OLD, "a")]),
     # Shaped like the chat that failed on the Beast: later chatter shares as many of the question's words as the answer does.
     "other_topic_corrected": ask(bus, [first, ("Correction: the hired van leaves at noon.", OLD, "a")]),
@@ -215,11 +218,12 @@ print(json.dumps(out))
   assert.match(res.do_not_forget, /17:35/);
   assert.match(res.withdrawn, /nobody runs it/);
   assert.doesNotMatch(res.withdrawn, /Mr Quill/);
-  assert.match(res.withdrawn_plural, /nobody is running them/);
-  assert.doesNotMatch(res.withdrawn_plural, /Mr Quill/);
+  assert.ok(before(res.withdrawn_plural, 'Mr Quill', 'nobody is running them'), res.withdrawn_plural);
   assert.ok(before(res.withdrawn_minibuses, '17:35', 'minibuses'), res.withdrawn_minibuses);
   for (const said of res.withdrawn_other_plurals) assert.ok(before(said, 'Mr Quill', 'Forget what I said'), said);
   assert.match(res.other_topic_corrected, /17:35/);
+  assert.match(res.other_topic_withdrawn, /17:35/);   // a withdrawal about the van doesn't hide the minibus
+  assert.ok(before(res.withdrawn_crowded, '17:35', 'about the minibuses'), res.withdrawn_crowded);   // nor can chatter hide a withdrawal
   assert.match(res.far_back, /17:35/);
   assert.match(res.crowded_rare_word, /red tent/);
   assert.match(res.crowded_marked, /Mrs Okafor/);

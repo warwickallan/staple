@@ -4,6 +4,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 
 # No other session, parent, API payload, assistant text, tool result or summary.
@@ -33,6 +34,7 @@ _FIGURE = re.compile(r"\d|\b(noon|midday|midnight|(mon|tues|wednes|thurs|fri|sat
 _CUT = re.compile(r"(?<=[.!?])(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bSt\.)(?<!\bRev\.)(?<!\bProf\.)\s+|[\r\n]+")
 def _words(text):
     return set(re.findall(r"[^\W_]{3,}",text.casefold())) - _STOP
+@lru_cache(maxsize=8192)
 def _stem(w):
     if len(w)>3 and w.endswith("s") and not w.endswith(("ss","us")): w=w[:-1]
     if len(w)>3 and w.endswith("e"): w=w[:-1]
@@ -49,6 +51,8 @@ def recall(home, sid, question):
     words=_terms(question)
     if not words:
         return ""
+    # Each word's unchanging start, so a message that holds none of them is passed over cheaply.
+    starts=[w[:-1] if w.endswith("i") else w for w in words]
     home=Path(home).resolve()
     db=home/'state.db'
     if home.name!='jarvis' or db.is_symlink() or not db.is_file():
@@ -74,12 +78,17 @@ def recall(home, sid, question):
                 continue
             scanned+=len(text)
             seen.add(text)
+            folded=text.casefold()
+            if not any(s in folded for s in starts):
+                continue
             clean=None
             for at,line in reversed(list(enumerate(_CUT.split(text)))):
                 line=line.strip()
-                if not 5<=len(line)<=350 or line.endswith('?') or _RISK.search(line):
+                if not 5<=len(line)<=350 or line.endswith('?'):
                     continue
                 match=words & _terms(line)
+                if not match or _RISK.search(line):
+                    continue
                 for w in match:
                     common[w]+=1
                 same_topic=len(match)>=2 or (len(words)==1 and bool(match))
@@ -100,9 +109,9 @@ def recall(home, sid, question):
                     newer.append((match,marked,mid,at,line))
                 else:
                     hits.setdefault(line,(match,marked,mid,at))
-                # A plain correction or withdrawal ends the search: nothing older is handed over. That needs the question's
-                # own words, so a correction about the hired van doesn't hide when the hired minibus leaves.
-                if final and (match==words or (same_topic and _WITHDRAW.search(line))):
+                # A plain correction or withdrawal ends the search: nothing older is handed over. That needs every word of the
+                # question, so one about the hired van doesn't hide when the hired minibus leaves.
+                if final and match==words:
                     done=True
                     break
             if done:
@@ -123,6 +132,12 @@ def recall(home, sid, question):
         item=json.dumps({"row":mid,"quote":line},ensure_ascii=False)
         if len(kept)<3 and size+len(item)<=800:
             kept.append((mid,at,item));size+=len(item)
+    # Room is kept apart for up to three withdrawals said after something quoted here, so chatter can't push one out
+    # and leave what it withdrew standing.
+    if kept:
+        first=min(kept)[0];have={mid for mid,_,_ in kept}
+        gone=[(score,mid,at,line) for line,(score,mid,at) in hits.items() if mid>first and mid not in have and _WITHDRAW.search(line)]
+        kept+=[(mid,at,json.dumps({"row":mid,"quote":line},ensure_ascii=False)) for score,mid,at,line in sorted(gone,reverse=True)[:3]]
     # Room is kept apart for the newest best match still in view, if it came after something quoted here.
     later=max((n for n in newer if n[1]>min(kept)[0]),default=None) if kept else None
     if later and len(later[3])<=350:
