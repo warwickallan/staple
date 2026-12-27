@@ -527,6 +527,25 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       expect(await open()).toEqual([id]);
     });
 
+    it.each([
+      ["wording", (p: any) => { p.questions[0].prompt = p.questionSet.questions[0].prompt = "Which colour should the front door be?"; }],
+      ["choices", (p: any) => { p.questions[0].options[0].label = p.questionSet.questions[0].options[0].label = "Red"; }],
+    ])("refuses the old answer when an ordinary question's %s changed before the press", async (_what, change) => {
+      const id = (await ask(SMALL)).body.id;
+      const wording = await wordingOf(id);
+      const s = await screen();
+      const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id));
+      const payload = structuredClone(row!.payload) as any;
+      change(payload);
+      await db.update(issueThreadInteractions).set({ payload }).where(eq(issueThreadInteractions.id, id));
+      const refused = await s.answer({ id, wording, choice: "choice_1" });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toContain("changed after you opened it");
+      expect(await open()).toEqual([id]);
+      // Shown again as it now stands, it can be answered.
+      expect((await s.answer({ id, wording: await wordingOf(id), choice: "choice_1" })).status).toBe(200);
+    });
+
     it("its key does nothing else: no list, no approval, no phone answer; and a phone's key isn't a screen's", async () => {
       const id = (await ask(SMALL)).body.id;
       const wording = await wordingOf(id);
@@ -559,7 +578,9 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       expect((await request(as(f.asker)).delete(url)).status).toBe(403);
       expect((await request(board()).delete(url)).status).toBe(200);
       expect((await request(board()).get(url)).body.revokedAt).not.toBeNull();
-      expect((await s.answer({ id, wording, choice: "choice_1" })).status).toBe(403);
+      const refused = await s.answer({ id, wording, choice: "choice_1" });
+      expect(refused.status).toBe(403);
+      expect(refused.body.error).toBe("This screen was switched off on the board, so nothing was saved");
       expect(await open()).toEqual([id]);
     });
 

@@ -355,7 +355,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
       throw unauthorized("Unknown phone device");
     }
     if (device.revokedAt !== null) {
-      throw forbidden("Phone device has been revoked");
+      throw isAnswerScreen(device)
+        ? forbidden("This screen was switched off on the board, so nothing was saved", { code: "screen_switched_off" })
+        : forbidden("Phone device has been revoked");
     }
     if (isAnswerScreen(device) !== (input.keyKind === "answer")) {
       throw forbidden(isAnswerScreen(device) ? "This screen can only save answers to ordinary questions" : "This is for answer screens only");
