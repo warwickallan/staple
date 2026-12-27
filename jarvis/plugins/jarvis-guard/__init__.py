@@ -294,7 +294,7 @@ def register(ctx) -> None:
         # and a failure here only means nothing is added.
         try:
             from .thread_recall import recall
-            evidence = recall(_hermes_home(), session_id, clean_text)
+            evidence = recall(_hermes_home(), session_id, intent.trailing_text or clean_text)
             if evidence:
                 note += "\n" + evidence
         except Exception as exc:

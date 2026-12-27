@@ -161,6 +161,7 @@ def ask(question, rows, sid="a", profile="jarvis"):
 OLD, VIEW = False, True
 bus = "When does the hired minibus leave?"
 first = ("The hired minibus leaves at 17:35.", OLD, "a")
+chatter = ["The parish clerk measured", "The allotment group moved", "The committee painted", "A neighbour tidied", "The school borrowed"]
 out = {
     "found": ask(bus, [first]),
     "in_view_only": ask(bus, [(first[0], VIEW, "a")]),
@@ -178,6 +179,18 @@ out = {
     "do_not_forget": ask(bus, [first, ("Do not forget the hired minibus is blue.", OLD, "a")]),
     "withdrawn": ask("Who runs the tombola stall?", [("Mr Quill runs the tombola stall.", OLD, "a"), ("Forget what I said about the tombola stall, nobody runs it.", OLD, "a")]),
     "redacted": ask(bus, [("Key sk-made-up. " + first[0], OLD, "a")]),
+    # Shaped like the chat that failed on the Beast: later chatter shares as many of the question's words as the answer does.
+    "other_topic_corrected": ask(bus, [first, ("Correction: the hired van leaves at noon.", OLD, "a")]),
+    "crowded_same_words": ask("What time is the hired minibus?", [first] + [(f"The hired minibus {w}.", OLD, "a") for w in ("has blue seats", "was washed", "is noisy", "smells of oil")]),
+    "far_back": ask(bus, [first] + [(f"Note {i} about the garden.", OLD, "a") for i in range(200)]),
+    "short_title": ask("Who runs the tombola stall?", [("Notes for today. Mr. Quill runs the tombola stall. Thanks.", OLD, "a")]),
+    "crowded_rare_word": ask("Which tent holds the tombola stall?", [("The tombola is in the red tent.", OLD, "a")] + [(f"{who} the tombola stall.", OLD, "a") for who in chatter]),
+    "crowded_marked": ask("Who is the judge?", [("Actually the judge is Mrs Okafor.", OLD, "a")] + [(f"The judge liked cake {n}.", OLD, "a") for n in ("one", "two", "three", "four")]),
+    "plural": ask("Where does the minibus park?", [("The minibus parks behind the chapel.", OLD, "a")]),
+    "crowded": ask("What time does the hired minibus leave?", [("The hired minibus leaves at 16:00 from Platform Six.", OLD, "a"), ("The hired minibus now leaves at 17:35 from Platform Six.", OLD, "a")]
+        + [(f"{who} the minibus seats for the third time.", OLD, "a") for who in chatter] + [("My sister counted the minibus seats for the third time.", VIEW, "a")]),
+    "crowded_change_in_view": ask("What time does the hired minibus leave?", [("The hired minibus leaves at 16:00 from Platform Six.", OLD, "a")]
+        + [(f"{who} the minibus seats for the third time.", OLD, "a") for who in chatter] + [("The hired minibus now leaves at 17:35 from Platform Six.", VIEW, "a"), ("My sister counted the minibus seats for the third time.", VIEW, "a")]),
 }
 print(json.dumps(out))
 `);
@@ -198,6 +211,44 @@ print(json.dumps(out))
   assert.match(res.do_not_forget, /17:35/);
   assert.match(res.withdrawn, /nobody runs it/);
   assert.doesNotMatch(res.withdrawn, /Mr Quill/);
+  assert.match(res.other_topic_corrected, /17:35/);
+  assert.match(res.far_back, /17:35/);
+  assert.match(res.crowded_rare_word, /red tent/);
+  assert.match(res.crowded_marked, /Mrs Okafor/);
+  assert.match(res.plural, /behind the chapel/);
+  assert.match(res.short_title, /"Mr\. Quill runs the tombola stall\."/);
+  assert.match(res.crowded_same_words, /17:35/);
+  assert.ok(before(res.crowded, '16:00', '17:35'), res.crowded);
+  assert.ok(before(res.crowded_change_in_view, '16:00', '17:35'), res.crowded_change_in_view);
+});
+
+test('jarvis-guard: a question asked while switching brains is looked up without the switching words (#321)', () => {
+  const res = runPythonTest(`
+import importlib.util, json, sys, tempfile
+from pathlib import Path
+folder = Path("jarvis/plugins/jarvis-guard").resolve()
+spec = importlib.util.spec_from_file_location("guard", folder / "__init__.py", submodule_search_locations=[str(folder)])
+guard = importlib.util.module_from_spec(spec); sys.modules["guard"] = guard; spec.loader.exec_module(guard)
+import guard.thread_recall as thread_recall
+
+class Context:
+    hooks = {}
+    def get_config(self, key, default): return default
+    def register_hook(self, key, fn, **kw): self.hooks[key] = fn
+    def __getattr__(self, name): return lambda *a, **kw: None
+
+asked = []
+thread_recall.recall = lambda home, sid, question: asked.append(question) or ""
+with tempfile.TemporaryDirectory() as d:
+    guard._hermes_home = lambda: Path(d)
+    guard._current_provider_and_model = lambda *a: ("claude-subscription-directsdk-experimental", "claude-sonnet-5-5")
+    guard._switch_live_brain = lambda *a, **kw: (True, "")
+    guard.register(Context())
+    for text in ("Switch to Gemini and who is the plumber?", "Who is the plumber?"):
+        Context.hooks["pre_llm_call"](session_id="a", user_message=text)
+print(json.dumps(asked))
+`);
+  assert.deepEqual(res, ['who is the plumber?', 'Who is the plumber?']);
 });
 
 test('jarvis-guard usage_guard: tracks JSONL usage, refuses paid routes and caps', () => {

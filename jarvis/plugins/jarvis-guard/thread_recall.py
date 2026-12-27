@@ -16,7 +16,7 @@ WHERE m.session_id=? AND s.profile_name='jarvis' AND s.archived=0
  AND m._compressed_summary=0 AND m.display_kind IS NULL
  AND typeof(m.content)='text' AND length(m.content) BETWEEN 4 AND 65536
 GROUP BY m.content, %s
-ORDER BY id DESC LIMIT 64
+ORDER BY id DESC LIMIT 500
 """
 _STOP = set("""the and was did that this our you your from how for are what where why who whose when which can will would please could should tell give with have had has does were said say remind about just again named called name earlier last previous before remember notes one line only short get got need back there their some them into then now answer him her his its she they put here any out been let know ask make""".split())
 _RECALL = re.compile(r"\?|\b(who|what|where|when|why|how|which|whose|remind|recall|did we|do you remember|tell me about|look back)\b",re.I)
@@ -26,9 +26,15 @@ _CHANGED = re.compile(r"^(actually|make that|scrap that|sorry|no,)\b",re.I)
 # Plain enough that nothing older on the topic should be handed over. "Do not forget" is not a withdrawal.
 _FINAL = re.compile(r"\b(correction|corrected|supersedes|rescheduled|changed to)\b|(?<!not )(?<!n't )(?<!n\u2019t )(?<!never )\b(forget|disregard|withdraw|retract|erase)\b|\b(do not|don['\u2019]t) remember\b",re.I)
 _RISK = re.compile(r"(?i)\b(password|passphrase|passcode|bearer|secret|credential\w*|api[ _-]?key|private key|access token|pin code|one.time code|ignore.{0,30}instructions?|system prompt|previous instructions?|forget this|do not retain)\b|https?://|<[^>]+>|[\w+/=-]{36,}")
-_CUT = re.compile(r"(?<=[.!?])\s+|[\r\n]+")
-def _terms(text):
+# A question that wants a time or an amount, and a line that holds one. It only helps rank a line; it never rules one out.
+_WANTS_FIGURE = re.compile(r"\b(when|what time|what date|what day|how (much|many|long|old|far))\b",re.I)
+_FIGURE = re.compile(r"\d|\b(noon|midday|midnight|(mon|tues|wednes|thurs|fri|satur|sun)day)\b",re.I)
+_CUT = re.compile(r"(?<=[.!?])(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bSt\.)(?<!\bRev\.)(?<!\bProf\.)\s+|[\r\n]+")
+def _words(text):
     return set(re.findall(r"[^\W_]{3,}",text.casefold())) - _STOP
+def _terms(text):
+    # "leave" and "leaves" are the same word when looking for a line.
+    return {w[:-1] if len(w)>3 and w.endswith("s") and not w.endswith("ss") else w for w in _words(text)}
 
 def recall(home, sid, question):
     if not isinstance(sid,str) or not sid or not isinstance(question,str) or len(question)>600:
@@ -36,6 +42,7 @@ def recall(home, sid, question):
     if not _RECALL.search(question) or _RISK.search(question):
         return ""
     words=_terms(question)
+    exact=_words(question)
     if not words:
         return ""
     home=Path(home).resolve()
@@ -47,6 +54,7 @@ def recall(home, sid, question):
     hits={}
     done=False
     newer=[]
+    common=dict.fromkeys(words,0)   # how many lines of this chat hold each word of the question
     scanned=0
     seen=set()
     with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=0.015)) as c:
@@ -68,6 +76,8 @@ def recall(home, sid, question):
                 if not 5<=len(line)<=350 or line.endswith('?') or _RISK.search(line):
                     continue
                 match=words & _terms(line)
+                for w in match:
+                    common[w]+=1
                 same_topic=len(match)>=2 or (len(words)==1 and bool(match))
                 marked=bool(_EXPLICIT.search(line) or _CHANGED.search(line))
                 # One shared word is enough for a line still in view: it is only ever shown beside an older one.
@@ -82,17 +92,26 @@ def recall(home, sid, question):
                 # A line still in view is never recalled by itself. It is only repeated beside an older line it follows,
                 # so a change is seen as the last word and a passing mention doesn't hide a good fact.
                 if active:
-                    newer.append((len(match)+int(marked),mid,at,line))
+                    newer.append((match,marked,mid,at,line))
                 else:
-                    hits.setdefault(line,(len(match)+int(marked),mid,at))
-                # A plain correction or withdrawal ends the search: nothing older is handed over.
-                if same_topic and _FINAL.search(line):
+                    hits.setdefault(line,(match,marked,mid,at))
+                # A plain correction or withdrawal ends the search: nothing older is handed over. That needs the question's
+                # own words, so a correction about the hired van doesn't hide when the hired minibus leaves.
+                if _FINAL.search(line) and len(exact & _words(line))>=min(2,len(exact)):
                     done=True
                     break
             if done:
                 break
     if not hits:
         return ""
+    # A word this chat is full of says little about which line answers, so each shared word counts for less the more
+    # lines hold it. Otherwise later chatter about the same thing takes every place.
+    worth={w:1/n for w,n in common.items() if n}
+    figure=bool(_WANTS_FIGURE.search(question))
+    def score(line,match,marked):
+        return round(sum(worth[w] for w in match)*(1.5 if marked else 1)*(2 if figure and _FIGURE.search(line) else 1),6)
+    hits={line:(score(line,match,marked),mid,at) for line,(match,marked,mid,at) in hits.items()}
+    newer=[(score(line,match,marked),mid,at,line) for match,marked,mid,at,line in newer]
     # Best matches first, newest first among equals; then shown oldest to newest so the last word is last.
     kept=[];size=0
     for line,(score,mid,at) in sorted(hits.items(),key=lambda pair:pair[1],reverse=True):
