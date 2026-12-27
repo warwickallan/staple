@@ -17,6 +17,20 @@ const READY = 'ready:35b', CODER = 'coder:30b', SMALL = 'small:4b', TINY = 'sear
 const T = { every: 0.05, lease: 1.5, renew: 0.3, quiet: 0.6, silent: 0.8, start: 0.3, idle: 0.3, linger: 0.1, hold: 1.5, wait: 6, doubt: 0.3, unused: 1, overstay: 2.5, tight: 0.3 };
 const sleep = (s) => new Promise((ok) => setTimeout(ok, s * 1000));
 const secs = () => Date.now() / 1000;
+// Everything a test must stop or delete afterwards. The newest goes first, so a program has gone before the folder it writes in, and one
+// that fails doesn't stop the rest: Node's own t.after runs the oldest first and skips the others after a failure, which left programs running (GH-475).
+const tidying = new WeakMap();
+function after(t, job) {
+  if (!tidying.has(t)) {
+    const jobs = []; tidying.set(t, jobs);
+    t.after(async () => {
+      const failed = [];
+      while (jobs.length) try { await jobs.pop()(); } catch (e) { failed.push(e); }
+      if (failed.length) throw failed.length === 1 ? failed[0] : new AggregateError(failed, failed.map((e) => e.message).join('; '));
+    });
+  }
+  tidying.get(t).push(job);
+}
 const send = (url, b, more = {}) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b), ...more });
 
 // What the rule relies on in Ollama, each seen on the real one on 26 Dec 2026: a load takes time and is dropped if its caller
@@ -56,12 +70,14 @@ async function fakeOllama(t) {
     v.until = secs() + v.lease; say({ ok: true });
   }).listen(0, '127.0.0.1');
   await new Promise((ok) => s.once('listening', ok));
-  t.after(() => { s.close(); s.closeAllConnections(); });
+  after(t, () => { s.close(); s.closeAllConnections(); });
   return Object.assign(o, { url: `http://127.0.0.1:${s.address().port}` });
 }
 
 async function setUp(t, { model = READY, times = {} } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ready-')), at = (n) => path.join(dir, n), o = await fakeOllama(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ready-')), at = (n) => path.join(dir, n);
+  after(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const o = await fakeOllama(t);
   const x = { dir, at, o, other: 700, blind: false, seen: [], dead: false };
   x.set = (m) => fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: m, needs_mib: 13100, spare_mib: 1500 }));
   x.game = (on) => fs.writeFileSync(at('guard-state.json'), JSON.stringify({ gaming: on, remote_block: false }));
@@ -76,8 +92,7 @@ async function setUp(t, { model = READY, times = {} } = {}) {
     x.url = `http://127.0.0.1:${g.server.address().port}`;
   };
   x.stop = () => { x.gate.card.stop(); x.gate.card.ollama.stopLoading(); x.gate.server.close(); x.gate.server.closeAllConnections(); };
-  await x.start();
-  t.after(() => { x.stop(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  await x.start(); after(t, () => x.stop());
   const state = () => JSON.stringify([x.gate.card.show(), [...o.loaded.keys()], o.loading]);
   x.until = async (what, s = 6) => { const end = secs() + s; while (secs() < end) { if (await what()) return; await sleep(0.01); } assert.fail(`didn't happen in ${s} s: ${state()}`); };
   x.never = async (what, s) => { const end = secs() + s; while (secs() < end) { assert.ok(!(await what()), state()); await sleep(0.01); } };
@@ -173,7 +188,7 @@ test('a job may ask for the ready model itself, and has it alone', async (t) => 
   const x = await setUp(t); x.o.unload_s = 0.2; await x.ready();
   await x.until(async () => (await x.turn('A', READY)).go, 3);
   await send(`${x.o.url}/api/generate`, { model: READY });                                               // the job's own load
-  const beat = setInterval(() => x.turn('A', READY, true), 200); t.after(() => clearInterval(beat));
+  const beat = setInterval(() => x.turn('A', READY, true), 200); after(t, () => clearInterval(beat));
   const call = x.call(CODER); await x.never(() => !x.o.has(READY), T.hold); assert.ok(!x.o.has(CODER));
   clearInterval(beat); await x.done('A'); assert.equal((await call).status, 200);
   await x.ready(); assert.deepEqual(x.o.clash, []);
@@ -253,7 +268,7 @@ test('a model left loaded from outside is unloaded when unused for a while, and 
 test('a model somebody keeps using past the gate goes too, after longer', async (t) => {
   const x = await setUp(t); await x.ready();
   const outside = () => send(`${x.o.url}/api/generate`, { model: SMALL, keep_alive: -1 });
-  await outside(); const began = secs(), use = setInterval(() => { if (x.o.has(SMALL)) outside(); }, 200); t.after(() => clearInterval(use));
+  await outside(); const began = secs(), use = setInterval(() => { if (x.o.has(SMALL)) outside(); }, 200); after(t, () => clearInterval(use));
   await x.never(() => !x.o.has(SMALL), T.overstay - 0.4);
   await x.until(() => !x.o.has(SMALL), 1); assert.ok(secs() - began >= T.overstay - 0.1);
 });
@@ -336,7 +351,7 @@ test('Ollama restarting brings the model back, but not during a game', async (t)
 
 test("a card, guard or setting that can't be read unloads it, keeps it off, and says so in one place", async (t) => {
   const x = await setUp(t, { times: { stale: 1 } });
-  const beat = setInterval(() => { if (!x.quietGuard) x.game(false); }, 100); t.after(() => clearInterval(beat));
+  const beat = setInterval(() => { if (!x.quietGuard) x.game(false); }, 100); after(t, () => clearInterval(beat));
   for (const [breaks, mends, words] of [
     [() => { x.blind = true; }, () => { x.blind = false; }, "can't read the graphics card"],
     [() => { x.quietGuard = true; }, () => { x.quietGuard = false; }, "can't read the game guard"],           // stopped: its last word gets old
@@ -496,7 +511,26 @@ test('a line is placed only when the log is sure', () => {
 });
 
 // The real files' own start-up
-const run = (t, cmd, args, env = {}) => { const p = spawn(cmd, args, { env: { ...process.env, ...env } }); p.text = ''; for (const s of [p.stdout, p.stderr]) s.on('data', (d) => { p.text += d; }); t.after(() => p.kill('SIGKILL')); return p; };
+const run = (t, cmd, args, env = {}) => { const p = spawn(cmd, args, { env: { ...process.env, ...env } }); p.text = ''; for (const s of [p.stdout, p.stderr]) s.on('data', (d) => { p.text += d; }); after(t, () => stopped(p)); return p; };
+const stopped = (p) => new Promise((ok) => { if (!p.pid || p.exitCode !== null || p.signalCode !== null) return ok(); p.once('exit', ok); p.kill('SIGKILL'); });
+
+test('a program still writing in the folder is stopped before the folder is deleted', async (t) => {
+  let dir, p;
+  await t.test('a test that starts one', async (t) => {
+    const x = await setUp(t); dir = x.dir;
+    after(t, () => sleep(0.3));                                                                          // time to write the folder back, if it was deleted first
+    p = run(t, process.execPath, ['-e', `const fs = require('fs'), d = process.argv[1] + '/busy'; for (let n = 0; ; n++) try { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(d + '/' + n % 500, ''); } catch {}`, dir]);
+    await x.until(() => fs.existsSync(x.at('busy/9')));
+  });
+  assert.ok(p.exitCode !== null || p.signalCode !== null, 'it has exited'); assert.ok(!fs.existsSync(dir), 'the folder has gone');
+});
+
+test('a clean-up that fails is reported, and the others still run', async () => {
+  const hooks = [], did = [], t = { after: (f) => hooks.push(f) };
+  after(t, () => did.push('first')); after(t, async () => { throw new Error('could not tidy'); }); after(t, () => did.push('last'));
+  assert.equal(hooks.length, 1); await assert.rejects(hooks[0](), /^Error: could not tidy$/); assert.deepEqual(did, ['last', 'first']);
+});
+
 const WIN = process.platform === 'win32' && 'the stand-in for nvidia-smi is a shell script';
 
 async function realGate(t, x) {
