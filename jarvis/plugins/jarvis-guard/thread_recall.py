@@ -24,7 +24,8 @@ _EXPLICIT = re.compile(r"\b(remember|note to self|decided|agreed|correction|impo
 # Someone changing their mind in ordinary words.
 _CHANGED = re.compile(r"^(actually|make that|scrap that|sorry|no,)\b",re.I)
 # Plain enough that nothing older on the topic should be handed over. "Do not forget" is not a withdrawal.
-_FINAL = re.compile(r"\b(correction|corrected|supersedes|rescheduled|changed to)\b|(?<!not )(?<!n't )(?<!n\u2019t )(?<!never )\b(forget|disregard|withdraw|retract|erase)\b|\b(do not|don['\u2019]t) remember\b",re.I)
+_WITHDRAW = re.compile(r"(?<!not )(?<!n't )(?<!n\u2019t )(?<!never )\b(forget|disregard|withdraw|retract|erase)\b|\b(do not|don['\u2019]t) remember\b",re.I)
+_FINAL = re.compile(r"\b(correction|corrected|supersedes|rescheduled|changed to)\b|"+_WITHDRAW.pattern,re.I)
 _RISK = re.compile(r"(?i)\b(password|passphrase|passcode|bearer|secret|credential\w*|api[ _-]?key|private key|access token|pin code|one.time code|ignore.{0,30}instructions?|system prompt|previous instructions?|forget this|do not retain)\b|https?://|<[^>]+>|[\w+/=-]{36,}")
 # A question that wants a time or an amount, and a line that holds one. It only helps rank a line; it never rules one out.
 _WANTS_FIGURE = re.compile(r"\b(when|what time|what date|what day|how (much|many|long|old|far))\b",re.I)
@@ -32,9 +33,12 @@ _FIGURE = re.compile(r"\d|\b(noon|midday|midnight|(mon|tues|wednes|thurs|fri|sat
 _CUT = re.compile(r"(?<=[.!?])(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bSt\.)(?<!\bRev\.)(?<!\bProf\.)\s+|[\r\n]+")
 def _words(text):
     return set(re.findall(r"[^\W_]{3,}",text.casefold())) - _STOP
+def _stem(w):
+    if len(w)>4 and re.search(r"(s|x|z|ch|sh)es$",w): w=w[:-2]
+    return w[:-1] if len(w)>3 and w.endswith("s") and not w.endswith(("ss","us")) else w
 def _terms(text):
-    # "leave" and "leaves" are the same word when looking for a line.
-    return {w[:-1] if len(w)>3 and w.endswith("s") and not w.endswith("ss") else w for w in _words(text)}
+    # "leave"/"leaves" and "minibus"/"minibuses" are the same word when looking for a line.
+    return {_stem(w) for w in _words(text)}
 
 def recall(home, sid, question):
     if not isinstance(sid,str) or not sid or not isinstance(question,str) or len(question)>600:
@@ -42,7 +46,6 @@ def recall(home, sid, question):
     if not _RECALL.search(question) or _RISK.search(question):
         return ""
     words=_terms(question)
-    exact=_words(question)
     if not words:
         return ""
     home=Path(home).resolve()
@@ -79,7 +82,8 @@ def recall(home, sid, question):
                 for w in match:
                     common[w]+=1
                 same_topic=len(match)>=2 or (len(words)==1 and bool(match))
-                marked=bool(_EXPLICIT.search(line) or _CHANGED.search(line))
+                final=bool(_FINAL.search(line))
+                marked=bool(_EXPLICIT.search(line) or _CHANGED.search(line) or final)
                 # One shared word is enough for a line still in view: it is only ever shown beside an older one.
                 if not same_topic and not (match and (marked or active)):
                     continue
@@ -97,7 +101,7 @@ def recall(home, sid, question):
                     hits.setdefault(line,(match,marked,mid,at))
                 # A plain correction or withdrawal ends the search: nothing older is handed over. That needs the question's
                 # own words, so a correction about the hired van doesn't hide when the hired minibus leaves.
-                if _FINAL.search(line) and len(exact & _words(line))>=min(2,len(exact)):
+                if final and (match==words or (same_topic and _WITHDRAW.search(line))):
                     done=True
                     break
             if done:

@@ -178,6 +178,8 @@ out = {
     "passing_mention": ask(bus, [first, ("The hired minibus needs a wash.", VIEW, "a")]),
     "do_not_forget": ask(bus, [first, ("Do not forget the hired minibus is blue.", OLD, "a")]),
     "withdrawn": ask("Who runs the tombola stall?", [("Mr Quill runs the tombola stall.", OLD, "a"), ("Forget what I said about the tombola stall, nobody runs it.", OLD, "a")]),
+    "withdrawn_plural": ask("Who runs the tombola stall?", [("Mr Quill runs the tombola stall.", OLD, "a"), ("Forget what I said about the tombola stalls, nobody is running them.", OLD, "a")]),
+    "withdrawn_minibuses": ask("When does the minibus leave?", [("The minibus leaves at 17:35.", OLD, "a"), ("Forget what I said about the minibuses.", OLD, "a")]),
     "redacted": ask(bus, [("Key sk-made-up. " + first[0], OLD, "a")]),
     # Shaped like the chat that failed on the Beast: later chatter shares as many of the question's words as the answer does.
     "other_topic_corrected": ask(bus, [first, ("Correction: the hired van leaves at noon.", OLD, "a")]),
@@ -211,6 +213,9 @@ print(json.dumps(out))
   assert.match(res.do_not_forget, /17:35/);
   assert.match(res.withdrawn, /nobody runs it/);
   assert.doesNotMatch(res.withdrawn, /Mr Quill/);
+  assert.match(res.withdrawn_plural, /nobody is running them/);
+  assert.doesNotMatch(res.withdrawn_plural, /Mr Quill/);
+  assert.ok(before(res.withdrawn_minibuses, '17:35', 'minibuses'), res.withdrawn_minibuses);
   assert.match(res.other_topic_corrected, /17:35/);
   assert.match(res.far_back, /17:35/);
   assert.match(res.crowded_rare_word, /red tent/);
