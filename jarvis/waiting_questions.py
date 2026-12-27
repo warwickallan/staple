@@ -67,4 +67,4 @@ def for_screen(approvals: Any, questions: Any) -> dict[str, Any]:
     old = [(_approval(a)) for a in asked or []]
     first = [q for q in old if q and (q["card"], q["question"].casefold()) not in same]
     missing = asked is None or (cards is None and not not_yet)
-    return {"ok": True, "questions": first + shown, "more": old.count(None), "note": PART if missing else ""}
+    return {"ok": True, "questions": first + shown, "more": old.count(None) + len(cards or []) - len(shown), "note": PART if missing else ""}
