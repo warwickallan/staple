@@ -994,6 +994,8 @@ export function rulesText() {
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
+   It refuses if GitHub would close an issue the PR doesn't say it closes, in a sentence of its own: quoting "fixes" beside a number is enough,
+   in the description or in a commit's message.
    The same rules govern ${Object.keys(REPOS).filter(r => r !== REPO).join(' and ')}: "brief|pr|ready|merge <owner/name>#<PR>".
    Issues live here, except MABEL's, CAP's and Commercial's: in a MABEL PR, "#n" is MABEL's own issue (theirs likewise) and "${REPO}#n" is one here.
    Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
@@ -1038,6 +1040,13 @@ export function github(env = process.env, run = exec, repo = REPO) {
         out.push(...items);
         if (items.length < 100) return out;
       }
+    },
+    // The issues GitHub will close when this PR merges (GH-443). The REST API doesn't give them.
+    closing(n) {
+      const [owner, name] = repo.split('/'), query = `query{repository(owner:"${owner}",name:"${name}"){pullRequest(number:${Number(n)}){closingIssuesReferences(first:100){totalCount nodes{number repository{nameWithOwner}}}}}}`;
+      const c = JSON.parse(run(read[0], [...read.slice(1), 'api', 'graphql', '-f', `query=${query}`])).data?.repository?.pullRequest?.closingIssuesReferences;
+      if (!Number.isInteger(c?.totalCount) || !Array.isArray(c.nodes)) throw new Error("GitHub didn't say which issues this PR closes");
+      return { total: c.totalCount, refs: c.nodes.filter(Boolean).map(i => `${i.repository.nameWithOwner}#${i.number}`) };
     },
     write(args) {
       if (!own.length) throw new Error('set STAPLE_GH to your own GitHub identity first; this never acts as Warwick');
@@ -1146,6 +1155,36 @@ export function ciOn(gh, sha) {
 // GitHub's merge message puts the branch name just before the title, so "gh-443-small-fixes" then "GH-443: ..." read as
 // "fixes GH-443" and closed the issue. A branch name ending in one of GitHub's closing words is left out of the message.
 export const mergeSubject = (n, branch) => (/(^|[^a-z])(clos(e|es|ed)|fix(es|ed)?|resolv(e|es|ed))$/i.test(branch ?? '') ? ['--subject', `Merge pull request #${n}`] : []);
+
+// GH-443: GitHub closes an issue when a description so much as quotes "fixes GH-443", even where the PR says "Part of" it.
+// A PR means to close an issue only when a sentence of its own says so: "Closes #8" at the start of a line, or after a full
+// stop, colon, semicolon, bar or dot. Quoted words and code don't count, nor does an issue it also says it is part of.
+const REF = String.raw`(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:#|\/issues\/)|#|GH-)(\d+)(?!\d)`, CLOSING = '(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)';
+export function meansToClose(body, repo = REPO) {
+  const own = String(body ?? '').replace(/<!--[\s\S]*?-->|^[ \t]*(```|~~~)[\s\S]*?^[ \t]*\1.*$|`[^`\n]*`|"[^"\n]*"|\u201c[^\u201d\n]*\u201d/gm, ' x ').replace(/^\s*>.*$/gm, '').replace(/\*\*|__/g, '');
+  const refs = text => [...text.matchAll(new RegExp(REF, 'gi'))].map(m => `${m[1] ?? repo}#${m[2]}`.toLowerCase());
+  const said = start => [...own.matchAll(new RegExp(`${start}:?\\s+${REF}(?:(?:\\s*,\\s*(?:and\\s+)?|\\s+and\\s+)(?:${CLOSING}:?\\s+)?${REF})*`, 'gim'))].flatMap(m => refs(m[0]));
+  const part = said('\\bpart of');
+  return said(`(?:^[ \\t]*(?:[-*+]\\s+)?|[.:;|\u00b7]\\s+)${CLOSING}`).filter(x => !part.includes(x));
+}
+// closing: GitHub's own list for the PR, as { total, refs: ["owner/name#n"] }.
+export function closingProblems({ pr, closing, repo = REPO }) {
+  if (closing.refs.length !== closing.total) return [`GitHub says merging this closes ${closing.total} issue(s) but names ${closing.refs.length} of them, so they can't be checked`];
+  const meant = meansToClose(pr.body, repo), show = x => (x.toLowerCase().startsWith(`${repo.toLowerCase()}#`) ? x.slice(repo.length) : x);
+  return closing.refs.filter(x => !meant.includes(x.toLowerCase())).map(x => `merging this would close ${show(x)}, and the PR doesn't say it means to. Reword the closing word beside ${show(x)} in the description, or unlink it under "Development" on the PR. If it should close, say "Closes ${show(x)}" in a sentence of its own, and not "Part of"`);
+}
+
+// GitHub also closes an issue when a commit that reaches the main branch has a closing word beside it, and leaves it off that
+// list. Quotes don't save it there, so every closing word counts. The PR's title goes into the merge commit, so it's read too.
+export function commitClosingProblems({ pr, commits, repo = REPO }) {
+  if (Number.isInteger(pr.commits) && commits.length !== pr.commits) return [`only ${commits.length} of the PR's ${pr.commits} commit messages could be read, so what they close can't be checked`];
+  const meant = meansToClose(pr.body, repo), out = new Map(), closes = new RegExp(`(?<![a-z])${CLOSING}:?\\s+${REF}`, 'gi');
+  for (const [where, text] of [...commits.map(c => [`commit ${c.sha.slice(0, 10)}`, c.commit.message]), ["the PR's title", pr.title]]) for (const m of (text ?? '').matchAll(closes)) {
+    const own = !m[1] || m[1].toLowerCase() === repo.toLowerCase(), key = `${own ? repo : m[1]}#${m[2]}`.toLowerCase(), show = own ? `#${m[2]}` : `${m[1]}#${m[2]}`;
+    if (!meant.includes(key) && !out.has(key)) out.set(key, `${where} says "${m[0].replace(/\s+/g, ' ')}", so merging this would close ${show}, and the PR doesn't say it means to. If it should close, say "Closes ${show}" in a sentence of its own in the description. If not, ${where.startsWith('commit') ? 'ask Marley: a pushed commit can\'t be reworded, so the work needs a new branch without that message' : 'reword the title'}`);
+  }
+  return [...out.values()];
+}
 
 // Is the repo's CI green for this commit? A repo with no CI relies on the checker's "Ran:" line instead (checkProblems).
 export function ciProblems(repo, ci) {
@@ -1330,6 +1369,8 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     const defaultBranch = x.pr.base?.repo?.default_branch ?? 'main';
     const basePrs = x.pr.base?.ref && x.pr.base.ref !== defaultBranch ? g.list(`pulls?state=all&head=${x.repo.split('/')[0]}:${x.pr.base.ref}`) : [];
     problems.push(...stackProblems({ pr: x.pr, basePrs, defaultBranch }));
+    if (g.closing) problems.push(...closingProblems({ pr: x.pr, closing: g.closing(n), repo: x.repo }));   // github() always has it
+    problems.push(...commitClosingProblems({ pr: x.pr, commits: g.list(`pulls/${n}/commits`), repo: x.repo }));
     if (problems.length) return say(problems);
     g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha, ...mergeSubject(n, x.pr.head.ref)]);
     console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? ' until this is released' : ''}.`);
