@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { meansToClose, closingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass } from './programme.mjs';
+import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
@@ -1043,18 +1043,33 @@ test('GH-443: the list is read from GitHub, and an answer without one stops the 
   for (const bad of [null, {}, { totalCount: 1 }]) assert.throws(() => github(env, reply(bad)).closing('5'), /didn't say which issues/);
 });
 
+test("GH-443: a commit's message, or the PR's title, can't close an issue the PR doesn't say it closes", () => {
+  const problems = (body, messages, more = {}) => commitClosingProblems({ pr: { body, title: 'GH-8: x', ...more }, commits: messages.map(message => ({ sha: SHA, commit: { message } })) });
+  assert.deepEqual(problems('Closes #8', ['GH-8: done\n\nCloses #8', 'fix GH-8']), [], 'the PR says so too');
+  for (const m of ['fixes #443', 'Tidy\n\nCloses: #443', 'it read as "fixes GH-443"', 'Merge branch gh-1-small-fixes\n\nGH-443: x', 'resolved warwickallan/staple#443', 'close https://github.com/warwickallan/staple/issues/443']) {
+    const p = problems('Part of #443', ['fine', m]); assert.equal(p.length, 1, m); assert.match(p[0], /^commit [0-9a-f]+ says .*would close #443, and the PR doesn't say it means to/, m);
+  }
+  for (const m of ['GH-443: a fix', 'Part of #443', 'prefix #443', 'fixes the list in #443', 'disclose #443', '']) assert.deepEqual(problems('Part of #443', [m]), [], m);
+  assert.equal(problems('Part of #443', ['fixes #443', 'fixes GH-443']).length, 1, 'said once for each issue');
+  assert.match(problems('Part of #443', [], { title: 'Fixes #443' })[0], /^the PR's title says/);
+  assert.match(problems('', ['one'], { commits: 300 })[0], /only 1 of the PR's 300/);
+});
+
 test('GH-443: merge refuses before anything is written when the wrong issue would close', () => {
-  const run = (body, closing) => {
+  const run = (body, closing, commits = []) => {
     const writes = [], pr = { number: 5, title: 'GH-259: rebuild', body: `${body}\n\nBuilt by: Keel (Opus)`, state: 'open', draft: false, changed_files: 1, created_at: '2026-12-19T18:00:00Z', head: { sha: SHA, ref: 'gh-259-rebuild' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
     const pass = say(`Cross-family check (Carbon, at \`${SHA.slice(0, 8)}\`): **PASS**\nRan: npm test, 115/115 pass`, 'carbon-wa[bot]');
     const brain = { repo: BRAIN, closing, get: p => (p === 'pulls/5' ? pr : null), write: args => { writes.push(args); return ''; },
-      list: p => (p.startsWith('pulls/5/files') ? [{ filename: 'src/core/rebuild.mjs' }] : p.startsWith('issues/5/comments') ? [pass] : p.startsWith('pulls?') ? [pr] : []) };
+      list: p => (p.startsWith('pulls/5/files') ? [{ filename: 'src/core/rebuild.mjs' }] : p.startsWith('issues/5/comments') ? [pass] : p.startsWith('pulls/5/commits') ? commits.map(message => ({ sha: SHA, commit: { message } })) : p.startsWith('pulls?') ? [pr] : []) };
     const go = () => main(['merge', 'brain#5'], { repo: REPO, get: p => (p === 'issues/259' ? issue({ number: 259 }) : null), list: () => [] }, () => brain);
     return { go: () => quietly(go), writes };
   };
   const wrong = run('It read as "fixes warwickallan/staple#443"', () => ({ total: 1, refs: [`${REPO}#443`] })), r = wrong.go();
   assert.equal(r.code, 1); assert.match(r.logs.join('\n'), /would close warwickallan\/staple#443/); assert.deepEqual(wrong.writes, []);
   const down = run('Part of warwickallan/staple#259', () => { throw new Error('HTTP 502'); }); assert.throws(down.go, /502/); assert.deepEqual(down.writes, []);
+  const none = () => ({ total: 0, refs: [] }), commit = run('Part of warwickallan/staple#259', none, ['A clean one', 'Tidy\n\nfixes warwickallan/staple#443']), c = commit.go();
+  assert.equal(c.code, 1); assert.match(c.logs.join('\n'), /would close warwickallan\/staple#443/); assert.deepEqual(commit.writes, []);
+  const fine = run('Closes warwickallan/staple#259', none, ['Fixes warwickallan/staple#259']); assert.equal(fine.go().code, 0); assert.equal(fine.writes.length, 1);
   const meant = run('Closes warwickallan/staple#259', () => ({ total: 1, refs: [`${REPO}#259`] })); assert.equal(meant.go().code, 0); assert.equal(meant.writes.length, 1);
 });
 
