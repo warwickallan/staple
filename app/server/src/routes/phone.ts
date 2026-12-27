@@ -33,6 +33,8 @@ const pairPhoneBodySchema = z
   })
   .strict();
 
+const pairScreenBodySchema = z.object({ screenName: z.string(), publicKey: z.string() }).strict();
+
 const decidePhoneBodySchema = z
   .object({
     id: z.string(),
@@ -49,6 +51,11 @@ const answerPhoneBodySchema = z
     choice: z.string().min(1).max(160).optional(),
     words: z.string().max(10_000).optional(),
   })
+  .strict();
+
+/** A screen sends one of the choices, pressed. Never words: those could be something it only thought it heard. */
+const answerScreenBodySchema = z
+  .object({ id: z.string(), wording: z.string().regex(/^[a-f0-9]{64}$/), choice: z.string().min(1).max(160) })
   .strict();
 
 const rawPhoneBody = express.raw({
@@ -207,14 +214,8 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
     approvalReviewPathWakes(db, heartbeat);
   const privateOnly = createPrivateNetworkGuard(options.deploymentExposure ?? "private");
 
-  router.post("/phone/pair", privateOnly, phoneBodyParser, async (req, res) => {
-    const rawBody = requireRawBody(req);
-    const parsedBody = parseJsonBody(req, rawBody);
-    const parsed = pairPhoneBodySchema.safeParse(parsedBody);
-    if (!parsed.success) {
-      throw badRequest("Invalid pairing request", parsed.error.flatten());
-    }
-    const result = await svc.pair(parsed.data);
+  async function pair(input: Parameters<typeof svc.pair>[0], res: Response) {
+    const result = await svc.pair(input);
     await logActivity(db, {
       companyId: result.companyId,
       actorType: "system",
@@ -230,6 +231,23 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
       },
     });
     res.status(201).json({ deviceId: result.deviceId, status: result.status });
+  }
+
+  router.post("/phone/pair", privateOnly, phoneBodyParser, async (req, res) => {
+    const parsed = pairPhoneBodySchema.safeParse(parseJsonBody(req, requireRawBody(req)));
+    if (!parsed.success) {
+      throw badRequest("Invalid pairing request", parsed.error.flatten());
+    }
+    await pair(parsed.data, res);
+  });
+
+  // GH-409: a browser that may save answers to ordinary questions, once a person has approved it on the board.
+  router.post("/phone/screen/pair", privateOnly, phoneBodyParser, async (req, res) => {
+    const parsed = pairScreenBodySchema.safeParse(parseJsonBody(req, requireRawBody(req)));
+    if (!parsed.success) {
+      throw badRequest("Invalid pairing request", parsed.error.flatten());
+    }
+    await pair({ deviceName: parsed.data.screenName, publicKey: parsed.data.publicKey, answersOnly: true }, res);
   });
 
   router.get("/phone/feed", privateOnly, phoneBodyParser, async (req, res) => {
@@ -398,7 +416,7 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
   });
 
   // GH-409: the owner's answer to an agent's question, signed behind the fingerprint like a decision.
-  router.post("/phone/answer", privateOnly, phoneBodyParser, async (req, res) => {
+  const answerRoute = (keyKind: "decide" | "answer"): RequestHandler => async (req, res) => {
     const rawBody = requireRawBody(req);
     const { device, ownerUserId } = await svc.authenticateRequest({
       deviceId: requireSingleHeader(req, "x-staple-device"),
@@ -407,9 +425,9 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
       method: req.method,
       pathWithQuery: req.originalUrl,
       rawBody,
-      keyKind: "decide",
+      keyKind,
     });
-    const parsed = answerPhoneBodySchema.safeParse(parseJsonBody(req, rawBody));
+    const parsed = (keyKind === "answer" ? answerScreenBodySchema : answerPhoneBodySchema).safeParse(parseJsonBody(req, rawBody));
     if (!parsed.success) {
       throw badRequest("Invalid answer", parsed.error.flatten());
     }
@@ -427,15 +445,19 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
           interactionKind: row.interaction.kind,
           interactionStatus: "answered",
           resolutionActorKind: "user",
-          via: "phone",
+          via: keyKind === "answer" ? "answer-screen" : "phone",
           phoneDeviceId: device.id,
           phoneDeviceName: device.deviceName,
-          decideKeyFingerprint: device.decideKeyFingerprint,
+          ...(keyKind === "answer"
+            ? { screenKeyFingerprint: device.publicKeyFingerprint }
+            : { decideKeyFingerprint: device.decideKeyFingerprint }),
         },
       });
     }
     res.json({ ok: true });
-  });
+  };
+  router.post("/phone/answer", privateOnly, phoneBodyParser, answerRoute("decide"));
+  router.post("/phone/screen/answer", privateOnly, phoneBodyParser, answerRoute("answer"));
 
   return router;
 }
@@ -556,6 +578,16 @@ export function phoneBoardRoutes(db: Db, options: PhoneRoutesOptions = {}) {
     now: options.now,
   });
   const privateOnly = createPrivateNetworkGuard(options.deploymentExposure ?? "private");
+
+  router.get("/phone/device/:deviceId", privateOnly, async (req, res) => {
+    assertBoard(req);
+    const device = await svc.getDeviceById(req.params.deviceId as string);
+    if (!device || !hasCompanyAccess(req, device.companyId)) {
+      res.status(404).json({ error: "Device not found" });
+      return;
+    }
+    res.json({ deviceId: device.id, name: device.deviceName, lastSeenAt: device.lastSeenAt, revokedAt: device.revokedAt });
+  });
 
   router.delete("/phone/device/:deviceId", privateOnly, async (req, res) => {
     assertBoard(req);

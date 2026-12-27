@@ -2,7 +2,9 @@
 // GH-409: a question for Warwick goes on a card with one command, and the answer comes back by itself. Code only, no AI.
 //
 //   node scripts/ask-warwick.mjs ask --as <you> --card STA-12 --question "..." --choice "Yes, tonight | Down for two minutes" --choice "Wait"
-//        --pick 1 --because "..." [--needed-by 2026-12-28T09:00:00Z] [--seen <id>,<id>]
+//        --pick 1 --because "..." [--needed-by 2026-12-28T09:00:00Z] [--seen <id>,<id>] [--ordinary yes]
+//        --ordinary yes lets Warwick answer it on a screen without a fingerprint, so only for something small that can be undone:
+//        never spending, deleting, a release, access, a key, or anything the Limits say to ask first.
 //   node scripts/ask-warwick.mjs waiting  --as <you>             every open question, and answers nobody has acted on yet
 //   node scripts/ask-warwick.mjs done     <id> "what you did" --as <you>
 //   node scripts/ask-warwick.mjs withdraw <id> "why" --as <you>
@@ -72,16 +74,18 @@ export function questionFrom(flags) {
   if (!Number.isInteger(pick) || pick < 1 || pick > choices.length) missing.push('--pick, the number of the choice you would make');
   if (!flags.because) missing.push('--because, why you would pick it');
   if (flags['needed-by'] && Number.isNaN(Date.parse(flags['needed-by']))) missing.push('a real date and time after --needed-by');
+  if (flags.ordinary !== undefined && flags.ordinary !== 'yes') missing.push('"yes" after --ordinary, or leave it out');
   if (missing.length) throw new Error(`Not asked. It needs:\n${missing.map(m => `- ${m}`).join('\n')}`);
   return { question: flags.question, choices, pick, because: flags.because,
     ...(flags['needed-by'] ? { neededBy: new Date(flags['needed-by']).toISOString() } : {}),
+    ...(flags.ordinary ? { ordinary: true } : {}),
     ...(flags.seen ? { seen: flags.seen.split(',').map(s => s.trim()).filter(Boolean) } : {}) };
 }
 
 export function describe(q) {
   if (!q.question) return `${q.id}: asked by ${q.askedBy?.name ?? 'someone'} on a private card you can't open (${q.state})`;
   const lines = [`${q.id} on ${q.card}, asked by ${q.askedBy?.name ?? 'someone'}: ${q.question}`];
-  if (q.answer) lines.push(`  Answered by ${q.answer.by ?? 'Warwick'} at ${q.answer.at}: ${q.answer.words}`);
+  if (q.answer) lines.push(`  Answered by ${q.answer.by ?? 'Warwick'}${q.answer.through ? `, through ${q.answer.through},` : ''} at ${q.answer.at}: ${q.answer.words}`);
   else if (q.state === 'closed') lines.push(`  Closed without an answer. ${q.why ?? ''}`.trimEnd());
   else lines.push(`  Open since ${q.askedAt}${q.neededBy ? `, needed by ${q.neededBy}` : ''}`);
   return lines.join('\n');
@@ -95,7 +99,7 @@ const keyOf = q => `${q.id}:${q.state}`;
 export function messageFor(q) {
   const finish = `When you've acted on it: node scripts/ask-warwick.mjs done ${q.id} "what you did" --as <you>`;
   if (q.private) return `${handle(q)} your question on ${q.card} ${q.answer ? 'has been answered' : 'was closed without an answer'}. The card is private, so read it there.\n${finish}`;
-  if (q.answer) return `${handle(q)} ${q.answer.by ?? 'Warwick'} answered your question on ${q.card}.\nYou asked: ${q.question}\nThe answer, word for word:\n${q.answer.words}\n\n${finish}`;
+  if (q.answer) return `${handle(q)} ${q.answer.by ?? 'Warwick'} answered your question on ${q.card}${q.answer.through ? `, through ${q.answer.through}` : ''}.\nYou asked: ${q.question}\nThe answer, word for word:\n${q.answer.words}\n\n${finish}`;
   return `${handle(q)} your question on ${q.card} was closed without an answer. ${q.why ?? ''}\nYou asked: ${q.question}\n${finish}`;
 }
 
@@ -177,7 +181,7 @@ async function runCarry(argv) {
 export async function run(argv, { boardFor = boardAs, log = console.log } = {}) {
   const [what, ...rest] = argv;
   if (what === 'ask') {
-    const { flags, words } = parseArgs(rest, ['as', 'card', 'question', 'pick', 'because', 'needed-by', 'seen'], ['choice']);
+    const { flags, words } = parseArgs(rest, ['as', 'card', 'question', 'pick', 'because', 'needed-by', 'seen', 'ordinary'], ['choice']);
     if (words.length) throw new Error(`I don't know what "${words[0]}" is for; put quotes round each answer. ${USAGE}`);
     const body = questionFrom(flags), reply = await boardFor(flags.as).ask(flags.card, body);
     if (!reply.alike) { log(`Asked. It's on ${reply.card} and in Warwick's list.\n${describe(reply)}`); return 0; }

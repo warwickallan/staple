@@ -19,10 +19,11 @@ import {
   phoneDevices,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
-import { ownerQuestionRoutes, phoneBodyParser, phoneClientRoutes } from "../routes/phone.js";
+import { ownerQuestionRoutes, phoneBoardRoutes, phoneBodyParser, phoneClientRoutes } from "../routes/phone.js";
 import { approvalService } from "../services/approvals.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { looksAlike } from "../services/owner-questions.js";
+import { parseP256PublicKey } from "../services/phone-crypto.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 describe("GH-409 which questions look the same", () => {
@@ -90,6 +91,7 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       }),
     );
     server.use("/api", ownerQuestionRoutes(db));
+    server.use("/api", phoneBoardRoutes(db, { deploymentExposure: "private" }));
     server.use(errorHandler);
     return server;
   }
@@ -152,6 +154,15 @@ describeDb("GH-409 questions for the owner, both ways", () => {
           .post("/api/phone/answer")
           .set("Content-Type", "application/json")
           .set(signed((key === "decide" ? decideKey : feedKey).privateKey, "POST", "/api/phone/answer", text))
+          .send(text);
+      },
+      screenAnswer(body: object) {
+        clock += 1000;
+        const text = JSON.stringify(body);
+        return request(server)
+          .post("/api/phone/screen/answer")
+          .set("Content-Type", "application/json")
+          .set(signed(decideKey.privateKey, "POST", "/api/phone/screen/answer", text))
           .send(text);
       },
     };
@@ -435,5 +446,127 @@ describeDb("GH-409 questions for the owner, both ways", () => {
   it("refuses to mark an open question as acted on", async () => {
     const id = (await ask()).body.id;
     expect((await request(as(f.asker)).post(`/api/issues/${f.card}/owner-questions/${id}/acted-on`).send({ did: "Went ahead" })).status).toBe(409);
+  });
+
+  describe("answers saved on a screen", () => {
+    const SMALL = { ...ASK, question: "Which colour should the shed door be?", choices: [{ label: "Blue" }, { label: "Green" }], ordinary: true };
+
+    async function screen({ approve = true } = {}) {
+      const key = keyPair();
+      const server = app(none);
+      const paired = await request(server).post("/api/phone/screen/pair").send({ screenName: "JARVIS's screen", publicKey: key.spki });
+      expect(paired.status).toBe(201);
+      const deviceId = paired.body.deviceId as string;
+      const [row] = await db.select().from(phoneDevices).where(eq(phoneDevices.id, deviceId));
+      if (approve) await approvalService(db).approve(row!.approvalId!, f.owner, "Mine");
+      const send = (method: "get" | "post", path: string, body?: object) => {
+        clock += 1000;
+        const text = body ? JSON.stringify(body) : "";
+        const time = String(Math.floor(clock / 1000));
+        const hash = createHash("sha256").update(text).digest("hex");
+        const req = request(server)[method](path).set({
+          "X-Staple-Device": deviceId,
+          "X-Staple-Time": time,
+          "X-Staple-Signature": sign("sha256", Buffer.from(`${method.toUpperCase()}\n${path}\n${time}\n${hash}`), key.privateKey).toString("base64"),
+        });
+        return body ? req.set("Content-Type", "application/json").send(text) : req;
+      };
+      return { deviceId, row: row!, send, answer: (body: object) => send("post", "/api/phone/screen/answer", body) };
+    }
+    const board = () => app({ type: "board", userId: f.owner, companyIds: [f.companyId], source: "session" } as Express.Request["actor"]);
+    const open = async () => (await waiting()).filter((q) => q.state === "open").map((q) => q.id);
+    const wordingOf = async (id: string) => (await (await phone()).feed()).find((q) => q.id === id)!.wording as string;
+
+    it("saves a pressed choice to an ordinary question, once, and says which screen it came through", async () => {
+      const id = (await ask(SMALL)).body.id;
+      const wording = await wordingOf(id);
+      const s = await screen();
+      expect((await s.answer({ id, wording, choice: "choice_1" })).status).toBe(200);
+      expect((await s.answer({ id, wording, choice: "choice_1" })).status).toBe(200);
+      expect((await s.answer({ id, wording, choice: "choice_2" })).status).toBe(409);
+      expect(await waiting()).toMatchObject([{ id, state: "answered", ordinary: true, answer: { choice: "choice_1", words: "Blue", by: "The Owner", through: "JARVIS's screen" } }]);
+      const log = (await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId))).filter((row) => row.action === "issue.thread_interaction_answered");
+      expect(log).toHaveLength(1);
+      expect(log[0]!.details).toMatchObject({ via: "answer-screen", phoneDeviceId: s.deviceId });
+      const [saved] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id));
+      expect((saved!.result as any).summaryMarkdown).toBe("Saved through JARVIS's screen.");
+    });
+
+    it("an answer from the phone names no screen", async () => {
+      const id = (await ask(SMALL)).body.id;
+      const p = await phone();
+      expect((await p.answer({ id, wording: (await p.feed())[0]!.wording, choice: "choice_1" })).status).toBe(200);
+      expect((await waiting())[0]!.answer.through).toBeNull();
+    });
+
+    it("the server refuses a question nobody marked as ordinary, and one on a private card", async () => {
+      const id = (await ask()).body.id;
+      const wording = await wordingOf(id);
+      const s = await screen();
+      const refused = await s.answer({ id, wording, choice: "choice_1" });
+      expect(refused.status).toBe(403);
+      expect(refused.body.error).toContain("Staple App");
+      expect(await open()).toEqual([id]);
+      await db.update(issues).set({ visibility: "private", createdByUserId: f.owner }).where(eq(issues.id, f.card));
+      const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id));
+      const payload = structuredClone(row!.payload) as any;
+      payload.ownerQuestion.ordinary = true;
+      await db.update(issueThreadInteractions).set({ payload }).where(eq(issueThreadInteractions.id, id));
+      expect((await s.answer({ id, wording, choice: "choice_1" })).status).toBe(403);
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0]!.status).toBe("pending");
+    });
+
+    it("saves nothing for words it heard, a choice that isn't there, or wording that has changed", async () => {
+      const id = (await ask(SMALL)).body.id;
+      const wording = await wordingOf(id);
+      const s = await screen();
+      expect((await s.answer({ id, wording, words: "blue I think" })).status).toBe(400);
+      expect((await s.answer({ id, wording })).status).toBe(400);
+      expect((await s.answer({ id, wording, choice: "choice_9" })).status).toBe(400);
+      expect((await s.answer({ id, wording: "0".repeat(64), choice: "choice_1" })).status).toBe(409);
+      expect(await open()).toEqual([id]);
+    });
+
+    it("its key does nothing else: no list, no approval, no phone answer; and a phone's key isn't a screen's", async () => {
+      const id = (await ask(SMALL)).body.id;
+      const wording = await wordingOf(id);
+      const s = await screen();
+      const other = await approvalService(db).create(f.companyId, { type: "request_board_approval", status: "pending", payload: { title: "Spend something" } } as any);
+      expect((await s.send("get", "/api/phone/feed")).status).toBe(403);
+      expect((await s.send("post", "/api/phone/decide", { id: other.id, decision: "approve" })).status).toBe(403);
+      expect((await s.send("post", "/api/phone/answer", { id, wording, choice: "choice_1" })).status).toBe(403);
+      expect((await approvalService(db).getById(other.id))!.status).toBe("pending");
+      expect(await open()).toEqual([id]);
+      // An older server knows nothing of screens. It reads these two columns as keys, and neither is one.
+      expect(parseP256PublicKey(s.row.publicKey)).toBeNull();
+      expect(parseP256PublicKey(s.row.decideKey)).toBeNull();
+      const p = await phone();
+      expect((await p.screenAnswer({ id, wording, choice: "choice_1" })).status).toBe(403);
+      expect(await open()).toEqual([id]);
+    });
+
+    it("works only after a person has approved it, and stops at once when it's switched off on the board", async () => {
+      const id = (await ask(SMALL)).body.id;
+      const wording = await wordingOf(id);
+      const s = await screen({ approve: false });
+      expect((await s.answer({ id, wording, choice: "choice_1" })).status).toBe(403);
+      const asked = (await approvalService(db).getById(s.row.approvalId!))!;
+      expect(asked.payload).toMatchObject({ kind: "phone_pair", answersOnly: true, title: "Let this screen save your answers?" });
+      await approvalService(db).approve(asked.id, f.owner, "Mine");
+      const url = `/api/phone/device/${s.deviceId}`;
+      expect((await request(board()).get(url)).body).toMatchObject({ name: "JARVIS's screen", revokedAt: null });
+      expect((await request(as(f.asker)).get(url)).status).toBe(403);
+      expect((await request(as(f.asker)).delete(url)).status).toBe(403);
+      expect((await request(board()).delete(url)).status).toBe(200);
+      expect((await request(board()).get(url)).body.revokedAt).not.toBeNull();
+      expect((await s.answer({ id, wording, choice: "choice_1" })).status).toBe(403);
+      expect(await open()).toEqual([id]);
+    });
+
+    it("a question is ordinary only when its asker says exactly that", async () => {
+      expect((await ask({ ...SMALL, ordinary: false })).status).toBe(400);
+      expect((await ask({ ...SMALL, ordinary: "yes" })).status).toBe(400);
+      expect((await ask()).body.ordinary).toBe(false);
+    });
   });
 });

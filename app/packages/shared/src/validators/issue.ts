@@ -1730,6 +1730,7 @@ const askUserQuestionsPayloadFields = {
     .object({
       because: z.string().trim().min(1).max(600),
       neededBy: z.string().datetime({ offset: true }).nullable().optional(),
+      ordinary: z.literal(true).optional(),
     })
     .strict()
     .optional(),
