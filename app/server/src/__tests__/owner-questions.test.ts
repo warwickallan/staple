@@ -7,6 +7,7 @@ import {
   activityLog,
   agentWakeupRequests,
   agents,
+  approvals,
   authUsers,
   companies,
   companyMemberships,
@@ -19,6 +20,7 @@ import {
   phoneDevices,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { approvalRoutes } from "../routes/approvals.js";
 import { ownerQuestionRoutes, phoneBoardRoutes, phoneBodyParser, phoneClientRoutes } from "../routes/phone.js";
 import { approvalService } from "../services/approvals.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -92,6 +94,7 @@ describeDb("GH-409 questions for the owner, both ways", () => {
     );
     server.use("/api", ownerQuestionRoutes(db));
     server.use("/api", phoneBoardRoutes(db, { deploymentExposure: "private" }));
+    server.use("/api", approvalRoutes(db));
     server.use(errorHandler);
     return server;
   }
@@ -499,7 +502,7 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       expect((await waiting())[0]!.answer.through).toBeNull();
     });
 
-    it("the server refuses a question nobody marked as ordinary, and one on a private card", async () => {
+    it("the server refuses a question nobody marked as ordinary, and answers for one on a private card as if it weren't there", async () => {
       const id = (await ask()).body.id;
       const wording = await wordingOf(id);
       const s = await screen();
@@ -512,7 +515,17 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       const payload = structuredClone(row!.payload) as any;
       payload.ownerQuestion.ordinary = true;
       await db.update(issueThreadInteractions).set({ payload }).where(eq(issueThreadInteractions.id, id));
-      expect((await s.answer({ id, wording, choice: "choice_1" })).status).toBe(403);
+      const absent = await s.answer({ id: randomUUID(), wording, choice: "choice_1" });
+      expect(absent.status).toBe(404);
+      const reply = (res: typeof absent) => ({ status: res.status, type: res.headers["content-type"], length: res.headers["content-length"], body: res.text });
+      // Marked ordinary or not, right wording or not, a choice that's there or not: nothing tells it apart.
+      for (const ordinary of [true, undefined]) {
+        payload.ownerQuestion.ordinary = ordinary;
+        await db.update(issueThreadInteractions).set({ payload }).where(eq(issueThreadInteractions.id, id));
+        for (const body of [{ wording, choice: "choice_1" }, { wording: "0".repeat(64), choice: "choice_1" }, { wording, choice: "choice_9" }]) {
+          expect(reply(await s.answer({ id, ...body }))).toEqual(reply(absent));
+        }
+      }
       expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0]!.status).toBe("pending");
     });
 
@@ -582,6 +595,34 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       expect(refused.status).toBe(403);
       expect(refused.body.error).toBe("This screen was switched off on the board, so nothing was saved");
       expect(await open()).toEqual([id]);
+    });
+
+    it("is let in only by a person who signed in: never by the built-in local board, and never on a request that was rewritten", async () => {
+      const id = (await ask(SMALL)).body.id;
+      const wording = await wordingOf(id);
+      const s = await screen({ approve: false });
+      const local = app({ type: "board", userId: "local-board", isInstanceAdmin: true, source: "local_implicit" } as Express.Request["actor"]);
+      const url = `/api/approvals/${s.row.approvalId}/approve`;
+      const refused = await request(local).post(url).send({});
+      expect(refused.status).toBe(403);
+      expect(refused.body.error).toBe("A person signed in to the board has to approve this screen");
+      expect((await approvalService(db).getById(s.row.approvalId!))!.status).toBe("pending");
+      // The same yes from someone signed in counts.
+      expect((await request(board()).post(url).send({})).status).toBe(200);
+      expect((await s.answer({ id, wording, choice: "choice_1" })).status).toBe(200);
+
+      const next = (await ask({ ...SMALL, question: "Who waters the pretend garden in June?" })).body.id;
+      const nextWording = await wordingOf(next);
+      // However it came to be approved, the built-in local board's name on it lets no screen in.
+      const byLocal = await screen({ approve: false });
+      await approvalService(db).approve(byLocal.row.approvalId!, "local-board", null);
+      expect((await byLocal.answer({ id: next, wording: nextWording, choice: "choice_1" })).status).toBe(403);
+      // Nor does a request changed so that it no longer said it was for a screen.
+      const rewritten = await screen({ approve: false });
+      await db.update(approvals).set({ payload: { title: "Something else" } }).where(eq(approvals.id, rewritten.row.approvalId!));
+      expect((await request(board()).post(`/api/approvals/${rewritten.row.approvalId}/approve`).send({})).status).toBe(200);
+      expect((await rewritten.answer({ id: next, wording: nextWording, choice: "choice_1" })).status).toBe(403);
+      expect(await open()).toEqual([next]);
     });
 
     it("a question is ordinary only when its asker says exactly that", async () => {
