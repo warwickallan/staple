@@ -172,6 +172,8 @@ out = {
     "ordinary_words": ask(bus, [first, ("The hired minibus now leaves at 18:10.", OLD, "a")]),
     "changed_in_view": ask("How much is the band paid?", [("The band is paid 240 pounds.", OLD, "a"), ("The band gets 300 pounds now.", VIEW, "a")]),
     "older_in_view": ask(bus, [("The hired minibus is blue.", VIEW, "a"), first]),
+    "re_inserted_first": ask(bus, [("The hired minibus leaves at 16:00.", OLD, "a"), ("The hired minibus now leaves at 17:35.", OLD, "a"), ("The hired minibus leaves at 16:00.", VIEW, "a")]),
+    "re_inserted_final": ask(bus, [("The hired minibus was rescheduled to 16:00.", OLD, "a"), ("The hired minibus now leaves at 17:35.", OLD, "a"), ("The hired minibus was rescheduled to 16:00.", VIEW, "a")]),
     "passing_mention": ask(bus, [first, ("The hired minibus needs a wash.", VIEW, "a")]),
     "do_not_forget": ask(bus, [first, ("Do not forget the hired minibus is blue.", OLD, "a")]),
     "withdrawn": ask("Who runs the tombola stall?", [("Mr Quill runs the tombola stall.", OLD, "a"), ("Forget what I said about the tombola stall, nobody runs it.", OLD, "a")]),
@@ -188,6 +190,10 @@ print(json.dumps(out))
   assert.ok(before(res.ordinary_words, '17:35', '18:10'), res.ordinary_words);
   assert.ok(before(res.changed_in_view, '240', '300'), res.changed_in_view);
   assert.doesNotMatch(res.older_in_view, /blue/);   // said before the old line, so it isn't the later word
+  assert.match(res.re_inserted_first, /17:35/);
+  assert.doesNotMatch(res.re_inserted_first, /16:00/);
+  assert.match(res.re_inserted_final, /17:35/);
+  assert.doesNotMatch(res.re_inserted_final, /16:00/);
   assert.ok(before(res.passing_mention, '17:35', 'wash'), res.passing_mention);
   assert.match(res.do_not_forget, /17:35/);
   assert.match(res.withdrawn, /nobody runs it/);

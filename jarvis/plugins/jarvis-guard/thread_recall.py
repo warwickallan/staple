@@ -8,14 +8,15 @@ from pathlib import Path
 
 # No other session, parent, API payload, assistant text, tool result or summary.
 _SQL = """
-SELECT m.id, m.content, m.active FROM messages AS m
+SELECT MIN(m.id) AS id, m.content, MAX(m.active) AS active FROM messages AS m
 JOIN sessions AS s ON s.id=m.session_id
 WHERE m.session_id=? AND s.profile_name='jarvis' AND s.archived=0
  AND COALESCE(s.rewind_count,0)=0
  AND m.role='user' AND ((m.active=0 AND m.compacted=1) OR m.active=1)
  AND m._compressed_summary=0 AND m.display_kind IS NULL
  AND typeof(m.content)='text' AND length(m.content) BETWEEN 4 AND 65536
-ORDER BY m.id DESC LIMIT 64
+GROUP BY m.content, %s
+ORDER BY id DESC LIMIT 64
 """
 _STOP = set("""the and was did that this our you your from how for are what where why who whose when which can will would please could should tell give with have had has does were said say remind about just again named called name earlier last previous before remember notes one line only short get got need back there their some them into then now answer him her his its she they put here any out been let know ask make""".split())
 _RECALL = re.compile(r"\?|\b(who|what|where|when|why|how|which|whose|remind|recall|did we|do you remember|tell me about|look back)\b",re.I)
@@ -51,7 +52,10 @@ def recall(home, sid, question):
     with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=0.015)) as c:
         c.execute("PRAGMA query_only=ON")
         c.set_progress_handler(lambda: int(time.monotonic()>limit),1000)
-        for mid,text,active in c.execute(_SQL,(sid,)):
+        cols={r[1] for r in c.execute("PRAGMA table_info(messages)")}
+        parts=[*(["m.timestamp"] if "timestamp" in cols else []),*(["NULLIF(m.message_uid,'')"] if "message_uid" in cols else [])]
+        key=f"COALESCE({','.join(parts)},'')" if parts else "''"
+        for mid,text,active in c.execute(_SQL%key,(sid,)):
             if time.monotonic()>limit or scanned+len(text)>320000:
                 break
             if text in seen or text.strip()==question.strip() or _synthetic_user_row(text) or text.lstrip().startswith(('[','{','<')):
