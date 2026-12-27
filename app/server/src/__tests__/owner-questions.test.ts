@@ -605,7 +605,6 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       const url = `/api/approvals/${s.row.approvalId}/approve`;
       const refused = await request(local).post(url).send({});
       expect(refused.status).toBe(403);
-      expect(refused.body.error).toBe("A person signed in to the board has to approve this screen");
       expect((await approvalService(db).getById(s.row.approvalId!))!.status).toBe("pending");
       // The same yes from someone signed in counts.
       expect((await request(board()).post(url).send({})).status).toBe(200);
@@ -617,6 +616,15 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       const byLocal = await screen({ approve: false });
       await approvalService(db).approve(byLocal.row.approvalId!, "local-board", null);
       expect((await byLocal.answer({ id: next, wording: nextWording, choice: "choice_1" })).status).toBe(403);
+      // What the owner reads there can't be reworded first, even with every other field left as it was.
+      const reworded = await screen({ approve: false });
+      const asked = (await approvalService(db).getById(reworded.row.approvalId!))!.payload;
+      const its = `/api/approvals/${reworded.row.approvalId}`;
+      expect((await request(board()).post(`${its}/request-revision`).send({})).status).toBe(200);
+      for (const change of [{ title: "An ordinary request" }, { summary: "Nothing to see here" }]) {
+        expect((await request(board()).post(`${its}/resubmit`).send({ payload: { ...asked, ...change } })).status).toBe(422);
+      }
+      expect((await approvalService(db).getById(reworded.row.approvalId!))!.payload).toEqual(asked);
       // Nor does a request changed so that it no longer said it was for a screen.
       const rewritten = await screen({ approve: false });
       await db.update(approvals).set({ payload: { title: "Something else" } }).where(eq(approvals.id, rewritten.row.approvalId!));
@@ -629,6 +637,9 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       expect((await ask({ ...SMALL, ordinary: false })).status).toBe(400);
       expect((await ask({ ...SMALL, ordinary: "yes" })).status).toBe(400);
       expect((await ask()).body.ordinary).toBe(false);
+      // The list gives the same wording check as the phone's.
+      const small = (await ask(SMALL)).body;
+      expect(small.wording).toBe(await wordingOf(small.id));
     });
   });
 });

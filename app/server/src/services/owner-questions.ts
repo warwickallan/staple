@@ -211,7 +211,7 @@ export function ownerQuestionService(db: Db) {
   }
 
   const view = (row: Row, acted: Map<string, { at: string; did: string }>) => {
-    const { question, because, neededBy, choices } = shown(row);
+    const { question, because, neededBy, choices, wording } = shown(row);
     const { state, why } = stateOf(row);
     return {
       id: row.interaction.id,
@@ -223,6 +223,8 @@ export function ownerQuestionService(db: Db) {
       question,
       because,
       choices,
+      /** Sent back with an answer, so it only counts against these exact words. */
+      wording,
       neededBy,
       ordinary: isOrdinary(row),
       askedAt: row.interaction.createdAt.toISOString(),
