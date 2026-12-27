@@ -9,7 +9,7 @@ Two things: **Staple**, Warwick's own version of Paperclip, for running people a
 
 - **Work register:** the Staple board, https://warwick-engine.tailbc1fe3.ts.net:3100/STA/issues. The card is the truth about what is open; never copy its status into a file.
 - **Workplace:** Buzz. Talk there; put decisions on the card. **Product owner:** Marley, as a role, not one session.
-- **Memory:** Hindsight, your own bank. Before you guess: `node C:/ClaudeStuff/ClaudeHP/scripts/hindsight.mjs find <bank> "<question>"`. Keep what you'll need later with `save`.
+- **Memory:** before you guess why something was decided or how we work, ask Staple's Brain (on the HP): `node C:/Paperclip/Projects/brain/src/bin/ask-staple.mjs --as <you> "<question>"`. It gives sources, not a yes; what's open is on the board. Your own notes are in Hindsight: `node C:/ClaudeStuff/ClaudeHP/scripts/hindsight.mjs find <bank> "<question>"`, and `save` what you'll need later.
 
 ## How to work
 Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't grade your own work, ask before one-way doors, turn corrections into tests.
