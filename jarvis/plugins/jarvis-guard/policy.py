@@ -7,6 +7,7 @@ ALLOWED_TOOLS: frozenset[str] = frozenset({
     "mcp__staple__list_cards",
     "mcp__staple__read_card",
     "mcp__staple__waiting_approvals",
+    "mcp__staple__waiting_questions",
     "mcp__staple_brain__ask",
     "mcp__warwick_brain__ask",
     "memory",

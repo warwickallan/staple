@@ -42,6 +42,7 @@ from brain_control import ALLOWED_BRAINS, parse_switch_intent, resolve_brain, un
 from character import load_character_state, set_dial  # noqa: E402
 from usage_report import build_daily_report  # noqa: E402
 from voice_client import summarize_for_speech  # noqa: E402
+import waiting_questions  # noqa: E402
 
 # The only two links the screen takes (#404), matched whole: nothing else in an address is ever passed on.
 OPEN_LINKS = {"open=talk": "?open=talk", "open=new": "?open=new"}
@@ -1859,6 +1860,16 @@ def create_app(
             })
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+    @app.get("/jarvis-api/questions")
+    async def questions_waiting(req: Request) -> JSONResponse:
+        """The questions waiting for Warwick. Reading only: Warwick answers in the Staple App."""
+        await require_api_auth(req)
+        try:
+            answer = await asyncio.to_thread(call_board, "waiting_questions", {})
+        except Exception:
+            answer = None
+        return JSONResponse({"read_only": True, **waiting_questions.for_screen(answer)})
 
     @app.get("/jarvis-api/card/{card_id}")
     async def read_board_card(req: Request, card_id: str) -> JSONResponse:

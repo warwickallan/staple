@@ -123,6 +123,7 @@ print(json.dumps(sorted(ALLOWED_TOOLS)))
     'mcp__staple__list_cards',
     'mcp__staple__read_card',
     'mcp__staple__waiting_approvals',
+    'mcp__staple__waiting_questions',
     'mcp__staple_brain__ask',
     'mcp__warwick_brain__ask',
     'memory',
@@ -3691,7 +3692,7 @@ with tempfile.TemporaryDirectory() as d:
 });
 
 // The real page's script on a small made-up document, with a made-up server behind it.
-async function openPage393({ hash = '', refuse = '', sound = null, shorten = {} } = {}) {
+async function openPage393({ hash = '', refuse = '', sound = null, shorten = {}, questions, nav } = {}) {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   const els = {}, calls = [], fetched = [], socks = [];
@@ -3726,6 +3727,7 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {} 
     fetched.push(url);
     if (sound && url.endsWith('/voice/tts')) return sound.answer(JSON.parse(opts.body).text, opts.signal);
     const id = (url.match(/^\/jarvis-api\/chats\/(.+)$/) || [])[1];
+    if (questions && url === '/jarvis-api/questions') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => questions() };
     const body = url === '/jarvis-api/chats' ? { chats, error: '' } : id ? chatOf(id)
       : url === '/jarvis-api/state' ? moved ? { active_brain: chatOf(moved).brain, thread: { session_id: moved, messages: chatOf(moved).messages } } : { active_brain: 'Claude', thread: { session_id: 'now', messages: [{ role: 'user', text: 'Question today' }, { role: 'assistant', text: 'Claude: Answer today.', brain: 'Claude' }] } }
       : { ticket: 't' };
@@ -3751,7 +3753,7 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {} 
   const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => new El(), createElementNS: () => new El(), body: new El() };
   const window = { addEventListener() {}, innerWidth: 1200, AudioContext: sound?.AudioContext };
   const wait = () => new Promise((r) => setTimeout(r, 40));
-  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, window, fetch, WebSocket, location, history, sound?.navigator ?? navigator);
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, window, fetch, WebSocket, location, history, nav ?? sound?.navigator ?? navigator);
   await wait(); await wait();
   const rows = () => $('drawerBody').children.flatMap((c) => [c, ...c.children]).filter((c) => c.dataset.chat);
   return {
@@ -5088,4 +5090,120 @@ test('jarvis gui: #402 a hidden page draws nothing with a private look', async (
   const drew = s.said('draw').length;
   await s.run(500);
   assert.equal(s.said('draw').length, drew);
+});
+
+const QUESTION_275 = {
+  id: '0b5f7a52-6a0e-4a55-9b1f-2f6f0f3f0a01', card: 'STA-1', asked_by: 'Marley', question: 'Which <b>shed</b> gets painted first?', because: 'The paint arrives on Friday.',
+  needed_by: '2099-01-05T12:00:00.000Z', wording: 'f'.repeat(64),
+  choices: [{ id: 'choice_1', label: 'The big one', detail: 'It leaks', pick: true }, { id: 'choice_2', label: 'The small one', detail: null, pick: false }],
+};
+
+test('jarvis waiting questions: only what the board said is shown, private ones are left out, and "none" is never a guess (STA-275)', () => {
+  const ask = JSON.stringify(JSON.stringify({
+    fine: { waiting: [QUESTION_275, { ...QUESTION_275, private: true }, { ...QUESTION_275, id: 'x" onclick="1' }, { ...QUESTION_275, question: '' }, 'words', { id: QUESTION_275.id, question: 'Bare?' }] },
+    none: { waiting: [] },
+    old_board: 'The board answered HTTP 404.', old_reader: "Refused: there is no tool called 'waiting_questions'. This board access can only read.",
+    down: 'The board could not be reached.', refused: 'The board answered HTTP 403.', nothing: null, odd: { waiting: 'soon' }, list: [],
+  }));
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis")
+from waiting_questions import for_screen
+print(json.dumps({k: for_screen(v) for k, v in json.loads(${ask}).items()}))
+`);
+  assert.equal(res.fine.ok, true);
+  assert.deepEqual(res.fine.questions, [
+    { id: QUESTION_275.id, card: 'STA-1', asked_by: 'Marley', question: QUESTION_275.question, because: QUESTION_275.because, needed_by: QUESTION_275.needed_by,
+      choices: [{ label: 'The big one', detail: 'It leaks', pick: true }, { label: 'The small one', detail: '', pick: false }] },
+    { id: QUESTION_275.id, card: '', asked_by: '', question: 'Bare?', because: '', needed_by: '', choices: [] },
+  ]);
+  assert.deepEqual(res.none, { ok: true, questions: [] });
+  for (const k of ['old_board', 'old_reader']) assert.match(res[k].error, /can't list your questions yet/, k);
+  for (const k of ['down', 'refused', 'nothing', 'odd', 'list']) { assert.equal(res[k].ok, false, k); assert.match(res[k].error, /Couldn't read your questions/, k); }
+});
+
+test('jarvis gui: STA-275 the questions address needs a sign-in, asks the board for that one thing, and survives it being down', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+calls = []
+def board(tool, args):
+    calls.append([tool, args])
+    if len(calls) > 1: raise OSError("down")
+    return {"waiting": []}
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    page = TestClient(create_app(hermes_home=td, board_caller=board, auth_checker=lambda req: True))
+    out = TestClient(create_app(hermes_home=td, board_caller=board, auth_checker=lambda req: False)).get("/jarvis-api/questions").status_code
+    before = len(calls)
+    print(json.dumps({"signed_out": out, "before": before, "none": page.get("/jarvis-api/questions").json(), "down": page.get("/jarvis-api/questions").json(), "calls": calls}))
+`);
+  assert.equal(res.signed_out, 401);
+  assert.equal(res.before, 0);
+  assert.deepEqual(res.none, { read_only: true, ok: true, questions: [] });
+  assert.equal(res.down.ok, false);
+  assert.match(res.down.error, /isn't answering/);
+  assert.deepEqual(res.calls, [['waiting_questions', {}], ['waiting_questions', {}]]);
+});
+
+const ANDROID = { userAgent: 'Mozilla/5.0 (Linux; Android 16) Chrome/130 Mobile', maxTouchPoints: 5 };
+const all275 = (el) => [el, ...el.children.flatMap(all275)];
+
+test('jarvis gui: STA-275 the list shows each waiting question word for word, and on Android each opens at that question in the Staple App', async () => {
+  const second = { ...QUESTION_275, id: '0b5f7a52-6a0e-4a55-9b1f-2f6f0f3f0a02', question: 'Paint it blue?', because: '', needed_by: '2020-01-05T12:00:00.000Z', choices: [] };
+  const p = await openPage393({ questions: () => ({ ok: true, questions: [QUESTION_275, second] }), nav: ANDROID });
+  assert.equal(p.$('btnOpenWaiting').textContent, 'Waiting 2');
+  p.$('btnOpenWaiting').onclick();
+  assert.match(p.$('drawerBody').textContent, /Reading your questions/);
+  await p.wait();
+  assert.equal(p.$('drawerTitle').textContent, 'Waiting for you');
+  const boxes = p.$('drawerBody').children.filter((c) => c.dataset.question);
+  assert.equal(boxes.length, 2);
+  assert.equal(all275(boxes[0]).find((e) => e.className === 'ask-words')._html, QUESTION_275.question, 'set as text, never as page code');
+  assert.match(boxes[0].textContent, /The paint arrives on Friday\. The big one \(suggested\): It leaks The small one Asked by Marley on STA-1 · Needed by/);
+  assert.match(boxes[1].textContent, /Was needed by/);
+  assert.deepEqual(boxes.map((b) => all275(b).find((e) => e.href)?.href), [`staple-app://question/${QUESTION_275.id}`, `staple-app://question/${second.id}`]);
+  // Words arriving in the chat leave the list as it is.
+  const first = p.$('drawerBody').children[0];
+  p.event('message.delta', { text: 'Claude: hello' });
+  await p.wait();
+  assert.equal(p.$('drawerBody').children[0], first);
+  // Reading only: opening the list sends nothing to JARVIS or the board.
+  assert.ok(p.fetched.filter((u) => /questions/.test(u)).every((u) => u === '/jarvis-api/questions'));
+  assert.ok(p.calls.every(([method]) => method !== 'prompt.submit'));
+  p.$('btnOpenWaiting').onclick();
+  assert.equal(p.$('drawer').hidden, true);
+});
+
+test('jarvis gui: STA-275 a computer gets no link that would do nothing, an Android tablet calling itself a computer does', async () => {
+  const links = async (nav) => {
+    const p = await openPage393({ questions: () => ({ ok: true, questions: [QUESTION_275] }), nav });
+    p.$('btnOpenWaiting').onclick(); await p.wait();
+    return { links: all275(p.$('drawerBody')).filter((e) => e.href).length, text: p.$('drawerBody').textContent };
+  };
+  const pc = await links({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130', maxTouchPoints: 10 });
+  assert.equal(pc.links, 0);
+  assert.match(pc.text, /Answer these in the Staple App on your phone/);
+  assert.equal((await links({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/130', maxTouchPoints: 5 })).links, 1);
+});
+
+test('jarvis gui: STA-275 none waiting, and a board that cannot be read, each say so, and no number is left behind', async () => {
+  let now = { ok: true, questions: [QUESTION_275] };
+  const p = await openPage393({ questions: () => { if (!now) throw new Error('down'); return now; }, nav: ANDROID });
+  const open = async () => { p.$('btnOpenWaiting').onclick(); await p.wait(); const t = p.$('drawerBody').textContent; p.$('btnOpenWaiting').onclick(); return [p.$('btnOpenWaiting').textContent, t]; };
+  assert.equal((await open())[0], 'Waiting 1');
+  now = { ok: true, questions: [] };
+  assert.deepEqual(await open(), ['Waiting', 'Nothing is waiting for you here. Private questions are only in the Staple App.']);
+  now = { ok: false, error: "Couldn't read your questions: the board isn't answering. Try again in a minute." };
+  assert.deepEqual(await open(), ['Waiting', now.error]);
+  now = null;
+  const [label, text] = await open();
+  assert.equal(label, 'Waiting');
+  assert.match(text, /Couldn't read your questions/);
+  assert.doesNotMatch(text, /Nothing is waiting/);
 });

@@ -343,6 +343,11 @@
     align-items: center;
     justify-content: space-between;
   }
+  .ask-because, .ask-foot { margin: 0; font-size: 13px; color: var(--ink-soft); white-space: pre-wrap; }
+  .panel-box h3.ask-words { font-size: 15px; line-height: 1.4; white-space: pre-wrap; }
+  .ask-choices { margin: 0; padding-left: 18px; font-size: 13.5px; display: flex; flex-direction: column; gap: 5px; }
+  .ask-choices span { color: var(--ink-soft); }
+  .ask-link { align-self: flex-start; text-decoration: none; color: var(--ink); }
   .brain-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
 
   @media (max-width: 800px) {
@@ -460,6 +465,9 @@
     .quiet-pill { font-size: 12.5px; padding: 4px 7px; }
     .drawer { border-radius: 10px 10px 0 0; }
   }
+  @media (max-width: 560px) {   /* the top line is full, so this one sits just under it */
+    .top-actions #btnOpenWaiting { position: fixed; top: 58px; right: 10px; padding: 4px 9px; border-color: var(--line-strong); }
+  }
   @media (max-width: 480px) {   /* five buttons and the name on one line */
     .brand-name { font-size: 15px; letter-spacing: 0.08em; }
     .top-actions { gap: 0; }
@@ -479,6 +487,7 @@
     </div>
     <div class="top-actions">
       <button class="quiet-pill" id="btnOpenChats" type="button" aria-expanded="false">Chats</button>
+      <button class="quiet-pill" id="btnOpenWaiting" type="button" aria-expanded="false">Waiting</button>
       <button class="quiet-pill" id="btnOpenBrain" type="button" aria-expanded="false">
         <span class="brain-dot dot-claude" id="topBrainDot"></span>
         <span id="topBrainLabel">Claude</span>
@@ -2137,6 +2146,59 @@
     renderDrawer();
   }
 
+  // The questions waiting for Warwick. Read again whenever the page comes back, so the number beside "Waiting" is never an old one.
+  async function loadQuestions() {
+    let got;
+    try {
+      got = (await apiJson("/jarvis-api/questions")).data;
+    } catch (err) {
+      got = {};
+    }
+    app.questions = got.ok && Array.isArray(got.questions) ? got : { ok: false, error: got.error || "Couldn't read your questions. Try again in a minute." };
+    $("btnOpenWaiting").textContent = got.ok && app.questions.questions.length ? `Waiting ${app.questions.questions.length}` : "Waiting";
+    if (app.drawer === "waiting") renderDrawer();
+  }
+
+  const make = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text });
+  const neededBy = (when) => {
+    const d = new Date(when);
+    if (!when || isNaN(d)) return "";
+    return `${d < new Date() ? "Was needed by" : "Needed by"} ${d.toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`;
+  };
+  // The Staple App is on Android only. A big screen there may call itself plain Linux, so touch settles it.
+  const hasStapleApp = /Android/.test(navigator.userAgent || "") || (/Linux/.test(navigator.userAgent || "") && navigator.maxTouchPoints > 0);
+
+  function renderQuestions(body) {
+    const got = app.questions;
+    body.innerHTML = "";
+    const note = !got ? "Reading your questions…" : !got.ok ? got.error : got.questions.length ? (hasStapleApp ? "" : "Answer these in the Staple App on your phone.") : "Nothing is waiting for you here.";
+    if (note) body.appendChild(make("div", "thread-note", note));
+    for (const q of (got && got.questions) || []) {
+      const box = make("div", "panel-box", "");
+      box.dataset.question = q.id;
+      box.appendChild(make("h3", "ask-words", q.question));
+      if (q.because) box.appendChild(make("p", "ask-because", q.because));
+      if (q.choices.length) {
+        const list = make("ul", "ask-choices", "");
+        for (const c of q.choices) {
+          const li = make("li", "", "");
+          li.append(make("strong", "", c.label), make("span", "", `${c.pick ? " (suggested)" : ""}${c.detail ? `: ${c.detail}` : ""}`));
+          list.appendChild(li);
+        }
+        box.appendChild(list);
+      }
+      const asked = `${q.asked_by ? `Asked by ${q.asked_by}` : "Asked"}${q.card ? ` on ${q.card}` : ""}`;
+      box.appendChild(make("p", "ask-foot", [asked, neededBy(q.needed_by)].filter(Boolean).join(" · ")));
+      if (hasStapleApp) {
+        const link = make("a", "action-btn ask-link", "Answer in the Staple App");
+        link.href = `staple-app://question/${encodeURIComponent(q.id)}`;
+        box.appendChild(link);
+      }
+      body.appendChild(box);
+    }
+    if (got && got.ok) body.appendChild(make("div", "thread-note", "Private questions are only in the Staple App."));
+  }
+
   async function openCardSource(cardId) {
     app.selectedBrainSource = null;
     app.drawer = "sources";
@@ -2207,6 +2269,7 @@
     }
 
     $("btnOpenChats").setAttribute("aria-expanded", String(app.drawer === "chats"));
+    $("btnOpenWaiting").setAttribute("aria-expanded", String(app.drawer === "waiting"));
     $("btnOpenBrain").setAttribute("aria-expanded", String(app.drawer === "brain"));
     $("btnOpenSources").setAttribute("aria-expanded", String(app.drawer === "sources"));
     $("btnOpenUsage").setAttribute("aria-expanded", String(app.drawer === "usage"));
@@ -2317,6 +2380,7 @@
     const open = app.drawer !== null;
     $("drawerBackdrop").hidden = !open;
     $("drawer").hidden = !open;
+    if (app.drawer !== "waiting") app.questionsDrawn = undefined;
     if (!open) { app.chatsDrawn = undefined; return; }
     const body = $("drawerBody");
 
@@ -2349,6 +2413,14 @@
       return;
     }
     app.chatsDrawn = undefined;
+
+    if (app.drawer === "waiting") {
+      $("drawerTitle").textContent = "Waiting for you";
+      if (app.questionsDrawn === app.questions && app.questions) return;   // not at every word: his place in the list would be lost
+      app.questionsDrawn = app.questions;
+      renderQuestions(body);
+      return;
+    }
 
     if (app.drawer === "brain") {
       $("drawerTitle").textContent = "Brain & Character";
@@ -2791,6 +2863,7 @@
   window.addEventListener("resize", () => { if (mapOpen) renderMapOverlay(); });
   if (typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") loadQuestions();
       if (document.visibilityState === "visible" && app.everConnected && (!app.ws || app.ws.readyState !== WebSocket.OPEN)) {
         ensureWs().catch(() => scheduleReconnect());
       }
@@ -2817,6 +2890,12 @@
     app.chats = got;
     renderDrawer();
   };
+  $("btnOpenWaiting").onclick = () => {
+    app.drawer = app.drawer === "waiting" ? null : "waiting";
+    app.questions = null;
+    render();
+    if (app.drawer) loadQuestions();
+  };
   $("btnBackToCurrent").onclick = backToCurrent;
   $("btnOpenSources").onclick = openSourcesDrawer;
   $("btnOpenUsage").onclick = () => {
@@ -2832,6 +2911,7 @@
 
   app.firstLoad = loadInitialState();
   app.firstLoad.then(findPrivateLook);
+  app.firstLoad.then(loadQuestions);
   const lookedAt = /^#chat=(.+)$/.exec(location.hash || "");
   if (app.link) openFromLink();
   else if (lookedAt) lookAt(decodeURIComponent(lookedAt[1]));
