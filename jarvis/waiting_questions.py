@@ -1,8 +1,9 @@
 """The questions waiting for Warwick, as the board reader hands them over, made ready for JARVIS's screen (STA-275).
 
-It only reads. A private question is left out altogether, whoever sent it."""
+It only reads. A question is named only when the reader says outright that it may be; any other is only counted."""
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID
 
@@ -14,37 +15,70 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _question(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict) or raw.get("private") or not _text(raw.get("question")):
-        return None
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any] | None:
+    """A JSON object that gives the same key twice says two things at once, so it's left out."""
+    said = dict(pairs)
+    return said if len(said) == len(pairs) else None
+
+
+def read_result(raw: str) -> Any:
+    """What a board tool answered. An answer marked as an error is a failed read, whatever else it says."""
+    line = next((x[6:] for x in raw.splitlines() if x.startswith("data: ")), raw)
+    answer = json.loads(line, object_pairs_hook=_once)
+    result = answer.get("result") if isinstance(answer, dict) and "error" not in answer else None
+    if not isinstance(result, dict) or result.get("isError", False) is not False:
+        raise ValueError("the board reader reported an error")
+    content = result.get("content")
+    if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
+        raise ValueError("the board reader's answer can't be read")
+    return json.loads(content[0].get("text"), object_pairs_hook=_once)
+
+
+def _named(raw: Any) -> bool:
+    """Only when it says outright that it isn't private, who asked, that it wasn't Crumpet, and that its card is there and open."""
+    return (
+        isinstance(raw, dict)
+        and raw.get("private") is False
+        and raw.get("card_open") is True
+        and bool(_text(raw.get("card")))
+        and bool(_text(raw.get("asked_by")))
+        and "crumpet" not in _text(raw.get("asked_by")).casefold()
+    )
+
+
+def _id(raw: Any) -> str:
     try:
-        qid = str(UUID(str(raw.get("id"))))   # it goes in a link, so it has to be an id and nothing else
-    except ValueError:
+        return str(UUID(raw["id"]))   # it goes in a link, so it has to be an id and nothing else
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return ""
+
+
+def _question(raw: Any) -> dict[str, Any] | None:
+    choices = (raw.get("choices") or []) if isinstance(raw, dict) else []
+    if not _named(raw) or not _id(raw) or not _text(raw.get("question")) or not isinstance(choices, list):
         return None
-    choices = raw.get("choices") if isinstance(raw.get("choices"), list) else []
+    if not all(isinstance(c, dict) and _text(c.get("label")) for c in choices):
+        return None   # a question shown without one of its choices would be a different question
     return {
-        "id": qid,
+        "id": _id(raw),
         "card": _text(raw.get("card")),
         "asked_by": _text(raw.get("asked_by")),
         "question": _text(raw.get("question")),
         "because": _text(raw.get("because")),
         "needed_by": _text(raw.get("needed_by")),
-        "choices": [
-            {"label": _text(c.get("label")), "detail": _text(c.get("detail")), "pick": c.get("pick") is True}
-            for c in choices if isinstance(c, dict) and _text(c.get("label"))
-        ],
+        "choices": [{"label": _text(c.get("label")), "detail": _text(c.get("detail")), "pick": c.get("pick") is True} for c in choices],
     }
 
 
 def _approval(raw: Any) -> dict[str, Any] | None:
-    """A question asked as a board approval. Shown only when the reader says outright that it isn't private."""
-    if not isinstance(raw, dict) or raw.get("private") is not False or not _text(raw.get("asked_by")):
+    """A question asked as a board approval."""
+    if not isinstance(raw, dict):
         return None
     card, why, pick = _text(raw.get("card")), _text(raw.get("why")), _text(raw.get("suggested"))
     why = why.removesuffix(f"Card: {card}").rstrip() if card else why   # the screen names the card itself
     if pick and pick != "Say yes or no.":
         why = f"{why}\n\nSuggested: {pick}".strip()
-    q = _question({"id": raw.get("id"), "card": card, "asked_by": raw.get("asked_by"), "question": raw.get("title"), "because": why})
+    q = _question({**raw, "question": raw.get("title"), "because": why, "needed_by": None, "choices": None})
     return q and {**q, "approval": True}
 
 
@@ -52,19 +86,43 @@ def _waiting(answer: Any) -> list[Any] | None:
     return answer["waiting"] if isinstance(answer, dict) and isinstance(answer.get("waiting"), list) else None
 
 
+def _uncounted(answer: Any) -> int:
+    """How many the reader left out itself. A number that makes no sense still means there are some."""
+    more = answer.get("more", 0) if isinstance(answer, dict) else 0
+    return more if type(more) is int and more >= 0 else 1
+
+
+def _same(rows: list[tuple[Any, dict[str, Any] | None]]) -> list[list[tuple[Any, dict[str, Any] | None]]]:
+    """Rows put together when they're one question: the same id, or the same words on the same card."""
+    groups: list[tuple[set[Any], list[Any]]] = []
+    for raw, shown in rows:
+        said = raw if isinstance(raw, dict) else {}
+        words = _text(said.get("question") or said.get("title")).casefold()
+        keys = {k for k in (_id(raw), (_text(said.get("card")), words) if words and _text(said.get("card")) else "") if k}
+        mine = [g for g in groups if g[0] & keys]
+        groups = [g for g in groups if not g[0] & keys]
+        groups.append((keys.union(*(g[0] for g in mine)), [r for g in mine for r in g[1]] + [(raw, shown)]))
+    return [rows for _, rows in groups]
+
+
 def for_screen(approvals: Any, questions: Any) -> dict[str, Any]:
     """What the reader said, as {"ok", "questions", "more", "note"} or {"ok": False, "error"}. "None waiting" is only ever said when the board said so.
 
-    Questions are asked as board approvals today, and as question cards from a later release: until then that second list isn't there, which is no fault."""
+    A question may be asked as a board approval, as a question card, or as both, and is then shown once, as the card."""
     asked, cards = _waiting(approvals), _waiting(questions)
-    said = _text(questions)
-    # A reader without this tool refuses it by name; a board without the list says 404.
-    not_yet = said.startswith("Refused: there is no tool") or said == "The board answered HTTP 404."
     if asked is None and cards is None:
         return {"ok": False, "error": NO_ANSWER}
-    shown = [q for q in map(_question, cards or []) if q]
-    same = {(q["card"], q["question"].casefold()) for q in shown}
-    old = [(_approval(a)) for a in asked or []]
-    first = [q for q in old if q and (q["card"], q["question"].casefold()) not in same]
-    missing = asked is None or (cards is None and not not_yet)
-    return {"ok": True, "questions": first + shown, "more": old.count(None) + len(cards or []) - len(shown), "note": PART if missing else ""}
+    first, then, more = [], [], _uncounted(approvals) + _uncounted(questions)
+    for rows in _same([(a, _approval(a)) for a in asked or []] + [(c, _question(c)) for c in cards or []]):
+        shown = [q for _, q in rows]
+        # Copies that disagree, about being private or anything else, are one question that can only be counted.
+        if None in shown or len({(q["card"], q["question"].casefold()) for q in shown}) > 1:
+            more += 1
+            continue
+        as_cards = [q for q in shown if not q.get("approval")]
+        kept = list({json.dumps(q): q for q in as_cards or shown}.values())
+        if len({q["id"] for q in kept}) < len(kept):
+            more += 1
+        else:
+            (then if as_cards else first).extend(kept)
+    return {"ok": True, "questions": first + then, "more": more, "note": PART if asked is None or cards is None else ""}

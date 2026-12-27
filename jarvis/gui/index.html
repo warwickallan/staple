@@ -1146,6 +1146,7 @@
         render();
       }
       loadInitialState({ refreshUsageOnly: true });
+      loadQuestions();
       return;
     }
     if (evtType === "session.shorten" && payload && typeof payload === "object") {
@@ -2146,8 +2147,9 @@
     renderDrawer();
   }
 
-  // The questions waiting for Warwick. Read again whenever the page comes back, so the number beside "Waiting" is never an old one.
+  // The questions waiting for Warwick. Read again whenever the page comes back and after each reply, so the number beside "Waiting" is never an old one.
   async function loadQuestions() {
+    const before = JSON.stringify(app.questions);
     let got;
     try {
       got = (await apiJson("/jarvis-api/questions")).data;
@@ -2157,7 +2159,7 @@
     app.questions = got.ok && Array.isArray(got.questions) ? got : { ok: false, error: got.error || "Couldn't read your questions. Try again in a minute." };
     const count = app.questions.ok ? app.questions.questions.length + (got.more || 0) : 0;
     $("btnOpenWaiting").textContent = count ? `Waiting ${count}` : "Waiting";
-    if (app.drawer === "waiting") renderDrawer();
+    if (app.drawer === "waiting" && JSON.stringify(app.questions) !== before) renderDrawer();   // the same list stays put while it's being read
   }
 
   const make = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text });
