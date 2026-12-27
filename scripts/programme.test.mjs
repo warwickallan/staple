@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass } from './programme.mjs';
+import { meansToClose, closingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
@@ -1010,6 +1010,52 @@ test("GH-449: test results a login can't read are not known, never passed, and s
 test("GH-449: a branch name can't close an issue when its PR merges", () => {
   for (const b of ['gh-443-small-fixes', 'gh-361-wire-fix', 'fixed', 'gh-1-resolve', 'gh-2-Closes']) assert.deepEqual(mergeSubject('9', b), ['--subject', 'Merge pull request #9'], b);
   for (const b of ['gh-443-fixes-more', 'gh-7-prefix', 'gh-8-disclose', undefined]) assert.deepEqual(mergeSubject('9', b), [], String(b));
+});
+
+test('GH-443: a PR means to close an issue only when a sentence of its own says so', () => {
+  const means = (body, repo) => meansToClose(body, repo).map(x => x.replace('warwickallan/staple', ''));
+  // As real PRs here have written it.
+  for (const b of ['Closes #443.', '**Closes #443**', '- Fixes #443', 'Built by: Keel (Opus) \u00b7 Closes #443', 'Part of #409. Closes #443. Goes in Release 11.', 'Requirement: https://github.com/warwickallan/staple/issues/443. Closes #443.',
+    'Closes: #443', 'resolves GH-443', 'Closes https://github.com/warwickallan/staple/issues/443', 'Closes warwickallan/staple#443', 'Outcome\r\nCloses #443\r\n']) assert.deepEqual(means(b), ['#443'], b);
+  assert.deepEqual(means('Closes #1, closes #2 and #3'), ['#1', '#2', '#3']);
+  // PR 453's own words, and others like them.
+  for (const b of ['Part of #443. GitHub read that as "fixes GH-443" and closed #443', 'GitHub read it as \u201cfixes #443\u201d', 'It says `Closes #443` there', '```\nCloses #443\n```', '> Closes #443', '<!-- Closes #443 -->', '"It works. Closes #443"',
+    'the merge that fixes #443 by accident', 'Closes #443\nPart of #443', 'Closes #4431', 'Part of #443', 'See #443', '', undefined]) assert.equal(means(b).includes('#443'), false, String(b));
+  assert.deepEqual(meansToClose('Closes #8', MABEL), ['fusionosv2/mabel#8']);
+});
+
+test("GH-443: GitHub's list is held to what the PR says it closes", () => {
+  const problems = (body, refs, total = refs.length, repo = REPO) => closingProblems({ pr: { body }, closing: { total, refs }, repo });
+  assert.deepEqual(problems('Part of #443', []), []);
+  assert.deepEqual(problems('Closes #8', ['warwickallan/staple#8']), []);
+  const one = problems('Part of #449\nIt read as "fixes GH-443"', ['warwickallan/staple#443']);
+  assert.equal(one.length, 1); assert.match(one[0], /^merging this would close #443, and the PR doesn't say it means to/);
+  assert.equal(problems('Closes #8. It read as "fixes GH-443"', ['warwickallan/staple#8', 'warwickallan/staple#443']).length, 1, 'only the one not meant');
+  assert.match(problems('Closes #8', [`${REPO}#8`], 1, MABEL)[0], /close warwickallan\/staple#8/, 'the same number in another repo is another issue');
+  assert.match(problems('Closes #8', [`${REPO}#8`], 2)[0], /names 1 of them/, 'an issue GitHub counts but does not name is never let through');
+});
+
+test('GH-443: the list is read from GitHub, and an answer without one stops the merge', () => {
+  const seen = [], env = { STAPLE_GH: 'node C:/x/85-gh-as.mjs Marley' }, reply = closingIssuesReferences => (file, args) => { seen.push([file, ...args]); return JSON.stringify({ data: { repository: { pullRequest: { closingIssuesReferences } } } }); };
+  assert.deepEqual(github(env, reply({ totalCount: 1, nodes: [{ number: 443, repository: { nameWithOwner: REPO } }] })).closing('453'), { total: 1, refs: [`${REPO}#443`] });
+  assert.deepEqual(seen[0].slice(0, 5), ['node', 'C:/x/85-gh-as.mjs', 'Marley', 'api', 'graphql']); assert.match(seen[0].at(-1), /owner:"warwickallan",name:"staple".*number:453/);
+  assert.deepEqual(github(env, reply({ totalCount: 1, nodes: [null] })).closing('5'), { total: 1, refs: [] });
+  for (const bad of [null, {}, { totalCount: 1 }]) assert.throws(() => github(env, reply(bad)).closing('5'), /didn't say which issues/);
+});
+
+test('GH-443: merge refuses before anything is written when the wrong issue would close', () => {
+  const run = (body, closing) => {
+    const writes = [], pr = { number: 5, title: 'GH-259: rebuild', body: `${body}\n\nBuilt by: Keel (Opus)`, state: 'open', draft: false, changed_files: 1, created_at: '2026-12-19T18:00:00Z', head: { sha: SHA, ref: 'gh-259-rebuild' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+    const pass = say(`Cross-family check (Carbon, at \`${SHA.slice(0, 8)}\`): **PASS**\nRan: npm test, 115/115 pass`, 'carbon-wa[bot]');
+    const brain = { repo: BRAIN, closing, get: p => (p === 'pulls/5' ? pr : null), write: args => { writes.push(args); return ''; },
+      list: p => (p.startsWith('pulls/5/files') ? [{ filename: 'src/core/rebuild.mjs' }] : p.startsWith('issues/5/comments') ? [pass] : p.startsWith('pulls?') ? [pr] : []) };
+    const go = () => main(['merge', 'brain#5'], { repo: REPO, get: p => (p === 'issues/259' ? issue({ number: 259 }) : null), list: () => [] }, () => brain);
+    return { go: () => quietly(go), writes };
+  };
+  const wrong = run('It read as "fixes warwickallan/staple#443"', () => ({ total: 1, refs: [`${REPO}#443`] })), r = wrong.go();
+  assert.equal(r.code, 1); assert.match(r.logs.join('\n'), /would close warwickallan\/staple#443/); assert.deepEqual(wrong.writes, []);
+  const down = run('Part of warwickallan/staple#259', () => { throw new Error('HTTP 502'); }); assert.throws(down.go, /502/); assert.deepEqual(down.writes, []);
+  const meant = run('Closes warwickallan/staple#259', () => ({ total: 1, refs: [`${REPO}#259`] })); assert.equal(meant.go().code, 0); assert.equal(meant.writes.length, 1);
 });
 
 // ---- GH-296: MABEL (FusionOSv2/mabel) runs on this process like brain: no CI, so a PASS carries a "Ran:" line ----
