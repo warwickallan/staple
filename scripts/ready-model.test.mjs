@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
+import { once } from 'node:events';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { makeGate } from '../honey-badger/runner/ollama-gate.mjs';
@@ -512,7 +513,21 @@ test('a line is placed only when the log is sure', () => {
 
 // The real files' own start-up
 const run = (t, cmd, args, env = {}) => { const p = spawn(cmd, args, { env: { ...process.env, ...env } }); p.text = ''; for (const s of [p.stdout, p.stderr]) s.on('data', (d) => { p.text += d; }); after(t, () => stopped(p)); return p; };
-const stopped = (p) => new Promise((ok) => { if (!p.pid || p.exitCode !== null || p.signalCode !== null) return ok(); p.once('exit', ok); p.kill('SIGKILL'); });
+const stopped = async (p) => {
+  if (!p.pid || p.exitCode !== null || p.signalCode !== null) return;
+  try {
+    await Promise.all([
+      once(p, 'exit', { signal: AbortSignal.timeout(1000) }),
+      Promise.resolve().then(() => {
+        if (!p.kill('SIGKILL')) process.kill(p.pid, 'SIGKILL');
+      }).catch((error) => { if (error.code !== 'ESRCH') throw error; }),
+    ]);
+  } catch (cause) {
+    for (const stream of [p.stdin, p.stdout, p.stderr]) stream.destroy();
+    p.unref();
+    throw new Error(`Could not stop child process ${p.pid}`, { cause });
+  }
+};
 
 test('a program still writing in the folder is stopped before the folder is deleted', async (t) => {
   let dir, p;
