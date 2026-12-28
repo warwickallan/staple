@@ -1066,7 +1066,7 @@ export function github(env = process.env, run = exec, repo = REPO) {
 
 // GH-24: who is running `ready`, and from the name alone, their settings. Whatever the environment sets wins; it can't
 // contradict the name. The folders are where the HP keeps them, as in carbon-buzz/config.json and gh-as.mjs.
-const GH_AS = 'C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs', BUZZ_DIR = 'C:/ClaudeStuff/ClaudeHP/buzz-bell', AGENT_ROOT = 'C:/Paperclip/Agents';
+export const GH_AS = 'C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs', BUZZ_DIR = 'C:/ClaudeStuff/ClaudeHP/buzz-bell', AGENT_ROOT = 'C:/Paperclip/Agents';
 const ghAgent = gh => { const w = String(gh ?? '').split(' ').filter(Boolean), at = w.findIndex(x => /gh-as\.mjs$/i.test(x)); return at < 0 ? null : w[at + 1] ?? null; };
 export function callerEnv(argv, env = process.env, exists = existsSync) {
   if (argv[0] !== 'ready') return env;

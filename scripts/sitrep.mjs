@@ -4,6 +4,7 @@
 //   node scripts/sitrep.mjs --as <you> [--since 2026-12-27T09:00Z] [--cockpit <its folder>]
 //
 // `--as` finds your own board key in your own folder; `--key <file>` names the file instead. Only ever use your own name.
+// `--as` also reads GitHub as you, through your own GitHub app, and as plain `gh` for a repo your app isn't on.
 // Since yesterday morning, unless told otherwise. It only reads. It uses the cockpit's own readers, from the cockpit's folder on
 // the HP, with your own board key, so the two always agree. Put what it prints into plain words for Warwick, and keep every
 // "unknown". It can hold private titles: never paste it into GitHub, an issue or Buzz.
@@ -11,14 +12,14 @@
 // "Merged" is GitHub's word, "live" is the running app's own commit, and "proven" is a finished card with a proof line that
 // brief.mjs accepts for every point. None of them is ever worked out from another.
 import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
 import { ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { holderSays } from './board-sync.mjs';
 import { extractGitHubIssueRef, extractPointProofs, parseSections } from './brief.mjs';
-import { inApp, REPO, REPOS } from './programme.mjs';
+import { GH_AS, inApp, REPO, REPOS } from './programme.mjs';
 
 export const COCKPIT = 'C:/Paperclip/Agents/Keel/work/cockpit', MAP = 6;
 const HOUR = 3_600_000, PAGE = 1000, CAP_CARD = 'A CAP card';
@@ -38,9 +39,28 @@ const when = (t) => clock(t, { day: 'numeric', month: 'short' });
 const day = (t) => clock(t, { year: 'numeric', month: 'short', day: 'numeric', hour: undefined, minute: undefined });
 const list = (v, what) => { if (!Array.isArray(v)) throw new Error(`${what} gave no list`); return v; };
 
-const runGh = (args) => new Promise((yes, no) => {
-  execFile('gh', args, { windowsHide: true, timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1' } }, (e, out) => (e ? no(new Error('GitHub didn\'t answer')) : yes(out)));
+const run = (file, args) => new Promise((yes, no) => {
+  execFile(file, args, { windowsHide: true, timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1' } }, (e, out) => (e ? no(new Error('GitHub didn\'t answer')) : yes(out)));
 });
+
+/** Reads GitHub as `me`, through the agents' own GitHub apps (85-gh-as.mjs), and as plain `gh` where that agent has none for the repo. Eight
+ *  at a time, as each read is a program or two of its own. */
+export function ghFor(me = null, { exec = run, helper = GH_AS, there = existsSync } = {}) {
+  const queue = [], plain = new Map(); let busy = 0;
+  const turn = async (job) => {
+    if (busy >= 8) await new Promise(go => queue.push(go)); else busy++;
+    try { return await job(); } finally { const go = queue.shift(); if (go) go(); else busy--; }
+  };
+  return (args) => turn(async () => {
+    const at = args.indexOf('--repo'), repo = at < 0 ? /^repos\/([^/]+\/[^/]+)\//.exec(args[1] ?? '')?.[1] : args[at + 1];
+    if (!me || !repo || plain.get(repo) || !there(helper)) return exec('gh', args);
+    try { return await exec(process.execPath, [helper, me, '--repo', repo, 'gh', ...args]); } catch {
+      const out = await exec('gh', args);
+      plain.set(repo, true);   // only once plain gh has answered: if neither can, each read says so itself
+      return out;
+    }
+  });
+}
 
 /** GETs only. What goes wrong is said without the address or the key. */
 export function boardGet({ url, token, fetchImpl = fetch }) {
@@ -70,7 +90,7 @@ export function waitsOn(card, comments, nameOf) {
 }
 
 /** Every answer, each part read on its own, so one that fails is named and the rest still stand. */
-export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, since = null, now = Date.now }) {
+export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), since = null, now = Date.now }) {
   const { boardReader, githubReader, panel, londonMidnight } = cockpit, started = now();
   const from = since ?? +londonMidnight(+londonMidnight(started) - HOUR);   // the start of yesterday, in London
   const page = (id) => `${new URL(settings.board.url).origin}/${settings.board.prefix}/issues/${id}`;
@@ -176,12 +196,16 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
   answered.at = owed.at;
   if (!owed.lines) { answered.lines = null; answered.unknown = [...owed.unknown]; }
 
+  // The app's own word for what is running. It is read apart from GitHub, so either can fail without hiding the other.
+  const health = get('/health').then(h => { if (!/^[0-9a-f]{40}$/.test(h?.commit ?? '')) throw new Error('the live app didn\'t say which version it is'); return h; });
+  health.catch(() => {});
+  const running = part('Live now', async (unknown) => { unknown.total = false; const h = await health; return [{ text: `Staple version ${flat(h.version)}`, link: new URL('/api/health', settings.board.url).href, facts: [] }]; });
+
   const merged = part('Delivered: merged', async (unknown) => {
     const repos = Object.keys(REPOS).filter(r => !UNREAD_REPOS.includes(r)), full = new Map(repos.map(r => [r.split('/')[1], r]));
     // The cockpit's reader starts at midnight on the day it is given, so it is given the first day asked about.
-    const [got, live] = await Promise.all([fromCockpit(githubReader({ repos }, { gh, now: () => from }), 120_000), get('/health').then(h => (/^[0-9a-f]{40}$/.test(h?.commit ?? '') ? h : null)).catch(() => null)]);
+    const [got, live] = await Promise.all([fromCockpit(githubReader({ repos }, { gh, now: () => from }), 120_000), health.catch(() => null)]);
     unknown.push(...got.notRead, `${UNREAD_REPOS.map(r => r.split('/')[1]).join(' and ')}: not read here.`);
-    if (!live) unknown.push('The live app didn\'t say which version it is.');
     const inUse = async (p) => {
       if (full.get(p.repo) !== REPO) return 'live: unknown (it doesn\'t report a version)';
       try {
@@ -195,7 +219,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
     const lines = await Promise.all(got.merged.filter(p => Date.parse(p.at) >= from).map(async p => ({ text: `${p.repo}#${p.number} ${clip(p.title)}`, link: p.link, facts: [`merged ${when(p.at)}`, await inUse(p)] })));
     const each = Map.groupBy(lines, l => l.text.split('#')[0]);
     unknown.count = [...each].sort((a, b) => b[1].length - a[1].length).map(([repo, l]) => `${repo} ${l.length}`).join(', ');
-    return live ? [{ text: `Live now: version ${flat(live.version)}`, link: new URL('/api/health', settings.board.url).href, facts: [] }, ...lines] : lines;
+    return lines;
   });
 
   const finished = part('Delivered: finished cards', async () => {
@@ -236,29 +260,25 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
     });
   });
 
-  const shown = new Set();
   const people = part('Who is on what', async () => {
     const { cards, isCap, nameOf } = await common, [{ agents }, going] = await Promise.all([fromCockpit(board.happening, 60_000), cards('in_progress')]);
-    const lines = agents.filter(a => a.card).map((a) => {
-      // The card that moved last, and any other of theirs that moved the same day.
-      const others = going.filter(c => nameOf(c.assigneeAgentId) === a.name && c.identifier !== a.card && day(c.updatedAt) === day(a.moved)).sort((x, y) => Date.parse(y.updatedAt) - Date.parse(x.updatedAt));
-      return [{ text: `${a.name}: ${a.card} ${clip(a.title)}`, link: a.link, facts: [a.state === 'quiet' ? 'quiet for over an hour' : a.state, `moved ${when(a.moved)}`] },
-        ...others.map(c => ({ text: `${a.name}, also: ${c.identifier} ${isCap(c) ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [`moved ${when(c.updatedAt)}`] }))];
-    }).flat();
-    for (const l of lines) shown.add(l.link.split('/').at(-1));
-    const none = agents.filter(a => !a.card).map(a => a.name);
+    const holder = c => nameOf(c.assigneeAgentId) ?? (c.assigneeUserId ? 'Warwick' : c.assigneeAgentId ? 'Somebody the board doesn\'t name' : 'Nobody'), state = new Map(agents.map(a => [a.name, a.state]));
+    // Every card in progress is named, each person's together, and whoever moved one last comes first.
+    const groups = [...Map.groupBy(going.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)), holder)];
+    const lines = groups.flatMap(([name, theirs]) => theirs.map((c, n) => ({ text: `${name}${n ? ', also' : ''}: ${c.identifier} ${isCap(c) ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [!n && (state.get(name) === 'quiet' ? 'quiet for over an hour' : state.get(name)), `moved ${when(c.updatedAt)}`] })));
+    const busy = new Set(groups.map(([name]) => name)), none = agents.filter(a => !busy.has(a.name)).map(a => a.name);
     return none.length ? [...lines, { text: `No card in progress: ${none.join(', ')}`, link: page('').replace(/\/$/, ''), facts: [] }] : lines;
   });
 
   // So no card can vanish: what the parts above don't name is counted here, whatever its status, one nobody has met yet included.
-  const rest = people.then(() => part('Every other card, only counted', async (unknown) => {
-    const { cards } = await common, left = (await cards(null)).filter(c => !['blocked', 'in_review'].includes(c.status) && !shown.has(c.identifier) && !(c.status === 'done' && Date.parse(c.completedAt ?? c.updatedAt) >= from));
+  const rest = part('Every other card, only counted', async (unknown) => {
+    const { cards } = await common, left = (await cards(null)).filter(c => !['blocked', 'in_review', 'in_progress'].includes(c.status) && !(c.status === 'done' && Date.parse(c.completedAt ?? c.updatedAt) >= from));
     unknown.total = left.length;
     return [...Map.groupBy(left, c => c.status)].sort((a, b) => b[1].length - a[1].length).map(([status, l]) => {
       const his = ['done', 'cancelled'].includes(status) ? [] : l.filter(c => c.assigneeUserId).map(c => c.identifier);
       return { text: `${l.length} ${flat(status).replaceAll('_', ' ')}${status === 'done' ? ' before this began' : ''}`, link: page('').replace(/\/$/, ''), facts: [his.length && `with Warwick: ${his.join(', ')}`] };
     });
-  }));
+  });
 
   const next = part('What comes next, in the order on the map', async () => {
     const { body, url } = await json(['issue', 'view', String(MAP), '--repo', REPO, '--json', 'body,url']);
@@ -267,7 +287,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
     return lines;
   });
 
-  return { from, started, as: await common.then(c => flat(c.name) || null, () => null), parts: [owed, answered, ...await Promise.all([merged, finished, blocked, reviewed, people, next, rest])] };
+  return { from, started, as: await common.then(c => flat(c.name) || null, () => null), parts: [owed, answered, ...await Promise.all([running, merged, finished, blocked, reviewed, people, next, rest])] };
 }
 
 /** Plain lines. A part that couldn't be read says so in its own place, and one read over an hour ago is called stale. */
@@ -275,7 +295,7 @@ export function print({ from, started, parts, as = null }, now = Date.now()) {
   const out = [`WHERE WE ARE: since ${when(from)}, read ${when(started)} (London time)${as ? `, as ${as}` : ''}`, `Ask again after ${clock(started + HOUR)}: by then this is stale.`];
   for (const p of parts) {
     const stale = now - p.at > HOUR ? ', STALE: read over an hour ago' : '', read = `read ${clock(p.at)}`;
-    out.push('', `${p.title.toUpperCase()}${p.lines ? ` (${p.total ?? p.lines.filter(l => !/^(?:Live now|No card in progress):/.test(l.text)).length}${p.count ? `: ${p.count}` : ''})` : ''}${stale}`);
+    out.push('', `${p.title.toUpperCase()}${p.lines && p.total !== false ? ` (${p.total ?? p.lines.filter(l => !/^No card in progress:/.test(l.text)).length}${p.count ? `: ${p.count}` : ''})` : ''}${stale}`);
     if (!p.lines) { out.push(`- UNKNOWN: this couldn't be read, so nothing here means nothing is known (${p.unknown.join('; ')}) | ${read}`); continue; }
     if (!p.lines.length) out.push(`- None. | ${read}`);
     for (const l of p.lines) out.push(`- ${[l.text, ...l.facts.filter(Boolean), l.link, read].join(' | ')}`);
@@ -294,7 +314,7 @@ export async function main(argv, { say = console.log, now = Date.now, load = asy
   let settings, cockpit;
   try { settings = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')); cockpit = await load(dir); } catch { throw new Error('the cockpit\'s readers can\'t be loaded, so there is no sitrep. This runs on the HP, where the cockpit is.'); }
   const url = parseBoardUrl(settings.board.url), { prefix } = settings.board, keyFile = flags.key ?? (await ownKey({ me: flags.as, url, prefix })).keyFile, get = boardGet({ url, token: readToken({ keyFile }) });
-  say(print(await sitrep({ cockpit, settings: { board: { url, prefix } }, keyFile, get, since, now, ...deps }), now()));
+  say(print(await sitrep({ gh: ghFor(flags.as), cockpit, settings: { board: { url, prefix } }, keyFile, get, since, now, ...deps }), now()));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
