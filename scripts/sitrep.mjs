@@ -1,0 +1,252 @@
+#!/usr/bin/env node
+// GH-497: "where are we?" One true answer, joined from the board, GitHub, live and the questions waiting. Code only, no AI.
+//
+//   node scripts/sitrep.mjs --key <your board key file> [--since 2026-12-27T09:00Z] [--cockpit <its folder>]
+//
+// Since yesterday morning, unless told otherwise. It only reads. It uses the cockpit's own readers, from the cockpit's folder on
+// the HP, with your own board key, so the two always agree. Put what it prints into plain words for Warwick, and keep every
+// "unknown". It can hold private titles: never paste it into GitHub, an issue or Buzz.
+//
+// "Merged" is GitHub's word, "live" is the running app's own commit, and "proven" is a finished card with a proof line that
+// brief.mjs accepts for every point. None of them is ever worked out from another.
+import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from './ask-warwick.mjs';
+import { parseBoardUrl, readToken } from './board-read.mjs';
+import { holderSays } from './board-sync.mjs';
+import { extractGitHubIssueRef, extractPointProofs, parseSections } from './brief.mjs';
+import { inApp, REPO, REPOS } from './programme.mjs';
+
+export const COCKPIT = 'C:/Paperclip/Agents/Keel/work/cockpit', MAP = 6;
+const HOUR = 3_600_000, PAGE = 1000, CAP_CARD = 'A CAP card';
+const USAGE = 'usage: sitrep.mjs --key <your board key file> [--since <date and time>] [--cockpit <its folder>]';
+/** CAP keeps to a number and a link on the board, and Commercial has its own board, so neither repo is read here. Said in the answer. */
+const UNREAD_REPOS = ['FusionOSv2/cap', 'FusionOSv2/commercial'];
+/** The only two openings that say a question is settled, and only from whoever asked it (Marley, 28 Dec 2026). */
+const SETTLED = /^[\s*_>]*(?:already answered|no longer needed)[\s*_]*:[\s*_]*/i;
+/** Read straight from the repo, so a merge puts it in use. Everything else outside the app (JARVIS, Honey Badger) is installed by hand. */
+const FROM_REPO = /^(?:scripts|docs|skills|\.github)\/|\.md$|\.test\.[cm]?[jt]sx?$/;
+const ORDER = /^- \*\*((?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth) in the order\b.*?)\*\*\s*(.*)$/;
+
+const flat = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+const clip = (s, n = 220) => { const t = flat(s); return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t; };
+const clock = (t, how) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', ...how }).format(new Date(t)).replace(',', '');
+const when = (t) => clock(t, { day: 'numeric', month: 'short' });
+const day = (t) => clock(t, { year: 'numeric', month: 'short', day: 'numeric', hour: undefined, minute: undefined });
+const list = (v, what) => { if (!Array.isArray(v)) throw new Error(`${what} gave no list`); return v; };
+
+const runGh = (args) => new Promise((yes, no) => {
+  execFile('gh', args, { windowsHide: true, timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1' } }, (e, out) => (e ? no(new Error('GitHub didn\'t answer')) : yes(out)));
+});
+
+/** GETs only. What goes wrong is said without the address or the key. */
+export function boardGet({ url, token, fetchImpl = fetch }) {
+  return async (path) => {
+    let r;
+    try { r = await fetchImpl(`${url}/api${path}`, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { Authorization: `Bearer ${token}` } }); } catch { throw new Error('the board didn\'t answer'); }
+    if (!r.ok) throw new Error(`the board answered ${r.status}`);
+    return r.json().catch(() => { throw new Error('the board gave an answer that makes no sense'); });
+  };
+}
+
+/** The question's own notes: settled by whoever asked it, or not. A note after that one, from anybody, puts it back with Warwick. */
+export function settledBy(askerId, notes) {
+  const said = notes.filter(n => !n.deletedAt && flat(n.body)).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)), last = said[0];
+  if (!last) return { note: null, settled: false };
+  return { note: last, settled: Boolean(askerId) && last.authorAgentId === askerId && SETTLED.test(last.body) };
+}
+
+/** Who a blocked card waits on and why: the board's own field, then its holder's comment (board-sync.mjs), then the cards it waits for. */
+export function waitsOn(card, comments, nameOf) {
+  const d = card.unblockDescriptor, o = d?.owner;
+  if (o && flat(d.action)) return { who: o === 'board' || o.userId ? 'Warwick' : nameOf(o.agentId ?? o) ?? 'somebody the board doesn\'t name', why: flat(d.action) };
+  const said = comments.filter(c => holderSays(card, [c])).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  if (said) return { who: null, why: flat(/unblock owner:[^\n]*/i.exec(said.body)[0].replace(/\*\*/g, '')) };
+  const on = (card.blockedBy ?? []).filter(b => !['done', 'cancelled'].includes(b.status));
+  return on.length ? { who: null, why: `waits for ${on.map(b => b.identifier).join(', ')}` } : null;
+}
+
+/** Every answer, each part read on its own, so one that fails is named and the rest still stand. */
+export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, since = null, now = Date.now }) {
+  const { boardReader, githubReader, panel, londonMidnight } = cockpit, started = now();
+  const from = since ?? +londonMidnight(+londonMidnight(started) - HOUR);   // the start of yesterday, in London
+  const page = (id) => `${new URL(settings.board.url).origin}/${settings.board.prefix}/issues/${id}`;
+  const json = async (args) => { const out = await gh(args); try { return JSON.parse(out); } catch { throw new Error('GitHub gave an answer that makes no sense'); } };
+  const fromCockpit = async (read, timeoutMs) => { const p = await panel({ read, timeoutMs, now }).get(); if (p.state !== 'ok') throw new Error(flat(p.why).replace(/\.$/, '') || 'it couldn\'t be read'); return p.data; };
+  const part = async (title, read) => {
+    const unknown = [];
+    try { const lines = await read(unknown); return { title, at: now(), lines, unknown, count: unknown.count }; } catch (e) { return { title, at: now(), lines: null, unknown: [e.message] }; }
+  };
+
+  // What every board part needs. Kept as a promise, so each of them says so itself when it can't be read.
+  const common = (async () => {
+    const { companyId } = await get('/agents/me') ?? {};
+    if (!companyId) throw new Error('the board didn\'t say whose key this is');
+    const co = `/companies/${encodeURIComponent(companyId)}`;
+    const [people, projects] = await Promise.all([get(`${co}/agents`), get(`${co}/projects?includeArchived=true`)]);
+    const cap = new Set(list(projects, 'the board').filter(p => /^cap$/i.test(flat(p.name))).map(p => p.id));
+    if (!cap.size) throw new Error('the board\'s CAP project can\'t be found, so nothing can tell which cards to keep short');
+    const names = new Map(list(people, 'the board').map(a => [a.id, a.name]));
+    const cards = async (status) => {
+      const all = new Map();
+      for (let offset = 0; ; offset += PAGE) {
+        const got = list(await get(`${co}/issues?status=${status}&limit=${PAGE}&offset=${offset}`), 'the board'), before = all.size;
+        for (const c of got) all.set(c.id, c);
+        if (got.length < PAGE) return [...all.values()];
+        if (all.size === before) throw new Error('the board gave the same page twice');
+      }
+    };
+    // The cockpit's own test (its board.mjs): CAP's project, a title like "cap#6", or the word on a card in no project.
+    const isCap = (c, ...words) => /^\s*cap#\d/i.test(c.title) || (c.projectId ? cap.has(c.projectId) : /\bcap\b/i.test([c.title, ...words].join(' ')));
+    return { cards, isCap, nameOf: (id) => names.get(id) ?? null };
+  })();
+  common.catch(() => {});
+  const board = boardReader({ ...settings.board, keyFile }), waiting = fromCockpit(board.needsYou, 60_000);
+  waiting.catch(() => {});
+
+  const answered = { title: 'Answered already, though the board still shows it waiting', lines: [], unknown: [] };
+  const owed = await part('Decisions Warwick owes', async (unknown) => {
+    const { items, notRead } = await waiting, { nameOf } = await common;
+    unknown.push(...notRead);
+    const asked = new Map(items.filter(i => i.kind === 'approval').map(i => [i.id, i])), folded = new Map(), fold = (id, fact) => folded.set(id, [...(folded.get(id) ?? []), fact]);
+    const lines = await Promise.all(items.map(async (i) => {
+      const quiet = i.title === 'A CAP card needs you', base = { text: `${clip(i.title)}${i.about ? ` (${clip(i.about, 120)})` : ''}`, link: i.link, facts: [i.card, i.who && `asked by ${i.who}`, i.since && `since ${when(i.since)}`] };
+      if (i.also?.length) base.facts.push(`also on ${i.also.map(a => a.card).join(', ')}`);
+      if (i.kind === 'blocked') base.facts.unshift('blocked card');
+      if (i.kind === 'blocked') {
+        // The card may name the question it waits for. The board's own record then says whether Warwick has answered that one.
+        let on;
+        try { on = list(await get(`/issues/${encodeURIComponent(i.id)}/approvals`), 'the board'); } catch { return { ...base, facts: [...base.facts, 'whether it was answered in the app couldn\'t be read'] }; }
+        const text = `${i.title} ${i.why ?? ''}`, named = on.filter(a => text.includes(a.id.slice(0, 8))), byPerson = a => ['approved', 'rejected'].includes(a.status) && a.decidedByUserId;
+        if (named.length && named.every(byPerson)) { answered.lines.push({ text: base.text, link: i.link, facts: [i.card, ...named.map(a => `${a.status} in the Staple App, ${when(a.decidedAt)}`), 'the card still says it waits on Warwick'] }); return null; }
+        if (named.length && named.every(a => asked.has(a.id))) { for (const a of named) fold(a.id, `${i.card} is blocked on this`); return null; }
+        // On the same card it is most likely the same ask, so it shares that line, with its own words kept in case it isn't.
+        const cards = [i.card, ...(i.also ?? []).map(a => a.card)], beside = [...asked.values()].find(a => on.some(o => o.id === a.id)) ?? [...asked.values()].find(a => a.card && cards.includes(a.card));
+        const later = on.filter(a => byPerson(a) && Date.parse(a.decidedAt) > Date.parse(i.since));
+        if (later.length) base.facts.push(`a question on this card was answered ${when(later.at(-1).decidedAt)}: look`);
+        return beside && !quiet ? { ...base, into: beside.id, words: `also waiting, from ${cards.join(' and ')}: "${clip(text)}"${later.length ? ` (${base.facts.at(-1)})` : ''} (${i.link})` } : base;
+      }
+      if (i.kind !== 'approval') return base;
+      base.id = i.id;
+      let asker, notes;
+      try { [asker, notes] = await Promise.all([get(`/approvals/${encodeURIComponent(i.id)}`), get(`/approvals/${encodeURIComponent(i.id)}/comments`)]); list(notes, 'the board'); } catch { return { ...base, facts: [...base.facts, 'its later notes couldn\'t be read'] }; }
+      const { note, settled } = settledBy(asker?.requestedByAgentId, notes);
+      if (settled) { answered.lines.push({ id: i.id, text: `${base.text}${quiet ? '' : `: "${clip(note.body)}"`}`, link: i.link, facts: [i.card, `said by ${nameOf(note.authorAgentId) ?? 'whoever asked'}, in a note on the question`, when(note.createdAt)] }); return null; }
+      return note ? { ...base, facts: [...base.facts, `has a later note, ${when(note.createdAt)}: look`] } : base;
+    }));
+    // Only into a question still owed: beside one that is answered, a card's own words keep their own line.
+    const owes = lines.filter(Boolean), open = new Set(owes.map(l => l.id).filter(Boolean)), shares = l => l.into && open.has(l.into);
+    for (const l of owes.filter(shares)) fold(l.into, l.words);
+    // A card blocked only on questions that are in this list is one thing to do, not two.
+    for (const l of [...owes, ...answered.lines]) if (folded.has(l.id)) l.facts.push(...folded.get(l.id));
+    return owes.filter(l => !shares(l));
+  });
+  answered.at = owed.at;
+  if (!owed.lines) { answered.lines = null; answered.unknown = [...owed.unknown]; }
+
+  const merged = part('Delivered: merged', async (unknown) => {
+    const repos = Object.keys(REPOS).filter(r => !UNREAD_REPOS.includes(r)), full = new Map(repos.map(r => [r.split('/')[1], r]));
+    // The cockpit's reader starts at midnight on the day it is given, so it is given the first day asked about.
+    const [got, live] = await Promise.all([fromCockpit(githubReader({ repos }, { gh, now: () => from }), 120_000), get('/health').then(h => (/^[0-9a-f]{40}$/.test(h?.commit ?? '') ? h : null)).catch(() => null)]);
+    unknown.push(...got.notRead, `${UNREAD_REPOS.map(r => r.split('/')[1]).join(' and ')}: not read here.`);
+    if (!live) unknown.push('The live app didn\'t say which version it is.');
+    const inUse = async (p) => {
+      if (full.get(p.repo) !== REPO) return 'live: unknown (it doesn\'t report a version)';
+      try {
+        const pr = await json(['pr', 'view', String(p.number), '--repo', REPO, '--json', 'files,changedFiles,mergeCommit']), files = list(pr.files, 'GitHub').map(f => f.path);
+        if (!files.some(inApp)) return files.length !== pr.changedFiles ? 'live: unknown (too many files to tell)' : files.every(f => FROM_REPO.test(f)) ? 'not part of the app: in use once merged' : 'live: unknown (not part of the app, and installed separately)';
+        if (!live) return 'live: unknown';
+        const { status } = await json(['api', `repos/${REPO}/compare/${pr.mergeCommit.oid}...${live.commit}`, '--jq', '{status}']);
+        return ['ahead', 'identical'].includes(status) ? 'LIVE' : ['behind', 'diverged'].includes(status) ? 'NOT live yet' : 'live: unknown';
+      } catch { return 'live: unknown (GitHub didn\'t say)'; }
+    };
+    const lines = await Promise.all(got.merged.filter(p => Date.parse(p.at) >= from).map(async p => ({ text: `${p.repo}#${p.number} ${clip(p.title)}`, link: p.link, facts: [`merged ${when(p.at)}`, await inUse(p)] })));
+    const each = Map.groupBy(lines, l => l.text.split('#')[0]);
+    unknown.count = [...each].sort((a, b) => b[1].length - a[1].length).map(([repo, l]) => `${repo} ${l.length}`).join(', ');
+    return live ? [{ text: `Live now: version ${flat(live.version)}`, link: new URL('/api/health', settings.board.url).href, facts: [] }, ...lines] : lines;
+  });
+
+  const finished = part('Delivered: finished cards', async () => {
+    const { cards, isCap, nameOf } = await common;
+    const done = (await cards('done')).filter(c => Date.parse(c.completedAt ?? c.updatedAt) >= from).sort((a, b) => Date.parse(b.completedAt ?? b.updatedAt) - Date.parse(a.completedAt ?? a.updatedAt));
+    return Promise.all(done.map(async (c) => {
+      const line = (word) => ({ text: `${c.identifier} ${isCap(c) ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [`finished ${when(c.completedAt ?? c.updatedAt)}`, nameOf(c.assigneeAgentId), word] });
+      try {
+        const [whole, comments] = await Promise.all([get(`/issues/${encodeURIComponent(c.id)}`), get(`/issues/${encodeURIComponent(c.id)}/comments`)]);
+        const ref = extractGitHubIssueRef(whole.description), repo = ref?.fullRepo;
+        const issue = ref && !UNREAD_REPOS.some(r => r.toLowerCase() === repo.toLowerCase()) ? (await json(['issue', 'view', String(ref.number), '--repo', repo, '--json', 'body'])).body : null;
+        const points = [issue, whole.description].map(t => parseSections(t).finishPoints).find(p => p.length) ?? [];
+        if (!points.length) return line('finished, proof not shown (it has no numbered finish points)');
+        const proofs = extractPointProofs(list(comments, 'the board'), points), short = points.filter(p => !proofs.get(p.number).valid.length);
+        return line(short.length ? `finished, proof not shown for ${short.length} of ${points.length} points` : `PROVEN: a proof line for ${points.length === 1 ? 'its one point' : `each of its ${points.length} points`}`);
+      } catch { return line('finished, proof unknown (it couldn\'t be read)'); }
+    }));
+  });
+
+  const blocked = part('Blocked on somebody else', async () => {
+    const { cards, isCap, nameOf } = await common, { items } = await waiting;
+    const above = new Set(items.filter(i => i.kind === 'blocked').flatMap(i => [i.card, ...(i.also ?? []).map(a => a.card)]));
+    return Promise.all((await cards('blocked')).filter(c => !above.has(c.identifier)).map(async (c) => {
+      const line = (cap, ...facts) => ({ text: `${c.identifier} ${cap ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [nameOf(c.assigneeAgentId) && `held by ${nameOf(c.assigneeAgentId)}`, ...facts] });
+      try {
+        const whole = { ...c, ...await get(`/issues/${encodeURIComponent(c.id)}`) }, on = waitsOn(whole, list(await get(`/issues/${encodeURIComponent(c.id)}/comments`), 'the board'), nameOf);
+        const cap = isCap(c, on?.why);
+        return line(cap, on ? [on.who && `waits on ${on.who}`, !cap && clip(on.why)].filter(Boolean).join(': ') || 'waits on somebody' : 'DOESN\'T SAY on whom');
+      } catch { return line(isCap(c), 'on whom: unknown (it couldn\'t be read)'); }
+    }));
+  });
+
+  const people = part('Who is on what', async () => {
+    const { cards, isCap, nameOf } = await common, [{ agents }, going] = await Promise.all([fromCockpit(board.happening, 60_000), cards('in_progress')]);
+    const lines = agents.filter(a => a.card).map((a) => {
+      // The card that moved last, and any other of theirs that moved the same day.
+      const others = going.filter(c => nameOf(c.assigneeAgentId) === a.name && c.identifier !== a.card && day(c.updatedAt) === day(a.moved)).sort((x, y) => Date.parse(y.updatedAt) - Date.parse(x.updatedAt));
+      return [{ text: `${a.name}: ${a.card} ${clip(a.title)}`, link: a.link, facts: [a.state === 'quiet' ? 'quiet for over an hour' : a.state, `moved ${when(a.moved)}`] },
+        ...others.map(c => ({ text: `${a.name}, also: ${c.identifier} ${isCap(c) ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [`moved ${when(c.updatedAt)}`] }))];
+    }).flat();
+    const none = agents.filter(a => !a.card).map(a => a.name);
+    return none.length ? [...lines, { text: `No card in progress: ${none.join(', ')}`, link: page('').replace(/\/$/, ''), facts: [] }] : lines;
+  });
+
+  const next = part('What comes next, in the order on the map', async () => {
+    const { body, url } = await json(['issue', 'view', String(MAP), '--repo', REPO, '--json', 'body,url']);
+    const lines = String(body ?? '').replace(/\r/g, '').split('\n').map(l => ORDER.exec(l)).filter(Boolean).map(([, head, rest]) => ({ text: `${flat(head).replace(/\.$/, '')}. ${clip(rest, 260)}`, link: url, facts: [] }));
+    if (!lines.length) throw new Error('the map has no lines that give the order');
+    return lines;
+  });
+
+  return { from, started, parts: [owed, answered, ...await Promise.all([merged, finished, blocked, people, next])] };
+}
+
+/** Plain lines. A part that couldn't be read says so in its own place, and one read over an hour ago is called stale. */
+export function print({ from, started, parts }, now = Date.now()) {
+  const out = [`WHERE WE ARE: since ${when(from)}, read ${when(started)} (London time)`, `Ask again after ${clock(started + HOUR)}: by then this is stale.`];
+  for (const p of parts) {
+    const stale = now - p.at > HOUR ? ', STALE: read over an hour ago' : '', read = `read ${clock(p.at)}`;
+    out.push('', `${p.title.toUpperCase()}${p.lines ? ` (${p.lines.filter(l => !/^(?:Live now|No card in progress):/.test(l.text)).length}${p.count ? `: ${p.count}` : ''})` : ''}${stale}`);
+    if (!p.lines) { out.push(`- UNKNOWN: this couldn't be read, so nothing here means nothing is known (${p.unknown.join('; ')}) | ${read}`); continue; }
+    if (!p.lines.length) out.push(`- None. | ${read}`);
+    for (const l of p.lines) out.push(`- ${[l.text, ...l.facts.filter(Boolean), l.link, read].join(' | ')}`);
+    for (const u of p.unknown) out.push(`- NOT KNOWN: ${flat(u)} | ${read}`);
+  }
+  return out.join('\n');
+}
+
+export async function main(argv, { say = console.log, now = Date.now, load = async (dir) => Object.assign({}, ...await Promise.all(['src/sources/board.mjs', 'src/sources/github.mjs', 'src/panel.mjs'].map(f => import(pathToFileURL(join(dir, f)))))), ...deps } = {}) {
+  let flags, words;
+  try { ({ flags, words } = parseArgs(argv, ['key', 'since', 'cockpit'])); } catch { throw new Error(USAGE); }
+  if (words.length || !flags.key) throw new Error(USAGE);
+  const since = flags.since ? Date.parse(flags.since) : null;
+  if (Number.isNaN(since) || since > now()) throw new Error(`--since must be a date and time that has passed, such as 2026-12-27T09:00Z. ${USAGE}`);
+  const dir = flags.cockpit ?? process.env.STAPLE_COCKPIT ?? COCKPIT;
+  let settings, cockpit;
+  try { settings = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')); cockpit = await load(dir); } catch { throw new Error('the cockpit\'s readers can\'t be loaded, so there is no sitrep. This runs on the HP, where the cockpit is.'); }
+  const url = parseBoardUrl(settings.board.url), get = boardGet({ url, token: readToken({ keyFile: flags.key }) });
+  say(print(await sitrep({ cockpit, settings: { board: { url, prefix: settings.board.prefix } }, keyFile: flags.key, get, since, now, ...deps }), now()));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(process.argv.slice(2)).catch((e) => { console.error(`sitrep: ${e.message}`); process.exitCode = 1; });
+}
