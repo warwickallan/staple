@@ -91,6 +91,7 @@ export function issueApprovalService(db: Db) {
           createdByUserId: issues.createdByUserId,
           issueNumber: issues.issueNumber,
           identifier: issues.identifier,
+          visibility: issues.visibility,
           requestDepth: issues.requestDepth,
           billingCode: issues.billingCode,
           startedAt: issues.startedAt,

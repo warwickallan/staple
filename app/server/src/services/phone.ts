@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -13,6 +13,7 @@ import {
 import { isUuidLike, type DeploymentMode } from "@paperclipai/shared";
 import {
   badRequest,
+  conflict,
   forbidden,
   notFound,
   tooManyRequests,
@@ -20,6 +21,7 @@ import {
   unprocessable,
   HttpError,
 } from "../errors.js";
+import { formatApprovalDetail, formatApprovalTitle, readTrimmedString } from "../lib/approval-words.js";
 import { redactEventPayload } from "../redaction.js";
 import { approvalService } from "./approvals.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -73,6 +75,11 @@ export type PhoneNeedsYouItem = {
   detail: string;
   createdAt: string;
   url: string;
+  /** GH-504. A fingerprint of the words shown: a decision that sends it back is refused if they have changed since. */
+  wording?: string;
+  canPassBack: boolean;
+  /** Set when it was passed back before and has been asked again in new words. */
+  passedBack: { at: string; reason: string | null } | null;
 };
 
 export type PhoneInfoItem = {
@@ -100,6 +107,8 @@ export type PhoneQuestionItem = {
   askedAt: string;
   wording: string;
   url: string;
+  canPassBack: boolean;
+  passedBack: { at: string; reason: string | null } | null;
 };
 
 export type PhoneFeedResponse = {
@@ -123,44 +132,18 @@ function approvalKindOf(payload: Record<string, unknown>): "approval" | "release
   return payload.kind === "release" ? "release" : "approval";
 }
 
-function humanizeApprovalType(type: string): string {
-  switch (type) {
-    case "hire_agent":
-      return "Approve agent hire";
-    case "approve_ceo_strategy":
-      return "Approve strategy";
-    case "budget_override_required":
-      return "Budget override requested";
-    case "request_board_approval":
-      return "Approval requested";
-    default:
-      return type.replaceAll("_", " ");
-  }
+function approvalWording(type: string, payload: Record<string, unknown>): string {
+  const shown = redactEventPayload(payload) ?? {};
+  return createHash("sha256")
+    .update(JSON.stringify([formatApprovalTitle(type, shown), formatApprovalDetail(type, shown)]))
+    .digest("hex");
 }
 
-function readTrimmedString(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function formatApprovalTitle(type: string, payload: Record<string, unknown>): string {
-  return readTrimmedString(payload.title) ?? humanizeApprovalType(type);
-}
-
-function formatApprovalDetail(type: string, payload: Record<string, unknown>): string {
-  const summary = readTrimmedString(payload.summary) ?? readTrimmedString(payload.description);
-  if (summary) return summary;
-  if (payload.kind === "phone_pair") {
-    const name = readTrimmedString(payload.deviceName) ?? "Unknown device";
-    const fp = readTrimmedString(payload.publicKeyFingerprint) ?? "";
-    const decideFp = readTrimmedString(payload.decideKeyFingerprint) ?? "";
-    const parts = [name];
-    if (fp) parts.push(`Phone key: ${fp}`);
-    if (decideFp) parts.push(`Fingerprint key: ${decideFp}`);
-    return parts.join(" | ");
-  }
-  return readTrimmedString(payload.reason) ?? humanizeApprovalType(type);
+function passedBackBefore(payload: Record<string, unknown>): { at: string; reason: string | null } | null {
+  const before = payload.passedBack as { at?: unknown; reason?: unknown } | null | undefined;
+  return before && typeof before.at === "string"
+    ? { at: before.at, reason: typeof before.reason === "string" ? before.reason : null }
+    : null;
 }
 
 function isExternalReleaseAwaitingGo(row: typeof externalObjects.$inferSelect): boolean {
@@ -567,6 +550,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
         detail: formatApprovalDetail(row.type, payload),
         createdAt: row.createdAt.toISOString(),
         url: buildBoardUrl(baseUrl, prefix, `/approvals/${encodeURIComponent(row.id)}`),
+        wording: approvalWording(row.type, row.payload ?? {}),
+        canPassBack: payload.kind !== "phone_pair",
+        passedBack: passedBackBefore(payload),
       });
     }
 
@@ -591,6 +577,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
             "Waiting for your go",
           createdAt: atDate.toISOString(),
           url: safeExternalUrl ?? fallbackUrl,
+          // Not an agent's question: there is nobody to pass it back to.
+          canPassBack: false,
+          passedBack: null,
         });
         continue;
       }
@@ -673,6 +662,8 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
         askedAt: item.row.interaction.createdAt.toISOString(),
         wording: item.wording,
         url: buildBoardUrl(baseUrl, prefix, `/issues/${encodeURIComponent(item.row.card ?? item.row.interaction.issueId)}`),
+        canPassBack: true,
+        passedBack: passedBackBefore({ passedBack: item.payload.ownerQuestion?.passedBack }),
       })),
       info: info.filter((item) => Date.parse(item.at) >= since.getTime()).slice(0, FEED_INFO_LIMIT),
     };
@@ -684,6 +675,8 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     id: unknown;
     decision: unknown;
     note?: unknown;
+    /** The words the person was shown. An older app doesn't send it. */
+    wording?: string;
     beforeApply?: (approval: typeof approvals.$inferSelect) => Promise<void>;
   }) {
     if (typeof input.id !== "string" || !isUuidLike(input.id.trim())) {
@@ -718,6 +711,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     if (existing.status !== "pending") {
       throw unprocessable("Only pending approvals can be decided from the phone");
     }
+    assertSameWording(existing, input.wording);
 
     const recordedNote = rawNote
       ? `${rawNote} [via paired phone: ${input.device.deviceName}]`
@@ -737,6 +731,40 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
       applied: result.applied,
       recordedNote,
     };
+  }
+
+  function assertSameWording(existing: typeof approvals.$inferSelect, wording: string | undefined) {
+    if (wording !== undefined && wording !== approvalWording(existing.type, existing.payload ?? {})) {
+      throw conflict("This changed after you opened it, so nothing was saved", { code: "question_changed" });
+    }
+  }
+
+  /** GH-504. What is being passed back, checked against what the person saw. `done`: this same pass back already went through. */
+  async function findToPassBack(input: {
+    device: typeof phoneDevices.$inferSelect;
+    ownerUserId: string;
+    kind: "approval" | "question";
+    id: string;
+    wording: string;
+    reason: string | null;
+  }) {
+    const { companyId } = input.device;
+    if (!isUuidLike(input.id)) throw badRequest("id must be a valid id");
+    await assertOwnerCanDecide(companyId, input.ownerUserId);
+    if (input.kind === "question") {
+      return { kind: "question" as const, ...(await questionsSvc.findToPassBack(companyId, ownerActor(companyId, input.ownerUserId), input)) };
+    }
+    const existing = await approvalsSvc.getById(input.id);
+    if (!existing || existing.companyId !== companyId) throw notFound("Approval not found");
+    if (existing.payload?.kind === "phone_pair") throw forbidden("Phone pairing approvals must be decided on the board");
+    if (existing.status === "revision_requested") {
+      // The phone sends again when it never heard back.
+      if (existing.decidedByUserId === input.ownerUserId && existing.decisionNote === input.reason) return { kind: "approval" as const, done: true };
+      throw conflict("This was already passed back, so nothing was saved", { code: "question_closed" });
+    }
+    if (existing.status !== "pending") throw conflict("This was already answered, so nothing was saved", { code: "question_answered" });
+    assertSameWording(existing, input.wording);
+    return { kind: "approval" as const, done: false };
   }
 
   async function answerQuestion(input: {
@@ -780,6 +808,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     getFeed,
     decide,
     answerQuestion,
+    findToPassBack,
     getDeviceById,
     revokeDevice,
   };

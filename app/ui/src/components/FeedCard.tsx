@@ -85,7 +85,7 @@ function formatVerb(
     case "approval.rejected":
       return "rejected";
     case "approval.revision_requested":
-      return "requested changes on";
+      return "passed back";
 
     case "agent.created":
       return context === "pinned" ? "wants to hire" : "hired";

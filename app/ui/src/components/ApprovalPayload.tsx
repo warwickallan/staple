@@ -1,5 +1,6 @@
 import { UserPlus, Lightbulb, ShieldAlert, ShieldCheck } from "lucide-react";
 import { MarkdownBody } from "./MarkdownBody";
+import { PassedBackBefore } from "./PassBack";
 import { formatCents } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -249,6 +250,13 @@ export function ApprovalPayloadRenderer({
   payload: Record<string, unknown>;
   hidePrimaryTitle?: boolean;
 }) {
+  if (payload.passedBack) {
+    const { passedBack, ...rest } = payload;
+    return <>
+      <PassedBackBefore value={passedBack} className="mb-2" />
+      <ApprovalPayloadRenderer type={type} payload={rest} hidePrimaryTitle={hidePrimaryTitle} />
+    </>;
+  }
   if (type === "hire_agent") return <HireAgentPayload payload={payload} />;
   if (type === "budget_override_required") return <BudgetOverridePayload payload={payload} />;
   if (type === "request_board_approval") {

@@ -5,7 +5,8 @@ import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
 
-const ACTIONABLE_APPROVAL_STATUSES = ["pending", "revision_requested"];
+// GH-504: one that was passed back waits on the agent who asked, not on a person.
+const ACTIONABLE_APPROVAL_STATUSES = ["pending"];
 
 function normalizeTimestamp(value: Date | string | null | undefined): number {
   if (!value) return 0;

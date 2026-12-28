@@ -20,6 +20,7 @@ import {
 import { useAttentionActionConfirmation } from "./AttentionCloseMenu";
 import { DecisionCardFooter } from "./DecisionCardFooter";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
+import { PassBackButton, PassedBackBefore } from "./PassBack";
 
 interface AttentionInteractionResolverProps {
   companyId: string;
@@ -146,6 +147,12 @@ export function AttentionInteractionResolver({
     onSuccess: invalidate,
   });
 
+  const passBackMutation = useMutation({
+    mutationFn: (input: { interactionId: string; reason?: string }) =>
+      issuesApi.passBackInteraction(issueId, input.interactionId, input.reason),
+    onSuccess: invalidate,
+  });
+
   const verdictsMutation = useMutation({
     mutationFn: (input: {
       interactionId: string;
@@ -176,13 +183,31 @@ export function AttentionInteractionResolver({
     );
   }
 
+  // GH-504: an agent's question can go back to it instead of being answered.
+  const canPassBack = interaction.kind === "ask_user_questions" && interaction.status === "pending" && Boolean(interaction.createdByAgentId);
+  const cardFooterSlot = canPassBack ? (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+      {footerSlot}
+      <PassBackButton
+        title={interaction.title}
+        disabled={respondMutation.isPending}
+        onPassBack={async (reason) => {
+          await confirmAction();
+          await passBackMutation.mutateAsync({ interactionId: interaction.id, reason });
+        }}
+      />
+    </div>
+  ) : footerSlot;
+
   return (
+    <>
+    {interaction.kind === "ask_user_questions" ? <PassedBackBefore value={interaction.payload.ownerQuestion?.passedBack} /> : null}
     <IssueThreadInteractionCard
       questionView="inbox"
       interaction={interaction}
       presentationVariant={presentation}
       audienceStated={audienceStated}
-      footerSlot={footerSlot}
+      footerSlot={cardFooterSlot}
       artifactRow={artifactRow}
       primaryActionOnRight={presentation === "coordinator-decision"}
       shareReviseDraft={shareReviseDraft}
@@ -206,5 +231,6 @@ export function AttentionInteractionResolver({
         await verdictsMutation.mutateAsync({ interactionId: target.id, verdicts });
       }}
     />
+    </>
   );
 }

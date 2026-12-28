@@ -1665,7 +1665,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             decisionVerbs: decisionVerbs(
               { id: "approve", label: "Approve", description: "Approve the request." },
               { id: "reject", label: "Reject", description: "Reject the request." },
-              { id: "request_revision", label: "Request revision", description: "Send the request back for changes." },
+              { id: "request_revision", label: "Pass back", description: "Send it back to the agent who asked, with or without a reason." },
             ),
             // Every approval, board approvals included, is answered on the card (PAP-775).
             inlineResolvable: true,

@@ -1730,6 +1730,10 @@ const askUserQuestionsPayloadFields = {
     .object({
       because: z.string().trim().min(1).max(600),
       neededBy: z.string().datetime({ offset: true }).nullable().optional(),
+      passedBack: z
+        .object({ id: z.string().guid(), at: z.string(), reason: z.string().max(4000).nullable() })
+        .strict()
+        .optional(),
     })
     .strict()
     .optional(),
@@ -1800,6 +1804,7 @@ export const askUserQuestionsResultSchema = z.object({
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])
     .optional(),
+  passedBack: z.literal(true).optional(),
   reason: z.string().trim().max(4000).nullable().optional(),
   answers: z.array(askUserQuestionsAnswerSchema).max(64),
   cancelled: z.literal(true).optional(),
@@ -2491,6 +2496,8 @@ export type SkipIssueThreadInteraction = z.infer<
 
 export const withdrawIssueThreadInteractionSchema = z.object({
   reason: z.string().trim().max(4000).optional(),
+  /** A person passes a question back to the agent who asked it (GH-504). People only, and questions only. */
+  passedBack: z.literal(true).optional(),
 });
 export type WithdrawIssueThreadInteraction = z.infer<
   typeof withdrawIssueThreadInteractionSchema

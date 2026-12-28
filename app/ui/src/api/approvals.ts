@@ -14,6 +14,7 @@ export const approvalsApi = {
     api.post<Approval>(`/approvals/${id}/approve`, { decisionNote }),
   reject: (id: string, decisionNote?: string) =>
     api.post<Approval>(`/approvals/${id}/reject`, { decisionNote }),
+  /** GH-504: "Pass back" on the board. It is never a yes or a no. */
   requestRevision: (id: string, decisionNote?: string) =>
     api.post<Approval>(`/approvals/${id}/request-revision`, { decisionNote }),
   /** Withdraw an out-of-date approval. It never approves; the gate stays closed. */
