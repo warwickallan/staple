@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
-import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
@@ -2073,4 +2073,22 @@ test('status notes an issue with many PRs, and that is not a problem', () => {
   const status = n => { const r = quietly(() => main(['status'], { repo: REPO, get: () => null, list: p => (p.startsWith('pulls?') ? Array.from({ length: n }, (_, i) => one(i + 20)) : p.startsWith('issues?state=open') ? [issue()] : []) }, null, () => [], () => ({ checks: [], problems: [] }))); return { code: r.code, text: r.logs.join('\n') }; };
   assert.match(status(RULES.manyPrs + 1).text, /Note: #9 has 4 PRs/); assert.equal(status(RULES.manyPrs + 1).code, status(0).code);
   assert.doesNotMatch(status(RULES.manyPrs).text, /Note:/);
+});
+
+test('GH-506: a verdict goes to Marley and to whoever built the PR, on a first check and a re-check', () => {
+  const i = issue({ body: '## Done when\n1. a', title: 'Thing' }), failed = [verdict('FAIL', 'Blocks: leak: y', 'Carbon', OLD.slice(0, 8))];
+  const says = (line, comments) => briefText({ pr: pr({ body: line }), files: ['scripts/x.mjs'], issue: i, comments, fix: [] }).split('\n').at(-1);
+  for (const comments of [[], failed]) {
+    assert.match(says('Built by: Keel (Opus)', comments), /@mention Marley in Buzz #staple with the verdict, and @mention Keel, who built it, in the same message\.$/);
+    assert.match(says('Built by: Marley (Claude)', comments), /@mention Marley in Buzz #staple with the verdict\.$/, 'nobody is mentioned twice');
+    assert.match(says('No builder here', comments), /with the verdict\. Marley alone: the PR names no builder\.$/);
+  }
+  assert.match(rulesText(), /@mentions Marley and the builder with the verdict/);
+});
+
+test('GH-506: the builder is the first agent the "Built by" line names, never a model, a company or whoever pushed it', () => {
+  const of = line => builderOf({ body: line });
+  for (const [line, name] of [['Built by: Keel (Opus). Part of #443.', 'Keel'], ['**Built by:** Percy (Claude); pushed by Marley', 'Percy'], ['Built by: **Stark** (Claude Opus 5.6), starting from a draft by GPT', 'Stark'],
+    ['Built by: Carbon / Antigravity / Gemini', 'Carbon'], ['Built by: Antigravity (Gemini)', 'Carbon'], ['Built by: Travers / Claude Opus 5.6 (pushed by Carbon)', 'Travers'], ['Built by: Honey Badger (Hermes), finished by Keel (Opus)', 'Honey Badger'], ['Built by: GPT', 'GPT'],
+    ['Built by: Claude Opus 5.6', null], ['Built by: Gemini', null], ['Built by: nobody yet', null], ['Built by: None', null], ['Built by:', null], ['', null]]) assert.equal(of(line), name, line);
 });

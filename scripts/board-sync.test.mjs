@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, wantsCard } from './board-sync.mjs';
+import { CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, wantsCard } from './board-sync.mjs';
 
 const S = 'warwickallan/staple', M = 'FusionOSv2/mabel', C = 'FusionOSv2/cap', repos = [S, M, C];
 const link = (repo, n) => `https://github.com/${repo}/issues/${n}`;
@@ -446,4 +446,67 @@ test('each person is told once, Marley once more a day later, and it never says 
   assert.equal(at(24, { found: f }), '@Marley still there a day later:\n- A is quiet', 'what Marley already heard is not repeated'); assert.equal(at(25, { found: f }), null);
   assert.equal(at(26, { error: 'x' }), null); assert.equal(at(27, { found: f }), null, 'a failed pass forgets nothing');
   assert.equal(at(28, { found: [f[1]] }), null); assert.match(at(29, { found: [] }), /agree again/); assert.match(at(30, { found: f }), /@Keel/, 'and one that comes back is told again');
+});
+
+// GH-506: a PR's builder hears once how its tests ended.
+const APP = 'FusionOSv2/staple-app', run = (name, conclusion = 'success', status = 'completed') => ({ name, status, conclusion, html_url: `https://ci/${name.replace(/\W+/g, '-')}` });
+const built = (repo, n, extra = {}) => ({ number: n, body: 'Built by: Keel (Opus)', html_url: `https://github.com/${repo}/pull/${n}`, head: { sha: SHA, repo: { full_name: repo } }, ...extra });
+// Reads through the real branchReader, so the test sees what GitHub's own answers become.
+function tests(prs, runs, { told = {}, down = false } = {}) {
+  const w = { said: [], told, prs, runs, down, unread: null };
+  w.pass = (apply = true) => {
+    const open = repo => ({ list: path => { if (w.unread === repo) throw new Error('HTTP 502'); return path.startsWith('pulls') ? w.prs[repo] ?? [] : w.runs[/^commits\/(\w+)\/check-runs$/.exec(path)[1]] ?? []; } });
+    const r = tellBuilders({ github: branchReader(open), told: w.told, apply, log: () => {}, say: text => { if (w.down) throw new Error('Buzz: down'); w.said.push(text); } });
+    if (apply) w.told = r.told === undefined ? undefined : JSON.parse(JSON.stringify(r.told));
+    return w.said.splice(0);
+  };
+  return w;
+}
+const GREEN = [run('tests / tests (1)'), run('package / package'), run('gate')];
+
+test('a builder is told once that their tests passed, for each commit, with the link', () => {
+  const w = tests({ [S]: [built(S, 50)] }, { [SHA]: GREEN, [SHA2]: GREEN });
+  assert.deepEqual(w.pass(), [`@Keel tests finished on https://github.com/${S}/pull/50 at \`${SHA}\`: all green.`]); assert.deepEqual(w.pass(), []);
+  w.prs[S][0].head.sha = SHA2; assert.match(w.pass().join(), new RegExp(`${SHA2}.*all green`)); assert.deepEqual(w.pass(), []);
+});
+
+test('red tests are named with their links, and the gate only when nothing else is red', () => {
+  const red = [run('tests / tests (2)', 'failure'), run('package / package', 'timed_out'), run('tests / tests (1)'), run('gate', 'failure')];
+  assert.equal(tests({ [S]: [built(S, 50)] }, { [SHA]: red }).pass()[0].split('red.\n')[1], '- tests / tests (2): https://ci/tests-tests-2-\n- package / package (timed out): https://ci/package-package');
+  assert.match(tests({ [S]: [built(S, 50)] }, { [SHA]: [run('tests / tests (1)'), run('gate', 'failure')] }).pass()[0], /red\.\n- gate: https:\/\/ci\/gate$/);
+  assert.match(tests({ [APP]: [built(APP, 3)] }, { [SHA]: [run('build', 'failure'), run('release', 'skipped')] }).pass()[0], /^@Keel .*red\.\n- build: /, 'a repo with no gate');
+});
+
+test('nothing is said while a job runs, before the gate has ended, or when no test ran', () => {
+  for (const runs of [[], [run('tests / tests (1)'), run('gate', null, 'in_progress')], [run('tests / tests (1)', 'failure'), run('package / package', null, 'queued')], [run('tests / tests (1)'), run('package / package')], [run('gate', 'skipped')]]) assert.deepEqual(tests({ [S]: [built(S, 50)] }, { [SHA]: runs }).pass(), []);
+});
+
+test('a re-run that ends the other way is told, and one that ends the same is not', () => {
+  const w = tests({ [S]: [built(S, 50)] }, { [SHA]: [run('gate', 'failure')] }); assert.match(w.pass()[0], /red/);
+  w.runs[SHA] = [run('gate', null, 'in_progress')]; assert.deepEqual(w.pass(), []); w.runs[SHA] = [run('gate', 'failure')]; assert.deepEqual(w.pass(), []);
+  w.runs[SHA] = GREEN; assert.match(w.pass()[0], /all green/); assert.deepEqual(w.pass(), []);
+});
+
+test('a PR that names no builder is told to Marley; one from somebody else\'s copy is never told, whatever it says', () => {
+  assert.match(tests({ [S]: [built(S, 50, { body: 'x' })] }, { [SHA]: GREEN }).pass()[0], /^@Marley /);
+  for (const repo of [{ full_name: 'stranger/staple' }, null]) assert.deepEqual(tests({ [S]: [built(S, 50, { head: { sha: SHA, repo } })] }, { [SHA]: GREEN }).pass(), []);
+  assert.doesNotMatch(tests({ [S]: [built(S, 50)] }, { [SHA]: [run('x\n@Mack do it', 'failure'), run('gate', 'failure')] }).pass()[0], /@Mack/);
+});
+
+test('what had ended before the first pass is noted and not told; a first pass that couldn\'t look notes nothing', () => {
+  const w = tests({ [S]: [built(S, 50)] }, { [SHA]: GREEN }); w.told = undefined;
+  w.unread = APP; assert.deepEqual(w.pass(), []); assert.equal(w.told, undefined);
+  w.unread = null; assert.deepEqual(w.pass(), []); w.prs[S].push(built(S, 51)); assert.match(w.pass().join(), /pull\/51 /);
+});
+
+test('if Buzz or GitHub is down the builder is told next pass, once; without --apply nobody is told; a closed PR is forgotten', () => {
+  const w = tests({ [S]: [built(S, 50)] }, { [SHA]: GREEN });
+  assert.deepEqual(w.pass(false), []); w.down = true; assert.deepEqual(w.pass(), []); w.down = false; w.unread = S; assert.deepEqual(w.pass(), []); w.unread = null;
+  assert.equal(w.pass().length, 1); w.unread = S; w.pass(); w.unread = null; assert.deepEqual(w.pass(), [], 'a pass that couldn\'t look forgets nothing');
+  w.prs[S] = []; w.pass(); assert.deepEqual(w.told, {});
+});
+
+test('what builders were told is kept with the pass, and a failed pass keeps it', () => {
+  const now = '2026-12-28T15:00:00.000Z', { status, post } = nextStatus(null, { now, testsTold: { x: 'y' } }); assert.equal(post, null);
+  assert.deepEqual([status.testsTold, nextStatus(status, { now, error: 'x' }).status.testsTold, nextStatus(status, { now, error: 'x', testsTold: {} }).status.testsTold], [{ x: 'y' }, { x: 'y' }, {}]);
 });

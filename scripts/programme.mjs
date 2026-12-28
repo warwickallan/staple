@@ -853,6 +853,18 @@ const hasGitHub = name => TRUSTED.has(`${name.toLowerCase()}-wa[bot]`);
 const verdictsOn = ({ pr, comments = [], repo = REPO }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login) })).filter(x => x.v)
   .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: whoOf(x.body) })).filter(x => !passedOver(repo, x.who, x.poster, pr));
 const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
+// GH-506: the agent the "Built by" line names first, as Buzz knows them, or null when it names none: "Stark (Claude); pushed by
+// Marley" is Stark. A model's or a company's name isn't an agent's, and Antigravity on its own is Carbon, as in buildersOf.
+export function builderOf(pr) {
+  const who = /^[\s*_`@]*([A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*)/.exec(builtBy(pr))?.[1] ?? '';
+  if (/^antigravity$/i.test(who)) return 'Carbon';
+  return !who || /^(none|nobody|unknown|missing|tbc|tbd)$/i.test(who) || (!Object.hasOwn(NAMES, who.toLowerCase()) && MODELS.some(([, re]) => re.test(who))) ? null : who;
+}
+// Who hears a verdict: Marley, who merges it, and whoever built it, so nobody has to pass it on.
+const tellVerdict = (pr, repo) => {
+  const who = builderOf(pr), to = `Then @mention Marley in Buzz #${verdictRoom(repo)} with the verdict`;
+  return !who ? `${to}. Marley alone: the PR names no builder.` : who === 'Marley' ? `${to}.` : `${to}, and @mention ${who}, who built it, in the same message.`;
+};
 
 // Who could give a PASS that counts? Each checker's PASS is tried against checkProblems itself, so the asking and the
 // merging can't disagree. A checker of the builder's own provider is never asked, even at normal risk: that verdict needs
@@ -934,7 +946,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.', ...only, ...noCi,
     ...(confirm ? ['', `Only the checker's own patch and added tests (${confirm.join(', ')}) changed. Whoever failed it can confirm in the same chat, leaving out "fresh re-check": name those tests and put what you ran on a "Ran:" line.`]
       : keepsFresh(repo) ? [] : ['', 'In the same chat that failed it, leave out "fresh": the verdict still counts, unless your provider built this PR.']),
-    `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), `Then @mention Marley in Buzz #${verdictRoom(repo)} with the verdict.`,
+    `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), tellVerdict(pr, repo),
   ].join('\n');
   const intro = String(issue?.body ?? '').replace(/\r/g, '').split(/\n\s*\n|\n#/)[0].trim();
   const done = section(issue?.body, '(done when|acceptance)'), risks = section(issue?.body, 'risks?');
@@ -950,7 +962,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
     'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check. If you also ask for a test, you can confirm both in the same chat.',
     'At most 5 findings, ranked; each note one line. Out of scope: style, naming, refactors, anything outside the diff.',
-    verdict(''), `A new chat from the builder's own provider adds ", fresh". Then @mention Marley in Buzz #${verdictRoom(repo)} with the verdict.`,
+    verdict(''), `A new chat from the builder's own provider adds ", fresh". ${tellVerdict(pr, repo)}`,
   ].join('\n');
 }
 
@@ -984,8 +996,8 @@ export function rulesText() {
    and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. It never checks CAP.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
    own instructions, not here. A fresh one says "fresh", before or after the commit: Marley asks the usual checker to start a new chat, never a
-   one-off run. The builder asks with "programme.mjs ready <PR> --as <you>": it picks a checker whose verdict will count and
-   mentions them in Buzz (#mabel for MABEL, #cap for CAP, else #staple), once for each commit. The checker @mentions Marley in Buzz #staple with the verdict.
+   one-off run. The board check tells the builder when the tests end. "programme.mjs ready <PR> --as <you>" then asks a checker
+   whose verdict will count (#mabel for MABEL, #cap for CAP, else #staple), once a commit, who @mentions Marley and the builder with the verdict.
    CAP is checked by ${checkersFor('FusionOSv2/cap').join(', or by ')} if ${checkersFor('FusionOSv2/cap')[0]} built it, in a fresh chat when the builder is Gemini too. The builder,
    Veritas and the Grok seats (Kimbal, Elon) never check it: their verdicts there don't count. When nobody may, as at high risk
    for a Gemini build, "ready" asks Marley who does. Its verdicts go to #cap, not #staple.

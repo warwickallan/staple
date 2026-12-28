@@ -188,6 +188,14 @@ function makeMockPlatform(initialState = {}) {
       const card = Object.values(state.issues).find(i => i.id === ref || i.identifier === ref);
       return card ? json(200, resolveBoardCard(card)) : json(404, { error: 'Issue not found' });
     }
+    // As the real board does: a comment sent with a change is saved with it, or not at all.
+    if (req.method === 'PATCH' && issueMatch) {
+      const card = Object.values(state.issues).find(i => i.id === decodeURIComponent(issueMatch[1])), { comment, ...change } = JSON.parse(rawBody);
+      if (state.failPatch) return json(state.failPatch, { error: 'Simulated refusal' });
+      Object.assign(card, change);
+      if (comment) { state.comments[card.id] = [...(state.comments[card.id] ?? []), { id: `cmt-${rawBody.length}`, authorAgentId: state.me.id, createdAt: '2026-12-25T13:00:00.000Z', body: comment }]; state.posts.push({ cardId: card.id, body: comment }); }
+      return json(200, card);
+    }
 
     return json(404, { error: `Unknown route ${req.method} ${path}` });
   });
@@ -1840,4 +1848,67 @@ test('extractProofRefs keeps card id plus valid proof URLs and owner/repo#num re
     extractProofRefs(brief, report),
     'WRK-9, https://github.com/acme/widget/pull/45, acme/other#78, https://example.com/run/99',
   );
+});
+
+// GH-506: a card nobody gave a finish line can be closed by its own agent, on one proof.
+async function noPoints(t, card = {}, extra = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'brief-proof-')), dir = join(root, 'Core Workbench'), log = join(dir, 'Log.md'), old = '- 2026-12-20 | old\n';
+  mkdirSync(dir); writeFileSync(log, old);
+  const mock = makeMockPlatform({ issues: { 'WRK-1': { id: 'u1', identifier: 'WRK-1', companyId: 'comp-a', projectId: 'proj-1', title: 'Job', status: 'in_progress', assigneeAgentId: 'agent-1', blockedBy: [], description: 'Tidy the page.', ...card } }, ...extra });
+  const cfg = { ...(await mock.start()), projectsDir: root, clock: { now: () => Date.parse('2026-12-28T18:00:00.000Z') } };
+  t.after(async () => { await mock.stop(); rmSync(root, { recursive: true, force: true }); });
+  return { mock, cfg, log, old, card: () => mock.state.issues['WRK-1'], posts: mock.state.posts, read: () => readFileSync(log, 'utf8'), finish: o => runFinish('WRK-1', { ...cfg, ...o }) };
+}
+const SEEN = 'Opened https://example.com/pr/9 and saw the page load with no gaps', LOG = 'Tidy page | Tidied | none';
+
+test('finish --proof closes a card with no finish line, says so on the card, and logs it', async (t) => {
+  const w = await noPoints(t), io = captureIo();
+  assert.equal(await main(['finish', 'WRK-1', '--proof', SEEN, '--log', LOG], w.cfg, io.out, io.err), 0, io.stderr);
+  assert.equal(w.card().status, 'done'); assert.equal(w.posts.length, 1);
+  assert.match(w.posts[0].body, /^\*\*Closed on one proof\*\* \(BuilderOne\)\n\nNo finish line was set on this card\. The proof given:\n> Opened https:\/\/example\.com\/pr\/9 and saw/);
+  assert.equal(w.read(), `- 2026-12-28 | Tidy page | Tidied | Proof: WRK-1, https://example.com/pr/9 | Still open: none\n${w.old}`);
+  assert.match(io.stdout, /WRK-1 is done, and the card says it had no finish points/);
+});
+
+test('a finish line with no separate points is closed the same way, and the card says which it was', async (t) => {
+  const w = await noPoints(t, { description: '## Done when\nThe page looks right.' });
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  assert.match(w.posts[0].body, /The finish line on this card has no separate points to prove one by one/);
+});
+
+test('a card with finish points still needs a proof for each one, whatever --proof says', async (t) => {
+  const w = await noPoints(t, { description: '## Done when\n1. The page loads.\n2. It looks right.' }), res = await w.finish({ proof: SEEN, log: LOG });
+  assert.equal(res.ok, false); assert.match(res.text, /each one needs its own proof line on the card/);
+  assert.match((await w.finish({ log: LOG })).text, /missing proof for point\(s\): #1, #2/);
+  assert.deepEqual([w.card().status, w.posts.length, w.read()], ['in_progress', 0, w.old]);
+});
+
+test('without a good proof or a log line the card and the log stay as they were', async (t) => {
+  const w = await noPoints(t);
+  for (const [o, why] of [[{ log: LOG }, /--proof "/], [{ proof: '', log: LOG }, /unfinished or missing/], [{ proof: 'all tests pass', log: LOG }, /passing tests alone/], [{ proof: 'I looked and it works well', log: LOG }, /point to something openable/],
+    [{ proof: 'https://example.com/pr/9', log: LOG }, /what was opened or run/], [{ proof: `${SEEN}\nmore`, log: LOG }, /one line/], [{ proof: SEEN }, /--proof needs --log/], [{ proof: SEEN, log: 'a | b' }, /Invalid --log/], [{ proof: SEEN, log: LOG, projectsDir: join(w.cfg.projectsDir, 'gone') }, /CANNOT LOG/]]) {
+    const res = await w.finish(o); assert.equal(res.ok, false); assert.match(res.text, why);
+  }
+  w.mock.state.failPatch = 403; const res = await w.finish({ proof: SEEN, log: LOG }); assert.equal(res.ok, false); assert.match(res.text, /CANNOT CLOSE WRK-1: .*403.*Nothing was logged/);
+  assert.deepEqual([w.card().status, w.posts.length, w.read(), readdirSync(join(w.cfg.projectsDir, 'Core Workbench'))], ['in_progress', 0, w.old, ['Log.md']]);
+});
+
+test('a card held by a person, cancelled, or whose issue is open or can\'t be read isn\'t closed', async (t) => {
+  const linked = { description: 'https://github.com/acme/widget/issues/7' }, at = (state, body = 'No list.') => ({ ghIssues: { 'acme/widget#7': { number: 7, title: 'x', state, body } } });
+  for (const [card, extra, why] of [[{ assigneeAgentId: null, assigneeUserId: 'w' }, {}, /a person holds this card/], [{ status: 'cancelled' }, {}, /was cancelled/], [linked, at('open'), /issue acme\/widget#7 is still open/], [linked, {}, /can't be told whether this card has a finish line/],
+    [{ description: 'https://github.com/acme/widget/issues/7\n\n## Done when\nIt works.' }, {}, /can't be told/], [linked, at('open', '## Done when\n1. a'), /finish points/]]) {
+    const w = await noPoints(t, card, extra), before = w.card().status, res = await w.finish({ proof: SEEN, log: LOG });
+    assert.equal(res.ok, false); assert.match(res.text, why); assert.deepEqual([w.card().status, w.posts.length, w.read()], [before, 0, w.old]);
+  }
+});
+
+test('a card already done is noted and logged once, and running it again changes nothing', async (t) => {
+  const w = await noPoints(t, { status: 'done', description: 'https://github.com/acme/widget/issues/7' }, { ghIssues: { 'acme/widget#7': { number: 7, title: 'x', state: 'closed', body: 'No list.' } } });
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).logStatus, 'written'); const after = w.read();
+  const again = await w.finish({ proof: SEEN, log: LOG }); assert.deepEqual([again.ok, again.logStatus, w.posts.length, w.read()], [true, 'present', 1, after]);
+});
+
+test('a card whose log line was written by hand is still closed, and gets no second line', async (t) => {
+  const w = await noPoints(t); writeFileSync(w.log, '- 2026-12-27 | Tidy | Tidied | Proof: WRK-1 | Still open: none\n'); const had = w.read();
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true); assert.deepEqual([w.card().status, w.read()], ['done', had]);
 });

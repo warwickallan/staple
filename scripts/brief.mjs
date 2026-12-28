@@ -4,6 +4,7 @@
 //   node scripts/brief.mjs --agent <name> [--card <card>] [--json]
 //   node scripts/brief.mjs serves <card> <point> "<what I'm about to do>" [--json]
 //   node scripts/brief.mjs finish <card> [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]
+//   node scripts/brief.mjs finish <card> --proof "<what was seen, and where>" --log "..."   closes a card that has no finish points
 //   node scripts/brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]
 // Options: [--as <you>] [--board <url>] [--company <id>] [--key <file>] [--projects-dir <dir>]
 // Auth: --as <you> finds your own board key in your own folder (only ever use your own name). Otherwise: --key <file>, STAPLE_BOARD_KEY_FILE, PAPERCLIP_API_KEY_FILE, PAPERCLIP_KEY_FILE,
@@ -425,7 +426,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs) {
   const limitsMismatch = Boolean(!ghFail && ghSec?.limits && cardSec.limits && normCompare(ghSec.limits) !== normCompare(cardSec.limits));
   return {
     ok: true, agent: ctx.agentName, readErrors,
-    card: { id: card.id, identifier: card.identifier ?? card.id, title: card.title ?? '', status: card.status ?? 'unknown', updatedAt: card.updatedAt ?? null },
+    card: { id: card.id, identifier: card.identifier ?? card.id, title: card.title ?? '', status: card.status ?? 'unknown', updatedAt: card.updatedAt ?? null, heldByPerson: Boolean(card.assigneeUserId) },
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
     projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
     taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
@@ -850,15 +851,37 @@ export function extractProofRefs(brief, report) {
   return refs.slice(0, 8).join(', ');
 }
 
-/** Verify every finish point has concrete proof on the card; optionally check or write the project Log.md. */
+const NO_POINTS_NOTE = '**Closed on one proof**';
+/** GH-506: why a card with no finish points can't be closed on this proof, or null when it can. */
+function closeProblem(brief, proof) {
+  const { card, finishedWhen: fw, taskFor } = brief;
+  if (fw.fromCardFallback || !['ok', 'no_finish_line'].includes(fw.status)) return `${taskFor.ghMessage ?? fw.message}, so it can't be told whether this card has a finish line`;
+  if (card.status === 'cancelled') return 'this card was cancelled';
+  if (card.heldByPerson) return 'a person holds this card, so it is theirs to close';
+  // The board check reports a finished card with an open issue, and closes the card itself once the issue is closed.
+  if (taskFor.ghStatus === 'open' && card.status !== 'done') return `its issue ${taskFor.linkedRef} is still open. Close the issue first; the board check then closes this card, and you can run this again to log it`;
+  return /[\r\n]/.test(proof) ? 'the proof must be one line' : validateProof(proof);
+}
+/** Says on the card that there were no finish points and what it was closed on, and moves it to done, in one write. */
+async function closeOnProof(brief, proof, deps, ctx) {
+  const { card, finishedWhen: fw } = brief, said = brief.comments.some(c => String(c.body ?? '').startsWith(NO_POINTS_NOTE)), closed = card.status === 'done';
+  const note = [`${NO_POINTS_NOTE} (${ctx.agentName})`, '', fw.rawText ? 'The finish line on this card has no separate points to prove one by one. The proof given:' : 'No finish line was set on this card. The proof given:', quoteText(proof, { unlimited: true })].join('\n');
+  const url = `${deps.baseUrl}/api/issues/${encodeURIComponent(card.id)}`;
+  if (!closed) await boardRequest(deps.fetchImpl, url, deps.token, { method: 'PATCH', body: { status: 'done', ...(said ? {} : { comment: note }) } });
+  else if (!said) await boardRequest(deps.fetchImpl, `${url}/comments`, deps.token, { method: 'POST', body: { body: note } });
+  return closed ? `${card.identifier} was already done.${said ? '' : ' The card now says it had no finish points, and the proof.'}` : `${card.identifier} is done, and the card says it had no finish points.`;
+}
+
+/** Verify every finish point has concrete proof on the card; optionally check or write the project Log.md. With no points, `proof` closes it. */
 export async function runFinish(cardRef, depsOverrides = {}) {
   const { deps, ctx, brief } = await loadSingleCard(cardRef, depsOverrides), points = brief.finishedWhen.points;
   const blockerErr = brief.readErrors?.comments ?? brief.readErrors?.goal ?? brief.readErrors?.project;
   if (blockerErr) return { ok: false, card: brief.card.identifier, reason: blockerErr, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${blockerErr}.` };
-  if (!points.length) {
-    const reason = brief.finishedWhen.message || (brief.finishedWhen.rawText ? 'Finish line has no numbered or bulleted points to verify individually' : 'This card has no finish line yet');
-    return { ok: false, card: brief.card.identifier, reason, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${reason}.` };
-  }
+  const hasProof = depsOverrides.proof !== undefined && depsOverrides.proof !== null, proof = String(depsOverrides.proof ?? '').trim();
+  const refuse = reason => ({ ok: false, card: brief.card.identifier, reason, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${reason}.` });
+  if (points.length && hasProof) return refuse('this card has finish points, so each one needs its own proof line on the card, not --proof');
+  if (!points.length && !hasProof) return refuse(`${brief.finishedWhen.message || (brief.finishedWhen.rawText ? 'Finish line has no numbered or bulleted points to verify individually' : 'This card has no finish line yet')}. If the work is done, say what proves it: --proof "<what was seen, and where>" --log "<wanted> | <done> | <still open>"`);
+  if (hasProof) { const why = closeProblem(brief, proof); if (why) return refuse(why); }
   const proofMap = extractPointProofs(brief.comments, points, ctx.agentsById), report = [], missingPoints = [], lines = [`=== Finish check: ${brief.card.identifier} ===`];
   for (const pt of points) {
     const bucket = proofMap.get(pt.number) ?? { valid: [], rejected: [] }, proved = bucket.valid.length > 0;
@@ -868,18 +891,30 @@ export async function runFinish(cardRef, depsOverrides = {}) {
     if (proved) for (const pr of bucket.valid) lines.push(`   PROOF (${pr.author}${pr.createdAt ? `, ${pr.createdAt}` : ''}): ${quoteText(pr.text, { maxLines: 2, maxChars: 220 }).replace(/^> /, '')}`);
     else lines.push(`   MISSING PROOF (point #${pt.number}): ${bucket.rejected[0]?.reason ?? 'no proof found on card'}`);
   }
+  if (hasProof) report.push({ number: null, text: null, proved: true, proofs: [{ author: ctx.agentName, createdAt: null, text: proof }], rejected: [] });
   const proofsOk = missingPoints.length === 0;
-  lines.push(proofsOk ? "Every point has a proof line. Someone else still has to check that they're true." : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
+  lines.push(hasProof ? `No finish points. Proof given: ${proof}` : proofsOk ? "Every point has a proof line. Someone else still has to check that they're true." : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
   if (!proofsOk) return { ok: false, card: brief.card.identifier, points: report, missingPoints, text: lines.join('\n') };
 
   const hasLog = depsOverrides.log !== undefined && depsOverrides.log !== null;
   const resolved = resolveProjectLog(brief.projectOutcome.project, deps);
+  // The last thing before the log is written, so a refusal anywhere else leaves the card as it was.
+  const close = async () => {
+    if (!hasProof) return null;
+    try { lines.push(await closeOnProof(brief, proof, deps, ctx)); return null; } catch (e) {
+      lines.push(`CANNOT CLOSE ${brief.card.identifier}: ${e.message}. Nothing was logged.`);
+      return { ok: false, card: brief.card.identifier, points: report, missingPoints, reason: 'close_error', text: lines.join('\n') };
+    }
+  };
 
   if (resolved.status === 'none') {
+    const failed = await close();
+    if (failed) return failed;
     lines.push(`Project log: ${resolved.message}${hasLog ? '; nothing written' : ''}.`);
     return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: 'none', logPath: null, text: lines.join('\n') };
   }
 
+  if (!hasLog && hasProof) return refuse('its project keeps a log, so --proof needs --log "<wanted> | <done> | <still open>" with it');
   if (!hasLog) {
     let logStatus = resolved.status, existingLine = null;
     if (resolved.status === 'found') {
@@ -946,12 +981,21 @@ export async function runFinish(cardRef, depsOverrides = {}) {
   }
 
   const existing = findCardLogEntry(currentLog, brief.card.identifier);
+  if (existing && hasProof) {
+    drop();
+    const failed = await close();
+    if (failed) return failed;
+    lines.push(`Project log: entry already present for ${brief.card.identifier} (${resolved.logPath}), so nothing was added.`);
+    return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: 'present', logPath: resolved.logPath, logLine: existing, text: lines.join('\n') };
+  }
   if (existing) {
     drop();
     lines.push(`CANNOT LOG ${brief.card.identifier}: ${resolved.logPath} already contains a log entry for ${brief.card.identifier} (${existing}).`);
     return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'duplicate', logPath: resolved.logPath, existingLogLine: existing, reason: 'duplicate', text: lines.join('\n') };
   }
 
+  const failed = await close();
+  if (failed) { drop(); return failed; }
   const updatedLog = insertLogEntry(currentLog, logLine);
   try {
     deps.writeFile(claim, updatedLog, 'utf8');
@@ -1070,7 +1114,7 @@ export async function runUnlogged(depsOverrides = {}) {
 
 export function parseCli(argv) {
   const opts = { json: false }, pos = [];
-  const flagMap = { '--as': 'as', '--agent': 'agent', '--card': 'card', '--board': 'board', '--company': 'company', '--key': 'keyFile', '--projects-dir': 'projectsDir', '--log': 'log', '--days': 'days' };
+  const flagMap = { '--as': 'as', '--agent': 'agent', '--card': 'card', '--board': 'board', '--company': 'company', '--key': 'keyFile', '--projects-dir': 'projectsDir', '--log': 'log', '--proof': 'proof', '--days': 'days' };
   for (let i = 0; i < argv.length; i++) {
     const w = argv[i];
     if (w === '--json') opts.json = true;
@@ -1095,10 +1139,10 @@ export async function main(argv, depsOverrides = {}, out = process.stdout, err =
   if (opts.card && !opts.agent) throw new Error('usage: --card <card> requires --agent <name>');
   if (opts.agent) { if (pos.length) throw new Error('usage: brief.mjs --agent <name> [--card <card>] [--json]'); res = await runAgentBriefs(opts.agent, { ...deps, card: opts.card ?? deps.card }); }
   else if (pos[0] === 'serves') { if (pos.length < 4) throw new Error('usage: brief.mjs serves <card> <point> "<what I\'m about to do>" [--json]'); res = await runServes(pos[1], pos[2], pos.slice(3).join(' '), deps); }
-  else if (pos[0] === 'finish') { if (pos.length !== 2) throw new Error('usage: brief.mjs finish <card> [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]'); res = await runFinish(pos[1], { ...deps, ...(opts.log !== undefined ? { log: opts.log } : {}) }); }
+  else if (pos[0] === 'finish') { if (pos.length !== 2) throw new Error('usage: brief.mjs finish <card> [--proof "<what was seen, and where>"] [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]'); res = await runFinish(pos[1], { ...deps, ...(opts.log !== undefined ? { log: opts.log } : {}), ...(opts.proof !== undefined ? { proof: opts.proof } : {}) }); }
   else if (pos[0] === 'unlogged') { if (pos.length !== 1) throw new Error('usage: brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]'); res = await runUnlogged({ ...deps, ...(opts.days !== undefined ? { days: opts.days } : {}) }); }
   else if (pos.length === 1) res = await runBrief(pos[0], deps);
-  else throw new Error('usage: brief.mjs <card> | --agent <name> | serves <card> <point> "<work>" | finish <card> [--log "..."] | unlogged [--days N] [--json]');
+  else throw new Error('usage: brief.mjs <card> | --agent <name> | serves <card> <point> "<work>" | finish <card> [--proof "..."] [--log "..."] | unlogged [--days N] [--json]');
   if (opts.json) out.write(`${JSON.stringify(as ? { as, ...res } : res, null, 2)}\n`);
   else (res.ok ? out : err).write(`${res.text ?? res.error}\n`);
   return res.ok ? 0 : 1;
