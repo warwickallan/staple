@@ -13,12 +13,14 @@
 // starts a planned project whose work has started, and keeps the titles it wrote the same as their issues'. Anything else it tells once to the card's owner or the project's lead, and once to
 // Marley if it is still there a day later. It never closes a card on its own judgement.
 //
+// GH-506: it also tells a PR's builder in Buzz when the tests on it finish, so nobody has to ask or pass it on.
+//
 // It replaces the github-card-sync plugin on live, which had no GitHub key for the private repos, waited for a `card` label,
 // and couldn't see a card that sits under another card. It signs in with the running agent's own GitHub app and board key.
 import { mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ISSUE_REPOS, REPO, askStart, buzz, github, issueRef, names, roomFor, standingFail } from './programme.mjs';
+import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, roomFor, standingFail } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { extractPointProofs, parseSections } from './brief.mjs';
 
@@ -211,6 +213,50 @@ export async function syncChecking({ board, github: gh, issuesByRepo, cards, rep
   return { labelled: changed, left: left.map(lagLine).sort() };
 }
 
+/** How the tests on a commit ended: 'green', 'red', or null while they run, or when none ran. Where a gate decides, nothing has ended
+ *  until the gate has: it is only listed once the other jobs are done. */
+export function testsEnded(repo, ci) {
+  const ran = ci.runs.filter(r => ['PASS', 'FAIL'].includes(r.status));
+  if (!REPOS[repo].ci || !ran.length || ci.runs.some(r => !['PASS', 'FAIL', 'SKIPPED'].includes(r.status))) return null;
+  if (REPOS[repo].ci === 'gate' && !/gate$/.test(ci.name ?? '')) return null;
+  return ci.status === 'PASS' ? 'green' : 'red';
+}
+export function testsText({ pr, ci, ended }) {
+  const clean = s => String(s ?? '').replace(/[@\r\n]/g, ' ').trim().slice(0, 80), red = ci.runs.filter(r => r.status === 'FAIL');
+  // The gate only repeats what the others said, so it is named only when nothing else is red.
+  const jobs = red.filter(r => !/gate$/.test(r.name)), list = jobs.length ? jobs : red.length ? red : [{ name: ci.name, conclusion: ci.conclusion, url: ci.url }];
+  return `@${builderOf(pr) ?? 'Marley'} tests finished on ${pr.html_url} at \`${pr.head.sha}\`: ${ended === 'green' ? 'all green.' : `red.\n${list.map(r => `- ${clean(r.name)}${r.conclusion && r.conclusion !== 'failure' ? ` (${clean(r.conclusion).replace('_', ' ')})` : ''}: ${r.url}`).join('\n')}`}`;
+}
+
+/** GH-506: tells each open PR's builder once how the tests on its newest commit ended, and again only if a re-run ends the other way.
+ *  `told` is what was said before, by PR; with none, this is the first pass here, so what has already ended is noted and not told.
+ *  A PR from somebody else's copy of the repo is left alone: anybody can open one, and name whom they like in it. */
+export function tellBuilders({ github: gh, say, told, apply = false, log = console.log, repos = Object.keys(REPOS).filter(r => REPOS[r].ci) }) {
+  const now = {}, problems = [];
+  for (const repo of repos) try {
+    for (const pr of gh.prs(repo)) {
+      const key = `${repo}#${pr.number}`;
+      if (told?.[key]) now[key] = told[key];
+      if (pr.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) continue;
+      const ci = gh.tests(repo, pr.head.sha), ended = testsEnded(repo, ci), said = `${pr.head.sha} ${ended}`;
+      if (!ended || said === told?.[key]) continue;
+      if (told) {
+        const text = testsText({ pr, ci, ended });
+        log(`${apply ? '' : 'would '}tell ${text.split('\n')[0]}`);
+        if (apply) say(text);
+      }
+      now[key] = said;
+    }
+  } catch (e) {
+    // What couldn't be read or said is tried again next pass, and never holds up the cards.
+    for (const [k, v] of Object.entries(told ?? {})) if (k.startsWith(`${repo}#`)) now[k] ??= v;
+    problems.push(`${repo}: ${String(e.message).split('\n')[0].slice(0, 160)}`);
+    log(`Couldn't tell a builder about tests in ${problems.at(-1)}`);
+  }
+  // A first pass that couldn't look everywhere has noted nothing, or the next would tell what had ended long before.
+  return { told: !told && problems.length ? undefined : now, problems };
+}
+
 /** What is still out of step after a pass. An agent finishing its run is normal, so that alone is never an alarm. */
 export function outOfStep(plan) {
   return [...plan.problems.filter(p => p.kind !== 'agent-running'),
@@ -379,10 +425,10 @@ export function reportText({ found, compared: n, offBoard }) {
 const DAY = 86_400_000;
 /** Tells each finding once to whoever it is for, and once more to Marley if it is still there a day later. Also speaks on the third
  *  failure in a row, and when all is well after either. */
-export function nextStatus(before, { now, error = null, lines = [], found = lines.map(l => ({ key: l, says: l, tell: LEAD })), made = [], finished: done = [], moved = [], labelled = [], fixed = [], refused, left, onMain }) {
+export function nextStatus(before, { now, error = null, lines = [], found = lines.map(l => ({ key: l, says: l, tell: LEAD })), made = [], finished: done = [], moved = [], labelled = [], fixed = [], refused, left, onMain, testsTold }) {
   const failures = error ? (before?.failures ?? 0) + 1 : 0, was = before?.findings ?? {}, failing = before?.told === 'failing';
   const status = { at: now, agreedAt: !error && !found.length ? now : before?.agreedAt ?? null, failures, error, outOfStep: error ? before?.outOfStep ?? [] : found.map(f => f.says).sort(), findings: error ? was : {}, made, finished: done, moved, labelled, fixed,
-    refused: refused ?? before?.refused ?? {}, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], told: error && (failing || failures >= 3) ? 'failing' : '' };
+    refused: refused ?? before?.refused ?? {}, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], testsTold: testsTold ?? before?.testsTold, told: error && (failing || failures >= 3) ? 'failing' : '' };
   if (error) return { status, post: status.told && !failing ? `Card sync has failed ${failures} times in a row, so the board may be behind GitHub. ${error}` : null };
   const fresh = [], late = [];
   for (const f of found) {
@@ -486,6 +532,7 @@ export function branchReader(open, known = [], room = null) {
     merged(repo) { if (!merged.has(repo)) merged.set(repo, open(repo).list('pulls?state=closed').filter(p => p.merged_at)); return merged.get(repo); },
     asks: (repo, pr) => room.find(roomFor(repo), Math.floor(Date.parse(pr.created_at) / 1000), pr.head.sha).messages,
     checks: (repo, pr) => ({ files: open(repo).list(`pulls/${pr.number}/files`).map(f => f.filename), comments: open(repo).list(`issues/${pr.number}/comments`) }),
+    tests: (repo, sha) => ciOn(open(repo), sha),
     branches: repo => open(repo).list('branches'),
     ahead(repo, sha) {
       if (before.has(sha)) { seen.add(sha); return null; }
@@ -537,16 +584,18 @@ async function main(argv) {
   if (apply && !takeLock(`${file}.lock`)) { console.log('Another pass is running.'); return 0; }
   try {
     const now = new Date().toISOString();
-    let result;
+    let result, gh;
     try {
+      gh = branchReader(repo => github(env, undefined, repo), readJson(file)?.onMain, buzz(env));
       const board = client();
-      const gh = branchReader(repo => github(env, undefined, repo), readJson(file)?.onMain, buzz(env));
       result = { ...await pass({ board, github: gh, apply, readIssues, refused: readJson(file)?.refused }), onMain: gh.onMain() };
     } catch (e) { result = { error: String(e.message).split('\n')[0].slice(0, 200) }; }
     console.log(result.error ? `FAILED: ${result.error}` : result.found.length ? `Out of step:\n${result.found.map(f => f.says).join('\n')}` : 'GitHub and the board agree.');
     if (result.left?.length) console.log(`Cards that don't show where the work is:\n${result.left.join('\n')}`);
+    const before = readJson(file);
+    if (gh) result.testsTold = tellBuilders({ github: gh, told: before?.testsTold, apply, say: text => buzz(env).say(STAPLE_ROOM, text) }).told;
     if (!apply) return result.error ? 1 : 0;
-    const before = readJson(file), { status, post } = nextStatus(before, { now, ...result });
+    const { status, post } = nextStatus(before, { now, ...result });
     // If Buzz is down, say it again next pass rather than lose it.
     if (post) try { buzz(env).say(STAPLE_ROOM, post); } catch (e) { Object.assign(status, { told: before?.told ?? '', findings: before?.findings ?? {} }); status.buzzError = String(e.message).slice(0, 200); }
     writeStatus(file, status);
