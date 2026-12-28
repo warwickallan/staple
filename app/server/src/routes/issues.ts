@@ -20192,6 +20192,8 @@ export function issueRoutes(
     "/issues/:id/interactions/:interactionId/withdraw",
     validate(withdrawIssueThreadInteractionSchema),
     async (req, res) => {
+      // Before anything else about the agent's run, so an agent always gets this answer (GH-504).
+      if (req.body.passedBack && req.actor.type === "agent") throw forbidden("Only a person can pass a question back");
       const id = req.params.id as string;
       const interactionId = req.params.interactionId as string;
       const issue = await getAccessibleResource(
