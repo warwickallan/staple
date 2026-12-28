@@ -54,13 +54,13 @@ test('the parts come in the order Warwick cares about, every line has a link and
 test('merged, live and proven are never mistaken for each other', async () => {
   const pr = (number, repo = 'staple') => ({ repo, number, title: `Change ${number}`, link: `https://github.example/${repo}/${number}`, at: '2030-01-10T07:00:00Z' });
   const files = (...f) => ({ files: f.map(path => ({ path })), changedFiles: f.length, mergeCommit: { oid: 'b'.repeat(40) } });
-  const merged = [pr(1), pr(2), pr(3), pr(4), pr(5, 'mabel'), { ...pr(6), at: '2030-01-08T07:00:00Z' }], prs = { 1: files('app/server/a.ts', 'scripts/a.mjs'), 2: files('scripts/a.mjs', 'docs/a.md'), 3: files('jarvis/a.py', 'scripts/a.test.mjs'), 4: { ...files('docs/a.md'), changedFiles: 101 } };
-  const said = async (more) => { const r = await world({ merged, prs, ...more }).run(); return Object.fromEntries([1, 2, 3, 4, 5, 6].map(n => [n, lineOf(r, 'Delivered: merged', `#${n} `)?.split(' | ').at(-1)])); };
+  const merged = [pr(1), pr(2), pr(3), pr(4), pr(5, 'mabel'), pr(7), { ...pr(6), at: '2030-01-08T07:00:00Z' }], prs = { 1: files('app/server/a.ts', 'scripts/a.mjs'), 2: files('scripts/a.mjs', 'docs/a.md'), 3: files('jarvis/a.py', 'scripts/a.test.mjs'), 4: { ...files('docs/a.md'), changedFiles: 101 }, 7: files('app/ui/a.test.tsx') };
+  const said = async (more) => { const r = await world({ merged, prs, ...more }).run(); return Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map(n => [n, lineOf(r, 'Delivered: merged', `#${n} `)?.split(' | ').at(-1)])); };
   const got = await said();
-  assert.equal(got[1], 'LIVE'); assert.equal(got[2], 'not part of the app: in use once merged');
+  assert.equal(got[1], 'LIVE'); for (const n of [2, 7]) assert.equal(got[n], 'not part of the app: in use once merged');
   for (const n of [3, 4, 5]) assert.match(got[n], /^live: unknown/, `PR ${n}`);
   assert.equal(got[6], undefined, 'merged before the time asked about');
-  assert.match(print(await world({ merged, prs }).run(), NOW), /^DELIVERED: MERGED \(5: staple 4, mabel 1\)$/m);
+  assert.match(print(await world({ merged, prs }).run(), NOW), /^DELIVERED: MERGED \(6: staple 5, mabel 1\)$/m);
   for (const status of ['behind', 'diverged']) assert.equal((await said({ status }))[1], 'NOT live yet');
   assert.equal((await said({ status: 'odd' }))[1], 'live: unknown');
   assert.equal((await said({ over: { '/health': { version: '9.9' } } }))[1], 'live: unknown', 'a version with no commit proves nothing');
@@ -138,15 +138,16 @@ test('each person\'s cards that moved the same day are all shown', async () => {
 
 test('a CAP card is a number and a link everywhere, and its repo is never read', async () => {
   const hush = (n) => card(n, { title: 'Hush words', projectId: 'p-cap', unblockDescriptor: { owner: { agentId: bob }, action: 'Hush reason' } }), needs = [ask('hush', { title: 'A CAP card needs you' })];
-  const w = world({ needs, blocked: [hush(1)], done: [hush(2)], going: [hush(4), card(3)], agents: [{ name: 'Ann', state: 'quiet', card: 'TST-3', title: 'x', link: `${URL_}/x`, moved: '2030-01-10T08:00:00Z' }], over: { '/approvals/hush': { requestedByAgentId: ann }, '/approvals/hush/comments': [note(ann, 'Already answered: hush answer')] } }), text = print(await w.run(), NOW);
+  const w = world({ needs, blocked: [hush(1)], done: [{ ...hush(2), description: 'https://github.com/fusionosv2/CAP/issues/77' }], going: [hush(4), card(3)], agents: [{ name: 'Ann', state: 'quiet', card: 'TST-3', title: 'x', link: `${URL_}/x`, moved: '2030-01-10T08:00:00Z' }], over: { '/approvals/hush': { requestedByAgentId: ann }, '/approvals/hush/comments': [note(ann, 'Already answered: hush answer')] } }), text = print(await w.run(), NOW);
   assert.doesNotMatch(text, /hush (?:words|reason|answer)/i); assert.equal(text.match(/TST-\d A CAP card/g).length, 3);
+  assert.ok(!w.asked.some(a => /^issue view 77/.test(a)), 'however its link is written');
   const repos = w.asked.find(a => a.startsWith('repos ')); assert.doesNotMatch(repos, /\/(?:cap|commercial)\b/); assert.match(text, /cap and commercial: not read here/);
 });
 
 test('a source that can\'t be read is named as unknown in its place, and the others still answer', async () => {
   const r = await world({ needs: new Error('The board can\'t be reached.'), merged: new Error('GitHub couldn\'t be read.'), done: [card(1)], map: 'nothing here' }).run(), text = print(r, NOW);
-  for (const t of ['Decisions', 'Delivered: merged', 'Blocked', 'What comes next']) { assert.equal(partOf(r, t).lines, null, t); assert.ok(partOf(r, t).unknown[0], t); }
-  assert.equal(text.match(/^- UNKNOWN: this couldn't be read/gm).length, 4); assert.ok(lineOf(r, 'Delivered: finished', 'TST-1'));
+  for (const t of ['Decisions', 'Answered', 'Delivered: merged', 'Blocked', 'What comes next']) { assert.equal(partOf(r, t).lines, null, t); assert.ok(partOf(r, t).unknown[0], t); }
+  assert.equal(text.match(/^- UNKNOWN: this couldn't be read/gm).length, 5); assert.ok(lineOf(r, 'Delivered: finished', 'TST-1'));
   const none = await world({ over: { '/companies/co/projects?includeArchived=true': [] } }).run();
   assert.match(partOf(none, 'Who').unknown[0], /CAP project can't be found/);
 });

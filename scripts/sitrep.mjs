@@ -27,7 +27,7 @@ const UNREAD_REPOS = ['FusionOSv2/cap', 'FusionOSv2/commercial'];
 /** The only two openings that say a question is settled, and only from whoever asked it (Marley, 28 Dec 2026). */
 const SETTLED = /^[\s*_>]*(?:already answered|no longer needed)[\s*_]*:[\s*_]*/i;
 /** Read straight from the repo, so a merge puts it in use. Everything else outside the app (JARVIS, Honey Badger) is installed by hand. */
-const FROM_REPO = /^(?:scripts|docs|skills|\.github)\/|\.md$|\.test\.[cm]?js$/;
+const FROM_REPO = /^(?:scripts|docs|skills|\.github)\/|\.md$|\.test\.[cm]?[jt]sx?$/;
 const ORDER = /^- \*\*((?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth) in the order\b.*?)\*\*\s*(.*)$/;
 
 const flat = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -144,6 +144,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
     return owes.filter(l => !shares(l));
   });
   answered.at = owed.at;
+  if (!owed.lines) { answered.lines = null; answered.unknown = [...owed.unknown]; }
 
   const merged = part('Delivered: merged', async (unknown) => {
     const repos = Object.keys(REPOS).filter(r => !UNREAD_REPOS.includes(r)), full = new Map(repos.map(r => [r.split('/')[1], r]));
@@ -175,7 +176,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
       try {
         const [whole, comments] = await Promise.all([get(`/issues/${encodeURIComponent(c.id)}`), get(`/issues/${encodeURIComponent(c.id)}/comments`)]);
         const ref = extractGitHubIssueRef(whole.description), repo = ref?.fullRepo;
-        const issue = ref && !UNREAD_REPOS.includes(repo) ? (await json(['issue', 'view', String(ref.number), '--repo', repo, '--json', 'body'])).body : null;
+        const issue = ref && !UNREAD_REPOS.some(r => r.toLowerCase() === repo.toLowerCase()) ? (await json(['issue', 'view', String(ref.number), '--repo', repo, '--json', 'body'])).body : null;
         const points = [issue, whole.description].map(t => parseSections(t).finishPoints).find(p => p.length) ?? [];
         if (!points.length) return line('finished, proof not shown (it has no numbered finish points)');
         const proofs = extractPointProofs(list(comments, 'the board'), points), short = points.filter(p => !proofs.get(p.number).valid.length);
