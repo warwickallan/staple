@@ -77,7 +77,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
   const fromCockpit = async (read, timeoutMs) => { const p = await panel({ read, timeoutMs, now }).get(); if (p.state !== 'ok') throw new Error(flat(p.why).replace(/\.$/, '') || 'it couldn\'t be read'); return p.data; };
   const part = async (title, read) => {
     const unknown = [];
-    try { const lines = await read(unknown); return { title, at: now(), lines, unknown }; } catch (e) { return { title, at: now(), lines: null, unknown: [e.message] }; }
+    try { const lines = await read(unknown); return { title, at: now(), lines, unknown, count: unknown.count }; } catch (e) { return { title, at: now(), lines: null, unknown: [e.message] }; }
   };
 
   // What every board part needs. Kept as a promise, so each of them says so itself when it can't be read.
@@ -110,7 +110,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
   const owed = await part('Decisions Warwick owes', async (unknown) => {
     const { items, notRead } = await waiting, { nameOf } = await common;
     unknown.push(...notRead);
-    const asked = new Map(items.filter(i => i.kind === 'approval').map(i => [i.id, i])), folded = new Map();
+    const asked = new Map(items.filter(i => i.kind === 'approval').map(i => [i.id, i])), folded = new Map(), fold = (id, fact) => folded.set(id, [...(folded.get(id) ?? []), fact]);
     const lines = await Promise.all(items.map(async (i) => {
       const quiet = i.title === 'A CAP card needs you', base = { text: `${clip(i.title)}${i.about ? ` (${clip(i.about, 120)})` : ''}`, link: i.link, facts: [i.card, i.who && `asked by ${i.who}`, i.since && `since ${when(i.since)}`] };
       if (i.also?.length) base.facts.push(`also on ${i.also.map(a => a.card).join(', ')}`);
@@ -121,11 +121,12 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
         try { on = list(await get(`/issues/${encodeURIComponent(i.id)}/approvals`), 'the board'); } catch { return { ...base, facts: [...base.facts, 'whether it was answered in the app couldn\'t be read'] }; }
         const text = `${i.title} ${i.why ?? ''}`, named = on.filter(a => text.includes(a.id.slice(0, 8))), byPerson = a => ['approved', 'rejected'].includes(a.status) && a.decidedByUserId;
         if (named.length && named.every(byPerson)) { answered.lines.push({ text: base.text, link: i.link, facts: [i.card, ...named.map(a => `${a.status} in the Staple App, ${when(a.decidedAt)}`), 'the card still says it waits on Warwick'] }); return null; }
-        if (named.length && named.every(a => asked.has(a.id))) { for (const a of named) folded.set(a.id, i.card); return null; }
-        if (on.some(a => asked.has(a.id))) base.facts.push('may be the same ask as the approval on this card');
+        if (named.length && named.every(a => asked.has(a.id))) { for (const a of named) fold(a.id, `${i.card} is blocked on this`); return null; }
+        // On the same card it is most likely the same ask, so it shares that line, with its own words kept in case it isn't.
+        const cards = [i.card, ...(i.also ?? []).map(a => a.card)], beside = [...asked.values()].find(a => on.some(o => o.id === a.id)) ?? [...asked.values()].find(a => a.card && cards.includes(a.card));
         const later = on.filter(a => byPerson(a) && Date.parse(a.decidedAt) > Date.parse(i.since));
         if (later.length) base.facts.push(`a question on this card was answered ${when(later.at(-1).decidedAt)}: look`);
-        return base;
+        return beside && !quiet ? { ...base, into: beside.id, words: `also waiting, from ${cards.join(' and ')}: "${clip(text)}"${later.length ? ` (${base.facts.at(-1)})` : ''} (${i.link})` } : base;
       }
       if (i.kind !== 'approval') return base;
       base.id = i.id;
@@ -135,9 +136,12 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
       if (settled) { answered.lines.push({ id: i.id, text: `${base.text}${quiet ? '' : `: "${clip(note.body)}"`}`, link: i.link, facts: [i.card, `said by ${nameOf(note.authorAgentId) ?? 'whoever asked'}, in a note on the question`, when(note.createdAt)] }); return null; }
       return note ? { ...base, facts: [...base.facts, `has a later note, ${when(note.createdAt)}: look`] } : base;
     }));
+    // Only into a question still owed: beside one that is answered, a card's own words keep their own line.
+    const owes = lines.filter(Boolean), open = new Set(owes.map(l => l.id).filter(Boolean)), shares = l => l.into && open.has(l.into);
+    for (const l of owes.filter(shares)) fold(l.into, l.words);
     // A card blocked only on questions that are in this list is one thing to do, not two.
-    for (const l of [...lines.filter(Boolean), ...answered.lines]) if (folded.has(l.id)) l.facts.push(`${folded.get(l.id)} is blocked on this`);
-    return lines.filter(Boolean);
+    for (const l of [...owes, ...answered.lines]) if (folded.has(l.id)) l.facts.push(...folded.get(l.id));
+    return owes.filter(l => !shares(l));
   });
   answered.at = owed.at;
 
@@ -158,6 +162,8 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
       } catch { return 'live: unknown (GitHub didn\'t say)'; }
     };
     const lines = await Promise.all(got.merged.filter(p => Date.parse(p.at) >= from).map(async p => ({ text: `${p.repo}#${p.number} ${clip(p.title)}`, link: p.link, facts: [`merged ${when(p.at)}`, await inUse(p)] })));
+    const each = Map.groupBy(lines, l => l.text.split('#')[0]);
+    unknown.count = [...each].sort((a, b) => b[1].length - a[1].length).map(([repo, l]) => `${repo} ${l.length}`).join(', ');
     return live ? [{ text: `Live now: version ${flat(live.version)}`, link: new URL('/api/health', settings.board.url).href, facts: [] }, ...lines] : lines;
   });
 
@@ -218,7 +224,7 @@ export function print({ from, started, parts }, now = Date.now()) {
   const out = [`WHERE WE ARE: since ${when(from)}, read ${when(started)} (London time)`, `Ask again after ${clock(started + HOUR)}: by then this is stale.`];
   for (const p of parts) {
     const stale = now - p.at > HOUR ? ', STALE: read over an hour ago' : '', read = `read ${clock(p.at)}`;
-    out.push('', `${p.title.toUpperCase()}${p.lines ? ` (${p.lines.filter(l => !/^(?:Live now|No card in progress):/.test(l.text)).length})` : ''}${stale}`);
+    out.push('', `${p.title.toUpperCase()}${p.lines ? ` (${p.lines.filter(l => !/^(?:Live now|No card in progress):/.test(l.text)).length}${p.count ? `: ${p.count}` : ''})` : ''}${stale}`);
     if (!p.lines) { out.push(`- UNKNOWN: this couldn't be read, so nothing here means nothing is known (${p.unknown.join('; ')}) | ${read}`); continue; }
     if (!p.lines.length) out.push(`- None. | ${read}`);
     for (const l of p.lines) out.push(`- ${[l.text, ...l.facts.filter(Boolean), l.link, read].join(' | ')}`);

@@ -60,6 +60,7 @@ test('merged, live and proven are never mistaken for each other', async () => {
   assert.equal(got[1], 'LIVE'); assert.equal(got[2], 'not part of the app: in use once merged');
   for (const n of [3, 4, 5]) assert.match(got[n], /^live: unknown/, `PR ${n}`);
   assert.equal(got[6], undefined, 'merged before the time asked about');
+  assert.match(print(await world({ merged, prs }).run(), NOW), /^DELIVERED: MERGED \(5: staple 4, mabel 1\)$/m);
   for (const status of ['behind', 'diverged']) assert.equal((await said({ status }))[1], 'NOT live yet');
   assert.equal((await said({ status: 'odd' }))[1], 'live: unknown');
   assert.equal((await said({ over: { '/health': { version: '9.9' } } }))[1], 'live: unknown', 'a version with no commit proves nothing');
@@ -104,10 +105,19 @@ test('a card still blocked on a question Warwick has answered in the app is not 
   const wait = (n, why) => ({ id: `c${n}`, kind: 'blocked', title: `Shed job ${n}`, about: null, why, who: 'Ann', since: '2030-01-09T10:00:00Z', card: `TST-${n}`, link: `${URL_}/TST/issues/TST-${n}` });
   const past = { id: 'aaaaaaaa-1', status: 'approved', decidedByUserId: 'w', decidedAt: '2030-01-09T11:00:00Z' }, open = { id: 'bbbbbbbb-1', status: 'pending' };
   const over = { '/issues/c1/approvals': [past], '/issues/c2/approvals': [open], '/issues/c3/approvals': [past], '/issues/c4/approvals': [{ ...past, decidedByUserId: null, decidedByAgentId: bob }], '/issues/c5/approvals': new Error('no'), '/issues/c6/approvals': [open], '/approvals/bbbbbbbb-1': { requestedByAgentId: ann } };
-  const r = await world({ over, needs: [ask('bbbbbbbb-1'), wait(1, 'approval aaaaaaaa'), wait(2, 'app bbbbbbbb'), wait(3, 'paint it?'), wait(4, 'approval aaaaaaaa'), wait(5, ''), wait(6, 'paint it?')] }).run(), owed = (n) => lineOf(r, 'Decisions', `job ${n}`);
+  const r = await world({ over, needs: [ask('bbbbbbbb-1'), wait(1, 'approval aaaaaaaa'), wait(2, 'app bbbbbbbb'), wait(3, 'paint it?'), wait(4, 'approval aaaaaaaa'), wait(5, ''), wait(6, 'dry it?')] }).run(), owed = (n) => lineOf(r, 'Decisions', `job ${n}`);
   assert.match(lineOf(r, 'Answered', 'job 1'), /approved in the Staple App, 9 Jan 11:00/); assert.equal(owed(1), undefined);
   assert.equal(owed(2), undefined); assert.match(lineOf(r, 'Decisions', 'bbbbbbbb'), /TST-2 is blocked on this/);
-  assert.match(owed(3), /was answered 9 Jan 11:00: look/); assert.ok(owed(4), 'an agent\'s answer isn\'t Warwick\'s'); assert.match(owed(5), /couldn't be read/); assert.match(owed(6), /may be the same ask/);
+  assert.match(owed(3), /was answered 9 Jan 11:00: look/); assert.ok(owed(4), 'an agent\'s answer isn\'t Warwick\'s'); assert.match(owed(5), /couldn't be read/); assert.equal(owed(6), undefined);
+  assert.match(lineOf(r, 'Decisions', 'bbbbbbbb'), /also waiting, from TST-6: "Shed job 6 dry it\?" \(https:\/\/\S+TST-6\)/, 'one line, and its own words are kept');
+});
+
+test('a card shares a question\'s line only while that question is owed, whichever of its cards the question is on', async () => {
+  const wait = { id: 'c7', kind: 'blocked', title: 'Shed job 7', about: null, why: 'which lock?', who: 'Ann', since: '2030-01-09T10:00:00Z', card: 'TST-7', also: [{ card: 'TST-1' }], link: `${URL_}/TST/issues/TST-7` };
+  const run = (body) => world({ needs: [ask('paint'), wait], over: { '/approvals/paint': { requestedByAgentId: ann }, '/approvals/paint/comments': [note(ann, body)] } }).run();
+  const still = await run('A thought'), over = await run('Already answered: yes');
+  assert.equal(partOf(still, 'Decisions').lines.length, 1); assert.match(lineOf(still, 'Decisions', 'paint'), /from TST-7 and TST-1: "Shed job 7 which lock\?"/);
+  assert.match(lineOf(over, 'Decisions', 'job 7'), /TST-7/, 'its own question may not be the answered one'); assert.doesNotMatch(lineOf(over, 'Answered', 'paint'), /which lock/);
 });
 
 test('a blocked card says who and why, or that it doesn\'t', async () => {
