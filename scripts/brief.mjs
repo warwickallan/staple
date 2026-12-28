@@ -5,20 +5,19 @@
 //   node scripts/brief.mjs serves <card> <point> "<what I'm about to do>" [--json]
 //   node scripts/brief.mjs finish <card> [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]
 //   node scripts/brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]
-// Options: [--board <url>] [--company <id>] [--key <file>] [--projects-dir <dir>]
-// Auth: --key <file>, STAPLE_BOARD_KEY_FILE, PAPERCLIP_API_KEY_FILE, PAPERCLIP_KEY_FILE,
+// Options: [--as <you>] [--board <url>] [--company <id>] [--key <file>] [--projects-dir <dir>]
+// Auth: --as <you> finds your own board key in your own folder (only ever use your own name). Otherwise: --key <file>, STAPLE_BOARD_KEY_FILE, PAPERCLIP_API_KEY_FILE, PAPERCLIP_KEY_FILE,
 //       STAPLE_BOARD_KEY, PAPERCLIP_API_KEY, or <STAPLE_AGENT_ROOT>/<Agent>/claim-response.json.
 // GitHub: STAPLE_GH_TOKEN, or the calling agent's GitHub App (<STAPLE_AGENT_ROOT>/<Agent>/github-app.pem).
 import { createHash, createSign } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { DEFAULT_BOARD, parseBoardUrl, readToken } from './board-read.mjs';
+import { DEFAULT_AGENT_ROOT, DEFAULT_BOARD, ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 
-export { DEFAULT_BOARD, parseBoardUrl };
+export { DEFAULT_AGENT_ROOT, DEFAULT_BOARD, parseBoardUrl };
 export const DEFAULT_GITHUB_API = 'https://api.github.com';
-export const DEFAULT_AGENT_ROOT = 'C:/Paperclip/Agents';
 export const MAX_BRIEF_CHARS = 9500;
 
 // Public GitHub App identifiers (no secrets; private keys stay in each agent's own folder).
@@ -353,6 +352,8 @@ function buildBlockers(card) {
   return { count: unresolved.length || (Number(card.unresolvedBlockerCount) > 0 ? Number(card.unresolvedBlockerCount) : 0), items: unresolved.map(b => ({ id: b.identifier ?? b.id ?? 'blocker', status: b.status ?? 'open', title: b.title ?? null })), executionBlocker: formatExecutionBlocker(card.executionBlocker), stalledCount: Array.isArray(card.stalledDependencies) ? card.stalledDependencies.length : 0 };
 }
 
+const boardUrl = ({ board, env = process.env }) => parseBoardUrl(board ?? (env.STAPLE_URL?.trim() || env.PAPERCLIP_API_URL?.trim() || DEFAULT_BOARD));
+
 function createDeps(overrides = {}) {
   const env = overrides.env ?? process.env, readFile = overrides.readFile ?? readFileSync, fileExists = overrides.fileExists ?? existsSync;
   const projectsDir = String(overrides.projectsDir ?? env.STAPLE_PROJECTS_DIR ?? '').trim() || null;
@@ -366,7 +367,7 @@ function createDeps(overrides = {}) {
     projectsDir,
     fetchImpl: overrides.fetchImpl ?? fetch,
     clock: overrides.clock ?? { now: () => Date.now() },
-    baseUrl: parseBoardUrl(overrides.board ?? (env.STAPLE_URL?.trim() || env.PAPERCLIP_API_URL?.trim() || DEFAULT_BOARD)),
+    baseUrl: boardUrl({ board: overrides.board, env }),
     token: overrides.token ?? readBoardToken({ keyFile: overrides.keyFile ?? null, env, readFile, fileExists }),
     ghApiBase: overrides.ghApiBase ?? null,
     ghReader: overrides.ghReader ?? null,
@@ -1069,7 +1070,7 @@ export async function runUnlogged(depsOverrides = {}) {
 
 export function parseCli(argv) {
   const opts = { json: false }, pos = [];
-  const flagMap = { '--agent': 'agent', '--card': 'card', '--board': 'board', '--company': 'company', '--key': 'keyFile', '--projects-dir': 'projectsDir', '--log': 'log', '--days': 'days' };
+  const flagMap = { '--as': 'as', '--agent': 'agent', '--card': 'card', '--board': 'board', '--company': 'company', '--key': 'keyFile', '--projects-dir': 'projectsDir', '--log': 'log', '--days': 'days' };
   for (let i = 0; i < argv.length; i++) {
     const w = argv[i];
     if (w === '--json') opts.json = true;
@@ -1083,7 +1084,14 @@ export function parseCli(argv) {
 export async function main(argv, depsOverrides = {}, out = process.stdout, err = process.stderr) {
   const { opts, pos } = parseCli(argv);
   const deps = { ...depsOverrides, board: opts.board ?? depsOverrides.board, company: opts.company ?? depsOverrides.company, keyFile: opts.keyFile ?? depsOverrides.keyFile, ...(opts.projectsDir !== undefined ? { projectsDir: opts.projectsDir } : {}) };
-  let res;
+  let res, as = null;
+  if (opts.as !== undefined) {
+    if (opts.keyFile !== undefined) throw new Error('usage: --as <you> or --key <file>, not both');
+    // The card's own letters say which company's board it is on; a card given by its id, or none, is on Staple's.
+    const card = opts.card ?? (['serves', 'finish'].includes(pos[0]) ? pos[1] : pos[0]), prefix = /^([a-z][a-z0-9]*)-\d+$/i.exec(card ?? '')?.[1].toUpperCase() ?? 'STA';
+    ({ keyFile: deps.keyFile, name: as } = await ownKey({ me: opts.as, url: boardUrl(deps), prefix, env: deps.env, fetchImpl: deps.fetchImpl }));
+    if (!opts.json) out.write(`as ${as}\n`);
+  }
   if (opts.card && !opts.agent) throw new Error('usage: --card <card> requires --agent <name>');
   if (opts.agent) { if (pos.length) throw new Error('usage: brief.mjs --agent <name> [--card <card>] [--json]'); res = await runAgentBriefs(opts.agent, { ...deps, card: opts.card ?? deps.card }); }
   else if (pos[0] === 'serves') { if (pos.length < 4) throw new Error('usage: brief.mjs serves <card> <point> "<what I\'m about to do>" [--json]'); res = await runServes(pos[1], pos[2], pos.slice(3).join(' '), deps); }
@@ -1091,7 +1099,7 @@ export async function main(argv, depsOverrides = {}, out = process.stdout, err =
   else if (pos[0] === 'unlogged') { if (pos.length !== 1) throw new Error('usage: brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]'); res = await runUnlogged({ ...deps, ...(opts.days !== undefined ? { days: opts.days } : {}) }); }
   else if (pos.length === 1) res = await runBrief(pos[0], deps);
   else throw new Error('usage: brief.mjs <card> | --agent <name> | serves <card> <point> "<work>" | finish <card> [--log "..."] | unlogged [--days N] [--json]');
-  if (opts.json) out.write(`${JSON.stringify(res, null, 2)}\n`);
+  if (opts.json) out.write(`${JSON.stringify(as ? { as, ...res } : res, null, 2)}\n`);
   else (res.ok ? out : err).write(`${res.text ?? res.error}\n`);
   return res.ok ? 0 : 1;
 }

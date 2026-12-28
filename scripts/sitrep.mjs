@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // GH-497: "where are we?" One true answer, joined from the board, GitHub, live and the questions waiting. Code only, no AI.
 //
-//   node scripts/sitrep.mjs --key <your board key file> [--since 2026-12-27T09:00Z] [--cockpit <its folder>]
+//   node scripts/sitrep.mjs --as <you> [--since 2026-12-27T09:00Z] [--cockpit <its folder>]
 //
+// `--as` finds your own board key in your own folder; `--key <file>` names the file instead. Only ever use your own name.
 // Since yesterday morning, unless told otherwise. It only reads. It uses the cockpit's own readers, from the cockpit's folder on
 // the HP, with your own board key, so the two always agree. Put what it prints into plain words for Warwick, and keep every
 // "unknown". It can hold private titles: never paste it into GitHub, an issue or Buzz.
@@ -14,14 +15,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
-import { parseBoardUrl, readToken } from './board-read.mjs';
+import { ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { holderSays } from './board-sync.mjs';
 import { extractGitHubIssueRef, extractPointProofs, parseSections } from './brief.mjs';
 import { inApp, REPO, REPOS } from './programme.mjs';
 
 export const COCKPIT = 'C:/Paperclip/Agents/Keel/work/cockpit', MAP = 6;
 const HOUR = 3_600_000, PAGE = 1000, CAP_CARD = 'A CAP card';
-const USAGE = 'usage: sitrep.mjs --key <your board key file> [--since <date and time>] [--cockpit <its folder>]';
+const USAGE = 'usage: sitrep.mjs --as <you> (or --key <your board key file>) [--since <date and time>] [--cockpit <its folder>]';
 /** CAP keeps to a number and a link on the board, and Commercial has its own board, so neither repo is read here. Said in the answer. */
 const UNREAD_REPOS = ['FusionOSv2/cap', 'FusionOSv2/commercial'];
 /** The only two openings that say a question is settled, and only from whoever asked it (Marley, 28 Dec 2026). */
@@ -82,7 +83,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
 
   // What every board part needs. Kept as a promise, so each of them says so itself when it can't be read.
   const common = (async () => {
-    const { companyId } = await get('/agents/me') ?? {};
+    const { companyId, name } = await get('/agents/me') ?? {};
     if (!companyId) throw new Error('the board didn\'t say whose key this is');
     const co = `/companies/${encodeURIComponent(companyId)}`;
     const [people, projects] = await Promise.all([get(`${co}/agents`), get(`${co}/projects?includeArchived=true`)]);
@@ -100,7 +101,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
     };
     // The cockpit's own test (its board.mjs): CAP's project, a title like "cap#6", or the word on a card in no project.
     const isCap = (c, ...words) => /^\s*cap#\d/i.test(c.title) || (c.projectId ? cap.has(c.projectId) : /\bcap\b/i.test([c.title, ...words].join(' ')));
-    return { cards, isCap, nameOf: (id) => names.get(id) ?? null };
+    return { name, cards, isCap, nameOf: (id) => names.get(id) ?? null };
   })();
   common.catch(() => {});
   const board = boardReader({ ...settings.board, keyFile }), waiting = fromCockpit(board.needsYou, 60_000);
@@ -266,12 +267,12 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = runGh, sinc
     return lines;
   });
 
-  return { from, started, parts: [owed, answered, ...await Promise.all([merged, finished, blocked, reviewed, people, next, rest])] };
+  return { from, started, as: await common.then(c => flat(c.name) || null, () => null), parts: [owed, answered, ...await Promise.all([merged, finished, blocked, reviewed, people, next, rest])] };
 }
 
 /** Plain lines. A part that couldn't be read says so in its own place, and one read over an hour ago is called stale. */
-export function print({ from, started, parts }, now = Date.now()) {
-  const out = [`WHERE WE ARE: since ${when(from)}, read ${when(started)} (London time)`, `Ask again after ${clock(started + HOUR)}: by then this is stale.`];
+export function print({ from, started, parts, as = null }, now = Date.now()) {
+  const out = [`WHERE WE ARE: since ${when(from)}, read ${when(started)} (London time)${as ? `, as ${as}` : ''}`, `Ask again after ${clock(started + HOUR)}: by then this is stale.`];
   for (const p of parts) {
     const stale = now - p.at > HOUR ? ', STALE: read over an hour ago' : '', read = `read ${clock(p.at)}`;
     out.push('', `${p.title.toUpperCase()}${p.lines ? ` (${p.total ?? p.lines.filter(l => !/^(?:Live now|No card in progress):/.test(l.text)).length}${p.count ? `: ${p.count}` : ''})` : ''}${stale}`);
@@ -285,15 +286,15 @@ export function print({ from, started, parts }, now = Date.now()) {
 
 export async function main(argv, { say = console.log, now = Date.now, load = async (dir) => Object.assign({}, ...await Promise.all(['src/sources/board.mjs', 'src/sources/github.mjs', 'src/panel.mjs'].map(f => import(pathToFileURL(join(dir, f)))))), ...deps } = {}) {
   let flags, words;
-  try { ({ flags, words } = parseArgs(argv, ['key', 'since', 'cockpit'])); } catch { throw new Error(USAGE); }
-  if (words.length || !flags.key) throw new Error(USAGE);
+  try { ({ flags, words } = parseArgs(argv, ['as', 'key', 'since', 'cockpit'])); } catch { throw new Error(USAGE); }
+  if (words.length || Boolean(flags.as) === Boolean(flags.key)) throw new Error(USAGE);
   const since = flags.since ? Date.parse(flags.since) : null;
   if (Number.isNaN(since) || since > now()) throw new Error(`--since must be a date and time that has passed, such as 2026-12-27T09:00Z. ${USAGE}`);
   const dir = flags.cockpit ?? process.env.STAPLE_COCKPIT ?? COCKPIT;
   let settings, cockpit;
   try { settings = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')); cockpit = await load(dir); } catch { throw new Error('the cockpit\'s readers can\'t be loaded, so there is no sitrep. This runs on the HP, where the cockpit is.'); }
-  const url = parseBoardUrl(settings.board.url), get = boardGet({ url, token: readToken({ keyFile: flags.key }) });
-  say(print(await sitrep({ cockpit, settings: { board: { url, prefix: settings.board.prefix } }, keyFile: flags.key, get, since, now, ...deps }), now()));
+  const url = parseBoardUrl(settings.board.url), { prefix } = settings.board, keyFile = flags.key ?? (await ownKey({ me: flags.as, url, prefix })).keyFile, get = boardGet({ url, token: readToken({ keyFile }) });
+  say(print(await sitrep({ cockpit, settings: { board: { url, prefix } }, keyFile, get, since, now, ...deps }), now()));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

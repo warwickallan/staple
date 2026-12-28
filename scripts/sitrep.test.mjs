@@ -1,6 +1,11 @@
 // GH-497. Everything here is made up: no real card, name, address or key, and nothing leaves this file.
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { ownKey } from './board-read.mjs';
+import { main as brief } from './brief.mjs';
 import { boardGet, main, print, settledBy, sitrep, waitsOn } from './sitrep.mjs';
 
 const NOW = Date.parse('2030-01-10T12:00:00Z'), LIVE = 'a'.repeat(40), URL_ = 'https://board.example';
@@ -13,7 +18,7 @@ const ask = (id, more) => ({ id, kind: 'approval', title: `May we ${id}?`, about
 /** A made-up board, GitHub and cockpit. `over` replaces any answer; an Error is thrown. */
 function world({ needs = [], blocked = [], done = [], going = [], review = [], others = [], agents = [], merged = [], prs = {}, status = 'ahead', map = '- **First in the order: the shed (10 Jan).** Paint it.\n- **Beside the order:** the gate.', over = {}, now = () => NOW } = {}) {
   const asked = [], answers = {
-    '/agents/me': { companyId: 'co' }, '/companies/co/agents': [{ id: ann, name: 'Ann' }, { id: bob, name: 'Bob' }],
+    '/agents/me': { companyId: 'co', name: 'Ann' }, '/companies/co/agents': [{ id: ann, name: 'Ann' }, { id: bob, name: 'Bob' }],
     '/companies/co/projects?includeArchived=true': [{ id: 'p-cap', name: 'CAP' }, { id: 'p-shed', name: 'Shed' }], '/health': { version: '9.9', commit: LIVE }, ...over,
   };
   const lists = { blocked, done, in_progress: going, in_review: review }, every = [...Object.entries(lists).flatMap(([status, l]) => l.map(c => ({ ...c, status }))), ...others];
@@ -48,7 +53,7 @@ test('the parts come in the order Warwick cares about, every line has a link and
   assert.deepEqual(r.parts.map(p => p.title.split(',')[0]), ['Waiting on Warwick', 'Answered already', 'Delivered: merged', 'Delivered: finished cards', 'Blocked on somebody else', 'In review', 'Who is on what', 'What comes next', 'Every other card']);
   assert.equal(new Date(r.from).toISOString(), '2030-01-09T00:00:00.000Z');
   for (const l of text.split('\n').filter(l => l.startsWith('- ') && !/^- (?:None|NOT KNOWN|UNKNOWN)/.test(l))) assert.match(l, / \| https:\/\/\S+ \| read \d\d:\d\d$/);
-  assert.match(text, /No card in progress: Bob/); assert.match(text, /First in the order: the shed/); assert.doesNotMatch(text, /Beside the order/);
+  assert.match(text, /^WHERE WE ARE: .*\(London time\), as Ann$/m, 'whose key was used'); assert.match(text, /No card in progress: Bob/); assert.match(text, /First in the order: the shed/); assert.doesNotMatch(text, /Beside the order/);
 });
 
 test('merged, live and proven are never mistaken for each other', async () => {
@@ -205,7 +210,46 @@ test('it only reads: GETs to the board, and nothing said about the key or the ad
 });
 
 test('it stops, and says why, without a key, with a time to come, or without the cockpit', async () => {
-  await assert.rejects(main([]), /usage: sitrep/); await assert.rejects(main(['--key', 'k', '--what', 'x']), /usage: sitrep/);
+  await assert.rejects(main([]), /usage: sitrep/); await assert.rejects(main(['--as', 'Ann', '--key', 'k']), /usage: sitrep/, 'one or the other'); await assert.rejects(main(['--key', 'k', '--what', 'x']), /usage: sitrep/);
   for (const s of ['soon', '2999-01-01T00:00Z']) await assert.rejects(main(['--key', 'k', '--since', s]), /has passed/);
   await assert.rejects(main(['--key', 'k', '--cockpit', 'no-such-folder']), /readers can't be loaded/);
+});
+
+/** Made-up agents' folders, and a made-up board that knows some of their keys. */
+function folders(t) {
+  const root = mkdtempSync(join(tmpdir(), 'own-key-')), asked = []; t.after(() => rmSync(root, { recursive: true, force: true }));
+  const put = (path, body) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), body); }, key = (token) => JSON.stringify({ token });
+  put('Ann/staple-key.json', key('old-made-up')); put('Ann/claim-response.json', key('other-made-up')); put('Ann/staple/claim-response.json', key('good-made-up'));
+  put('Bob/staple-key.json', '{ odd-made-up'); put('Bob/claim-response.json', key('old-made-up')); put('Cat/notes.md', 'no key'); put('Dan/staple-key.json', key('down-made-up')); put('Eve/staple-key.json', key('sick-made-up'));
+  const prefix = { 'good-made-up': 'STA', 'other-made-up': 'OTH' };
+  const fetchImpl = async (u, { method, headers }) => {
+    const token = headers.Authorization.slice(7), path = u.slice(URL_.length + 4); asked.push([method, token, path]);
+    if (token === 'down-made-up') throw new Error(`${u} ${token}`);
+    const body = !prefix[token] ? null : path === '/agents/me' ? { id: ann, companyId: 'co', name: 'Ann' } : path === '/companies/co' ? { issuePrefix: prefix[token] } : null;
+    return { ok: Boolean(body), status: body ? 200 : token === 'sick-made-up' ? 500 : 401, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body ?? {}) };
+  };
+  return { root, asked, env: { STAPLE_AGENT_ROOT: root }, fetchImpl };
+}
+
+test('--as finds that agent\'s own key, the first the board accepts for this company, and never says a path or what a file holds', async (t) => {
+  const { root, env, fetchImpl, asked } = folders(t), find = (me) => ownKey({ me, url: URL_, prefix: 'STA', env, fetchImpl });
+  const says = (words) => (e) => words.test(e.message) && !/made-up|board\.example|\.json/.test(e.message) && !e.message.includes(root);
+  assert.deepEqual(await find('Ann'), { keyFile: join(root, 'Ann', 'staple/claim-response.json'), name: 'Ann' }, 'past an old key and another company\'s');
+  for (const me of ['Cat', 'Nobody']) await assert.rejects(find(me), says(new RegExp(`${me} has no board key.*Ask Mack`)));
+  await assert.rejects(find('Bob'), says(/doesn't accept any key in Bob's own folder.*Mack/));
+  for (const me of ['Dan', 'Eve']) await assert.rejects(find(me), says(/didn't answer.*Try again/), 'a board that is down is not a missing key');
+  assert.deepEqual([...new Set(asked.map(a => a[0]))], ['GET']); asked.length = 0;
+  for (const bad of ['../Ann', 'Ann/staple', 'Ann\\staple', '..', 'Ann.old', 'C:', '', undefined]) await assert.rejects(find(bad), says(/letters, numbers and dashes only/), String(bad));
+  assert.equal(asked.length, 0);
+});
+
+test('brief.mjs takes --as for a card and for finish, uses that key and no other, and says whose it was', async (t) => {
+  const { env, fetchImpl, asked } = folders(t);
+  const run = async (...argv) => { let said = ''; const io = { write: (s) => { said += s; } }; asked.length = 0; try { await brief([...argv, '--board', URL_], { env: { ...env, STAPLE_BOARD_KEY: 'env-made-up' }, fetchImpl }, io, io); } catch (e) { said += e.message; } return said; };
+  for (const argv of [['STA-1'], ['finish', 'STA-1'], ['serves', 'STA-1', '1', 'paint it']]) {
+    const said = await run(...argv, '--as', 'Ann'), at = asked.findIndex(a => a[1] === 'good-made-up');
+    assert.match(said, /^as Ann\n/, argv[0]); assert.doesNotMatch(said, /made-up/); assert.ok(asked.length > at + 2, 'it went on to read the card'); assert.deepEqual([...new Set(asked.slice(at).map(a => a[1]))], ['good-made-up']);
+  }
+  for (const argv of [['OTH-1'], ['finish', 'OTH-1']]) { assert.match(await run(...argv, '--as', 'Ann'), /^as Ann\n/); assert.equal(asked.at(-1)[1], 'other-made-up', 'the card\'s own letters say which board'); }
+  assert.match(await run('STA-1', '--as', 'Ann', '--key', 'k'), /not both/); assert.match(await run('finish', 'STA-1', '--as', '../Ann'), /dashes only/); assert.equal(asked.length, 0);
 });
