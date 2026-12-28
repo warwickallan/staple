@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ownKey } from './board-read.mjs';
 import { main as brief } from './brief.mjs';
-import { boardGet, main, print, settledBy, sitrep, waitsOn } from './sitrep.mjs';
+import { boardGet, ghFor, main, print, settledBy, sitrep, waitsOn } from './sitrep.mjs';
 
 const NOW = Date.parse('2030-01-10T12:00:00Z'), LIVE = 'a'.repeat(40), URL_ = 'https://board.example';
 const ann = 'ag-ann', bob = 'ag-bob';
@@ -50,7 +50,7 @@ const lineOf = (r, start, words) => { const l = partOf(r, start).lines.find(x =>
 
 test('the parts come in the order Warwick cares about, every line has a link and the time it was read, and it starts yesterday', async () => {
   const w = world({ needs: [ask('paint')], done: [card(1)], going: [card(2)], agents: [{ name: 'Ann', state: 'working', card: 'TST-2', title: 'Shed job 2', link: `${URL_}/TST/issues/TST-2`, moved: '2030-01-10T08:00:00Z' }, { name: 'Bob', state: 'quiet', card: null }], blocked: [card(3)] }), r = await w.run(), text = print(r, NOW);
-  assert.deepEqual(r.parts.map(p => p.title.split(',')[0]), ['Waiting on Warwick', 'Answered already', 'Delivered: merged', 'Delivered: finished cards', 'Blocked on somebody else', 'In review', 'Who is on what', 'What comes next', 'Every other card']);
+  assert.deepEqual(r.parts.map(p => p.title.split(',')[0]), ['Waiting on Warwick', 'Answered already', 'Live now', 'Delivered: merged', 'Delivered: finished cards', 'Blocked on somebody else', 'In review', 'Who is on what', 'What comes next', 'Every other card']);
   assert.equal(new Date(r.from).toISOString(), '2030-01-09T00:00:00.000Z');
   for (const l of text.split('\n').filter(l => l.startsWith('- ') && !/^- (?:None|NOT KNOWN|UNKNOWN)/.test(l))) assert.match(l, / \| https:\/\/\S+ \| read \d\d:\d\d$/);
   assert.match(text, /^WHERE WE ARE: .*\(London time\), as Ann$/m, 'whose key was used'); assert.match(text, /No card in progress: Bob/); assert.match(text, /First in the order: the shed/); assert.doesNotMatch(text, /Beside the order/);
@@ -158,8 +158,8 @@ test('a card no part names is counted by its status, even one with a status nobo
   const at = (n, status, more) => card(n, { status, ...more });
   const r = await world({ going: [card(1), card(2, { updatedAt: '2030-01-02T06:00:00Z' })], blocked: [card(3)], review: [card(4)], done: [card(5), card(6, { completedAt: '2030-01-01T00:00:00Z' })], others: [at(7, 'todo', { assigneeUserId: 'w' }), at(8, 'todo'), at(9, 'on_the_moon'), at(10, 'cancelled', { assigneeUserId: 'w' })],
     agents: [{ name: 'Ann', state: 'quiet', card: 'TST-1', title: 'Shed job 1', link: `${URL_}/TST/issues/TST-1`, moved: '2030-01-10T08:00:00Z' }] }).run();
-  assert.deepEqual(partOf(r, 'Every other').lines.map(l => [l.text, ...l.facts.filter(Boolean)].join(' | ')).sort(), ['1 cancelled', '1 done before this began', '1 in progress', '1 on the moon', '2 todo | with Warwick: TST-7']);
-  assert.match(print(r, NOW), /^EVERY OTHER CARD, ONLY COUNTED \(6\)$/m);
+  assert.deepEqual(partOf(r, 'Every other').lines.map(l => [l.text, ...l.facts.filter(Boolean)].join(' | ')).sort(), ['1 cancelled', '1 done before this began', '1 on the moon', '2 todo | with Warwick: TST-7']);
+  assert.match(print(r, NOW), /^EVERY OTHER CARD, ONLY COUNTED \(5\)$/m);
 });
 
 test('a blocked card says who and why, or that it doesn\'t', async () => {
@@ -172,10 +172,25 @@ test('a blocked card says who and why, or that it doesn\'t', async () => {
   assert.match(lineOf(r, 'Blocked', 'TST-1'), /DOESN'T SAY on whom/); assert.equal(lineOf(r, 'Blocked', 'TST-2'), undefined, 'it is with the decisions');
 });
 
-test('each person\'s cards that moved the same day are all shown', async () => {
-  const going = [card(1), card(2, { updatedAt: '2030-01-10T06:00:00Z' }), card(3, { updatedAt: '2030-01-08T06:00:00Z' }), card(4, { assigneeAgentId: bob })];
-  const r = await world({ going, agents: [{ name: 'Ann', state: 'quiet', card: 'TST-1', title: 'Shed job 1', link: `${URL_}/x`, moved: '2030-01-10T08:00:00Z' }] }).run();
-  assert.deepEqual(partOf(r, 'Who').lines.map(l => l.text), ['Ann: TST-1 Shed job 1', 'Ann, also: TST-2 Shed job 2']);
+test('every card in progress is named, each person\'s together, and whoever moved one last comes first', async () => {
+  const at = (n, d, more) => card(n, { updatedAt: `2030-01-${d}T06:00:00Z`, ...more });
+  const going = [at(1, '08'), at(2, '10'), at(3, '02'), at(4, '09', { assigneeAgentId: bob }), at(5, '07', { assigneeAgentId: null, assigneeUserId: 'w' }), at(6, '06', { assigneeAgentId: null }), at(7, '05', { assigneeAgentId: 'ag-gone' })];
+  const r = await world({ going, agents: [{ name: 'Ann', state: 'quiet' }, { name: 'Bob', state: 'working' }, { name: 'Cat', state: 'quiet' }] }).run();
+  assert.deepEqual(partOf(r, 'Who').lines.map(l => l.text), ['Ann: TST-2 Shed job 2', 'Ann, also: TST-1 Shed job 1', 'Ann, also: TST-3 Shed job 3', 'Bob: TST-4 Shed job 4', 'Warwick: TST-5 Shed job 5', 'Nobody: TST-6 Shed job 6', 'Somebody the board doesn\'t name: TST-7 Shed job 7', 'No card in progress: Cat']);
+  assert.match(lineOf(r, 'Who', 'TST-2'), /quiet for over an hour \| moved 10 Jan/); assert.match(lineOf(r, 'Who', 'TST-3'), /3 \| moved 2 Jan/); assert.match(lineOf(r, 'Who', 'TST-4'), /working/);
+});
+
+test('GitHub is read as the agent named, then as plain gh where that agent has no access, and never more than eight at a time', async () => {
+  const seen = []; let now = 0, most = 0, mine = true, plain = true;
+  const exec = async (file, args) => { seen.push(file === 'gh' ? ['gh', ...args] : args); most = Math.max(most, ++now); await new Promise(r => setTimeout(r, 1)); now--; if (file === 'gh' ? !plain : !mine) throw new Error('no'); return 'ok'; };
+  const as = (me, there = true) => ghFor(me, { exec, helper: 'h.mjs', there: () => there }), view = ['pr', 'view', '1', '--repo', 'o/shed'], api = ['api', 'repos/o/shed/compare/a...b'];
+  await as('Ann')(view); await as('Ann')(api);
+  assert.deepEqual(seen.splice(0), [['h.mjs', 'Ann', '--repo', 'o/shed', 'gh', ...view], ['h.mjs', 'Ann', '--repo', 'o/shed', 'gh', ...api]]);
+  await as(null)(view); await as('Ann', false)(view); assert.deepEqual(seen.splice(0), [['gh', ...view], ['gh', ...view]], 'with --key, or no helper here');
+  mine = false; const once = as('Ann'); await once(view); await once(view); await once(['pr', 'view', '1', '--repo', 'o/gate']);
+  assert.deepEqual(seen.splice(0).map(a => a[0]), ['h.mjs', 'gh', 'gh', 'h.mjs', 'gh'], 'each repo is tried once');
+  plain = false; await assert.rejects(as('Ann')(view), 'neither works');
+  mine = plain = true; most = 0; const many = as('Ann'); await Promise.all(Array.from({ length: 30 }, () => many(view))); assert.equal(most, 8);
 });
 
 test('a CAP card is a number and a link everywhere, and its repo is never read', async () => {
@@ -190,13 +205,16 @@ test('a source that can\'t be read is named as unknown in its place, and the oth
   const r = await world({ needs: new Error('The board can\'t be reached.'), merged: new Error('GitHub couldn\'t be read.'), done: [card(1)], map: 'nothing here' }).run(), text = print(r, NOW);
   for (const t of ['Waiting', 'Answered', 'Delivered: merged', 'Blocked', 'What comes next']) { assert.equal(partOf(r, t).lines, null, t); assert.ok(partOf(r, t).unknown[0], t); }
   assert.equal(text.match(/^- UNKNOWN: this couldn't be read/gm).length, 5); assert.ok(lineOf(r, 'Delivered: finished', 'TST-1'));
+  assert.match(text, /^LIVE NOW\n- Staple version 9\.9 \| https:/m, 'GitHub failing doesn\'t hide it');
+  const quiet = await world({ over: { '/health': { version: '9.9' } } }).run();
+  assert.match(partOf(quiet, 'Live').unknown[0], /didn't say which version/); assert.ok(partOf(quiet, 'Delivered: merged').lines);
   const none = await world({ over: { '/companies/co/projects?includeArchived=true': [] } }).run();
   assert.match(partOf(none, 'Who').unknown[0], /CAP project can't be found/);
 });
 
 test('what was read over an hour ago is called stale', async () => {
   const r = await world().run();
-  assert.doesNotMatch(print(r, NOW + 3_599_000), /STALE/); assert.equal(print(r, NOW + 3_601_000).match(/STALE: read over an hour ago/g).length, 9);
+  assert.doesNotMatch(print(r, NOW + 3_599_000), /STALE/); assert.equal(print(r, NOW + 3_601_000).match(/STALE: read over an hour ago/g).length, 10);
 });
 
 test('it only reads: GETs to the board, and nothing said about the key or the address', async () => {
