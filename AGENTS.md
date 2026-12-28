@@ -7,7 +7,7 @@ Two things: **Staple**, Warwick's own version of Paperclip, for running people a
 
 **The plan is the Staple map: https://github.com/warwickallan/staple/issues/6.** Don't build anything it hasn't agreed. When Warwick decides something, write it there before acting on it.
 
-- **Work register:** the Staple board, https://warwick-engine.tailbc1fe3.ts.net:3100/STA/issues. The card is the truth about what is open; never copy its status into a file. When Warwick asks where things are, run `node C:/Staple/scripts/sitrep.mjs --key <your board key file>` and answer in plain words, with every "unknown".
+- **Work register:** the Staple board, https://warwick-engine.tailbc1fe3.ts.net:3100/STA/issues. The card is the truth about what is open; never copy its status into a file. When Warwick asks where things are, run `node C:/Staple/scripts/sitrep.mjs --as <you>` (HP) and answer in plain words, with every "unknown".
 - **Workplace:** Buzz. Talk there; put decisions on the card. **Product owner:** Marley, as a role, not one session.
 - **Memory:** before you guess why or how we do something, ask Staple's Brain (HP): `node C:/Paperclip/Projects/brain/src/bin/ask-staple.mjs --as <you> "<question>"`. Sources, not a yes. Your own notes: `node C:/ClaudeStuff/ClaudeHP/scripts/hindsight.mjs find|save <bank> "<text>"`.
 
