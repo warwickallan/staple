@@ -8,6 +8,7 @@ import {
   type AskUserQuestionsResult,
 } from "@paperclipai/shared";
 import { z } from "zod";
+import { PASSED_BACK_NO_REASON, plainWords } from "../lib/approval-words.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -37,6 +38,8 @@ export const askOwnerSchema = z
     neededBy: z.string().datetime({ offset: true }).nullable().optional(),
     /** Questions like this one that the asker has been shown and still means to ask past. */
     seen: z.array(z.string().guid()).max(50).optional(),
+    /** GH-504: the passed-back question this asks again, when the new words are too different to tell. */
+    again: z.string().guid().optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -156,6 +159,9 @@ function answerOf(row: Row): { choice: string | null; words: string; at: string;
   };
 }
 
+/** GH-504: the person sent it back to whoever asked. It is closed, and it was never answered. */
+const passedBack = (row: Row) => (row.interaction.result as AskUserQuestionsResult | null)?.passedBack === true && row.interaction.status === "cancelled";
+
 /** Where a question has got to. Only a signed-in person's answer counts as an answer. */
 function stateOf(row: Row): { state: "open" | "answered" | "closed"; why: string | null } {
   if (answerOf(row)) return { state: "answered", why: null };
@@ -165,6 +171,7 @@ function stateOf(row: Row): { state: "open" | "answered" | "closed"; why: string
     return { state: "open", why: null };
   }
   const result = row.interaction.result as AskUserQuestionsResult | null;
+  if (passedBack(row)) return { state: "closed", why: result?.reason ?? PASSED_BACK_NO_REASON };
   if (result?.outcome === "withdrawn") return { state: "closed", why: result.reason ?? "It was withdrawn." };
   if (result?.outcome === "issue_closed") return { state: "closed", why: "Its card was finished before anyone answered." };
   return { state: "closed", why: result?.reason ?? "It was closed without an answer." };
@@ -215,6 +222,7 @@ export function ownerQuestionService(db: Db) {
       askedAt: row.interaction.createdAt.toISOString(),
       state,
       why,
+      passedBack: passedBack(row),
       closedAt: state === "closed" ? (row.interaction.resolvedAt ?? row.interaction.dismissedAt ?? row.interaction.updatedAt).toISOString() : null,
       answer: answerOf(row),
       actedOn: acted.get(`${row.interaction.id}:${state}`) ?? null,
@@ -237,6 +245,23 @@ export function ownerQuestionService(db: Db) {
     if (!row) throw notFound("Question not found");
     return row;
   }
+
+  async function act(issue: { id: string; companyId: string }, id: string, state: string, did: string, agentId: string) {
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: "agent",
+      actorId: agentId,
+      agentId,
+      action: ACTED_ON,
+      entityType: "issue",
+      entityId: issue.id,
+      details: { interactionId: id, state, did },
+    });
+  }
+
+  /** The question, the reason given for the pick, and the choices, as one string of plain words. */
+  const allWords = (question: string, because: string | null, choices: { label: string; detail?: string | null }[]) =>
+    [question, because ?? "", ...choices.flatMap((choice) => [choice.label, choice.detail ?? ""])].map(plainWords).join("|");
 
   const assertAsker = (row: Row, agentId: string) => {
     if (row.interaction.createdByAgentId !== agentId) throw forbidden("Only the agent who asked can do this");
@@ -274,6 +299,19 @@ export function ownerQuestionService(db: Db) {
         ),
         issueReadSqlCondition(db, asker.actor),
       ]);
+      // GH-504. One that was passed back comes back only in new words, and only once.
+      const sentBack = rows.filter((row) => row.interaction.createdByAgentId === asker.agentId && passedBack(row));
+      const words = allWords(input.question, input.because, input.choices);
+      if (sentBack.some((row) => { const was = shown(row); return allWords(was.question, was.because, was.choices) === words; })) {
+        throw conflict("This was passed back in the same words. Ask it again in new words.", { code: "passed_back_same_words" });
+      }
+      const before = input.again
+        ? sentBack.find((row) => row.interaction.id === input.again)
+        : sentBack.find((row) => row.interaction.issueId === issue.id && looksAlike(shown(row).question, input.question));
+      if (input.again && !before) throw badRequest("again must name a question of yours that was passed back");
+      if (before && rows.some((row) => stateOf(row).state === "open" && (row.interaction.payload as AskUserQuestionsPayload).ownerQuestion?.passedBack?.id === before.interaction.id)) {
+        throw conflict("You have already asked this one again, and it is still waiting", { code: "already_asked_again" });
+      }
       const alike = rows.filter(
         (row) => ["open", "answered"].includes(stateOf(row).state) && looksAlike(shown(row).question, input.question),
       );
@@ -338,7 +376,22 @@ export function ownerQuestionService(db: Db) {
           // The same request sent twice is one question; asking again on purpose is a new one.
           idempotencyKey: `owner-question:${createHash("sha256").update(JSON.stringify([asker.agentId, wording, seen, ended])).digest("hex")}`,
           title: input.question.slice(0, 240),
-          payload: { ...payload, ownerQuestion: { because: input.because, neededBy: input.neededBy ?? null } },
+          payload: {
+            ...payload,
+            ownerQuestion: {
+              because: input.because,
+              neededBy: input.neededBy ?? null,
+              ...(before
+                ? {
+                    passedBack: {
+                      id: before.interaction.id,
+                      at: (before.interaction.resolvedAt ?? before.interaction.updatedAt).toISOString(),
+                      reason: (before.interaction.result as AskUserQuestionsResult | null)?.reason ?? null,
+                    },
+                  }
+                : {}),
+            },
+          },
         },
         { agentId: asker.agentId, authorizationActor: asker.actor },
         { supersedePendingSiblingInteractions: false },
@@ -346,6 +399,9 @@ export function ownerQuestionService(db: Db) {
       const row = await one(issue, created.id);
       // It can end between the reading above and here. Never say a question was asked when nobody can answer it.
       if (stateOf(row).state !== "open") throw conflict("This question ended while it was being asked. Ask it again.", { code: "question_ended" });
+      if (before && !(await actedOn(issue.companyId, [before.interaction.id])).has(`${before.interaction.id}:closed`)) {
+        await act({ id: before.interaction.issueId, companyId: issue.companyId }, before.interaction.id, "closed", "Asked again in new words.", asker.agentId);
+      }
       return { asked: view(row, new Map()), alike: [] };
     },
 
@@ -355,24 +411,18 @@ export function ownerQuestionService(db: Db) {
       const { state } = stateOf(row);
       if (state === "open") throw conflict("This question hasn't been answered yet", { code: "question_open" });
       const before = (await actedOn(issue.companyId, [id])).get(`${id}:${state}`);
-      if (!before) {
-        await logActivity(db, {
-          companyId: issue.companyId,
-          actorType: "agent",
-          actorId: agentId,
-          agentId,
-          action: ACTED_ON,
-          entityType: "issue",
-          entityId: issue.id,
-          details: { interactionId: id, state, did },
-        });
-      }
+      if (!before) await act(issue, id, state, did, agentId);
       return view(row, await actedOn(issue.companyId, [id]));
     },
 
     async withdraw(issue: { id: string; companyId: string; status: string }, id: string, reason: string, agentId: string) {
       const row = await one(issue, id);
       assertAsker(row, agentId);
+      if (passedBack(row)) {
+        // It is already off the list. This is the asker saying they won't be asking it again, and why.
+        if (!(await actedOn(issue.companyId, [id])).has(`${id}:closed`)) await act(issue, id, "closed", `Withdrawn: ${reason}`, agentId);
+        return view(row, await actedOn(issue.companyId, [id]));
+      }
       await interactions.withdrawInteraction(issue, id, { reason }, { agentId });
       return view(await one(issue, id), new Map());
     },
@@ -383,6 +433,33 @@ export function ownerQuestionService(db: Db) {
       return rows
         .map((row) => ({ row, ...shown(row) }))
         .sort((a, b) => (a.neededBy ? Date.parse(a.neededBy) : Infinity) - (b.neededBy ? Date.parse(b.neededBy) : Infinity) || 0);
+    },
+
+    /** GH-504. The question a person is passing back, if it is still theirs to pass back and still says what they saw. */
+    async findToPassBack(
+      companyId: string,
+      owner: AuthorizationActor & { userId: string },
+      input: { id: string; wording: string; reason: string | null },
+    ) {
+      const [row] = await readRows(
+        db,
+        and(eq(issueThreadInteractions.id, input.id), await answerable(companyId, owner, true)),
+        [asc(issueThreadInteractions.createdAt)],
+        1,
+      );
+      if (!row) throw notFound("Question not found");
+      if (passedBack(row)) {
+        const result = row.interaction.result as AskUserQuestionsResult;
+        // The phone sends again when it never heard back.
+        if (row.interaction.resolvedByUserId === owner.userId && (result.reason ?? null) === input.reason) return { row, done: true };
+        throw conflict("This was already passed back, so nothing was saved", { code: "question_closed" });
+      }
+      if (answerOf(row)) throw conflict("This was already answered, so nothing was saved", { code: "question_answered" });
+      if (stateOf(row).state !== "open") throw conflict("This question was closed, so nothing was saved", { code: "question_closed" });
+      if (shown(row).wording !== input.wording) {
+        throw conflict("This question changed after you opened it, so nothing was saved", { code: "question_changed" });
+      }
+      return { row, done: false };
     },
 
     /** One answer, saved once, against exactly the wording the person saw. */

@@ -299,6 +299,9 @@ export class ChatControlRecoveryUnresolvedError extends Error {
 const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
   CHAT_COMPLETION_WAKE_REASON,
   "approval_approved",
+  // GH-504: passed back while the asker is still working, it's heard straight after that run.
+  "approval_revision_requested",
+  "question_passed_back",
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   "issue_recovery_action_restored",
 ]);

@@ -87,7 +87,7 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     const [visibleApprovalId, dismissedApprovalId, privateApprovalId] = [randomUUID(), randomUUID(), randomUUID()];
     await ctx.db.insert(approvals).values([
       { id: visibleApprovalId, companyId, type: "hire_agent", status: "pending", payload: {}, updatedAt: t0 },
-      { id: dismissedApprovalId, companyId, type: "hire_agent", status: "revision_requested", payload: {}, updatedAt: t0 },
+      { id: dismissedApprovalId, companyId, type: "hire_agent", status: "pending", payload: {}, updatedAt: t0 },
       { id: privateApprovalId, companyId, type: "hire_agent", status: "pending", payload: { issueId: privateIssueId }, updatedAt: t0 },
     ]);
 

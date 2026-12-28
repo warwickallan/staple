@@ -709,6 +709,12 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/cancel`,
       reason ? { reason } : {},
     ),
+  /** GH-504: send a question back to the agent who asked. It is never an answer. */
+  passBackInteraction: (id: string, interactionId: string, reason?: string) =>
+    api.post<IssueThreadInteraction>(
+      `/issues/${id}/interactions/${interactionId}/withdraw`,
+      { passedBack: true, ...(reason ? { reason } : {}) },
+    ),
   skipInteraction: (id: string, interactionId: string, reason?: string) =>
     api.post<IssueThreadInteraction>(
       `/issues/${id}/interactions/${interactionId}/skip`,

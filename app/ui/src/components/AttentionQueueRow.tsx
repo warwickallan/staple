@@ -18,6 +18,7 @@ import { getAdapterLabel } from "../adapters/adapter-display-registry";
 import { queryKeys } from "../lib/queryKeys";
 import { ApprovalCardPanel } from "./ApprovalCardPanel";
 import { DecisionCardFooter } from "./DecisionCardFooter";
+import { PASS_BACK_LABEL, PassBackButton } from "./PassBack";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { useToastActions } from "../context/ToastContext";
 import { invalidateAttentionRecordViews } from "../lib/attention-record-views";
@@ -429,10 +430,10 @@ function EyebrowSeparator() {
   );
 }
 
-type CompactDecisionAction = "accept" | "approve" | "reject" | "request_revision";
+type CompactDecisionAction = "accept" | "approve" | "reject";
 
 function compactDecisionAction(item: AttentionItem, verbId: string): CompactDecisionAction | null {
-  if (item.sourceKind === "approval" && (verbId === "approve" || verbId === "reject" || verbId === "request_revision")) {
+  if (item.sourceKind === "approval" && (verbId === "approve" || verbId === "reject")) {
     return verbId;
   }
   if (item.sourceKind === "join_request" && (verbId === "approve" || verbId === "reject")) {
@@ -460,7 +461,8 @@ const VERB_ORDER: Record<"outline" | "destructive" | "default", number> = {
 };
 
 interface CompactAction {
-  action: CompactDecisionAction;
+  /** "pass_back" opens a box for an optional reason; the others act at once. */
+  action: CompactDecisionAction | "pass_back";
   label: string;
   id: string;
   description: string;
@@ -471,7 +473,7 @@ function collectCompactActions(item: AttentionItem): CompactAction[] {
   return item.decisionVerbs
     .slice(0, 3)
     .flatMap((verb) => {
-      const action = compactDecisionAction(item, verb.id);
+      const action = item.sourceKind === "approval" && verb.id === "request_revision" ? "pass_back" : compactDecisionAction(item, verb.id);
       return action ? [{ action, label: verb.label, id: verb.id, description: verb.description ?? "" }] : [];
     })
     .sort((a, b) => VERB_ORDER[decisionVerbVariant(a)] - VERB_ORDER[decisionVerbVariant(b)]);
@@ -497,8 +499,7 @@ function CompactDecisionActions({
     mutationFn: (action: CompactDecisionAction) => {
       if (item.sourceKind === "approval") {
         if (action === "approve") return approvalsApi.approve(item.subject.id);
-        if (action === "reject") return approvalsApi.reject(item.subject.id);
-        return approvalsApi.requestRevision(item.subject.id);
+        return approvalsApi.reject(item.subject.id);
       }
       if (item.sourceKind === "join_request") {
         return action === "approve"
@@ -536,7 +537,20 @@ function CompactDecisionActions({
 
   return (
     <div className="flex w-full flex-wrap items-center gap-2 @xl:w-auto @xl:justify-end @xl:gap-1" aria-label="Decision actions">
-      {actions.map(({ action, id, label, description }) => (
+      {actions.map(({ action, id, label, description }) => action === "pass_back" ? (
+        <PassBackButton
+          key={id}
+          title={item.subject.title}
+          size="xs"
+          className={cn(ACTION_BTN, "min-w-0 flex-1 @xl:flex-none")}
+          disabled={decision.isPending}
+          onPassBack={async (reason) => {
+            await approvalsApi.requestRevision(item.subject.id, reason);
+            invalidateAttentionRecordViews(queryClient, companyId, item);
+            pushToast({ title: "Passed back", tone: "success" });
+          }}
+        />
+      ) : (
         <Button
           key={id}
           type="button"
@@ -562,7 +576,6 @@ function CompactDecisionActions({
 }
 
 function decisionLabel(action: CompactDecisionAction): string {
-  if (action === "request_revision") return "sent for revision";
   if (action === "accept" || action === "approve") return "approved";
   return "rejected";
 }
@@ -790,7 +803,7 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
   /**
    * "card": the Needs You card — what is being approved in an inset panel, then
    * View details · Reject · Approve, no note. "panel" (default): the full
-   * resolver with the decision note and Request revision, as in the side panel.
+   * resolver with the decision note and Pass back, as in the side panel.
    */
   presentation?: "card" | "panel";
   /** Card only: a row for the artifact the card opens, shown as the panel instead of the payload summary. */
@@ -832,7 +845,9 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
     onError,
   });
   const revise = useMutation({
-    mutationFn: send("revise", (decisionNote) => approvalsApi.requestRevision(item.subject.id, decisionNote)),
+    // The card asks for the reason in its own box; the panel already has one open.
+    mutationFn: (reason: string | undefined) =>
+      send("revise", (decisionNote) => approvalsApi.requestRevision(item.subject.id, reason ?? decisionNote))(),
     onSuccess: invalidate,
     onMutate: () => setActionError(null),
     onError,
@@ -849,6 +864,7 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
       {actionError ? <p role="alert" className="text-sm text-destructive">{actionError}</p> : null}
       <DecisionCardFooter leading={toggle}>
         {onViewDetails ? <Button size="sm" variant="ghost" onClick={onViewDetails}>{hire ? "View configuration" : "View details"}</Button> : null}
+        <PassBackButton title={item.subject.title} disabled={pending} onPassBack={(reason) => revise.mutateAsync(reason)} />
         <Button size="sm" variant="outline" onClick={() => reject.mutate()} disabled={pending}>
           {working === "reject" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Reject
@@ -861,7 +877,7 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
     </>;
   }
 
-  // Verb order matches the collapsed row exactly (revise → reject → approve),
+  // Verb order matches the collapsed row exactly (pass back → reject → approve),
   // so expanding never moves the button the operator was already aiming at.
   return (
     <>
@@ -869,14 +885,14 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
       <Textarea
         value={note}
         onChange={(e) => setNote(e.target.value)}
-        placeholder="Optional decision note…"
+        placeholder="Optional reason…"
         className="min-h-16 text-sm"
         disabled={pending}
       />
       <ResolverFooter toggle={toggle}>
-        <Button size="sm" variant="outline" onClick={() => revise.mutate()} disabled={pending}>
+        <Button size="sm" variant="outline" onClick={() => revise.mutate(undefined)} disabled={pending}>
           {working === "revise" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          Request revision
+          {PASS_BACK_LABEL}
         </Button>
         <Button size="sm" variant="destructive" onClick={() => reject.mutate()} disabled={pending}>
           {working === "reject" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

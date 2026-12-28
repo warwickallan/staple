@@ -2,7 +2,7 @@ import express, { Router, type NextFunction, type Request, type RequestHandler, 
 import type { Db } from "@paperclipai/db";
 import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import { z } from "zod";
-import { badRequest, forbidden, payloadTooLarge, unsupportedMediaType } from "../errors.js";
+import { badRequest, forbidden, notFound, payloadTooLarge, unsupportedMediaType } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { resolvePrivateHostnameAllowSet } from "../middleware/private-hostname-guard.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
@@ -21,7 +21,8 @@ import {
   sanitizeHttpUrl,
 } from "../services/phone-crypto.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import { approvalReviewPathWakes } from "./approvals.js";
+import { approvalReviewPathWakes, passBackApprovalAndNotify } from "./approvals.js";
+import { withdrawIssueThreadInteractionAndNotify } from "./issues.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, hasCompanyAccess } from "./authz.js";
 import { validate } from "../middleware/validate.js";
 
@@ -38,6 +39,17 @@ const decidePhoneBodySchema = z
     id: z.string(),
     decision: z.enum(["approve", "reject"]),
     note: z.string().optional().nullable(),
+    /** The fingerprint of the words the person saw. An older app doesn't send it. */
+    wording: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  })
+  .strict();
+
+const passBackPhoneBodySchema = z
+  .object({
+    kind: z.enum(["approval", "question"]),
+    id: z.string(),
+    wording: z.string().regex(/^[a-f0-9]{64}$/),
+    reason: z.string().max(4000).optional().nullable(),
   })
   .strict();
 
@@ -274,6 +286,7 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
       id: parsed.data.id,
       decision: parsed.data.decision,
       note: parsed.data.note,
+      wording: parsed.data.wording,
       beforeApply: async (existing) => {
         handledFor = await attentionHandledFor(
           db,
@@ -433,6 +446,59 @@ export function phoneClientRoutes(db: Db, options: PhoneRoutesOptions = {}) {
           decideKeyFingerprint: device.decideKeyFingerprint,
         },
       });
+    }
+    res.json({ ok: true });
+  });
+
+  // GH-504: the owner sends a question back to the agent who asked, with or without a reason. Never a yes or a no.
+  router.post("/phone/pass-back", privateOnly, phoneBodyParser, async (req, res) => {
+    const rawBody = requireRawBody(req);
+    const { device, ownerUserId } = await svc.authenticateRequest({
+      deviceId: requireSingleHeader(req, "x-staple-device"),
+      timeHeader: requireSingleHeader(req, "x-staple-time"),
+      signatureHeader: requireSingleHeader(req, "x-staple-signature"),
+      method: req.method,
+      pathWithQuery: req.originalUrl,
+      rawBody,
+      keyKind: "decide",
+    });
+    const parsed = passBackPhoneBodySchema.safeParse(parseJsonBody(req, rawBody));
+    if (!parsed.success) {
+      throw badRequest("Invalid pass back", parsed.error.flatten());
+    }
+    const { kind, id, wording } = parsed.data;
+    const reason = parsed.data.reason?.trim() || null;
+    const found = await svc.findToPassBack({ device, ownerUserId, kind, id, wording, reason });
+    if (!found.done) {
+      const via = {
+        via: "phone",
+        phoneDeviceId: device.id,
+        phoneDeviceName: device.deviceName,
+        decideKeyFingerprint: device.decideKeyFingerprint,
+      };
+      if (found.kind === "approval") {
+        await passBackApprovalAndNotify({ db, heartbeat, approvalId: id, userId: ownerUserId, reason, via });
+      } else {
+        const issue = await issueService(db).getById(found.row.interaction.issueId);
+        if (!issue) throw notFound("Question not found");
+        await withdrawIssueThreadInteractionAndNotify({
+          db,
+          heartbeat,
+          issue,
+          interactionId: id,
+          body: { passedBack: true, ...(reason ? { reason } : {}) },
+          actor: {
+            actorType: "user",
+            actorId: ownerUserId,
+            sessionId: null,
+            agentId: null,
+            runId: null,
+            agentApiKeyId: null,
+            actorSource: "session",
+          },
+          via,
+        });
+      }
     }
     res.json({ ok: true });
   });

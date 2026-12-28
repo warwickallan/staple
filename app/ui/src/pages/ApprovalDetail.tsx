@@ -14,6 +14,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { Identity } from "../components/Identity";
 import { approvalLabel, typeIcon, defaultTypeIcon, ApprovalPayloadRenderer } from "../components/ApprovalPayload";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { PassBackButton } from "../components/PassBack";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, ChevronRight, Sparkles } from "lucide-react";
@@ -116,15 +117,6 @@ export function ApprovalDetail() {
     onError: (err) => setError(describeError(err, { action: "reject this request" }).body),
   });
 
-  const revisionMutation = useMutation({
-    mutationFn: () => approvalsApi.requestRevision(approvalId!),
-    onSuccess: () => {
-      setError(null);
-      refresh();
-    },
-    onError: (err) => setError(describeError(err, { action: "request a revision" }).body),
-  });
-
   const resubmitMutation = useMutation({
     mutationFn: () => approvalsApi.resubmit(approvalId!),
     onSuccess: () => {
@@ -220,7 +212,7 @@ export function ApprovalDetail() {
               <p className="text-xs text-muted-foreground font-mono">{approval.id}</p>
             </div>
           </div>
-          <StatusBadge status={approval.status} />
+          <StatusBadge status={approval.status} label={approval.status === "revision_requested" ? "passed back" : undefined} />
         </div>
         <div className="text-sm space-y-1">
           {approval.requestedByAgentId && (
@@ -246,8 +238,11 @@ export function ApprovalDetail() {
               {JSON.stringify(payload, null, 2)}
             </pre>
           )}
+          {approval.status === "revision_requested" && !approval.decisionNote && (
+            <p className="text-xs text-muted-foreground">Passed back, no reason given</p>
+          )}
           {approval.decisionNote && (
-            <p className="text-xs text-muted-foreground">Decision note: {approval.decisionNote}</p>
+            <p className="text-xs text-muted-foreground">{approval.status === "revision_requested" ? "Passed back" : "Decision note"}: {approval.decisionNote}</p>
           )}
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
@@ -300,14 +295,15 @@ export function ApprovalDetail() {
             </p>
           )}
           {approval.status === "pending" && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => revisionMutation.mutate()}
-              disabled={revisionMutation.isPending}
-            >
-              Request revision
-            </Button>
+            <PassBackButton
+              title={approvalLabel(approval.type, payload)}
+              disabled={approveMutation.isPending || rejectMutation.isPending}
+              onPassBack={async (reason) => {
+                await approvalsApi.requestRevision(approvalId!, reason);
+                setError(null);
+                refresh();
+              }}
+            />
           )}
           {approval.status === "revision_requested" && (
             <Button
