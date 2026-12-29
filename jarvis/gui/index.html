@@ -2150,13 +2150,16 @@
 
   // The voice and ears leave the graphics card when nobody has used them for a while, and take many seconds to come back. So they're
   // called when he opens or comes back to the page, and again when he talks or types. It never waits, and says nothing if it can't.
-  async function wakeVoice() {
+  // If the card is only loading or not known, it asks again by itself after 10, 20, 40 and 80 seconds: a model can take a minute and a half to load.
+  async function wakeVoice(tries = 0) {
     if (document.visibilityState === "hidden" || Date.now() - (app.wokeAt || 0) < 5 * 60000) return;
+    clearTimeout(app.wakeTimer);
     app.wokeAt = Date.now();
-    try {
-      const res = await fetch("/jarvis-api/voice/wake", { method: "POST" });
-      if (!(await res.json()).woken) app.wokeAt = 0;
-    } catch { app.wokeAt = 0; }
+    let said = null;
+    try { said = await (await fetch("/jarvis-api/voice/wake", { method: "POST" })).json(); } catch {}
+    if (said?.woken) return;
+    app.wokeAt = 0;
+    if (said?.again && tries < 4) app.wakeTimer = setTimeout(() => wakeVoice(tries + 1), 10000 * 2 ** tries);
   }
 
   // The questions waiting for Warwick. Read again whenever the page comes back and after each reply, so the number beside "Waiting" is never an old one.

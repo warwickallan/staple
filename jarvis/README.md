@@ -55,6 +55,8 @@ The voice and ears leave the graphics card when idle, and take many seconds to l
 - The gate says `ready` or `resting`, with no game started, no job on the card and nobody waiting. A game or a job is never made to share.
 - They fit in what's free, and still leave the gate's `spare_mib`. So the model kept ready isn't pushed off.
 
+If the gate says `loading` or `unknown`, or something doesn't answer, the page asks again by itself after 10, 20, 40 and 80 seconds, then stops. It doesn't for a game, a job or a full card.
+
 ## How long each spoken line took
 The screen adds one record for each line it is asked to speak: `{"at": "2026-12-27T09:14:02Z", "first_s": 0.71, "total_s": 2.3, "result": "ok"}`. Times and result only: no words, chat names or ids. It's `voice-times.jsonl` in the screen's own `plugin-data` folder, under the Hermes home the screen is started with (`--hermes-home` or `JARVIS_HERMES_HOME`).
 - `at`: when the line was asked for (UTC). `first_s`: seconds from then to the first sound leaving the Beast, or `null` if there was none. `total_s`: seconds until it ended.

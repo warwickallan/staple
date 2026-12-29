@@ -5532,12 +5532,14 @@ with tempfile.TemporaryDirectory() as d:
     home = Path(d); (home / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
     v, e, c = serve(voice) + "/v1", serve(ears) + "/v1", serve(card) + "/card"
     make = lambda **k: serve(create_app(hermes_home=home, webapp_url="http://127.0.0.1:9", ws_upstream_url="ws://127.0.0.1:9", **{"voice_url": v, "ears_url": e, "card_url": c, **k}, auth_checker=lambda r: "signed-out" not in r.headers))
-    screen, out = make(), {}
+    screen, out, again = make(), {}, []
     def go(name, base=screen, headers={}, wait=0.4, **k):
         now.update({"card": READY, "voice": False, "ears": False, "slow": 0}); now.update(k); asked.clear()
         t = time.time(); r = httpx.post(base + "/jarvis-api/voice/wake", headers=headers, timeout=20)
         took = time.time() - t; time.sleep(wait)
-        out[name] = [r.status_code, r.json().get("woken"), sorted(asked)]; return took
+        out[name] = [r.status_code, r.json().get("woken"), sorted(asked)]
+        if r.json().get("again"): again.append(name)
+        return took
     go("room")
     out["silence"] = now["sound"]
     go("resting", card={**READY, "state": "resting"})
@@ -5553,6 +5555,7 @@ with tempfile.TemporaryDirectory() as d:
     go("voice down", base=make(voice_url="http://127.0.0.1:9/v1"))
     go("signed out", headers={"signed-out": "1"})
     go("another site", headers={"origin": "https://elsewhere.example"})
+    out["again"] = sorted(again)
     out["took"] = go("slow load", slow=1.5, wait=0)
     now["card"] = {**READY, "free_mib": 5000}   # the load has begun to fill the card
     r = httpx.post(screen + "/jarvis-api/voice/wake", timeout=20).json(); time.sleep(1.8)
@@ -5569,6 +5572,7 @@ with tempfile.TemporaryDirectory() as d:
   const both = [200, true, ['ears', 'voice']], none = [200, false, []];
   for (const k of ['room', 'resting', 'just enough room', 'both there, card full', 'only ears to load']) assert.deepEqual(res[k], both, k);
   for (const k of ['a game', 'a game just started', 'a job', 'a turn', 'someone waiting', 'loading', 'short', 'not known', 'just too little room', 'free not known', 'spare not known', 'nonsense from the gate', 'no gate named', 'gate down', 'voice down']) assert.deepEqual(res[k], none, k);
+  assert.deepEqual(res.again, ['gate down', 'loading', 'nonsense from the gate', 'not known', 'voice down'], 'worth asking again soon: never for a game, a job or a full card');
   assert.deepEqual(res.silence, ['RIFF', false], 'the ears are woken with silence, not anything said');
   assert.deepEqual([res['signed out'][0], res['signed out'][2]], [401, []]);
   assert.deepEqual([res['another site'][0], res['another site'][2]], [403, []]);
@@ -5606,4 +5610,35 @@ test('jarvis gui: STA-391 the page wakes the voice when it is opened or looked a
     assert.match(bad.thread(), /Answer today/);
     assert.doesNotMatch(bad.thread(), /made up/);
   } finally { Date.now = realNow; }
+});
+
+test('jarvis gui: STA-391 the page asks again by itself, four times at most, while the card is loading or not known', async () => {
+  const wakes = (p) => p.fetched.filter((u) => u === '/jarvis-api/voice/wake').length;
+  const real = [globalThis.setTimeout, globalThis.clearTimeout], GAPS = [10000, 20000, 40000, 80000];
+  let held = [];
+  globalThis.setTimeout = (fn, ms, ...a) => { if (![...GAPS, 160000].includes(ms)) return real[0](fn, ms, ...a); const t = { fn, ms }; held.push(t); return t; };
+  globalThis.clearTimeout = (t) => { if (held.includes(t)) held = held.filter((x) => x !== t); else real[1](t); };
+  const next = async (p) => { const t = held.shift(); t.fn(); await p.wait(); return t.ms; };
+  try {
+    const p = await openPage393({ wake: () => ({ woken: false, again: true }) });
+    const gaps = []; while (held.length && gaps.length < 9) gaps.push(await next(p));
+    assert.deepEqual(gaps, GAPS);
+    assert.equal(wakes(p), 5, 'then it stops');
+    await p.say('Hello');
+    assert.deepEqual([wakes(p), held.map((t) => t.ms)], [6, [10000]], 'a message starts it afresh');
+    await p.say('Hello again');
+    assert.deepEqual([wakes(p), held.map((t) => t.ms)], [7, [10000]], 'one wait at a time');
+
+    held = []; let now = { woken: false, again: true };
+    const ok = await openPage393({ wake: () => now });
+    now = { woken: true }; await next(ok);
+    assert.deepEqual([wakes(ok), held.length], [2, 0], 'done once it has worked');
+
+    const no = await openPage393({ wake: () => ({ woken: false, again: false }) });
+    assert.deepEqual([wakes(no), held.length], [1, 0], 'a game, a job or a full card: it waits for him');
+
+    const doc = {}, away = await openPage393({ wake: () => ({ woken: false, again: true }), doc });
+    doc.visibilityState = 'hidden'; await next(away);
+    assert.deepEqual([wakes(away), held.length], [1, 0], 'never for a page nobody is looking at');
+  } finally { [globalThis.setTimeout, globalThis.clearTimeout] = real; }
 });

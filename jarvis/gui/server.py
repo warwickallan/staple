@@ -1924,15 +1924,18 @@ def create_app(
 
     @app.post("/jarvis-api/voice/wake")
     async def voice_wake(req: Request) -> JSONResponse:
-        """Load the voice and ears before they're needed, if the card has room. Answers at once: the load goes on by itself."""
+        """Load the voice and ears before they're needed, if the card has room. Answers at once: the load goes on by itself.
+        "again" is for a no that may soon be a yes: the card is loading or not known, or something didn't answer. Never for a game, a job or a full card."""
         await require_api_auth(req)
         if waking:
             return JSONResponse({"woken": True})
         voice, ears = voice_url.removesuffix("/v1"), ears_url.removesuffix("/v1")
+        again = bool(card_url)
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 card, v, e = [r.raise_for_status().json() for r in await asyncio.gather(*(client.get(u) for u in (card_url, f"{voice}/health", f"{ears}/health")))]
             room = _card_has_room(card, (0 if v["loaded"] else VOICE_MIB) + (0 if e["loaded"] else EARS_MIB))
+            again = card["state"] in ("loading", "unknown")
         except Exception:
             room = False
         if room and not waking:
@@ -1946,7 +1949,7 @@ def create_app(
             task = asyncio.create_task(load())
             waking.add(task)
             task.add_done_callback(waking.discard)
-        return JSONResponse({"woken": room})
+        return JSONResponse({"woken": room, "again": again and not room})
 
     @app.post("/jarvis-api/voice/stt")
     async def voice_stt(req: Request) -> JSONResponse:
