@@ -57,6 +57,15 @@ The voice and ears leave the graphics card when idle, and take many seconds to l
 
 If the gate says `loading` or `unknown`, or something doesn't answer, the page asks again by itself after 10, 20, 40 and 80 seconds, then stops. It doesn't for a game, a job or a full card.
 
+## The voice and ears stay loaded
+`voices/live/server.py` (`jarvis-voice`) and `voices/stt/server.py` (`jarvis-ears`) are the two programs. They're installed by copying each to `/srv/voices/live/` and `/srv/voices/stt/` on the Beast, then restarting its service.
+- While the gate's `/card` says `ready`, `resting` or `loading`, they stay on the card however long they're idle.
+- On a job, any other state or no answer, they leave 15 minutes after they were last asked for (`VOICE_IDLE_SECONDS`, `EARS_IDLE_SECONDS`), never in the middle of a line or a clip.
+- Once they've left, or after a restart, they load again by themselves when the screen's room check passes. The voice waits for room for both.
+- Ears that had to load on the processor keep the 15 minutes, so their next load can be on the card.
+
+Way back: put the previous `server.py` back in both folders and restart both services.
+
 ## How long each spoken line took
 The screen adds one record for each line it is asked to speak: `{"at": "2026-12-27T09:14:02Z", "first_s": 0.71, "total_s": 2.3, "result": "ok"}`. Times and result only: no words, chat names or ids. It's `voice-times.jsonl` in the screen's own `plugin-data` folder, under the Hermes home the screen is started with (`--hermes-home` or `JARVIS_HERMES_HOME`).
 - `at`: when the line was asked for (UTC). `first_s`: seconds from then to the first sound leaving the Beast, or `null` if there was none. `total_s`: seconds until it ended.

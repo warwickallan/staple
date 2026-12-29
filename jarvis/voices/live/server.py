@@ -1,7 +1,8 @@
 """JARVIS's voice: a small local speech server (OpenAI-style POST /v1/audio/speech).
 
-One worker thread owns the graphics card. The model loads on the first request, and the whole
-process exits after IDLE seconds without one, so systemd restarts it holding no card memory.
+One worker thread owns the graphics card. The model stays loaded while the Beast's gate says nothing else wants
+the card (STA-391). Otherwise the whole process exits after IDLE seconds without a request, so systemd restarts
+it holding no card memory, and it loads again once the gate shows there's room.
 It refuses to load while something else (a game) is using the card.
 """
 import io, json, os, queue, subprocess, threading, time, urllib.request
@@ -18,13 +19,17 @@ IDLE = int(os.environ.get("VOICE_IDLE_SECONDS", "900"))
 BUSY_MB = int(os.environ.get("VOICE_CARD_BUSY_MB", "4000"))  # held by anything but Ollama: a game
 FREE_MB = int(os.environ.get("VOICE_CARD_FREE_MB", "6144"))  # what the voice itself needs
 OLLAMA = os.environ.get("VOICE_OLLAMA_URL", "http://beast.tailbc1fe3.ts.net:11434")
+GATE = os.environ.get("VOICE_GATE_URL", "http://beast-gate:11435/card")
+STAY = ("ready", "resting", "loading")  # the gate's states in which nothing else wants the card
+# Room to come back: the voice and the ears together, as the screen counts them, so the two can't both squeeze into the gate's spare.
+NEED_MB = 6000 + 800
 RATE = 24000
 TYPES = {"pcm": "audio/pcm", "wav": "audio/wav", "mp3": "audio/mpeg", "opus": "audio/ogg", "flac": "audio/flac"}
 CODECS = {"wav": ("wav", "pcm_s16le"), "mp3": ("mp3", "libmp3lame"), "opus": ("ogg", "libopus"), "flac": ("flac", "flac")}
 
 app = FastAPI()
 jobs: queue.Queue = queue.Queue()
-state = {"loaded": False, "last": time.time(), "busy": False}
+state = {"loaded": False, "last": 0, "busy": False}  # last: when it was last asked for
 DONE = object()
 
 
@@ -47,6 +52,24 @@ def ollama_mb():
             return sum(m.get("size_vram", 0) for m in json.load(r).get("models", [])) // 1048576
     except Exception:
         return 0
+
+
+def gate_card():
+    """What the gate's /card says, or nothing when it can't be read."""
+    try:
+        with urllib.request.urlopen(GATE, timeout=3) as r:
+            return dict(json.load(r))
+    except Exception:
+        return {}
+
+
+def has_room(card, need):
+    """The screen's room check (jarvis/gui/server.py, _card_has_room): nothing else has the card or is asking for it,
+    and loading would leave what the gate keeps spare. Anything unclear is a no."""
+    if card.get("state") not in ("ready", "resting") or card.get("turn", True) or card.get("waiting", True):
+        return False
+    free, spare = card.get("free_mib"), card.get("spare_mib")
+    return isinstance(free, (int, float)) and isinstance(spare, (int, float)) and free >= need + spare
 
 
 def clone_args(v):
@@ -75,11 +98,21 @@ def worker():
         import torch, faster_qwen3_tts  # noqa: F401
     except Exception as e:
         print(f"voice libraries not imported at start: {e}", flush=True)
+    again = 0  # after a load of its own that failed, when to try the next
     while True:
         try:
             text, voice, out, stop = jobs.get(timeout=15)
         except queue.Empty:
-            if model is not None and time.time() - state["last"] > IDLE:
+            # Between lines, never in one: this thread is also the one that speaks.
+            if model is None:
+                if time.time() >= again and has_room(gate_card(), NEED_MB):  # back after a job, or a restart
+                    try:
+                        model = load()
+                        state["loaded"] = True
+                    except Exception as e:
+                        print(f"voice not loaded again: {e}", flush=True)
+                        again = time.time() + 300
+            elif time.time() - state["last"] > IDLE and gate_card().get("state") not in STAY and jobs.empty():
                 os._exit(0)  # systemd starts a fresh, empty one
             continue
         state["busy"] = True
