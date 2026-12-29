@@ -2073,6 +2073,7 @@
   async function sendChatText(raw, opts = {}) {
     const text = String(raw || "").trim();
     if (!text) return;
+    wakeVoice();
     app.voiceNote = null;
     app.talkFirst = false;
     if (app.link !== "talk" && (app.link || app.linkTry) && !(await takeUpLink())) {   // said for the new chat he asked for, so not put in the old one
@@ -2145,6 +2146,17 @@
     const { data } = await apiJson("/jarvis-api/board");
     app.board = data;
     renderDrawer();
+  }
+
+  // The voice and ears leave the graphics card when nobody has used them for a while, and take many seconds to come back. So they're
+  // called when he opens or comes back to the page, and again when he talks or types. It never waits, and says nothing if it can't.
+  async function wakeVoice() {
+    if (document.visibilityState === "hidden" || Date.now() - (app.wokeAt || 0) < 5 * 60000) return;
+    app.wokeAt = Date.now();
+    try {
+      const res = await fetch("/jarvis-api/voice/wake", { method: "POST" });
+      if (!(await res.json()).woken) app.wokeAt = 0;
+    } catch { app.wokeAt = 0; }
   }
 
   // The questions waiting for Warwick. Read again whenever the page comes back and after each reply, so the number beside "Waiting" is never an old one.
@@ -2673,6 +2685,7 @@
       app.voiceState = "idle";
       render();
     } else {
+      wakeVoice();
       app.voiceState = "listening";
       $("liveSpeechText").textContent = "Listening…";
       render();
@@ -2874,6 +2887,7 @@
   window.addEventListener("resize", () => { if (mapOpen) renderMapOverlay(); });
   if (typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", () => {
+      wakeVoice();
       if (document.visibilityState === "visible") loadQuestions();
       if (document.visibilityState === "visible" && app.everConnected && (!app.ws || app.ws.readyState !== WebSocket.OPEN)) {
         ensureWs().catch(() => scheduleReconnect());
@@ -2920,6 +2934,7 @@
   $("btnCloseDrawer").onclick = () => { app.drawer = null; render(); };
   $("drawerBackdrop").onclick = () => { app.drawer = null; render(); };
 
+  wakeVoice();
   app.firstLoad = loadInitialState();
   app.firstLoad.then(findPrivateLook);
   app.firstLoad.then(loadQuestions);

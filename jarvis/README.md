@@ -49,6 +49,12 @@ The file is a plain script that sets `window.jarvisLook = ({ canvas, orb, still 
 
 The page's own clock calls these, so a look has no timers or listeners. The look also draws the name JARVIS: while it's in, the page sets `canvas.dataset.name = "on"` and hides its own name and state signs. They come back with the globe. The caption and brain label stay the page's.
 
+## Waking the voice early
+The voice and ears leave the graphics card when idle, and take many seconds to load again. So the page asks for them when it's opened or looked at again, and at Talk or a message, at most once in 5 minutes. The screen loads them only if all of these hold, and otherwise they load when JARVIS first speaks, as before:
+- `JARVIS_CARD_URL` names the model gate's `GET /card` (in the environment, or the Hermes home's `.env`). Without it, nothing is loaded early: that's also the way back.
+- The gate says `ready` or `resting`, with no game started, no job on the card and nobody waiting. A game or a job is never made to share.
+- They fit in what's free, and still leave the gate's `spare_mib`. So the model kept ready isn't pushed off.
+
 ## How long each spoken line took
 The screen adds one record for each line it is asked to speak: `{"at": "2026-12-27T09:14:02Z", "first_s": 0.71, "total_s": 2.3, "result": "ok"}`. Times and result only: no words, chat names or ids. It's `voice-times.jsonl` in the screen's own `plugin-data` folder, under the Hermes home the screen is started with (`--hermes-home` or `JARVIS_HERMES_HOME`).
 - `at`: when the line was asked for (UTC). `first_s`: seconds from then to the first sound leaving the Beast, or `null` if there was none. `total_s`: seconds until it ended.
