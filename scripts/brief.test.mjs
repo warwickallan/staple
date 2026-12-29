@@ -2031,6 +2031,16 @@ test('a private card\'s brief is the same as it was, with no word of what was le
   }
 });
 
+test('a card made from another open card is told what is known; from a private or unreadable one it is told nothing, with no word of it', async (t) => {
+  const above = (over = {}) => ({ id: 'u6', identifier: 'STA-6', companyId: 'comp-a', visibility: 'open', title: 'SECRET garden', status: 'todo', description: '', ...over });
+  for (const [what, up, asks] of [['open', above(), 1], ['private', above({ visibility: 'private' }), 0], ["another company's", above({ companyId: 'comp-b' }), 0], ['unreadable', null, 0]]) {
+    const w = await knownWorld(t, { privacyParentIssueId: 'u6' }, { now: [decided(1)] }); if (up) w.mock.state.issues.u6 = up;
+    const res = await runBrief('STA-7', w.cfg);
+    assert.equal(res.ok, true, what); assert.equal(w.asked.length, asks, what); assert.equal(/Decision 1/.test(res.text), Boolean(asks), what); assert.doesNotMatch(JSON.stringify(res), /SECRET/, what);
+    if (!asks) assert.doesNotMatch(`${res.text}${JSON.stringify(res.brief)}`, /known|brain/i, what);
+  }
+});
+
 test('a Brain that is off leaves the whole brief, with a line that says so', async (t) => {
   const w = await knownWorld(t, {}, new Error("Staple's Brain didn't answer in time")), res = await runBrief('STA-7', w.cfg);
   assert.equal(res.ok, true); assert.match(res.text, /The ferns are watered\.[\s\S]*Never the pond\.[\s\S]*fill the can[\s\S]*Nothing found in what could be read[\s\S]*didn't answer in time/);

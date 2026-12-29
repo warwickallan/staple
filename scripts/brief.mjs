@@ -16,7 +16,7 @@ import { createHash, createSign } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, alreadyKnownAbout, knownLines, shortKnown } from './brief-known.mjs';
+import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, allOpenAbove, alreadyKnownAbout, knownLines, shortKnown } from './brief-known.mjs';
 import { DEFAULT_AGENT_ROOT, DEFAULT_BOARD, ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 import { closingTexts, leftOff, live, saysOff, SAY_WHO, switchedOnBy } from './closing-rule.mjs';
@@ -478,11 +478,12 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
     boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/issues/${enc}/comments`, deps.token).then(r => ({ ok: true, body: r.body })).catch(() => ({ ok: false, body: [], error: "I couldn't read comments on this card" })),
   ]);
   const card = cardRes.body, comments = Array.isArray(commentsState.body) ? commentsState.body : [], ghRef = extractGitHubIssueRef(card.description);
-  const [projectState, goalState, ghResult, activity] = await Promise.all([
+  const [projectState, goalState, ghResult, activity, openAbove] = await Promise.all([
     card.projectId && !card.project ? boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/projects/${encodeURIComponent(card.projectId)}`, deps.token).then(r => ({ ok: true, body: r.body })).catch(() => ({ ok: false, body: null, error: "I couldn't read this card's project" })) : { ok: true, body: null },
     card.goalId && !card.goal && !ctx.goals.some(g => g.id === card.goalId) ? boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/goals/${encodeURIComponent(card.goalId)}`, deps.token).then(r => ({ ok: true, body: r.body })).catch(() => ({ ok: false, body: null, error: "I couldn't read this card's goal" })) : { ok: true, body: null },
     ghRef ? ctx.ghReader(ghRef) : null,
     card.status === 'backlog' ? boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/issues/${enc}/activity?limit=500`, deps.token).then(r => r.body).catch(() => null) : null,
+    withKnown && card.privacyParentIssueId ? allOpenAbove({ card, me: ctx.me, repoOf: c => extractGitHubIssueRef(c.description)?.fullRepo ?? null, read: id => boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/issues/${encodeURIComponent(id)}`, deps.token).then(r => r.body) }) : true,
   ]);
   const readErrors = { ...(ctx.agentsError ? { agents: ctx.agentsError } : {}), ...(commentsState.ok ? {} : { comments: commentsState.error }), ...(projectState.ok ? {} : { project: projectState.error }), ...(goalState.ok ? {} : { goal: goalState.error }) };
   const cardSec = parseSections(card.description), ghIssue = ghResult?.ok ? ghResult.issue : null, ghSec = ghIssue ? parseSections(ghIssue.body) : null;
@@ -513,7 +514,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
     elapsedMs: Math.max(0, deps.clock.now() - startedMs),
   };
   if (!withKnown) return brief;
-  const alreadyKnown = await alreadyKnownAbout({ card, project: card.project ?? projectState.body, projectUnread: Boolean(card.projectId && !card.project && !projectState.ok), linkedRepo: ghRef?.fullRepo ?? null, outcome: brief.taskFor.issueOutcome ?? brief.taskFor.cardOutcome, me: ctx.me, env: deps.env, ask: deps.askKnown, words: deps.knownWords, within: deps.within, patient: deps.patient, spentMs: deps.clock.now() - startedMs });
+  const alreadyKnown = await alreadyKnownAbout({ card, project: card.project ?? projectState.body, projectUnread: Boolean(card.projectId && !card.project && !projectState.ok), linkedRepo: ghRef?.fullRepo ?? null, openAbove, outcome: brief.taskFor.issueOutcome ?? brief.taskFor.cardOutcome, me: ctx.me, env: deps.env, ask: deps.askKnown, words: deps.knownWords, within: deps.within, patient: deps.patient, spentMs: deps.clock.now() - startedMs });
   return { ...brief, ...(alreadyKnown ? { alreadyKnown } : {}), elapsedMs: Math.max(0, deps.clock.now() - startedMs) };
 }
 
