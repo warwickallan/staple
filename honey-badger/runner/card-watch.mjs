@@ -1,7 +1,5 @@
-// Measures the ready-model rule in real life (GH-457). Reads only: it never starts or stops a game, loads or unloads a model,
+// Measures the ready-model rule in real life (GH-457). Reads only: it never loads or unloads a model,
 // or makes JARVIS speak.
-//   node card-watch.mjs game <gate address> <results file>
-//     Waits for the next game that starts anyway, and times the ready model leaving. Ends when it has one.
 //   node card-watch.mjs day <gate address> <results file> --voice <address> --ears <address> --lines <file> [--log <file>] [--hours 24]
 //     A normal day: what the card did, whether voice and ears answered, and how long JARVIS's lines took to start.
 //     --lines is the record JARVIS's screen keeps, one JSON object a line: {"at": UTC time asked for, "first_s": 0.71, "total_s": 2.3,
@@ -14,28 +12,6 @@ import { appendFileSync, readFileSync } from 'node:fs';
 
 export const get = async (url) => { try { const r = await fetch(url, { signal: AbortSignal.timeout(4000) }); return r.ok ? await r.json() : null; } catch { return null; } };
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
-const iso = (s) => new Date(s * 1000).toISOString();
-
-// Feed it each GET /card answer. Gives the result once the model that was there has gone for a game, or the game ended first.
-// Times are the gate's own clock and the guard's, which are the same computer's.
-export function gameTimer(limit = 15) {
-  let was = null, saw = null;
-  return (c) => {
-    if (!c) return null;
-    const here = c.ready_model && (c.loaded === null || c.loaded.some((m) => m.replace(/:latest$/, '') === c.ready_model.toLowerCase().replace(/:latest$/, '')));
-    if (c.state !== 'game') {
-      if (saw) { const r = { result: 'the game ended before the model was seen to leave', ...saw }; saw = null; return r; }
-      was = c.state; return null;
-    }
-    if (!saw) { if (!['ready', 'loading'].includes(was)) return null; saw = { before: was, game_started: c.game_started, noticed: iso(c.since) }; }
-    if (here) return null;
-    const began = c.game_started ? Date.parse(c.game_started) / 1000 : null;
-    const total = began === null ? null : Math.round((c.at - began) * 10) / 10;
-    const r = { result: total === null ? 'no start time from the guard, so only the second half is timed' : total <= limit ? 'inside the limit' : 'TOO SLOW',
-      total_s: total, noticing_s: began === null ? null : Math.round((c.since - began) * 10) / 10, leaving_s: Math.round((c.at - c.since) * 10) / 10, limit_s: limit, gone_by: iso(c.at), ...saw };
-    was = 'game'; saw = null; return r;
-  };
-}
 
 // The gate's log lines as a history: what was loaded, and which calls were being worked on, at any moment. A line is written only
 // when something changes, so silence means "no change" only while the gate is known to have been running: up to its next line, or
@@ -117,12 +93,8 @@ export const readLines = (file) => { try { return readFileSync(file, 'utf8').spl
 async function main([mode, gate, out, ...rest]) {
   const opt = (n, d) => { const i = rest.indexOf(`--${n}`); return i < 0 ? d : rest[i + 1]; };
   const save = (row) => { appendFileSync(out, JSON.stringify(row) + '\n'); console.log(JSON.stringify(row, null, 1)); };
-  if (!gate || !out || !['game', 'day'].includes(mode)) { console.error('card-watch.mjs game|day <gate address> <results file> [options]'); process.exit(2); }
+  if (!gate || !out || mode !== 'day') { console.error('card-watch.mjs day <gate address> <results file> [options]'); process.exit(2); }
   if (!(await get(`${gate}/card`))) { console.error('The gate has no /card here: nothing to measure yet.'); process.exit(1); }
-  if (mode === 'game') {
-    const time = gameTimer();
-    for (;;) { const r = time(await get(`${gate}/card`)); if (r) { save(r); if ('total_s' in r) return; } await sleep(500); }
-  }
   if (opt('log')) readFileSync(opt('log'));          // a wrong name shows now, not after a day
   const from = Date.now(), end = from + Number(opt('hours', 24)) * 3600e3, samples = [];
   const up = async (n) => (opt(n) ? !!(await get(`${opt(n)}/health`)) : null);
