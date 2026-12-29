@@ -487,6 +487,12 @@ test('a re-run that ends the other way is told, and one that ends the same is no
   w.runs[SHA] = GREEN; assert.match(w.pass()[0], /all green/); assert.deepEqual(w.pass(), []);
 });
 
+test('a PR that names no builder is told to the agent whose app opened it, and the builder named always comes first', () => {
+  const to = (login, body = 'x') => tests({ [S]: [built(S, 50, { body, user: { login } })] }, { [SHA]: GREEN }).pass()[0].split(' ')[0];
+  assert.equal(to('mack-wa[bot]'), '@Mack'); assert.equal(to('marley-wa[bot]', 'Built by: Stark (Claude Opus 5.6)'), '@Stark');
+  for (const login of ['warwickallan', 'gpt-staple[bot]', 'mack-wa', 'x-mack-wa[bot]', undefined]) assert.equal(to(login), '@Marley', String(login));
+});
+
 test('a PR that names no builder is told to Marley; one from somebody else\'s copy is never told, whatever it says', () => {
   assert.match(tests({ [S]: [built(S, 50, { body: 'x' })] }, { [SHA]: GREEN }).pass()[0], /^@Marley /);
   for (const repo of [{ full_name: 'stranger/staple' }, null]) assert.deepEqual(tests({ [S]: [built(S, 50, { head: { sha: SHA, repo } })] }, { [SHA]: GREEN }).pass(), []);
