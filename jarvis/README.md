@@ -7,7 +7,7 @@ Machine-specific settings, tokens, and `.env` stay on the Beast (never committed
 - `persona.md` — JARVIS character & read-and-talk-only instructions (`SOUL.md` template).
 - `plugins/jarvis-guard/` — Hermes plugin enforcing:
   - Approved subscription brains only (`claude-sonnet-5-5`, `gemini-4-hydrogen`), spoken/slash switching on the same thread, brain name prefixing, and deterministic refusal of unknown brains.
-  - Strict read-and-talk-only tool allowlist (`mcp__staple__list_cards`, `read_card`, `waiting_approvals`, `waiting_questions`, `memory`, `todo_list`, `clarify`, `jarvis_*`).
+  - Strict read-and-talk-only tool allowlist (`mcp__staple__list_cards`, `read_card`, `waiting_approvals`, `waiting_questions`, `sitrep`, `memory`, `todo_list`, `clarify`, `jarvis_*`).
   - Looking back in the same chat, read-only, for what the user said before Hermes shortened it (`thread_recall.py`).
   - Daily usage tracking, cap enforcement, and hard refusal of any paid/non-subscription fallback route.
 - `profile_config.py` & `setup.py` — idempotent configurator that installs `jarvis-guard` and safe defaults (`model_aliases`, `compression.threshold_tokens: 40000`, `tools.tool_search.enabled: "off"`, `plugins.auto_update_check_hours: 0`, `fallback_providers: []`) without overwriting secrets or endpoints.
@@ -22,6 +22,15 @@ HERMES_HOME=~/.hermes/profiles/jarvis python3 jarvis/usage_report.py
 ```
 
 Restart `hermes-gateway` after installing `jarvis-guard` so the live Webapp/gateway process loads the plugin.
+
+## The sitrep, as JARVIS may see it
+`sitrep.mjs` runs `scripts/sitrep.mjs` for JARVIS's board service, which gives it to JARVIS as the read-only tool `sitrep`. JARVIS never holds the board key.
+
+- A card that isn't open to all is only counted. So is a question on one, one from Crumpet, and one whose asker isn't known.
+- Only our public repos are read, without a key. What merged, and whether it is live, comes from a copy of the public code kept in `JS_STORE`, so each merge is fetched once. Private repos are named as not read.
+- What can't be read is said to be unknown.
+
+Settings: `JB_DIR` (holds `board.key`), `JB_BOARD`, `JS_COCKPIT` (the cockpit's reader files, which are private and never committed here) and `JS_STORE` (a folder it may write in). It needs `git`, and a `node` the service's own account can run.
 
 ## A private look for the screen
 The screen draws a globe. To draw something else on this machine only, put one file at `<hermes home>/private-look/look.js` (live: `~/.hermes/profiles/jarvis/private-look/look.js`) and reload the page. **It is never committed here.** Take it away and reload to get the globe back. It runs inside the signed-in page, so only put our own code there.
