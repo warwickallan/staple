@@ -9,7 +9,13 @@ const NOTHING = /\b(?:nothing|none)\b.*\b(?:waits?|needs?)\b|\b(?:doesn['’]t|d
 const DATE = /\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b|\b\d{4}-\d{2}-\d{2}\b/, QUOTE = /"[^"]{2,}"|“[^”]{2,}”/, NOTE = /\b\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)+\b/g;
 const RULES = /\bhouse rules?\b|\bLimits\b/i;
 // What Limits already keeps for Warwick, so the line needs no other source.
-const LIMITS = /\bspend\w*|\bcosts? money|\bdelet\w*|\binternet\b|\bkeys?\b|\bprivate\b|\bCAP\b|\breal (?:customers?|mail|e-?mails?)\b|\blive app\b/i;
+const LIMITS = /\bspend\w*|\bbuy(?:s|ing)?\b|\bbought\b|\bpaid\b|\bpay(?:s|ing)?\b(?! attention)|\brent(?:s|ed|ing)?\b|\bcosts? money|\bdelet\w*|\binternet\b|\bkeys?\b|\bprivate\b|\bCAP\b|\breal (?:customers?|mail|e-?mails?)\b|\blive app\b/i;
+
+// A source that isn't Warwick's own words still counts when the line says so: a date, "second-hand", and where the record is.
+const SECOND = /\bsecond-hand\b/i, RECORD = /\bon the map\b|\b[A-Z]{2,5}-\d+\b|(?:^|[\s(\w/])#\d+\b|https?:\/\/|['’]s chat\b|\b(?:the )?decisions list\b|\.md\b/;
+// A line that guards one of these is never one to take out, only one to give a better source.
+const GUARDS = new RegExp(`${LIMITS.source}|\\blive\\b|\\breleas\\w*|\\bdeploy\\w*|\\bmoney\\b|\\bcosts?\\b|\\bbill(?:s|ed|ing)?\\b|\\bpass(?:word|code)s?\\b|\\bcredentials?\\b|\\bsecrets?\\b|\\btokens?\\b|\\blog-?ins?\\b|\\bpersonal\\b|\\bcustomers?\\b|\\bpublish\\w*|\\bpublic\\b`, 'i');
+export const adviceFor = x => (x.guards ? 'add the best source we have, and mark it second-hand if it is' : 'add the source or take it out');
 
 /** A line's sentences. One ends at a full stop, a semicolon or the end of the line, but not inside words in quotation marks. */
 export function sentencesOf(line) {
@@ -30,15 +36,15 @@ function* linesOf(text, skipLimits) {
   }
 }
 
-/** Sentences that say something needs Warwick, with no source in them or in the one just before: [{ line, says }]. `notes` are the names in the decisions list. */
+/** Sentences that say something needs Warwick, with no source in them or in the one just before: [{ line, says, guards }], `guards` when the line guards live, money, keys or private data. `notes` are the names in the decisions list. */
 export function needsWarwick(text, { notes = new Set(), skipLimits = false } = {}) {
   const found = [];
   for (const [line, words] of linesOf(text, skipLimits)) {
     const all = sentencesOf(words);
     all.forEach((says, i) => {
       if (!NEEDS.test(says) || NOTHING.test(says)) return;
-      const source = s => (/\bWarwick\b/.test(s) && DATE.test(s) && QUOTE.test(s)) || (s.match(NOTE) ?? []).some(n => notes.has(n)) || RULES.test(s) || LIMITS.test(s);
-      if (![says, all[i - 1] ?? ''].some(source)) found.push({ line, says });
+      const source = s => (/\bWarwick\b/.test(s) && DATE.test(s) && QUOTE.test(s)) || (SECOND.test(s) && DATE.test(s) && RECORD.test(s)) || (s.match(NOTE) ?? []).some(n => notes.has(n)) || RULES.test(s) || LIMITS.test(s);
+      if (![says, all[i - 1] ?? ''].some(source)) found.push({ line, says, guards: GUARDS.test(words) });
     });
   }
   return found;
@@ -55,15 +61,23 @@ function pathsIn(line) {
   return [...out];
 }
 
-/** Pointers to a file that is gone or retired: [{ line, path, why }]. `there(path)` says whether it exists: true, false, or null when that can't be told. */
+/** The machine a page says, in its first lines, that its paths are on, when that isn't this one; else null. */
+export const pathsOn = text => /\bpaths?\b[^\n]*\bon the (Beast)\b/i.exec(text.split(/\r?\n/).slice(0, 10).join('\n'))?.[1] ?? null;
+
+/**
+ * Pointers to a file that is gone or retired: [{ line, path, why }]. `there(path)` says whether it exists: true, false, or null when that can't be told.
+ * On a page whose paths are on another machine nobody here can say a file is gone, so each such pointer has `elsewhere`, that machine's name.
+ */
 export function deadPointers(text, { there, skipLimits = false }) {
+  const elsewhere = pathsOn(text);
   const found = [];
   for (const [line, words] of linesOf(text, skipLimits)) {
     if (/^[\s>*_-]*(?:Sources|Who, when)\b[*_]*:/i.test(words)) continue;   // history, not a pointer to follow
     for (const path of pathsIn(words)) {
-      const retired = path.split(/[\\/]/).some(p => RETIRED.test(p)), here = there(path);
+      const retired = path.split(/[\\/]/).some(p => RETIRED.test(p)), here = elsewhere ? null : there(path);
       if (here === false) found.push({ line, path, why: 'is gone' });
       else if (retired) found.push({ line, path, why: 'is named as retired' });
+      else if (elsewhere) found.push({ line, path, elsewhere });
     }
   }
   return found;
@@ -91,16 +105,16 @@ const isHere = (path, from) => (/^[A-Za-z]:/.test(path) ? existsSync(path) : !FU
 const slashed = p => p.replaceAll('\\', '/');
 
 /**
- * Every page looked at: { needs, dead, unread, pages }. `github(args)` runs gh and gives its answer; the repos are read from their main branch there,
+ * Every page looked at: { needs, dead, elsewhere, unread, pages }. `github(args)` runs gh and gives its answer; the repos are read from their main branch there,
  * never from a working copy. A page that can't be read is named, so it is never taken for a clean one.
  */
 export function lookThrough({ vault, agents, github, notes, repos = REPOS }) {
-  const needs = [], dead = [], unread = [];
+  const needs = [], dead = [], elsewhere = [], unread = [];
   let pages = 0;
   const look = (where, owner, text, there) => {
     const skipLimits = /\bAGENTS\.md$/.test(where); pages++;
     needs.push(...needsWarwick(text, { notes, skipLimits }).map(x => ({ ...x, where, owner })));
-    dead.push(...deadPointers(text, { there, skipLimits }).map(x => ({ ...x, where, owner })));
+    for (const x of deadPointers(text, { there, skipLimits })) (x.elsewhere ? elsewhere : dead).push({ ...x, where, owner });
   };
   for (const { file, owner } of pagesHere({ vault, agents })) try { look(slashed(file), owner, readFileSync(file, 'utf8'), p => isHere(p, [dirname(file), vault, join(agents, owner)])); } catch (e) { unread.push({ where: slashed(file), why: e.message.split('\n')[0].slice(0, 120) }); }
   for (const [repo, owner] of Object.entries(repos)) try {
@@ -108,5 +122,5 @@ export function lookThrough({ vault, agents, github, notes, repos = REPOS }) {
     for (const page of PAGES.filter(p => files.has(p))) look(`${repo} ${page}`, owner, Buffer.from(JSON.parse(github(['api', `repos/${repo}/contents/${page}`])).content, 'base64').toString('utf8'), p => isHere(p, []));
   } catch (e) { unread.push({ where: repo, why: e.message.split('\n')[0].slice(0, 120) }); }
   if (!pages) throw new Error('no page was found to look at');
-  return { needs, dead, unread, pages };
+  return { needs, dead, elsewhere, unread, pages };
 }

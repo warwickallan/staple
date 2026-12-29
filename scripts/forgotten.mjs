@@ -30,7 +30,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { STAPLE_ROOM, holderSays } from './board-sync.mjs';
-import { lookThrough } from './needs-warwick.mjs';
+import { adviceFor, lookThrough } from './needs-warwick.mjs';
 import { buzz } from './programme.mjs';
 
 const OUT = 'C:/Paperclip/Agents/Marley/forgotten', DECISIONS = 'C:/Vault/Decisions', RULES = 'C:/Staple/AGENTS.md', SYNC = 'C:/ClaudeStuff/ClaudeHP/logs/board-sync/status.json';
@@ -246,8 +246,9 @@ export function report({ chats, unread, board, boardError, orders = null, orders
     ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on}, looked at again ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
       : ['', '## Waits set more than a day ahead', "NOT known: the board check's last pass has no list of waits."]),
     ...(pages ? [
-      ...part("Says something needs Warwick, with no source beside it (its owner adds the source, or takes the line out)", pages.needs.map(x => `- ${x.where}:${x.line} (${x.owner}): ${PRIVATE.test(x.owner) ? '(words left out)' : clip(x.says)}`), 'None.'),
+      ...part("Says something needs Warwick, with no source beside it (each line ends with what its owner does)", pages.needs.map(x => `- ${x.where}:${x.line} (${x.owner}): ${PRIVATE.test(x.owner) ? '(words left out)' : clip(x.says)} To do: ${adviceFor(x)}.`), 'None.'),
       ...part('Points to a file that is gone or retired', pages.dead.map(x => `- ${x.where}:${x.line} (${x.owner}): ${x.path} ${x.why}`), 'None.'),
+      ...(pages.elsewhere?.length ? part('Not checked here: the page says its paths are on another machine', pages.elsewhere.map(x => `- ${x.where}:${x.line} (${x.owner}): ${x.path} (on the ${x.elsewhere})`)) : []),
       ...(pages.unread.length ? part('Rules and notes that could not be read', pages.unread.map(x => `- ${x.where}: ${x.why}`)) : []),
     ] : ['', '## Says something needs Warwick, with no source beside it', `NOT checked: ${pagesError}`]),
     ...(board ? [
@@ -295,7 +296,7 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
   mkdirSync(out, { recursive: true });
   const to = join(out, `${new Date(now).toISOString().slice(0, 16).replace(':', '')}.md`);
   writeFileSync(to, r.text);
-  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} of Warwick's words on cards not in the decisions list.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses to one job that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES TO ONE JOB WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
+  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} of Warwick's words on cards not in the decisions list.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses to one job that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES TO ONE JOB WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.elsewhere?.length ? ` ${pages.elsewhere.length} pointers to another machine not checked.` : ''}${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
   say(counts);
   if (flags.tell) {
     const home = `C:/Paperclip/Agents/${flags.tell}`, send = post ?? (text => buzz({ ...env, STAPLE_GH: env.STAPLE_GH ?? `node C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs ${flags.tell} gh`, STAPLE_BUZZ_IDENTITY: `${home}/buzz-identity.txt`, STAPLE_BUZZ_DIR: 'C:/ClaudeStuff/ClaudeHP/buzz-bell' }).say(STAPLE_ROOM, text));

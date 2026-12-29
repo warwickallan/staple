@@ -127,6 +127,9 @@ test('lines that need Warwick with no source go in the list with their file and 
   const x = (owner, says) => ({ where: 'a/b.md', line: 3, owner, says }), pages = { needs: [x('Fern', 'It needs a yes.'), x('Travers', 'private words')], dead: [{ where: 'a/b.md', line: 9, owner: 'Moss', path: 'C:/x.md', why: 'is gone' }], unread: [{ where: 'g/down', why: 'HTTP 404' }] };
   const text = page({ pages });
   for (const s of ['- a/b.md:3 (Fern): It needs a yes.', '- a/b.md:3 (Travers): (words left out)', '- a/b.md:9 (Moss): C:/x.md is gone', '- g/down: HTTP 404']) assert.ok(text.includes(s), s);
+  assert.ok(text.includes('It needs a yes. To do: add the source or take it out.')); assert.doesNotMatch(text, /Not checked here/);
+  const far = page({ pages: { ...pages, needs: [{ ...x('Fern', 'Live needs a yes.'), guards: true }], elsewhere: [{ where: 'a/b.md', line: 4, owner: 'Moss', path: 'C:/y.md', elsewhere: 'Beast' }] } });
+  for (const s of ['Live needs a yes. To do: add the best source we have, and mark it second-hand if it is.', '## Not checked here: the page says its paths are on another machine', '- a/b.md:4 (Moss): C:/y.md (on the Beast)']) assert.ok(far.includes(s), s);
   assert.doesNotMatch(text, /private words/); assert.match(page({ pagesError: 'off' }), /with no source beside it\nNOT checked: off/);
 });
 
