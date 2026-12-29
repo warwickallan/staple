@@ -2,7 +2,7 @@
 
 Loads on the first request, and stays on the graphics card while the Beast's gate says nothing else wants it
 (STA-391). Otherwise it exits after IDLE seconds without a request, so it holds no card memory, and loads again
-once the gate shows there's room.
+once the gate shows there's room. Once a job has the card, JOB_IDLE seconds are enough.
 Uses the processor instead of the graphics card while the Beast's gate says a game is on, when the gate
 can't be read, or when the card is short of room. A model ready on the card is not a game.
 """
@@ -13,6 +13,7 @@ from fastapi.responses import PlainTextResponse
 
 MODEL = os.environ.get("EARS_MODEL", "small.en")
 IDLE = int(os.environ.get("EARS_IDLE_SECONDS", "900"))
+JOB_IDLE = int(os.environ.get("EARS_JOB_IDLE_SECONDS", "120"))  # quiet time that is enough once a job has the card
 FREE_MB = int(os.environ.get("EARS_CARD_FREE_MB", "2048"))  # room small.en needs on the card
 GATE = os.environ.get("EARS_GATE_URL", "http://beast-gate:11435/card")
 STAY = ("ready", "resting", "loading")  # the gate's states in which nothing else wants the card
@@ -83,8 +84,11 @@ def idle():
                         print(f"ears not loaded again: {e}", flush=True)
                         again = time.time() + 300
             # On the processor they keep the 15 minutes, so that the next load can be on the card.
-            elif time.time() - state["last"] > IDLE and not (state["device"] == "cuda" and card.get("state") in STAY):
-                os._exit(0)  # systemd starts a fresh, empty one
+            else:
+                on_card, says = state["device"] == "cuda", card.get("state")
+                wait = JOB_IDLE if on_card and says == "job" else IDLE
+                if time.time() - state["last"] > wait and not (on_card and says in STAY):
+                    os._exit(0)  # systemd starts a fresh, empty one
 
 
 threading.Thread(target=idle, daemon=True).start()

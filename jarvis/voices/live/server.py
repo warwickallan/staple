@@ -2,7 +2,8 @@
 
 One worker thread owns the graphics card. The model stays loaded while the Beast's gate says nothing else wants
 the card (STA-391). Otherwise the whole process exits after IDLE seconds without a request, so systemd restarts
-it holding no card memory, and it loads again once the gate shows there's room.
+it holding no card memory, and it loads again once the gate shows there's room. Once a job has the card, JOB_IDLE
+seconds are enough.
 It refuses to load while something else (a game) is using the card.
 """
 import io, json, os, queue, subprocess, threading, time, urllib.request
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.environ.get("VOICE_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")
 IDLE = int(os.environ.get("VOICE_IDLE_SECONDS", "900"))
+JOB_IDLE = int(os.environ.get("VOICE_JOB_IDLE_SECONDS", "120"))  # quiet time that is enough once a job has the card
 BUSY_MB = int(os.environ.get("VOICE_CARD_BUSY_MB", "4000"))  # held by anything but Ollama: a game
 FREE_MB = int(os.environ.get("VOICE_CARD_FREE_MB", "6144"))  # what the voice itself needs
 OLLAMA = os.environ.get("VOICE_OLLAMA_URL", "http://beast.tailbc1fe3.ts.net:11434")
@@ -112,8 +114,10 @@ def worker():
                     except Exception as e:
                         print(f"voice not loaded again: {e}", flush=True)
                         again = time.time() + 300
-            elif time.time() - state["last"] > IDLE and gate_card().get("state") not in STAY and jobs.empty():
-                os._exit(0)  # systemd starts a fresh, empty one
+            elif time.time() - state["last"] > min(IDLE, JOB_IDLE):
+                says = gate_card().get("state")
+                if says not in STAY and (says == "job" or time.time() - state["last"] > IDLE) and jobs.empty():
+                    os._exit(0)  # systemd starts a fresh, empty one
             continue
         state["busy"] = True
         try:
