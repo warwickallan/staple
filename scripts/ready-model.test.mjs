@@ -39,7 +39,7 @@ const send = (url, b, more = {}) => fetch(url, { method: 'POST', headers: { 'Con
 // to go finishes its answer first and takes `unload_s` to leave. `clash` notes every moment when two models were loaded or loading together,
 // not counting the tiny one.
 async function fakeOllama(t) {
-  const o = { load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true, miss: 0 };
+  const o = { load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true, miss: 0, hang: false };
   const both = () => { const m = new Set([...o.loaded.keys(), ...o.loading].filter((n) => n !== TINY)); if (m.size > 1) o.clash.push([...m]); };
   const drop = (list, m) => list.splice(list.indexOf(m), 1);
   o.sweep = () => { for (const [m, v] of o.loaded) if (v.until < secs() && !o.answering.includes(m)) o.loaded.delete(m); };
@@ -50,6 +50,7 @@ async function fakeOllama(t) {
     const say = (v, code = 200) => { r.writeHead(code, { 'Content-Type': 'application/json' }); r.end(JSON.stringify(v)); };
     if (!o.up) return say({}, 503);
     o.sweep();
+    if (q.method === 'GET' && o.hang) return;
     if (q.method === 'GET' && o.miss > 0) { o.miss--; return say({}, 503); }
     if (q.method === 'GET') return say({ models: [...o.loaded.keys()].map((name) => ({ name, size_vram: (SIZE[name] ?? 1000) * 2 ** 20, expires_at: String(o.loaded.get(name).until) })) });
     const b = JSON.parse(text), m = norm(b.model); o.calls.push({ path: q.url, ...b });
@@ -362,6 +363,25 @@ test('two looks that Ollama does not answer change nothing, and the third does',
   await look(1); await look(1);
   assert.equal(await look(1), 'unknown'); assert.equal(x.gate.card.show().reason, "can't read Ollama");
   await x.until(() => !x.o.has(READY), 1);
+});
+
+test('the gate freezing for 4 seconds while it asks takes nothing off the card, and breaks off no load', async (t) => {
+  const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x), { game } = x.gate.card;
+  const frozen = async () => { x.gate.card.game = async () => { await null; const end = Date.now() + 4000; while (Date.now() < end); return game(); }; const s = await look(); x.gate.card.game = game; return s; };
+  assert.equal(await frozen(), 'ready'); assert.equal(x.gate.card.missed, 1, 'the freeze did cost it the answer');
+  assert.equal(await look(), 'ready'); assert.ok(x.o.has(READY)); assert.equal(x.o.loadsOf(READY), 1);
+  const y = await setUp(t); y.o.load_s = 6; await y.until(() => y.o.loading.includes(READY)); const look2 = await byHand(y), g2 = y.gate.card.game;
+  y.gate.card.game = async () => { await null; const end = Date.now() + 4000; while (Date.now() < end); return g2(); };
+  assert.equal(await look2(), 'loading'); y.gate.card.game = g2; assert.equal(y.gate.card.missed, 1);
+  await y.until(() => y.o.has(READY), 8); assert.equal(await look2(), 'ready'); assert.equal(y.o.loadsOf(READY), 1);
+});
+
+test('an Ollama that never answers a look loses the ready model within 20 seconds, at the real pace', async (t) => {
+  const x = await setUp(t, { times: { every: 2, lease: 110 } }); await x.ready();
+  x.o.hang = true; const from = secs();
+  await x.until(() => x.gate.card.show().state === 'unknown', 20); const said = secs() - from;
+  await x.until(() => !x.o.has(READY), 1); t.diagnostic(`said so after ${said.toFixed(1)} s, gone after ${(secs() - from).toFixed(1)} s`);
+  assert.equal(x.gate.card.show().reason, "can't read Ollama"); await x.never(x.here, 1);
 });
 
 test('a look that Ollama does not answer does not break off a load, or take a job\'s turn', async (t) => {
