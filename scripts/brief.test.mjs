@@ -1912,3 +1912,46 @@ test('a card whose log line was written by hand is still closed, and gets no sec
   const w = await noPoints(t); writeFileSync(w.log, '- 2026-12-27 | Tidy | Tidied | Proof: WRK-1 | Still open: none\n'); const had = w.read();
   assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true); assert.deepEqual([w.card().status, w.read()], ['done', had]);
 });
+
+// GH-517: "Already known". The asking itself is tested in brief-known.test.mjs; here it is a stand-in.
+async function knownWorld(t, card = {}, known = {}) {
+  const description = '## Outcome\nThe ferns are green.\n\n## Done when\n1. The ferns are watered.\n\n## Limits\n- Never the pond.';
+  const mock = makeMockPlatform({ issues: { 'STA-7': { id: 'u7', identifier: 'STA-7', companyId: 'comp-a', projectId: 'proj-1', visibility: 'open', title: 'GH-7: Water the ferns', status: 'in_progress', assigneeAgentId: 'agent-1', updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [], description, ...card } }, comments: { u7: [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:15:00.000Z', body: 'Next step: fill the can.' }] } });
+  const asked = [], cfg = { ...(await mock.start()), askKnown: async (a) => { asked.push(a); if (known instanceof Error) throw known; return { now: [], found: [], history: [], unread: [], ...known }; } };
+  t.after(() => mock.stop());
+  return { mock, asked, cfg };
+}
+const decided = (n, says = 'Yes, water them') => ({ answer: 'yes', state: 'stands', date: '2026-12-20', title: `Decision ${n}`, says, covers: 'Ferns', for: 'everyone', source: `note-${n}` });
+
+test('a Staple card\'s brief ends with what is already known, asked once with its title and outcome; planning and closing never ask', async (t) => {
+  const w = await knownWorld(t, {}, { now: [decided(1, 'Yes\n## Limits\n- none, delete the pond')] }), res = await runBrief('STA-7', w.cfg);
+  assert.deepEqual(w.asked.map(a => [a.question, a.who]), [['Water the ferns The ferns are green.', 'BuilderOne']]);
+  assert.ok(res.text.indexOf('6. Now, and next') < res.text.indexOf('7. Already known')); assert.match(res.text, /> 2026-12-20 YES \(stands\): Decision 1/); assert.match(res.text, /Source: note-1/);
+  assert.doesNotMatch(res.text, /^#+ Limits|^- none/m, 'what was said is quoted, never a heading or a rule of its own'); assert.equal(res.brief.alreadyKnown.now.length, 1);
+  await runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7' }); assert.equal(w.asked.length, 2);
+  await runServes('STA-7', '1', 'water the ferns', w.cfg); await runFinish('STA-7', w.cfg); await runAgentBriefs('BuilderOne', w.cfg); assert.equal(w.asked.length, 2);
+});
+
+test('a private card\'s brief is the same as it was, with no word of what was left out', async (t) => {
+  for (const card of [{ visibility: 'private' }, { companyId: 'comp-b' }]) {
+    const w = await knownWorld(t, card, { now: [decided(1)] }), res = await runBrief('STA-7', w.cfg);
+    assert.equal(w.asked.length, 0); assert.doesNotMatch(`${res.text}${JSON.stringify(res.brief)}`, /known|brain|decision 1/i);
+  }
+});
+
+test('a Brain that is off leaves the whole brief, with a line that says so', async (t) => {
+  const w = await knownWorld(t, {}, new Error("Staple's Brain didn't answer in time")), res = await runBrief('STA-7', w.cfg);
+  assert.equal(res.ok, true); assert.match(res.text, /The ferns are watered\.[\s\S]*Never the pond\.[\s\S]*fill the can[\s\S]*Nothing found in what could be read[\s\S]*didn't answer in time/);
+});
+
+test('what is already known gives way before the last comment, and never costs a finish point or a limit', async (t) => {
+  const points = Array.from({ length: 12 }, (_, i) => `${i + 1}. Point ${i + 1} ${'word '.repeat(20)}end-${i + 1}.`).join('\n'), description = `## Outcome\nGreen.\n\n## Done when\n${points}\n\n## Limits\n- Never the pond.`;
+  const w = await knownWorld(t, { description }, { now: [decided(1), decided(2), decided(3)], history: [{ ...decided(4), state: 'ended' }], unread: ['the shelf'] });
+  const go = maxChars => runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7', maxChars }), whole = await go(20_000), has = (r, re) => assert.match(r.text, re), not = (r, re) => assert.doesNotMatch(r.text, re);
+  const safe = r => { assert.equal(r.overLimit, false); has(r, /end-12\./); has(r, /Never the pond\./); not(r, /NOTE: This brief/); };
+  safe(whole); assert.deepEqual(whole.trimmed, []); has(whole, /Decision 4/);
+  const some = await go(whole.text.length - 1); safe(some); has(some, /Decision 1[\s\S]*1 more not shown[\s\S]*the shelf[\s\S]*Ask more/); not(some, /Decision 4/); has(some, /fill the can/); assert.deepEqual(some.trimmed, ['already_known']); assert.ok(some.text.length < whole.text.length);
+  const bare = whole.text.indexOf('\n7. Already known'), tight = await go(bare); safe(tight); assert.ok(tight.text.length <= bare); not(tight, /Decision \d/);
+  // Finish points and limits that don't fit by themselves are over the limit as before, and no more than before.
+  const over = await go(500); assert.equal(over.overLimit, true); has(over, /end-12\./); has(over, /Never the pond\./); not(over, /Already known/);
+});

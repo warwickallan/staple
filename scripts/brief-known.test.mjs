@@ -1,0 +1,72 @@
+// GH-517: what a job's brief may ask Staple's Brain, and what it says when it can't. Every card, decision and report here is invented.
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, alreadyKnownAbout, askBrain, knownLines, mayAsk, questionFor } from './brief-known.mjs';
+
+const me = { name: 'Fern', companyId: 'c1' }, card = (over = {}) => ({ identifier: 'STA-7', companyId: 'c1', visibility: 'open', projectId: 'p1', title: 'GH-7: Water the ferns', description: '', ...over });
+const about = (over = {}) => ({ card: card(over), project: { name: 'Garden' }, me });
+const text = (k, n) => knownLines(k, n).map(l => l.quote ?? l).join('\n');
+const nothing = { now: [], found: [], history: [], unread: [], more: 'ask more' };
+
+test("only Staple's own open cards are asked about; for any other nothing is asked and nothing is said", async () => {
+  assert.equal(mayAsk(about()), true);
+  const no = {
+    'a private card': about({ visibility: 'private' }), 'a card under a private one': about({ privacyRootIssueId: 'x' }), 'a card beside a private parent': about({ privacyParentIssueId: 'x' }),
+    'a card that does not say': about({ visibility: undefined }), "another company's card": about({ companyId: 'c2' }), "another company's reader": { ...about(), me: { ...me, companyId: 'c2' } },
+    "another board's letters": about({ identifier: 'COM-7' }), 'no company at all': { card: card({ companyId: undefined }), me: { name: 'Fern' } },
+    "CAP's project": { ...about(), project: { name: ' cap ' } }, "CAP's repo": { ...about(), linkedRepo: 'someone/cap' }, "CAP's title": about({ title: 'cap#6: x' }), 'CAP named on a card in no project': about({ projectId: null, description: 'for CAP' }), 'a project that could not be read': { ...about(), project: null, projectUnread: true },
+  };
+  for (const [what, a] of Object.entries(no)) {
+    let asked = 0;
+    assert.equal(await alreadyKnownAbout({ ...a, ask: async () => { asked++; return nothing; } }), null, what); assert.equal(asked, 0, what);
+  }
+  assert.equal(mayAsk(about({ title: 'A cap for the water butt' })), true, 'the word in a project of its own is only a word');
+});
+
+test("the question is the card's title and outcome, cut to a length, and asked in the reader's own name", async () => {
+  assert.equal(questionFor('GH-7: Water  the ferns', 'They are\ngreen'), 'Water the ferns They are green'); assert.equal(questionFor('--as Moss', null), 'as Moss');
+  assert.ok(questionFor('t', 'x'.repeat(5_000)).length <= KNOWN_LIMITS.outcome + 2);
+  let got; await alreadyKnownAbout({ ...about(), outcome: 'They are green', env: {}, ask: async a => { got = a; return nothing; } });
+  assert.deepEqual([got.question, got.who, got.ms], ['Water the ferns They are green', 'Fern', KNOWN_LIMITS.ask]);
+});
+
+test('the time left for asking shrinks with what the board took, and with too little left it is not asked', async () => {
+  const ms = []; const run = spentMs => alreadyKnownAbout({ ...about(), env: {}, spentMs, ask: async a => { ms.push(a.ms); return nothing; } });
+  await run(0); await run(4_000); const late = await run(6_000);
+  assert.deepEqual(ms, [KNOWN_LIMITS.ask, 2_500]); assert.match(late.unread.join(), /took too long to leave time/);
+});
+
+test('decisions come first with dates and sources, a replaced one only as history, and nothing known is said', () => {
+  const k = {
+    now: [{ answer: 'yes', state: 'stands, but replaced in part', date: '2026-12-02', title: 'May Fern water?', says: 'Yes she can', covers: 'Watering', not: 'The pond', for: 'Fern', partly: ['at noon'], source: 'note-1' }],
+    found: [{ kind: 'a report, not a decision', date: '2026-12-03', title: 'Ferns', says: 'They drink', newer: '2026-12-09', source: 'https://x.example/r' }],
+    history: [{ state: 'replaced by note-1', date: '2026-12-01', title: 'May Moss water?', source: 'note-0' }], unread: ['the shelf'], more: 'ask more',
+  }, all = text(k);
+  let at = -1;
+  for (const m of ['7. Already known', 'decisions that hold', '2026-12-02 YES (stands, but replaced in part): May Fern water?', 'Warwick said: "Yes she can"', 'Covers: Watering | Not: The pond', 'For: Fern', 'HISTORY, at noon', 'Source: note-1', 'Reports, lessons', '2026-12-03, a report, not a decision: Ferns', 'newer report on the same card, from 2026-12-09', 'Source: https://x.example/r', 'history, not an answer', '2026-12-01 (replaced by note-1): May Moss water? | Source: note-0', 'NOT READ', 'the shelf', 'Ask more: ask more']) { const i = all.indexOf(m, at + 1); assert.ok(i > at, `${m} in\n${all}`); at = i; }
+  assert.match(text(nothing), /Nothing decided or found about this job yet/); assert.match(text({ ...nothing, unread: ['x'] }), /Nothing found in what could be read/); assert.doesNotMatch(text({ ...nothing, unread: ['x'] }), /about this job yet/);
+  const one = text(k, 1); assert.match(one, /May Fern water/); assert.doesNotMatch(one, /Ferns|May Moss/); assert.match(one, /2 more not shown/); assert.match(one, /the shelf/); assert.match(one, /Ask more/);
+  assert.equal(text(k, ALREADY_KNOWN_LINES.all), all);
+});
+
+test('the asking tool is run with the reader\'s name and time, and gets none of our other keys', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'known-')); t.after(() => rmSync(dir, { recursive: true, force: true })); mkdirSync(join(dir, 'src/bin'), { recursive: true });
+  const env = { ...process.env, STAPLE_BRAIN_DIR: dir, STAPLE_BOARD_KEY: 'k1', PAPERCLIP_API_KEY: 'k2', STAPLE_GH_TOKEN: 'k3' }, tool = body => writeFileSync(join(dir, 'src/bin/ask-staple.mjs'), body);
+  const ask = (over = {}) => askBrain({ question: 'water "the" ferns; & $HOME', who: 'Fern', ms: 2_000, env, ...over });
+  await assert.rejects(ask(), /no copy of the Brain's asking tool/);
+  tool('console.log(JSON.stringify({ args: process.argv.slice(2), keys: [process.env.STAPLE_BOARD_KEY, process.env.PAPERCLIP_API_KEY, process.env.STAPLE_GH_TOKEN].filter(Boolean) }))');
+  assert.deepEqual(await ask(), { args: ['--as', 'Fern', '--known', '--within', '2', 'water "the" ferns; & $HOME'], keys: [] });
+  tool('console.log("not json")'); await assert.rejects(ask(), /couldn't be read/);
+  tool('console.error("broken at /home/somebody"); process.exit(1)'); await assert.rejects(ask(), e => /gave an error/.test(e.message) && !/somebody/.test(e.message));
+  tool('setInterval(() => {}, 1000)'); const s = Date.now(); await assert.rejects(ask({ ms: 100 }), /didn't answer in time/); assert.ok(Date.now() - s < 3_000);
+});
+
+test('whatever goes wrong, the brief gets a line that says so', async () => {
+  const run = (ask, over = {}) => alreadyKnownAbout({ ...about(), env: {}, ask, ...over });
+  assert.match((await run(async () => { throw new Error('it is off'); })).unread.join(), /it is off/); assert.match((await run(async () => { throw null; })).unread.join(), /couldn't be asked/);
+  for (const bad of [null, 7, {}, { now: 'x', found: [], history: [], unread: [] }, { now: [], found: [], history: [] }]) assert.match((await run(async () => bad)).unread.join(), /couldn't be read/, JSON.stringify(bad));
+  assert.match((await run(async () => nothing, { me: { ...me, name: 'Two Words' } })).unread.join(), /name/);
+});
