@@ -221,11 +221,13 @@ export function testsEnded(repo, ci) {
   if (REPOS[repo].ci === 'gate' && !/gate$/.test(ci.name ?? '')) return null;
   return ci.status === 'PASS' ? 'green' : 'red';
 }
+/** Whose own GitHub app opened the PR, for one that names no builder: a missing line is theirs to add. Null for a person's sign-in. */
+const openedBy = pr => { const who = /^([a-z]+)-wa\[bot\]$/.exec(pr.user?.login ?? '')?.[1]; return who ? who[0].toUpperCase() + who.slice(1) : null; };
 export function testsText({ pr, ci, ended }) {
   const clean = s => String(s ?? '').replace(/[@\r\n]/g, ' ').trim().slice(0, 80), red = ci.runs.filter(r => r.status === 'FAIL');
   // The gate only repeats what the others said, so it is named only when nothing else is red.
   const jobs = red.filter(r => !/gate$/.test(r.name)), list = jobs.length ? jobs : red.length ? red : [{ name: ci.name, conclusion: ci.conclusion, url: ci.url }];
-  return `@${builderOf(pr) ?? 'Marley'} tests finished on ${pr.html_url} at \`${pr.head.sha}\`: ${ended === 'green' ? 'all green.' : `red.\n${list.map(r => `- ${clean(r.name)}${r.conclusion && r.conclusion !== 'failure' ? ` (${clean(r.conclusion).replace('_', ' ')})` : ''}: ${r.url}`).join('\n')}`}`;
+  return `@${builderOf(pr) ?? openedBy(pr) ?? 'Marley'} tests finished on ${pr.html_url} at \`${pr.head.sha}\`: ${ended === 'green' ? 'all green.' : `red.\n${list.map(r => `- ${clean(r.name)}${r.conclusion && r.conclusion !== 'failure' ? ` (${clean(r.conclusion).replace('_', ' ')})` : ''}: ${r.url}`).join('\n')}`}`;
 }
 
 /** GH-506: tells each open PR's builder once how the tests on its newest commit ended, and again only if a re-run ends the other way.
