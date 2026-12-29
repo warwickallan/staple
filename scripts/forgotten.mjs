@@ -187,7 +187,7 @@ export function report({ chats, unread, board, boardError, orders = null, orders
     ...part('Looks like more than one ask, but the replies name one card', several.map(a => `- ${time(a.at)}, ${a.chat.name}, ${a.card}: ${a.chat.hidden ? '(private chat, words left out)' : clip(a.words)}`), 'None.'),
     ...(orders ? part("Warwick's words on a card, not in the decisions list", [...orders.lost.map(o => `- ${o.card.identifier}: ${hides(o.card) ? '(private, words left out)' : `"${clip(o.words)}"`}`), ...(orders.inRules ? [`(${orders.inRules} more are in the house rules.)`] : [])], 'None.')
       : ['', "## Warwick's words on a card, not in the decisions list", `NOT checked: ${ordersError}`]),
-    ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on} until ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
+    ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on} until ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
       : ['', '## Waits set more than a day ahead', "NOT known: the board check's last pass has no list of waits."]),
     ...(board ? [
       ...part(`In progress, nothing for ${STILL_DAYS} days`, board.still.map(c => card(c, ` (last moved ${time(c.moved)})`)), 'None.'),

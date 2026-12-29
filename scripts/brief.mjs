@@ -673,7 +673,7 @@ export async function runWait(cardRef, { on, until, why, ...depsOverrides } = {}
     }
   }
   const warwick = names.some(n => n.kind === 'warwick'), hours = /^\+?(\d+(?:\.\d+)?) ?(m|min|minutes?|h|hours?)$/i.exec(String(until ?? '').trim());
-  // The time is when to look again, not how long the work takes, so hours are the plain way to give it. Rounded up to the minute the line shows.
+  // The time is when to look again, not how long the work takes, so hours are the plain way to give it. Rounded up to the minute the line shows, so 24h can be up to a minute more than a day.
   const when = until === undefined ? null : hours ? Math.ceil((now + Number(hours[1]) * (/^m/i.test(hours[2]) ? 60_000 : 3_600_000)) / 60_000) * 60_000 : readWhen(until, now);
   if (until === undefined) {
     if (!warwick || names.length > 1) return refuse('--until says when to look again, such as 2h. Only a question to Warwick in the Staple App needs none');
@@ -685,7 +685,7 @@ export async function runWait(cardRef, { on, until, why, ...depsOverrides } = {}
   const line = `Waiting on ${names.map(n => n.name).join(' and ')}${when === null ? '' : ` until ${sayWhen(when)}`}: ${reason}`;
   if (readWaits(line, ctx.agents, now).length !== 1) return refuse('the board check couldn\'t read that line back');
   if (warwick) notes.push('Nobody chases Warwick: when the time comes, whoever holds this card looks again.');
-  if (when - now > 86_400_000) notes.push('That is more than a day away. The time is when to look again, not how long the work takes: make it hours, unless it waits for something with a real clock.');
+  if (when - now > 86_460_000) notes.push('That is more than a day away. The time is when to look again, not how long the work takes: make it hours, unless it waits for something with a real clock.');
   // On a blocked card the board keeps its own field for this. A key that may not fill it in still leaves the comment.
   let posted = false;
   if (card.status === 'blocked') try {

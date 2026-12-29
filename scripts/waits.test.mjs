@@ -194,7 +194,7 @@ test('the report names each kind, and GitHub is asked for an issue or PR once a 
 });
 
 // brief.mjs wait
-function desk({ status = 'in_progress', refuse = 0, github = {}, approvals = [] } = {}) {
+function desk({ status = 'in_progress', refuse = 0, github = {}, approvals = [], now = NOW } = {}) {
   const writes = [], cards = { 'STA-1': { id: 'c1', identifier: 'STA-1', status }, 'STA-2': { id: 'c2', identifier: 'STA-2', status: 'todo' }, 'STA-3': { id: 'c3', identifier: 'STA-3', status: 'done' } };
   const fetchImpl = async (url, init = {}) => {
     const path = new URL(url).pathname.replace('/api', ''), reply = (s, b) => new Response(JSON.stringify(b), { status: s });
@@ -205,7 +205,7 @@ function desk({ status = 'in_progress', refuse = 0, github = {}, approvals = [] 
     const c = cards[path.split('/')[2]]; return c ? reply(200, c) : reply(404, {});
   };
   const ghReader = async ref => github[`${ref.fullRepo}#${ref.number}`] ?? { ok: false, kind: 'missing', message: 'missing' };
-  const deps = { fetchImpl, ghReader, token: 'k', board: 'http://127.0.0.1:1', env: {}, clock: { now: () => NOW } };
+  const deps = { fetchImpl, ghReader, token: 'k', board: 'http://127.0.0.1:1', env: {}, clock: { now: () => now } };
   return { writes, deps, wait: (card, x) => runWait(card, { ...deps, on: 'Pax', until: '30 December, 18:00Z', why: 'which day?', ...x }) };
 }
 const LINE = 'Waiting on Pax until 30 December 2026, 18:00Z: which day?';
@@ -215,7 +215,7 @@ test("one command writes the line, with its year, and on a blocked card in the b
   const b = desk({ status: 'blocked' }); await b.wait('STA-1'); assert.deepEqual(b.writes, [['PATCH', '/issues/c1', { unblockDescriptor: { owner: { agentId: 'keel' }, action: LINE }, comment: LINE }]]);
   const no = desk({ status: 'blocked', refuse: 403 }); assert.equal((await no.wait('STA-1')).ok, true); assert.deepEqual(no.writes[1], ['POST', '/issues/c1/comments', { body: LINE }], "a key that can't fill the field in still writes the comment");
   for (const [until, want] of [['2h', '15:00Z'], ['+90 min', '14:30Z'], ['1.5 hours', '14:30Z']]) { const r = await desk().wait('STA-1', { until }); assert.equal(r.line, `Waiting on Pax until 29 December 2026, ${want}: which day?`); assert.deepEqual(r.notes, []); }
-  assert.match((await desk().wait('STA-1', { until: '26h' })).text, /more than a day away.*not how long the work takes/); assert.match((await desk().wait('STA-1', { until: '0h' })).text, /already passed/);
+  assert.deepEqual((await desk({ now: NOW + 1000 }).wait('STA-1', { until: '24h' })).notes, []); assert.match((await desk().wait('STA-1', { until: '26h' })).text, /more than a day away.*not how long the work takes/); assert.match((await desk().wait('STA-1', { until: '0h' })).text, /already passed/);
   await assert.rejects(desk({ status: 'blocked', refuse: 500 }).wait('STA-1'), /HTTP 500/);
   const out = []; const c = desk(); assert.equal(await brief(['wait', 'STA-1', '--on', 'pax', '--until', '30 December, 18:00Z', '--why', 'which day?'], c.deps, { write: t => out.push(t) }), 0); assert.match(out.join(''), /^Written on STA-1: Waiting on Pax until/);
   await assert.rejects(brief(['wait', 'STA-1', '--on', 'Pax'], c.deps), /usage: brief\.mjs wait/);

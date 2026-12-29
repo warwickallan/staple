@@ -109,7 +109,7 @@ test('only new words on a card touched since then are looked at, once each, and 
 
 test('a wait set more than a day ahead is listed, a shorter one is not, and no list from the board check is said plainly', (t) => {
   const at = (waits) => /more than a day ahead\n([^#]*)\n\n##/.exec(report({ chats: [], unread: [], board: null, waits, now: NOW, hours: 24 }).text)[1], w = (card, set, until) => ({ card, on: 'Fern', set, until });
-  assert.equal(at([w('STA-2', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z'), w('STA-1', '2026-12-20T10:00:00Z', '2026-12-21T11:00:00Z'), w('STA-3', '2026-12-20T10:00:00Z', '2026-12-21T10:00:00Z')]), '- STA-1 waits on Fern until 2026-12-21 11:00Z, set 2026-12-20 10:00Z\n- STA-2 waits on Fern until 2026-12-25 10:00Z, set 2026-12-20 10:00Z');
+  assert.equal(at([w('STA-2', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z'), w('STA-1', '2026-12-20T10:00:00Z', '2026-12-21T11:00:00Z'), w('STA-3', '2026-12-20T10:00:01Z', '2026-12-21T10:01:00Z')]), '- STA-1 waits on Fern until 2026-12-21 11:00Z, set 2026-12-20 10:00Z\n- STA-2 waits on Fern until 2026-12-25 10:00Z, set 2026-12-20 10:00Z');
   assert.equal(at([]), 'None.'); assert.match(at(null), /NOT known/);
 });
 
