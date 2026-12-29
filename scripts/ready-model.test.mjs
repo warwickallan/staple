@@ -39,7 +39,7 @@ const send = (url, b, more = {}) => fetch(url, { method: 'POST', headers: { 'Con
 // to go finishes its answer first and takes `unload_s` to leave. `clash` notes every moment when two models were loaded or loading together,
 // not counting the tiny one.
 async function fakeOllama(t) {
-  const o = { load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true };
+  const o = { load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true, miss: 0 };
   const both = () => { const m = new Set([...o.loaded.keys(), ...o.loading].filter((n) => n !== TINY)); if (m.size > 1) o.clash.push([...m]); };
   const drop = (list, m) => list.splice(list.indexOf(m), 1);
   o.sweep = () => { for (const [m, v] of o.loaded) if (v.until < secs() && !o.answering.includes(m)) o.loaded.delete(m); };
@@ -50,6 +50,7 @@ async function fakeOllama(t) {
     const say = (v, code = 200) => { r.writeHead(code, { 'Content-Type': 'application/json' }); r.end(JSON.stringify(v)); };
     if (!o.up) return say({}, 503);
     o.sweep();
+    if (q.method === 'GET' && o.miss > 0) { o.miss--; return say({}, 503); }
     if (q.method === 'GET') return say({ models: [...o.loaded.keys()].map((name) => ({ name, size_vram: (SIZE[name] ?? 1000) * 2 ** 20, expires_at: String(o.loaded.get(name).until) })) });
     const b = JSON.parse(text), m = norm(b.model); o.calls.push({ path: q.url, ...b });
     if (b.keep_alive === 0) { while (o.answering.includes(m)) await sleep(0.01); if (!o.going.has(m)) o.going.set(m, sleep(o.unload_s).then(() => { o.loaded.delete(m); o.going.delete(m); })); await o.going.get(m); return say({}); }
@@ -349,6 +350,34 @@ test('Ollama restarting brings the model back, but not during a game', async (t)
   await x.ready(); await restart(); assert.ok(x.seen.includes('unknown')); await x.ready();
   x.game(true); await x.until(() => !x.o.has(READY), 1); await restart();
   await x.never(x.here, 1.2);
+});
+
+// These take the looks one at a time.
+const byHand = async (x) => { x.gate.card.stop(); await sleep(0.15); return async (miss = 0) => { x.o.miss = miss; await x.gate.card.tick(); x.o.miss = 0; return x.gate.card.show().state; }; };
+
+test('two looks that Ollama does not answer change nothing, and the third does', async (t) => {
+  const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x);
+  for (let i = 0; i < 3; i++) { assert.deepEqual([await look(1), await look(1), await look()], ['ready', 'ready', 'ready']); assert.ok(x.o.has(READY)); }
+  assert.equal(x.o.loadsOf(READY), 1); assert.ok(!x.seen.includes('unknown'));
+  await look(1); await look(1);
+  assert.equal(await look(1), 'unknown'); assert.equal(x.gate.card.show().reason, "can't read Ollama");
+  await x.until(() => !x.o.has(READY), 1);
+});
+
+test('a look that Ollama does not answer does not break off a load, or take a job\'s turn', async (t) => {
+  const x = await setUp(t); x.o.load_s = 1; await x.until(() => x.o.loading.includes(READY)); const look = await byHand(x);
+  assert.equal(await look(1), 'loading'); assert.equal(await look(1), 'loading');
+  await x.until(() => x.o.has(READY)); assert.equal(await look(), 'ready'); assert.equal(x.o.loadsOf(READY), 1);
+  await x.turn('job'); await x.until(async () => { await look(); return (await x.turn('job')).go; });
+  assert.equal(await look(1), 'job'); assert.equal((await x.turn('job')).go, true);
+  x.blind = true; assert.equal(await look(1), 'unknown');     // but not when the card can't be read either
+});
+
+test('a game, a guard that cannot be read or JARVIS short of room is acted on at once, though Ollama does not answer', async (t) => {
+  for (const [breaks, state] of [[(x) => x.game(true), 'game'], [(x) => fs.rmSync(x.at('guard-state.json')), 'unknown'], [(x) => { x.blind = true; }, 'unknown'], [(x) => { x.other = 11000; }, 'unknown']]) {
+    const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x);
+    breaks(x); assert.equal(await look(1), state); await x.until(() => !x.o.has(READY), 1);
+  }
 });
 
 test("a card, guard or setting that can't be read unloads it, keeps it off, and says so in one place", async (t) => {
