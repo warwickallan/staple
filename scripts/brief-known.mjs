@@ -9,7 +9,8 @@ import { join } from 'node:path';
 
 const DEFAULT_BRAIN = 'C:/Paperclip/Projects/brain';
 // A brief at start-up has nine seconds for everything (card-brief.mjs), so the asking gets what the board and GitHub left of `inAll`.
-export const KNOWN_LIMITS = Object.freeze({ inAll: 6_500, ask: 4_500, least: 1_000, spare: 900, outcome: 600, line: 230 });
+// Somebody who asks for a brief by hand has no such limit, so there the Brain gets the time it needs: it answers in 1 to 7 seconds, and was given up on after 4.5.
+export const KNOWN_LIMITS = Object.freeze({ inAll: 6_500, ask: 4_500, askByHand: 20_000, least: 1_000, spare: 900, outcome: 600, line: 230 });
 /** How many items to show: every one, or no part at all. A number shows that many. */
 export const ALREADY_KNOWN_LINES = Object.freeze({ all: Infinity, none: -1 });
 const flat = v => String(v ?? '').replace(/\s+/g, ' ').trim();
@@ -40,10 +41,12 @@ export function askBrain({ question, who, ms, env, run = execFile, fileExists = 
 }
 
 /** { now, found, history, unread, more } for the brief, or null when this card isn't one to ask about. It never throws. */
-export async function alreadyKnownAbout({ outcome, env = process.env, ask = askBrain, spentMs = 0, ...about }) {
+export async function alreadyKnownAbout({ outcome, env = process.env, ask = askBrain, spentMs = 0, patient = false, ...about }) {
   if (!mayAsk(about)) return null;
-  const who = String(about.me.name ?? ''), question = questionFor(about.card.title, outcome), ms = Math.min(KNOWN_LIMITS.ask, KNOWN_LIMITS.inAll - Math.max(0, spentMs));
-  const more = `node ${(env.STAPLE_BRAIN_DIR?.trim() || DEFAULT_BRAIN).replace(/\\/g, '/')}/src/bin/ask-staple.mjs --as ${who} "<your question>"`, empty = { now: [], found: [], history: [], more };
+  const who = String(about.me.name ?? ''), question = questionFor(about.card.title, outcome), ms = patient ? KNOWN_LIMITS.askByHand : Math.min(KNOWN_LIMITS.ask, KNOWN_LIMITS.inAll - Math.max(0, spentMs));
+  const more = `node ${(env.STAPLE_BRAIN_DIR?.trim() || DEFAULT_BRAIN).replace(/\\/g, '/')}/src/bin/ask-staple.mjs --as ${who} "<your question>"`;
+  // Not "nothing is known": it wasn't asked. The command has the question in it, so asking by hand is one paste.
+  const empty = { now: [], found: [], history: [], more: more.replace('<your question>', () => questionFor(about.card.title).replace(/["`$\\]/g, '') || '<your question>'), failed: true };
   if (!question || !/^[A-Za-z][A-Za-z0-9-]*$/.test(who)) return { ...empty, unread: ["Staple's Brain: this seat's name or this card's title can't be used to ask it"] };
   if (ms < KNOWN_LIMITS.least) return { ...empty, unread: ["Staple's Brain: the board and GitHub took too long to leave time for it"] };
   try {
@@ -54,7 +57,7 @@ export async function alreadyKnownAbout({ outcome, env = process.env, ask = askB
 }
 
 /** The part as lines. What came from elsewhere is `{ quote, max }`, for brief.mjs to quote as it does everything else. `items`: how many to show, best first. */
-export function knownLines({ now, found, history, unread, more }, items = ALREADY_KNOWN_LINES.all) {
+export function knownLines({ now, found, history, unread, more, failed }, items = ALREADY_KNOWN_LINES.all) {
   const lines = ['7. Already known about this (sources, not a yes; open one before you rely on it):'], total = now.length + found.length + history.length;
   let left = items;
   const quote = (text, max = KNOWN_LIMITS.line) => ({ quote: flat(text), max });
@@ -68,6 +71,6 @@ export function knownLines({ now, found, history, unread, more }, items = ALREAD
   if (!total) lines.push(unread.length ? '   Nothing found in what could be read.' : "   Nothing close to this job was found. Open cards aren't searched.");
   if (total > items) lines.push(`   [cut to fit: ${total - Math.max(0, items)} more not shown]`);
   if (unread.length) lines.push('   NOT READ:', ...unread.map(u => quote(u, 300)));
-  lines.push(`   Ask more: ${more}`);
+  lines.push(`   ${failed ? 'Ask it yourself before you start' : 'Ask more'}: ${more}`);
   return lines;
 }

@@ -70,3 +70,9 @@ test('whatever goes wrong, the brief gets a line that says so', async () => {
   for (const bad of [null, 7, {}, { now: 'x', found: [], history: [], unread: [] }, { now: [], found: [], history: [] }]) assert.match((await run(async () => bad)).unread.join(), /couldn't be read/, JSON.stringify(bad));
   assert.match((await run(async () => nothing, { me: { ...me, name: 'Two Words' } })).unread.join(), /name/);
 });
+
+test('asked by hand it waits as long as the Brain needs; when that fails it says so and gives the command, question and all', async () => {
+  const ms = []; await alreadyKnownAbout({ ...about(), env: {}, patient: true, spentMs: 6_000, ask: async a => { ms.push(a.ms); return nothing; } }); assert.deepEqual(ms, [KNOWN_LIMITS.askByHand]); assert.ok(ms[0] >= 15_000);
+  const off = text(await alreadyKnownAbout({ ...about({ title: 'GH-7: Water "the" $ferns' }), env: {}, ask: async () => { throw new Error('no reply'); } }));
+  assert.match(off, /NOT READ:\n.*no reply\n   Ask it yourself before you start: node .*ask-staple\.mjs --as Fern "Water the ferns"$/); assert.doesNotMatch(off, /Nothing close/);
+});

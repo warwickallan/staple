@@ -5,7 +5,7 @@
 //   node scripts/brief.mjs serves <card> <point> "<what I'm about to do>" [--json]
 //   node scripts/brief.mjs finish <card> [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]
 //   node scripts/brief.mjs finish <card> --proof "<what was seen, and where>" --log "..."   closes a card that has no finish points
-//   node scripts/brief.mjs wait <card> --on <who, card, issue or PR> --until <2h, or "30 December, 18:00Z"> --why "<what for>"   says what a card waits for (GH-524)
+//   node scripts/brief.mjs wait <card> --on <who, card, issue or PR> --why "<what for>" [--until <2h, or "30 December, 18:00Z">]   says what a card waits for (GH-524)
 //   node scripts/brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]
 // Options: [--as <you>] [--board <url>] [--company <id>] [--key <file>] [--projects-dir <dir>]
 // Auth: --as <you> finds your own board key in your own folder (only ever use your own name). Otherwise: --key <file>, STAPLE_BOARD_KEY_FILE, PAPERCLIP_API_KEY_FILE, PAPERCLIP_KEY_FILE,
@@ -19,6 +19,7 @@ import { pathToFileURL } from 'node:url';
 import { ALREADY_KNOWN_LINES, alreadyKnownAbout, knownLines } from './brief-known.mjs';
 import { DEFAULT_AGENT_ROOT, DEFAULT_BOARD, ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
+import { closingTexts, leftOff, live, saysOff, SAY_WHO, switchedOnBy } from './closing-rule.mjs';
 import { readOn, readWaits, readWhen, sayWhen } from './waits.mjs';
 
 export { DEFAULT_AGENT_ROOT, DEFAULT_BOARD, parseBoardUrl };
@@ -443,6 +444,7 @@ function createDeps(overrides = {}) {
     ghReader: overrides.ghReader ?? null,
     company: overrides.company ?? null,
     askKnown: overrides.askKnown,
+    patient: overrides.patient ?? false,
   };
 }
 
@@ -511,7 +513,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
     elapsedMs: Math.max(0, deps.clock.now() - startedMs),
   };
   if (!withKnown) return brief;
-  const alreadyKnown = await alreadyKnownAbout({ card, project: card.project ?? projectState.body, projectUnread: Boolean(card.projectId && !card.project && !projectState.ok), linkedRepo: ghRef?.fullRepo ?? null, outcome: brief.taskFor.issueOutcome ?? brief.taskFor.cardOutcome, me: ctx.me, env: deps.env, ask: deps.askKnown, spentMs: deps.clock.now() - startedMs });
+  const alreadyKnown = await alreadyKnownAbout({ card, project: card.project ?? projectState.body, projectUnread: Boolean(card.projectId && !card.project && !projectState.ok), linkedRepo: ghRef?.fullRepo ?? null, outcome: brief.taskFor.issueOutcome ?? brief.taskFor.cardOutcome, me: ctx.me, env: deps.env, ask: deps.askKnown, patient: deps.patient, spentMs: deps.clock.now() - startedMs });
   return { ...brief, ...(alreadyKnown ? { alreadyKnown } : {}), elapsedMs: Math.max(0, deps.clock.now() - startedMs) };
 }
 
@@ -792,17 +794,21 @@ export async function runWait(cardRef, { on, until, why, ...depsOverrides } = {}
       if (!got.ok) notes.push(`I couldn't check ${n.name}: ${got.message}.`);
     }
   }
-  const warwick = names.some(n => n.kind === 'warwick'), hours = /^\+?(\d+(?:\.\d+)?) ?(m|min|minutes?|h|hours?)$/i.exec(String(until ?? '').trim());
+  const warwick = names.some(n => n.kind === 'warwick');
+  let asked = false;
+  if (until === undefined && warwick && names.length === 1) {
+    const { body } = await boardRequest(deps.fetchImpl, `${at}${encodeURIComponent(card.id)}/approvals`, deps.token);
+    asked = body.some(a => a.status === 'pending');
+    if (!asked) return refuse('no question for Warwick is open on this card in the Staple App. Ask it there first, once, or, if Warwick only has to do something, say when to look again with --until');
+  }
+  // Nobody has to make a date up: with none given, it is looked at again in a day.
+  if (until === undefined && !asked) until = '24h';
+  const hours = /^\+?(\d+(?:\.\d+)?) ?(m|min|minutes?|h|hours?)$/i.exec(String(until ?? '').trim());
   // The time is when to look again, not how long the work takes, so hours are the plain way to give it. Rounded up to the minute the line shows, so 24h can be up to a minute more than a day.
   const when = until === undefined ? null : hours ? Math.ceil((now + Number(hours[1]) * (/^m/i.test(hours[2]) ? 60_000 : 3_600_000)) / 60_000) * 60_000 : readWhen(until, now);
-  if (until === undefined) {
-    if (!warwick || names.length > 1) return refuse('--until says when to look again, such as 2h. Only a question to Warwick in the Staple App needs none');
-    const { body: asked } = await boardRequest(deps.fetchImpl, `${at}${encodeURIComponent(card.id)}/approvals`, deps.token);
-    if (!asked.some(a => a.status === 'pending')) return refuse('no question for Warwick is open on this card in the Staple App. Ask it there first, once, or, if Warwick only has to do something, say when to look again with --until');
-  }
   if (until !== undefined && when === null) return refuse(`I can't read "${until}" as a time. Write it as 2h, or as "30 December, 18:00Z" for something with a real clock`);
   if (when !== null && when <= now) return refuse(`${sayWhen(when)} has already passed`);
-  const line = `Waiting on ${names.map(n => n.name).join(' and ')}${when === null ? '' : ` until ${sayWhen(when)}`}: ${reason}`;
+  const line = `Waiting on ${names.map(n => n.name).join(' and ')}: ${reason}${when === null ? '' : `${/[.!?]$/.test(reason) ? '' : '.'} Looked at again on ${sayWhen(when)} if nothing has happened.`}`;
   if (readWaits(line, ctx.agents, now).length !== 1) return refuse('the board check couldn\'t read that line back');
   if (warwick) notes.push('Nobody chases Warwick: when the time comes, whoever holds this card looks again.');
   if (when - now > 86_460_000) notes.push('That is more than a day away. The time is when to look again, not how long the work takes: make it hours, unless it waits for something with a real clock.');
@@ -1106,6 +1112,16 @@ async function noteFinished({ deps, brief }, res) {
     return say(`Its issue ${brief.taskFor.linkedRef} closes by itself once this card is done.`);
   } catch (e) { return say(`I couldn't write on the card that this check passed (${e.message}), so ${brief.taskFor.linkedRef} won't close by itself. Run this again.`); }
 }
+/** What this close says is still off with no open card named for it: in the log line, the proof given, or the last thing written on the card. */
+async function stillOff({ deps, brief }, given) {
+  const id = brief.card.identifier, last = brief.comments.filter(c => !String(c.body ?? '').startsWith('Finish check passed: ')), texts = [...given, ...closingTexts(last)], answers = [...given, ...closingTexts(last, Infinity, Infinity)];
+  const named = new Set([...texts.flatMap(saysOff).flatMap(x => x.cards), ...(switchedOnBy(answers)?.cards ?? [])].filter(x => x !== id)), known = [{ identifier: id, status: 'cancelled' }];
+  for (const x of named) try {
+    const c = (await boardRequest(deps.fetchImpl, `${deps.baseUrl}/api/issues/${encodeURIComponent(x)}`, deps.token)).body;
+    known.push({ identifier: x, status: ['done', 'cancelled'].includes(c.status) ? 'cancelled' : c.status });
+  } catch (e) { if (![403, 404].includes(e.status)) throw e; if (e.status === 403) known.push({ identifier: x, status: 'todo' }); }
+  return leftOff({ id, texts, answers, counts: live(known) });
+}
 async function finishCard({ deps, ctx, brief }, depsOverrides) {
   const points = brief.finishedWhen.points;
   const blockerErr = brief.readErrors?.comments ?? brief.readErrors?.goal ?? brief.readErrors?.project;
@@ -1133,6 +1149,12 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
     const why = 'this is a tool, skill or guard, and no line on the card says where it was seen in use. Write one on it, with something that can be opened: "In use: <where, and what you saw>"';
     lines.push(`CANNOT FINISH: ${why}.`);
     return { ok: false, card: brief.card.identifier, reason: 'not_in_use', points: report, missingPoints, text: lines.join('\n') };
+  }
+  // Three finished jobs sat switched off for days: each closing note said so, and named nobody who had the rest.
+  const off = await stillOff({ deps, brief }, [depsOverrides.log, proof].map(x => String(x ?? '')).filter(Boolean));
+  if (off !== null) {
+    lines.push(`CANNOT FINISH: this says something is still off, and names no open card that switches it on: "${off}". ${SAY_WHO}, and run this again.`);
+    return { ok: false, card: brief.card.identifier, reason: 'still_off', points: report, missingPoints, text: lines.join('\n') };
   }
 
   const hasLog = depsOverrides.log !== undefined && depsOverrides.log !== null;
@@ -1377,10 +1399,10 @@ export async function main(argv, depsOverrides = {}, out = process.stdout, err =
   if (opts.agent) { if (pos.length) throw new Error('usage: brief.mjs --agent <name> [--card <card>] [--json]'); res = await runAgentBriefs(opts.agent, { ...deps, card: opts.card ?? deps.card }); }
   else if (pos[0] === 'serves') { if (pos.length < 4) throw new Error('usage: brief.mjs serves <card> <point> "<what I\'m about to do>" [--json]'); res = await runServes(pos[1], pos[2], pos.slice(3).join(' '), deps); }
   else if (pos[0] === 'finish') { if (pos.length !== 2) throw new Error('usage: brief.mjs finish <card> [--proof "<what was seen, and where>"] [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]'); res = await runFinish(pos[1], { ...deps, ...(opts.log !== undefined ? { log: opts.log } : {}), ...(opts.proof !== undefined ? { proof: opts.proof } : {}) }); }
-  else if (pos[0] === 'wait') { if (pos.length !== 2 || opts.on === undefined || opts.why === undefined) throw new Error('usage: brief.mjs wait <card> --on <who, card, issue or PR> --until <2h, or "30 December, 18:00Z"> --why "<what for>" [--json]'); res = await runWait(pos[1], { ...deps, on: opts.on, why: opts.why, ...(opts.until !== undefined ? { until: opts.until } : {}) }); }
+  else if (pos[0] === 'wait') { if (pos.length !== 2 || opts.on === undefined || opts.why === undefined) throw new Error('usage: brief.mjs wait <card> --on <who, card, issue or PR> --why "<what for>" [--until <when to look again: 2h, or "30 December, 18:00Z"; a day from now if you leave it out>] [--json]'); res = await runWait(pos[1], { ...deps, on: opts.on, why: opts.why, ...(opts.until !== undefined ? { until: opts.until } : {}) }); }
   else if (pos[0] === 'unlogged') { if (pos.length !== 1) throw new Error('usage: brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]'); res = await runUnlogged({ ...deps, ...(opts.days !== undefined ? { days: opts.days } : {}) }); }
-  else if (pos.length === 1) res = await runBrief(pos[0], { ...deps, comments: opts.full ? 'all' : 'newest' });
-  else throw new Error('usage: brief.mjs <card> [--full] | --agent <name> | serves <card> <point> "<work>" | finish <card> [--proof "..."] [--log "..."] | wait <card> --on <who> --until <when> --why "..." | unlogged [--days N] [--json]');
+  else if (pos.length === 1) res = await runBrief(pos[0], { patient: true, ...deps, comments: opts.full ? 'all' : 'newest' });
+  else throw new Error('usage: brief.mjs <card> [--full] | --agent <name> | serves <card> <point> "<work>" | finish <card> [--proof "..."] [--log "..."] | wait <card> --on <who> --why "..." [--until <when>] | unlogged [--days N] [--json]');
   if (opts.json) out.write(`${JSON.stringify(as ? { as, ...res } : res, null, 2)}\n`);
   else (res.ok ? out : err).write(`${res.text ?? res.error}\n`);
   return res.ok ? 0 : 1;

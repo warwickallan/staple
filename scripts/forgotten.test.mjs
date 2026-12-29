@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { asksIn, main, quotesOf, readChat, readDecisions, recorded, report, stoppedCards, typed, unrecorded } from './forgotten.mjs';
+import { asksIn, main, quotesOf, readChat, readDecisions, recorded, report, stoppedCards, typed, unrecorded, unnamedAnswers } from './forgotten.mjs';
 
 const NOW = Date.now(), HOUR = 3_600_000, DAY = 24 * HOUR;
 const ago = (ms) => new Date(NOW - ms).toISOString();
@@ -107,9 +107,24 @@ test('only new words on a card touched since then are looked at, once each, and 
   assert.deepEqual([r.lost.map(o => [o.card.id, o.words]), r.inRules, read], [[['a', 'paint the shed door green'], ['b', 'a new card for the pond']], 1, ['a', 'b']]);
 });
 
+test('an answered question no decision note names is listed, with its words only when its card is open to all', async () => {
+  const ask = (id, o = {}) => ({ id: `${id}-1111-2222`, type: 'request_board_approval', status: 'approved', decidedAt: ago(9 * DAY), requestedByAgentId: 'x', payload: { title: `Paint the ${id}?` }, ...o });
+  const on = { aaaa1111: [{ id: 'p' }], bbbb1111: [{ id: 'r' }], cccc1111: [], dddd1111: [{ id: 'p' }, { id: 'r' }], eeee1111: [{ id: 'unknown' }] };
+  const go = (approvals, decisions = ['# x']) => unnamedAnswers({ approvals, decisions, agents: [{ id: 'x', name: 'Fern' }], cards: [{ id: 'p', identifier: 'STA-1', title: 'Shed', visibility: 'open' }, { id: 'r', identifier: 'STA-7', title: 'House', visibility: 'private' }], cardsOf: async a => on[a.id.slice(0, 8)] ?? [{ id: 'p' }] });
+  const all = await go(Object.keys(on).map(k => ask(k)));
+  assert.deepEqual(all.map(a => a.title), ['Paint the aaaa1111?', null, null, null, null]);
+  assert.deepEqual(all[0], { id: 'aaaa1111', at: NOW - 9 * DAY, yes: true, by: 'Fern', cards: ['STA-1'], title: 'Paint the aaaa1111?' });
+  for (const note of ['proof: approval AAAA1111-1111-2222', 'answered in approval aaaa1111.']) assert.deepEqual(await go([ask('aaaa1111')], [note]), [], note);
+  assert.equal((await go([ask('aaaa1111')], ['commit 9aaaa1111f'])).length, 1, 'part of a longer number is not its name');
+  for (const o of [{ status: 'pending', decidedAt: null }, { payload: { kind: 'device', title: 'A phone' } }, { type: 'hire_agent' }]) assert.deepEqual(await go([ask('aaaa1111', o)]), []);
+  const list = (answers, answersError) => /in no decision note[^\n]*\n([^#]*)\n\n##/.exec(report({ chats: [], unread: [], board: null, answers, answersError, now: NOW, hours: 24 }).text)[1];
+  assert.match(list([all[0], all[1]]), /, yes, STA-1, asked by Fern, approval aaaa1111: Paint the aaaa1111\?\n- .*, STA-7, .* bbbb1111: \(words left out/);
+  assert.equal(list([]), 'None.'); assert.equal(list(null, 'off'), 'NOT checked: off');
+});
+
 test('a wait set more than a day ahead is listed, a shorter one is not, and no list from the board check is said plainly', (t) => {
   const at = (waits) => /more than a day ahead\n([^#]*)\n\n##/.exec(report({ chats: [], unread: [], board: null, waits, now: NOW, hours: 24 }).text)[1], w = (card, set, until) => ({ card, on: 'Fern', set, until });
-  assert.equal(at([w('STA-2', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z'), w('STA-1', '2026-12-20T10:00:00Z', '2026-12-21T11:00:00Z'), w('STA-3', '2026-12-20T10:00:01Z', '2026-12-21T10:01:00Z')]), '- STA-1 waits on Fern until 2026-12-21 11:00Z, set 2026-12-20 10:00Z\n- STA-2 waits on Fern until 2026-12-25 10:00Z, set 2026-12-20 10:00Z');
+  assert.equal(at([w('STA-2', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z'), w('STA-1', '2026-12-20T10:00:00Z', '2026-12-21T11:00:00Z'), w('STA-3', '2026-12-20T10:00:01Z', '2026-12-21T10:01:00Z')]), '- STA-1 waits on Fern, looked at again 2026-12-21 11:00Z, set 2026-12-20 10:00Z\n- STA-2 waits on Fern, looked at again 2026-12-25 10:00Z, set 2026-12-20 10:00Z');
   assert.equal(at([]), 'None.'); assert.match(at(null), /NOT known/);
 });
 
@@ -175,9 +190,9 @@ test("the list shows unrecorded words, hides a private card's, and says so in Bu
   const fetchImpl = async (url) => (/comments$/.test(url) ? { ok: true, status: 200, json: async () => (/\/(p|r)\//.test(url) ? [{ authorAgentId: 'x', createdAt: ago(HOUR), body: words }] : []) } : { ...await board(url), text: async () => JSON.stringify(/agents\/me/.test(url) ? { companyId: 'c' } : cards.map(c => ({ ...c, updatedAt: ago(HOUR) }))) });
   const go = (args, extra = {}) => main(['--key', key, ...args], { root, out, decisions, rules, sync, now: NOW, env: {}, fetchImpl, say: () => {}, post: (s) => posts.push(s), ...extra }), text = () => readFileSync(join(out, readdirSync(out).find(f => f.endsWith('.md'))), 'utf8');
   assert.equal(await go([]), 0); assert.deepEqual(posts, []); assert.match(text(), /- STA-1: "plant the roses by the wall"\n- STA-7: \(private, words left out\)/);
-  assert.equal(await go(['--tell', 'Fern']), 0); assert.equal(posts.length, 1); assert.match(posts[0], /^@Marley the daily list .* ready\. 3 of 5 messages .* 2 of Warwick's words on cards not in/); assert.doesNotMatch(posts[0], /roses|shed|Zebra/);
+  assert.equal(await go(['--tell', 'Fern']), 0); assert.equal(posts.length, 1); assert.match(posts[0], /0 answered questions in no decision note\./); assert.match(posts[0], /^@Marley the daily list .* ready\. 3 of 5 messages .* 2 of Warwick's words on cards not in/); assert.doesNotMatch(posts[0], /roses|shed|Zebra/);
   assert.equal(await go(['--tell', 'Fern'], { decisions: join(out, 'nowhere') }), 1); assert.match(posts[1], /THE DECISIONS LIST WAS NOT CHECKED/); assert.match(text(), /NOT checked: /);
   await assert.rejects(go(['--tell', '../Fern']), /usage/); await assert.rejects(go(['--tell', 'Fern'], { post: () => { throw new Error('Buzz: down'); } }), /Buzz: down/);
-  const last = join(out, 'sync.json'); writeFileSync(last, JSON.stringify({ waits: [{ card: 'STA-9', on: 'Moss', set: ago(DAY), until: ago(-DAY) }] })); await go([], { sync: last }); assert.match(text(), /- STA-9 waits on Moss until/);
+  const last = join(out, 'sync.json'); writeFileSync(last, JSON.stringify({ waits: [{ card: 'STA-9', on: 'Moss', set: ago(DAY), until: ago(-DAY) }] })); await go([], { sync: last }); assert.match(text(), /- STA-9 waits on Moss, looked at again/);
   mkdirSync(join(out, 'empty')); assert.throws(() => readDecisions(join(out, 'empty')), /is empty/);
 });

@@ -6,6 +6,9 @@
 // GH-524: it also lists Warwick's words that are quoted on a card but aren't in the decisions list, and messages that look like more than one
 // ask when the replies name only one card, and waits set more than a day ahead. With --tell it says in Buzz, as you, that the list is ready, so a timer can run it: counts only.
 //
+// It lists every question Warwick answered on the board or in the Staple App that no note in the decisions list names, however old. It never writes the note:
+// whoever asked does, with `decisions.mjs add`.
+//
 // It reads the chat files on this PC and the board, and changes neither. The list has Warwick's own words in it, so it is
 // written to Marley's folder and nowhere else; the screen shows counts only. Private chats are listed by time and name.
 // Beside the lists, settings.json may hold { "url": the board's address, "names": { "<chat folder>": "<whose chat>" } }.
@@ -161,6 +164,17 @@ export async function unrecorded(cards, { since, comments, decisions, rules = ''
   }
   return { lost, inRules };
 }
+/** The questions Warwick answered that no note names by its id (its first eight characters are enough). Letting a phone or a screen in is not a question. `cardsOf` gives
+ *  the cards a question is on: its words are shown only when every one of them is open to all. */
+export async function unnamedAnswers({ approvals, cards, decisions, cardsOf, agents = [] }) {
+  const named = new Set(decisions.flatMap(d => d.toLowerCase().match(/\b[0-9a-f]{8}\b/g) ?? [])), gone = [];
+  for (const a of approvals) {
+    if (!a.decidedAt || !['approved', 'rejected'].includes(a.status) || a.type !== 'request_board_approval' || a.payload?.kind || named.has(a.id.slice(0, 8).toLowerCase())) continue;
+    const on = (await cardsOf(a)).map(x => cards.find(c => c.id === x.id) ?? x), open = on.length > 0 && on.every(c => c.visibility === 'open' && !PRIVATE.test(c.title ?? '')) && !PRIVATE.test(a.payload?.title ?? '');
+    gone.push({ id: a.id.slice(0, 8), at: Date.parse(a.decidedAt), yes: a.status === 'approved', by: agents.find(x => x.id === a.requestedByAgentId)?.name ?? null, cards: on.map(c => c.identifier).filter(Boolean), title: open ? String(a.payload?.title ?? '').replace(/\s+/g, ' ').trim() : null });
+  }
+  return gone.sort((a, b) => a.at - b.at);
+}
 /** Every note in the decisions list, whole. An empty list is a fault, never "nothing recorded". */
 export function readDecisions(dir) {
   const files = readdirSync(dir).filter(f => /^\d{4}-\d{2}-\d{2}.*\.md$/.test(f));
@@ -171,7 +185,7 @@ export function readDecisions(dir) {
 const time = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')}Z`;
 const clip = (s) => s.length > SHOWN ? `${s.slice(0, SHOWN)}… (${s.length} characters in all)` : s;
 
-export function report({ chats, unread, board, boardError, orders = null, ordersError = 'it was not asked for', waits = null, now, hours }) {
+export function report({ chats, unread, board, boardError, orders = null, ordersError = 'it was not asked for', answers = null, answersError = ordersError, waits = null, now, hours }) {
   const missed = chats.flatMap(c => c.asks.filter(a => !a.card && enough(a.words)).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
   const all = chats.flatMap(c => c.asks), short = all.filter(a => !a.card && !enough(a.words)).length, named = all.filter(a => a.card).length;
   const several = chats.flatMap(c => c.asks.filter(a => a.cards?.size === 1 && a.wants > 1).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
@@ -187,7 +201,9 @@ export function report({ chats, unread, board, boardError, orders = null, orders
     ...part('Looks like more than one ask, but the replies name one card', several.map(a => `- ${time(a.at)}, ${a.chat.name}, ${a.card}: ${a.chat.hidden ? '(private chat, words left out)' : clip(a.words)}`), 'None.'),
     ...(orders ? part("Warwick's words on a card, not in the decisions list", [...orders.lost.map(o => `- ${o.card.identifier}: ${hides(o.card) ? '(private, words left out)' : `"${clip(o.words)}"`}`), ...(orders.inRules ? [`(${orders.inRules} more are in the house rules.)`] : [])], 'None.')
       : ['', "## Warwick's words on a card, not in the decisions list", `NOT checked: ${ordersError}`]),
-    ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on} until ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
+    ...(answers ? part('Answered, but in no decision note (whoever asked records it: decisions.mjs add <file> --approval <id>)', answers.map(a => `- ${time(a.at)}, ${a.yes ? 'yes' : 'no'}, ${a.cards.join(', ') || 'on no card'}${a.by ? `, asked by ${a.by}` : ''}, approval ${a.id}: ${a.title === null ? '(words left out: private, or its card could not be told)' : clip(a.title)}`), 'None.')
+      : ['', '## Answered, but in no decision note', `NOT checked: ${answersError}`]),
+    ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on}, looked at again ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
       : ['', '## Waits set more than a day ahead', "NOT known: the board check's last pass has no list of waits."]),
     ...(board ? [
       ...part(`In progress, nothing for ${STILL_DAYS} days`, board.still.map(c => card(c, ` (last moved ${time(c.moved)})`)), 'None.'),
@@ -206,32 +222,37 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
   if (words.length || !(hours > 0 && hours <= 24 * 14) || (flags.tell !== undefined && !/^[A-Za-z][A-Za-z0-9-]*$/.test(flags.tell))) throw new Error('usage: forgotten.mjs --key <your board key file> [--hours 24] [--tell <your own name>]');
   const file = join(out, 'settings.json'), settings = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
   const { chats, unread } = await readChats({ root, since: now - hours * 3_600_000, names: settings.names });
-  let board = null, boardError = null, orders = null, ordersError = null;
+  let board = null, boardError = null, orders = null, ordersError = null, answers = null, answersError = null;
   try {
     const url = parseBoardUrl(env.STAPLE_URL || settings.url || ''), token = readToken({ keyFile: flags.key, env });
-    const comments = async (c) => {
-      const r = await fetchImpl(`${url}/api/issues/${encodeURIComponent(c.id)}/comments`, { redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { Authorization: `Bearer ${token}` } });
+    const listOf = async (path, what) => {
+      const r = await fetchImpl(`${url}/api${path}`, { redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { Authorization: `Bearer ${token}` } });
       const list = r.ok ? await r.json() : null;
-      if (!Array.isArray(list)) throw new Error(`the comments of ${c.identifier} gave HTTP ${r.status}`);
+      if (!Array.isArray(list)) throw new Error(`${what} gave HTTP ${r.status}`);
       return list;
     };
+    const comments = (c) => listOf(`/issues/${encodeURIComponent(c.id)}/comments`, `the comments of ${c.identifier}`);
     const cards = await listCards({ board: url, keyFile: flags.key, env, fetchImpl });
     board = await stoppedCards(cards, { now, comments });
     try { orders = await unrecorded(cards, { since: now - hours * 3_600_000, comments, decisions: readDecisions(decisions), rules: existsSync(rules) ? readFileSync(rules, 'utf8') : '' }); } catch (e) { ordersError = e.message; }
-  } catch (e) { boardError = e.message; ordersError = e.message; }
+    try {
+      const company = `/companies/${encodeURIComponent(cards[0]?.companyId ?? '')}`;
+      answers = await unnamedAnswers({ approvals: await listOf(`${company}/approvals`, "the board's questions"), agents: await listOf(`${company}/agents`, "the board's agents"), cards, decisions: readDecisions(decisions), cardsOf: a => listOf(`/approvals/${encodeURIComponent(a.id)}/issues`, 'the cards of a question') });
+    } catch (e) { answersError = e.message; }
+  } catch (e) { boardError = e.message; ordersError = e.message; answersError = e.message; }
   let waits = null;
   try { waits = JSON.parse(readFileSync(sync, 'utf8')).waits ?? null; } catch { /* the list says it isn't known */ }
-  const r = report({ chats, unread, board, boardError, orders, waits, ordersError, now, hours });
+  const r = report({ chats, unread, board, boardError, orders, waits, ordersError, answers, answersError, now, hours });
   mkdirSync(out, { recursive: true });
   const to = join(out, `${new Date(now).toISOString().slice(0, 16).replace(':', '')}.md`);
   writeFileSync(to, r.text);
-  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} of Warwick's words on cards not in the decisions list.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
+  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} of Warwick's words on cards not in the decisions list.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
   say(counts);
   if (flags.tell) {
-    const home = `C:/Paperclip/Agents/${flags.tell}`, send = post ?? (text => buzz({ ...env, STAPLE_BUZZ_IDENTITY: `${home}/buzz-identity.txt`, STAPLE_BUZZ_DIR: 'C:/ClaudeStuff/ClaudeHP/buzz-bell' }).say(STAPLE_ROOM, text));
+    const home = `C:/Paperclip/Agents/${flags.tell}`, send = post ?? (text => buzz({ ...env, STAPLE_GH: env.STAPLE_GH ?? `node C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs ${flags.tell} gh`, STAPLE_BUZZ_IDENTITY: `${home}/buzz-identity.txt`, STAPLE_BUZZ_DIR: 'C:/ClaudeStuff/ClaudeHP/buzz-bell' }).say(STAPLE_ROOM, text));
     send(`@Marley the daily list of what may have been forgotten is ready. ${counts}`);
   }
-  return board && orders && !unread.length ? 0 : 1;
+  return board && orders && answers && !unread.length ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

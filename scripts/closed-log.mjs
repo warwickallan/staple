@@ -63,7 +63,8 @@ const WHY = { 'no-log': 'no log was found for it among the project pages', ambig
 export async function logClosings({ board, cards, projects, issueOf = () => null, agents, before = null, now, projectsDir, apply = false, log = () => {}, fs = {} }) {
   const since = before?.since ?? new Date(now - DAY).toISOString(), was = before?.seen ?? {}, seen = {}, wrote = [], failed = new Map(), logs = new Map();
   const cannot = (card, project, why) => { const k = `${project?.name ?? ''}: ${why}`; if (!failed.has(k)) failed.set(k, { project, why, cards: [] }); failed.get(k).cards.push(card.identifier); };
-  for (const card of cards) {
+  // Each line goes in at the top, so the oldest closing is written first and the newest ends up above it.
+  for (const card of [...cards].sort((a, b) => (Date.parse(a.completedAt ?? '') || 0) - (Date.parse(b.completedAt ?? '') || 0))) {
     if (card.status !== 'done' || card.visibility === 'private' || !card.completedAt || Date.parse(card.completedAt) < Date.parse(since)) { if (was[card.id]) seen[card.id] = was[card.id]; continue; }
     const last = was[card.id] ?? null, keep = lines => { seen[card.id] = { version: card.statusVersion, at: card.completedAt, lines }; };
     if (last && sameClosing(last, card)) { keep(last.lines); continue; }

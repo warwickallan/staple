@@ -1,8 +1,8 @@
 // GH-524: what a card is waiting for, read from one line on it, so a waiting job is picked up when its wait ends. Code only, no AI.
 //
-//   Waiting on <who, card, issue or PR> until <30 December 2026, 18:00Z>: <why>
+//   Waiting on <who, card, issue or PR>: <what for>. Looked at again on <30 December 2026, 18:00Z> if nothing has happened.
 //
-// The time is when to look again. It never says how long the work takes, so it is hours away, unless what is waited for has a real clock.
+// The time is when to look again. It never says how long the work takes, so it comes last (Warwick, 29 Dec 2026). "Waiting on <who> until <when>: <why>", the older way, is read too.
 // If it happens sooner, the wait ends then.
 //
 // `brief.mjs wait` writes that line, a person can type it, and board-sync.mjs reads it every pass. It stands in a comment, or in the
@@ -14,6 +14,7 @@ const WHEN = `\\d{4}-\\d{2}-\\d{2}(?:(?:T|,? )\\d{1,2}:\\d{2}(?::\\d{2}(?:\\.\\d
 // A quoted line (">") is somebody else's, or an old one, so it never counts.
 const START = '^[\\s*_-]*(?:unblock owner:[^\\n]{1,60}?\\.\\s*)?waiting on\\s+';
 const DATED = new RegExp(`${START}([^\\n]+?)\\s+until\\s+(${WHEN})\\s*[*_]*:[*_]*\\s*\\S`, 'i'), WARWICK = new RegExp(`${START}Warwick\\b`, 'i');
+const AGAIN = new RegExp(`${START}([^\\n]+?)\\s*[*_]*:[*_]*\\s+\\S[^\\n]*\\blooked at again (?:on|at) (${WHEN})(?![\\w:])`, 'i');
 const HALF_YEAR = 182 * 86_400_000;
 
 /** A date as people write it, in UTC. With no year, the one that puts it nearest to `now`; with no time, the end of that day. Null if it isn't a real date. */
@@ -50,7 +51,7 @@ export function readOn(text, agents) {
 /** Every wait written in one piece of text. `key` is the same however the same wait is written. */
 export function readWaits(text, agents, now) {
   return String(text ?? '').split(/\r?\n/).flatMap(line => {
-    const m = DATED.exec(line), until = m ? readWhen(m[2], now) : null;
+    const m = AGAIN.exec(line) ?? DATED.exec(line), until = m ? readWhen(m[2], now) : null;
     if (until !== null) { const on = readOn(m[1], agents); return on.length ? [{ on, until, key: `${on.map(o => o.name).join('+')} ${new Date(until).toISOString()}` }] : []; }
     return WARWICK.test(line) ? [{ on: [{ kind: 'warwick', name: 'Warwick' }], until: null, key: 'Warwick' }] : [];
   });

@@ -1958,6 +1958,16 @@ test('a tool, skill or guard is not finished until a line on its card says where
   assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [] }, title: 'A skill' }), isToolWork({ title: 'Garden page' })], [true, false, false], "the issue's own label decides where there is an issue");
 });
 
+test('a finish that says something is still off is refused until an open card, or a reason, is named for it', async (t) => {
+  const at = async (log, proof = SEEN, comments = []) => { const w = await noPoints(t); w.mock.state.comments.u1 = comments.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:00:0${i}.000Z`, body })); const r = await w.finish({ log, proof }); return [r.ok, r.reason ?? null, w.card().status, w.read() === w.old, r.text]; };
+  const no = await at('a gate | built | It stays off until somebody turns it on'); assert.deepEqual(no.slice(0, 4), [false, 'still_off', 'in_progress', true]);
+  assert.match(no[4], /CANNOT FINISH: this says something is still off, and names no open card that switches it on: "It stays off until somebody turns it on"\. Write on it "Switched on by:/);
+  assert.equal((await at(LOG, SEEN, ['Merged. Not live yet.']))[1], 'still_off', 'the last thing on the card counts too');
+  assert.equal((await at('a gate | built | Not live yet, WRK-99 does it'))[1], 'still_off', 'a card that is not there'); assert.equal((await at('a gate | built | Not live yet, WRK-1 does it'))[1], 'still_off', 'the card itself');
+  assert.equal((await at(LOG, SEEN, ['Merged. Not live yet.', 'Switched on by: nobody needed, it is live now']))[0], true);
+  assert.equal((await at('a gate | built | nothing'))[0], true);
+});
+
 test('a card with finish points still needs a proof for each one, whatever --proof says', async (t) => {
   const w = await noPoints(t, { description: '## Done when\n1. The page loads.\n2. It looks right.' }), res = await w.finish({ proof: SEEN, log: LOG });
   assert.equal(res.ok, false); assert.match(res.text, /each one needs its own proof line on the card/);
