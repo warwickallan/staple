@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { deadPointers, lookThrough, needsWarwick, sentencesOf } from './needs-warwick.mjs';
+import { adviceFor, deadPointers, lookThrough, needsWarwick, sentencesOf } from './needs-warwick.mjs';
 
 const lines = (text, more) => needsWarwick(text, more).map(x => x.line);
 
@@ -29,6 +29,30 @@ test("what Limits keeps for Warwick, the Limits themselves, code and lines that 
   assert.deepEqual(lines(page, { skipLimits: true }), [2, 6]); assert.deepEqual(lines(page), [2, 4, 6]);
 });
 
+test('buying, paying and renting are spending, and paying attention is not', () => {
+  for (const s of ["No pay-per-use model, no rented computer and nothing bought without Warwick's own yes.", "Buying seed needs Warwick's yes.", "A paid gardener needs Warwick's yes.", "Renting a digger waits for Warwick's yes."]) assert.deepEqual(lines(s), [], s);
+  assert.deepEqual(lines("Pay attention: planting needs Warwick's yes."), [1]);
+});
+
+test('a second-hand source counts when it says so, with its date and where the record is', () => {
+  const need = "No automatic deploys and no new CI/CD without Warwick's yes";
+  for (const s of [`${need} (11 Dec 2026, second-hand: "Warwick's yes via GPT", on the map).`, `Second-hand, 11 Dec 2026, STA-1. ${need}.`, `${need} (second-hand, 2026-12-11, Fern's chat).`]) assert.deepEqual(lines(s), [], s);
+  for (const s of [`${need} (second-hand, on the map).`, `${need} (11 Dec 2026, second-hand).`, `${need} (11 Dec 2026, on the map).`, `Second-hand, 11 Dec 2026, STA-1. The frogs came back. ${need}.`]) assert.deepEqual(lines(s), [1], s);
+});
+
+test('a line that guards live, money, keys or private data is never one to take out', () => {
+  const advice = s => needsWarwick(s).map(adviceFor);
+  for (const s of ["No automatic deploys without Warwick's yes.", "Nothing goes on live without Warwick's yes.", "The password list is shut. The shed is too. Opening it needs Warwick's yes."]) assert.deepEqual(advice(s), ['add the best source we have, and mark it second-hand if it is'], s);
+  assert.deepEqual(advice("Planting needs Warwick's yes."), ['add the source or take it out']);
+});
+
+test("a page whose paths are on another machine has them listed as not checked, never as gone", () => {
+  const there = () => false, found = text => deadPointers(text, { there });
+  assert.deepEqual(found('# Moss\nPaths below are on the Beast.\n\nYour garden is `C:\\Garden\\moss\\`, then `archive/plan.md`.'), [{ line: 4, path: 'C:\\Garden\\moss\\', elsewhere: 'Beast' }, { line: 4, path: 'archive/plan.md', why: 'is named as retired' }]);
+  // Said far down the page, or of something else, it covers nothing.
+  for (const top of ['# Moss\nThe pond is on the Beast.', `# Moss${'\n'.repeat(12)}Paths are on the Beast.`]) assert.deepEqual(found(`${top}\nRead C:/Garden/plan.md.`).map(x => x.why), ['is gone'], top);
+});
+
 test('a pointer to a file that is gone or named as retired is listed by its name alone', () => {
   const asked = [], there = p => { asked.push(p); return /gone/.test(p) ? false : /unknown/.test(p) ? null : true; };
   const dead = text => deadPointers(text, { there }).map(x => `${x.line} ${x.path} ${x.why}`);
@@ -48,6 +72,9 @@ test('every page is looked at where it is kept, a repo on its main branch, and o
   const r = lookThrough({ vault, agents, github, notes: new Set(), repos: { 'g/up': 'Moss', 'g/down': 'Ivy' } }), at = r.needs.map(x => `${x.where.replace(dir.replaceAll('\\', '/'), '')}:${x.line} ${x.owner}`);
   assert.deepEqual(at.sort(), ['/agents/Fern/CLAUDE.md:1 Fern', '/vault/Agents/Fern/contract.md:1 Fern', '/vault/Agents/Veritas/contract.md:1 Veritas', '/vault/Home.md:1 Marley', '/vault/Projects/Staple/Pond/Pond.md:1 Marley', '/vault/Skills/dig/SKILL.md:1 Silas', 'g/up AGENTS.md:1 Moss']);
   assert.deepEqual([r.unread, r.pages], [[{ where: 'g/down', why: 'HTTP 404' }], 7]);
+  put(join(vault, 'Home.md'), 'These paths are on the Beast.\nRead C:/Garden/none/plan.md.');
+  const far = lookThrough({ vault, agents, github, notes: new Set(), repos: {} });
+  assert.deepEqual([far.dead, far.elsewhere.map(x => [x.line, x.owner, x.path, x.elsewhere])], [[], [[2, 'Marley', 'C:/Garden/none/plan.md', 'Beast']]]);
   assert.ok(calls.every(c => /^repos\/g\/(?:up|down)\/(?:git\/trees\/HEAD\?recursive=1|contents\/AGENTS\.md)$/.test(c)), 'it only reads');
   assert.throws(() => lookThrough({ vault: join(dir, 'none'), agents, github, notes: new Set(), repos: {} }), /no page was found/);
 });
