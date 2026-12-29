@@ -19,3 +19,10 @@ test('only what was written around the closing counts, and one comment is the sa
   assert.deepEqual([hasWords(c('x', 1)), hasWords([c('x', 1)]), hasWords([]), hasWords(null), hasWords([c('', 1)])], [true, true, false, false, false]); assert.deepEqual(closingTexts(c('x', 1)), ['x']);
   const card = { identifier: 'STA-1' }; assert.match(whyNotClosed({ card, comments: [], elsewhere: [] }), /nothing is written/); assert.equal(whyNotClosed({ card, comments: [], elsewhere: ['Seen working.'] }), null); assert.equal(whyNotClosed({ card, comments: [] }), null, 'not looked is not the same as nothing there');
 });
+
+test('a wait is over once somebody writes after it; "not live" is not', () => {
+  const at = min => new Date(Date.parse('2026-12-20T10:00:00Z') + min * 60_000).toISOString(), card = { identifier: 'STA-1' }, cards = [card];
+  const why = (first, last) => whyNotClosed({ card, cards, comments: [{ body: first, createdAt: at(0) }, { body: last, createdAt: at(2) }], closedAt: Date.parse(at(3)) });
+  assert.equal(why('Not stuck, waiting on one answer from Moss.', 'Closing, on a yes from Moss.'), null);
+  assert.match(why('Built. Not live yet.', 'Closing.'), /still off/); assert.match(why('Built.', 'This waits on Moss.'), /still off/);
+});
