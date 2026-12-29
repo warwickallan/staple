@@ -5,7 +5,7 @@
 param([string]$Settings)
 if (-not $Settings) { $Settings = Join-Path $PSScriptRoot 'guard-settings.json' }
 try { $set = Get-Content $Settings -Raw -EA Stop | ConvertFrom-Json } catch { Write-Error "The guard can't start: $Settings can't be read: $($_.Exception.Message)"; exit 1 }
-$missing = @('games', 'enabled_flag', 'log', 'state_dir', 'library', 'ollama', 'ollama_port', 'ollama_task', 'runner_port' | Where-Object { -not $set.$_ })
+$missing = @('games', 'enabled_flag', 'log', 'state_dir', 'library', 'ollama', 'ollama_port', 'ollama_task' | Where-Object { -not $set.$_ })
 if ($missing) { Write-Error "The guard can't start: $Settings has no $($missing -join ', ')"; exit 1 }
 $games   = @($set.games)
 $flag    = $set.enabled_flag   # Ollama only runs when this file exists
@@ -42,14 +42,18 @@ function Stop-Ollama {
 }
 
 # Graphics card power: 250 W only while a model is loaded and no game is running, otherwise 350 W. Set again every loop,
-# because something else resets it at each sign-in.
+# because something else resets it at each sign-in. Another card sets its own gpu_watts_model and gpu_watts_idle in the
+# settings; 0 in either leaves the card's own limit alone.
+$wModel = if ($null -ne $set.gpu_watts_model) { [int]$set.gpu_watts_model } else { 250 }
+$wIdle  = if ($null -ne $set.gpu_watts_idle)  { [int]$set.gpu_watts_idle }  else { 350 }
 function Set-GpuLimit {
     param([bool]$gameUp)
+    if (-not $wModel -or -not $wIdle) { return }
     $loaded = $false
     if (-not $gameUp -and (OllamaUp)) {
         try { $loaded = @((Invoke-RestMethod "$($set.ollama)/api/ps" -TimeoutSec 3).models).Count -gt 0 } catch {}
     }
-    $want = if ($loaded) { 250 } else { 350 }
+    $want = if ($loaded) { $wModel } else { $wIdle }
     $now  = [int][double]((nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits) -as [string]).Trim()
     if ($now -ne $want) { nvidia-smi -pl $want | Out-Null; Log "GPU limit $now -> $want W ($(if ($loaded) {'model loaded'} elseif ($gameUp) {'game running'} else {'no model loaded'}))" }
 }
@@ -162,7 +166,7 @@ function Set-RemoteOllama([bool]$block) {
 
 # Self-check, every 60 s. Logs a WARNING when the problem list changes (and hourly while it lasts), and keeps guard-alert.txt.
 #  1. Every signed-in user must have a fresh input heartbeat, or idle and asleep modes silently can't work.
-#  2. The Honey Badger runner must answer /health. Alerts after 2 misses in a row.
+#  2. The Honey Badger runner must answer /health, where the settings name a runner_port. Alerts after 2 misses in a row.
 $alertFile = Join-Path $stateDir 'guard-alert.txt'; $hbAt = [datetime]::MinValue; $hbLast = ''; $hbLoggedAt = [datetime]::MinValue
 $runnerMiss = 0; $runnerDownSince = $null; $heldSince = $null; $heldProc = ''; $heldIdle = -1
 function Test-Runner {
@@ -179,10 +183,10 @@ function Test-Heartbeats {
         ForEach-Object { ($_.UserName -split '\\')[-1] } | Select-Object -Unique)
     $bad = @(foreach ($u in $users) {
         $f = Join-Path $stateDir "input-$u.txt"
-        if (-not (Test-Path $f)) { "input heartbeat missing for $u (no file) - idle/asleep modes can't work; check task 'Beast Input Heartbeat'" }
-        elseif (((Get-Date) - (Get-Item $f).LastWriteTime).TotalSeconds -gt 60) { "input heartbeat stale for $u - idle/asleep modes can't work; check task 'Beast Input Heartbeat'" }
+        if (-not (Test-Path $f)) { "input heartbeat missing for $u (no file) - idle/asleep modes can't work; check the input heartbeat task" }
+        elseif (((Get-Date) - (Get-Item $f).LastWriteTime).TotalSeconds -gt 60) { "input heartbeat stale for $u - idle/asleep modes can't work; check the input heartbeat task" }
     })
-    if (Test-Runner) { $script:runnerMiss = 0; $script:runnerDownSince = $null }
+    if (-not $set.runner_port -or (Test-Runner)) { $script:runnerMiss = 0; $script:runnerDownSince = $null }
     else { $script:runnerMiss++; if (-not $script:runnerDownSince) { $script:runnerDownSince = Get-Date } }
     if ($script:runnerMiss -ge 2) { $bad += "Honey Badger runner not answering /health since $($script:runnerDownSince.ToString('HH:mm'))" }
     # 3. Ollama held off by a game for 4 h or more with no keyboard or mouse input in that time.
@@ -197,7 +201,7 @@ function Test-Heartbeats {
         }
         try { [IO.File]::WriteAllText($alertFile, "$(Get-Date -f s)  $msg") } catch {}
     } else {
-        if ($script:hbLast) { Log "self-check OK again (heartbeats: $($users -join ', '); runner healthy)" }
+        if ($script:hbLast) { Log "self-check OK again (heartbeats: $($users -join ', ')$(if ($set.runner_port) { '; runner healthy' }))" }
         if (Test-Path $alertFile) { [IO.File]::Delete($alertFile) }
     }
     $script:hbLast = $msg
@@ -248,7 +252,8 @@ while ($true) {
             Set-RemoteOllama ($want -ne 'asleep')   # idle also unloads big models, so a remote load would loop there too
         } else {
             if ($mode) { Log "game '$name' active again (input $idle s ago, game GPU $([int]$gpu) %): leaving '$mode' mode" }
-            if (-not (OllamaUp)) { Start-ScheduledTask -TaskName $set.ollama_task; Log "game '$name' running: Ollama started (embedder only)" }
+            # Only where there is a model to keep up during games, and only while Ollama is switched on at all.
+            if (-not (OllamaUp) -and $gameModels -and (Test-Path $flag)) { Start-ScheduledTask -TaskName $set.ollama_task; Log "game '$name' running: Ollama started (embedder only)" }
             Set-RemoteOllama $true
             Limit-GameModels
         }
