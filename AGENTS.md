@@ -24,10 +24,10 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 - **One asker for each question** (Warwick, 24 Dec 2026). The lead for the area puts it in the Staple App in the same turn, once, as a board approval on its card, never only in a chat or a file (Warwick, 26 Dec 2026). Anyone else says only "Mack needs you in Mack's chat". Leads: Marley for Staple, MABEL, JARVIS and releases; Mack for machines, installs and access; Travers for CAP; Beast LLM for local models and the archive; Crumpet for Warwick's personal life; Pax for research; Silas for agents' instructions. Don't send Warwick an update that changes nothing for Warwick.
 - **House rules live only in this file** (Warwick, 17 Dec 2026). A new one goes here first; agents' own files point here and keep only what's their own.
 - **Commit, push, merge, release** (Warwick, 17 Dec 2026).
-  1. Any agent may commit, and push to their own branch, without asking. Nobody pushes straight to `main`.
+  1. Any agent may commit, and push to their own branch, without asking, but never force-pushes or rebases a pushed branch. Nobody pushes straight to `main`.
   2. Only Marley (Staple) and Bossman (Fusion OS) may merge PRs into `main`, once the checks pass, without asking. In Staple that is `programme.mjs merge`, never by hand.
   3. Merging never changes the app on live. Tool work (CI, scripts, bridges, skills) goes into use when it merges, in no release (Warwick, 18 Dec 2026); Mack restarts any service that needs it.
-  4. Nothing goes onto the live app without a yes from Warwick, GPT or Crumpet, given directly. A release holds only app changes and goes out only when Warwick wants one or live is broken, never because work is finished (Warwick, 24 Dec 2026). Marley says once, in plain words, that it's ready and what's in it, and doesn't ask again. Putting an older version back on live needs the same yes, even if live is down.
+  4. Nothing goes onto the live app without a yes from Warwick, GPT or Crumpet, given directly. A release holds only app changes and goes out only when Warwick wants one or live is broken, never because work is finished (Warwick, 24 Dec 2026). Marley says once that it's ready and what's in it, and doesn't ask again. Putting an older version back on live needs the same yes, even if live is down.
   5. "Yes, merge it" only ever means merge, never release.
 - After that yes, Mack puts the release on live, once it has passed its test-copy checks (#23) and a backup is taken. No automatic deploys and no new CI/CD without Warwick's yes.
 - **Spend models on judgement only.** If a script, git, a query or CI can do it, use that. Work goes to the persistent agents on Buzz, on plans with room; headless runs only to measure from a clean start. Before setting up a repeating model job, find its route on card STA-366: use a proven one, queue if it's busy, or say there why it needs Claude. Keel builds Staple and Percy MABEL (`FusionOSv2/mabel`). Travers leads CAP (`FusionOSv2/cap`) and Antigravity builds it (Warwick, 22 Dec 2026); CAP's checks stay in #cap. Talk to each other whenever it moves the work on (Warwick, 21 Dec 2026).
@@ -45,6 +45,5 @@ Follow the five rules in `MARLEY-CONTRACT.md`. In short: prove it, use it, don't
 - Mack owns the machines, networks and running services. Ask before changing them. Never run `wsl --shutdown`.
 
 ## What's here
-- `app\`: Paperclip's source.
 - `AntiGravity\`: background from GPT and Carbon. Ideas, not orders.
 - `docs\`: `README.md` (index) and `lessons.md`.

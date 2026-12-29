@@ -942,6 +942,38 @@ test('Finding 4 & 5: preserves bullets, opening lines, nested steps, ---/bold li
   assert.match(cardOnly.text, /Keep card-only limit visible\./);
 });
 
+test('a ruling written after the comment that says what is next is shown with it, newest first, and stays when the brief is cut', async (t) => {
+  const at = m => `2026-12-25T12:${String(m).padStart(2, '0')}:00.000Z`, say = (m, body, more = {}) => ({ id: `c${m}`, authorAgentId: 'agent-2', createdAt: at(m), body, ...more });
+  const card = (id, words = 0) => ({ id: `uuid-${id}`, identifier: id, companyId: 'comp-a', projectId: 'proj-1', title: 'Water the beds', status: 'in_progress', assigneeAgentId: 'agent-1', updatedAt: at(0), blockedBy: [], description: `## Outcome\nGreen beds.\n\n## Done when\n1. Beds are green ${'word '.repeat(words)}end.\n\n## Limits\n- No hoses.` });
+  const next = say(10, 'My marks are fixed. Next step: water all twenty beds.'), hold = say(20, '**Hold the twenty beds** (ReviewerTwo). Rain is due.\n\nMore below that is not shown.');
+  const overruled = [next, hold, say(30, 'The pack is with BuilderOne.')];
+  const mock = makeMockPlatform({
+    issues: Object.fromEntries([card('CARD-1'), card('CARD-2'), card('CARD-3'), card('CARD-4'), card('CARD-5', 1_500), card('CARD-6', 1_640)].map(c => [c.identifier, c])),
+    comments: {
+      'uuid-CARD-1': overruled,
+      'uuid-CARD-2': [say(5, 'Ruling: no hoses.'), say(10, 'Ruling: use cans. Next step: water all twenty beds.')],
+      'uuid-CARD-3': [next, say(20, 'Hold everything', { deletedAt: at(21) }), say(25, 'The pack is with BuilderOne.\n\nThe ruling was read.')],
+      'uuid-CARD-4': [next, ...Array.from({ length: 7 }, (_, i) => say(20 + i, `Ruling ${i + 1}: bed ${i + 1} ${'x'.repeat(300)}`))],
+      ...Object.fromEntries([5, 6].map(n => [`uuid-CARD-${n}`, [next, ...Array.from({ length: 4 }, (_, i) => say(20 + i, `Ruling ${i + 1}: bed ${i + 1} ${'x'.repeat(300)}`))]])),
+    },
+  });
+  const cfg = await mock.start(); t.after(() => mock.stop());
+  const part = async id => { const r = await runBrief(id, cfg); assert.equal(r.ok, true); return r.text.slice(r.text.indexOf('6. Now, and next')); };
+  const one = await part('CARD-1'), order = [/water all twenty beds/, /OLDER THAN A RULING BELOW/, /Rulings on this card, newest first/, /12:20:00\.000Z agent:ReviewerTwo: Hold the twenty beds \(ReviewerTwo\)\. Rain is due\./, /Newest comment on the card:/, /12:30:00\.000Z .*The pack is with BuilderOne/].map(re => one.search(re));
+  assert.ok(order.every((n, i) => n > (order[i - 1] ?? -1)), `${order}\n${one}`); assert.doesNotMatch(one, /More below/);
+  // An older ruling is still shown, but nothing says it beats what came after it.
+  const two = await part('CARD-2'); assert.match(two, /Ruling: no hoses/); assert.equal(two.match(/use cans/g).length, 1); assert.doesNotMatch(two, /OLDER THAN|Newest comment/);
+  // A comment that only mentions a ruling further down isn't one, and a deleted one is gone.
+  const three = await part('CARD-3'); assert.doesNotMatch(three, /Hold everything|Rulings on/); assert.match(three, /Newest comment on the card:/);
+  const four = await part('CARD-4');
+  assert.deepEqual([...four.matchAll(/: Ruling (\d):/g)].map(m => m[1]), ['7', '6', '5', '4', '3']); assert.match(four, /\[2 more ruling\(s\) on the card, not shown\]/); assert.doesNotMatch(four, /x{230}|Newest comment/);
+  // Too long: the older rulings go first, and the newest stays.
+  const five = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-5' }); assert.ok(five.text.length <= 9500, String(five.text.length)); assert.ok(five.trimmed.includes('rulings'), String(five.trimmed));
+  const kept = [...five.text.matchAll(/: Ruling (\d):/g)].map(m => m[1]), left = Number(/\[(\d) more ruling/.exec(five.text)?.[1]);
+  assert.deepEqual([kept, left], [['4', '3', '2'], 1]); assert.match(five.text, /water all twenty beds/);
+  const six = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-6' }); assert.ok(six.trimmed.includes('last_comment')); assert.match(six.text, /Rulings on this card.*\n.*: Ruling 4:/); assert.doesNotMatch(six.text, /THE COMMENT ABOVE/);
+});
+
 test('9,500-char limit cuts other-cards list and last comment first, while never cutting finish points or limits', async (t) => {
   const longDoneWhen = Array.from({ length: 20 }, (_, i) => `${i + 1}. Verify long acceptance condition ${i + 1} with ${'detail '.repeat(35)}end-${i + 1}.`).join('\n');
   const longLimits = Array.from({ length: 20 }, (_, i) => `- Limit rule ${i + 1}: ${'constraint '.repeat(35)}stop-${i + 1}.`).join('\n');
