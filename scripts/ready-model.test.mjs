@@ -8,8 +8,8 @@ import http from 'node:http';
 import os from 'node:os';
 import { once } from 'node:events';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
-import { makeGate } from '../honey-badger/runner/ollama-gate.mjs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { makeGate, logWriter } from '../honey-badger/runner/ollama-gate.mjs';
 import { norm } from '../honey-badger/runner/card.mjs';
 import { gameTimer, daySummary, historyFrom, during } from '../honey-badger/runner/card-watch.mjs';
 
@@ -93,7 +93,7 @@ async function setUp(t, { model = READY, times = {} } = {}) {
     x.url = `http://127.0.0.1:${g.server.address().port}`;
   };
   x.stop = () => { x.gate.card.stop(); x.gate.card.ollama.stopLoading(); x.gate.server.close(); x.gate.server.closeAllConnections(); };
-  await x.start(); after(t, () => x.stop());
+  await x.start(); after(t, async () => { x.stop(); await x.gate.log.written(); });
   const state = () => JSON.stringify([x.gate.card.show(), [...o.loaded.keys()], o.loading]);
   x.until = async (what, s = 6) => { const end = secs() + s; while (secs() < end) { if (await what()) return; await sleep(0.01); } assert.fail(`didn't happen in ${s} s: ${state()}`); };
   x.never = async (what, s) => { const end = secs() + s; while (secs() < end) { assert.ok(!(await what()), state()); await sleep(0.01); } };
@@ -262,6 +262,7 @@ test('a model left loaded from outside is unloaded when unused for a while, and 
   await x.until(() => !x.o.has(READY), 1);
   const r = await x.call(CODER); assert.equal(r.status, 200);
   assert.ok(secs() - left >= T.unused, 'it had its time'); assert.ok(!x.o.has(SMALL));
+  await x.gate.log.written();
   assert.match(fs.readFileSync(x.at(`log/gate-${new Date().toISOString().slice(0, 10)}.log`), 'utf8'), /card left over: unloading small:4b/);
   await x.ready();
 });
@@ -427,6 +428,37 @@ test('an empty setting unloads it, and the gate is as it was', async (t) => {
   const c = x.o.calls.find((c) => c.prompt === 'as it was');
   assert.deepEqual([c.keep_alive, c.options], [-1, { num_ctx: 1 }]);
   await x.never(() => x.here(), 1);
+});
+
+// A named pipe nobody reads: opening it to write waits for ever, as a file on a stalled disk can.
+test('a disk that has stalled under the log does not hold up noticing a game, or an answer', { skip: process.platform === 'win32' }, async (t) => {
+  const x = await setUp(t); await x.ready(); await x.gate.log.written();
+  const file = x.at(`log/gate-${new Date().toISOString().slice(0, 10)}.log`);
+  fs.renameSync(file, file + '.before'); execFileSync('mkfifo', [file]);
+  let text = '', freed = null;
+  const free = () => freed ??= new Promise((ok) => {       // the disk comes back: later lines go to the ordinary file again
+    fs.renameSync(file, file + '.stuck'); fs.renameSync(file + '.before', file);
+    fs.createReadStream(file + '.stuck', 'utf8').on('data', (d) => { text += d; }).on('close', ok);
+  });
+  after(t, free);
+  x.gate.log('one that sticks'); await sleep(0.1);
+  x.game(true); await x.until(() => x.gate.card.show().state === 'game', 1); await x.until(() => !x.o.has(READY), 1);
+  assert.equal((await fetch(`${x.url}/card`)).status, 200);
+  await free(); await x.gate.log.written();
+  assert.match(text, /one that sticks/); assert.match(fs.readFileSync(file, 'utf8'), /card game: a game is on/);
+});
+
+test('the log keeps its lines in order, with the time each was said, and says how many it had to drop', async () => {
+  const wrote = []; let let_go; const stuck = new Promise((ok) => { let_go = ok; });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'log-'));
+  const log = logWriter(dir, { most: 3, append: async (file, text) => { if (!wrote.length) await stuck; wrote.push([path.basename(file), text]); } });
+  log('1'); await sleep(0.05); const before = new Date().toISOString();
+  for (const n of ['2', '3', '4', '5', '6']) log(n);
+  const after5 = new Date().toISOString(); await sleep(0.1); let_go(); await log.written(); log('7'); await log.written();
+  const lines = wrote.map(([, text]) => text).join('').trim().split('\n');
+  assert.deepEqual(lines.map((l) => l.slice(25)), ['1', '2', '3', '4', 'log lines dropped, the disk was too slow: 2', '7']);
+  assert.ok(lines[1].slice(0, 24) >= before && lines[3].slice(0, 24) <= after5); assert.ok(wrote.every(([f, text]) => f === `gate-${text.slice(0, 10)}.log`));
+  fs.rmSync(dir, { recursive: true });
 });
 
 test('the log says what was loaded and when it worked, with the rule off too, and gives nobody away', async (t) => {
