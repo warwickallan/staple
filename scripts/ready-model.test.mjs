@@ -39,7 +39,7 @@ const send = (url, b, more = {}) => fetch(url, { method: 'POST', headers: { 'Con
 // to go finishes its answer first and takes `unload_s` to leave. `clash` notes every moment when two models were loaded or loading together,
 // not counting the tiny one.
 async function fakeOllama(t) {
-  const o = { load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true, miss: 0, hang: false };
+  const o = { says: {}, load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true, miss: 0, hang: false };
   const both = () => { const m = new Set([...o.loaded.keys(), ...o.loading].filter((n) => n !== TINY)); if (m.size > 1) o.clash.push([...m]); };
   const drop = (list, m) => list.splice(list.indexOf(m), 1);
   o.sweep = () => { for (const [m, v] of o.loaded) if (v.until < secs() && !o.answering.includes(m)) o.loaded.delete(m); };
@@ -52,7 +52,8 @@ async function fakeOllama(t) {
     o.sweep();
     if (q.method === 'GET' && o.hang) return;
     if (q.method === 'GET' && o.miss > 0) { o.miss--; return say({}, 503); }
-    if (q.method === 'GET') return say({ models: [...o.loaded.keys()].map((name) => ({ name, size_vram: (SIZE[name] ?? 1000) * 2 ** 20, expires_at: String(o.loaded.get(name).until) })) });
+    if (q.url === '/api/tags') return say({ models: Object.keys(SIZE).map((name) => ({ name, size: SIZE[name] * 2 ** 20 })) });
+    if (q.method === 'GET') return say({ models: [...o.loaded.keys()].map((name) => ({ name, size_vram: (o.says[name] ?? SIZE[name] ?? 1000) * 2 ** 20, expires_at: String(o.loaded.get(name).until) })) });
     const b = JSON.parse(text), m = norm(b.model); o.calls.push({ path: q.url, ...b });
     if (b.keep_alive === 0) { while (o.answering.includes(m)) await sleep(0.01); if (!o.going.has(m)) o.going.set(m, sleep(o.unload_s).then(() => { o.loaded.delete(m); o.going.delete(m); })); await o.going.get(m); return say({}); }
     await o.going.get(m);
@@ -282,6 +283,15 @@ test('calls for a small model go in beside the ready one, which stays', async (t
   for (let i = 0; i < 5; i++) { assert.equal((await x.call(TINY)).status, 200); assert.ok(x.o.has(READY)); await sleep(0.1); }
   assert.ok(!x.seen.includes('job'));
   x.other = 11000; await x.until(() => !x.o.has(READY), 1);
+});
+
+for (const says of [0, 1500]) test(`a big model that Ollama says takes ${says} MiB still takes a turn, and leaves after it`, async (t) => {
+  const x = await setUp(t); x.o.says[CODER] = says; await x.ready();
+  for (let i = 0; i < 2; i++) {                                                                           // the second time its size has been seen
+    x.seen.length = 0; assert.equal((await x.call(CODER)).status, 200); assert.ok(x.seen.includes('job'), `call ${i + 1}`);
+    await x.until(() => !x.o.has(CODER)); await x.ready();
+  }
+  assert.deepEqual(x.o.clash, []);
 });
 
 test('calls for a small model all day do not keep the ready one away', async (t) => {
