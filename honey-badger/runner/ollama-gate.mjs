@@ -10,7 +10,8 @@
 //
 //   node ollama-gate.mjs [settings file]        usual: gate-settings.json beside this file; see gate-settings.example.json
 import http from 'node:http';
-import { readFileSync, appendFileSync, mkdirSync, statfsSync, statSync } from 'node:fs';
+import { readFileSync, statfsSync, statSync } from 'node:fs';
+import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { timingSafeEqual } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { Card, Ollama, asReady, settingsFrom, cardFree } from './card.mjs';
@@ -44,17 +45,49 @@ export const stateReader = ({ read, now = Date.now, wait = (ms) => new Promise((
     return good && now() - good.at < keepMs ? good.w : 'unreadable';
   };
 };
+// What is wrong with the state file's age, in words, or null. While the guard swaps the file its name is missing for a moment, so a file
+// that can't be found is tried again, as above. One that is there but too old is not: that is an answer.
+export const ageReader = ({ written, staleMs, now = Date.now, wait = (ms) => new Promise((ok) => setTimeout(ok, ms)), tries = 5, gapMs = 200 }) => async () => {
+  for (let i = 1; ; i++) {
+    try { const age = now() - written(); return Math.abs(age) > staleMs ? `its file was written ${Math.round(age / 1000)} s ago` : null; }
+    catch (e) { if (i >= tries) return e.code === 'ENOENT' ? 'its file is missing' : `its file's age can't be read (${e.code ?? e.name})`; }
+    await wait(gapMs);
+  }
+};
 export const WHY = {
   game: 'Beast is gaming: local models paused, try later',
   remote: 'Beast remote block is on: local models paused, try later',
   unreadable: 'Beast game guard cannot be read: local models paused, try later',
 };
 
+// The log, written behind the gate's back: a slow disk must not hold up a call, or noticing a game (28 and 29 Dec 2026, on the Beast).
+// Each line keeps the time it was said, and lines stay in order. Those the disk hasn't taken yet wait in memory, up to `most`; any more
+// are dropped, and a line says how many. Lines still waiting when the gate is stopped are lost.
+export const logWriter = (dir, { most = 20000, append = appendFile } = {}) => {
+  let waiting = [], lost = 0, busy = null;
+  const drain = async () => {
+    while (waiting.length) {
+      const day = waiting[0].slice(0, 10), next = waiting.findIndex((l) => l.slice(0, 10) !== day), lines = waiting.splice(0, next < 0 ? waiting.length : next);
+      if (lost) { lines.push(`${new Date().toISOString()} log lines dropped, the disk was too slow: ${lost}\n`); lost = 0; }
+      try { await mkdir(dir, { recursive: true }); await append(join(dir, `gate-${day}.log`), lines.join('')); } catch {}
+    }
+    busy = null;
+  };
+  const log = (line) => {
+    if (waiting.length >= most) { lost++; return; }
+    waiting.push(`${new Date().toISOString()} ${line}\n`); busy ??= drain();
+  };
+  log.written = async () => { while (busy) await busy; };      // everything said so far is in the file
+  return log;
+};
+
 export function makeGate(set, { free = cardFree } = {}) {
   const up = new URL(set.ollama), idleMs = (set.idle_s ?? 120) * 1000;
   const readState = () => readFileSync(set.guard_state, 'utf8');
   const paused = stateReader({ read: readState });
-  const log = (line) => { try { mkdirSync(set.log_dir, { recursive: true }); const at = new Date().toISOString(); appendFileSync(join(set.log_dir, `gate-${at.slice(0, 10)}.log`), `${at} ${line}\n`); } catch {} };
+  const log = logWriter(set.log_dir);
+  const age = ageReader({ written: () => statSync(set.guard_state).mtimeMs, staleMs: (set.times?.stale ?? 30) * 1000 });
+  let guardWrong = false;
   let works = 0;
   const answer = (res, code, value) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); return code; };
   const deny = (res, code, error) => answer(res, code, { error });
@@ -63,9 +96,11 @@ export function makeGate(set, { free = cardFree } = {}) {
     settings: settingsFrom(set.ready_model), ollama: new Ollama(set.ollama), times: { idle: set.idle_s ?? 120, ...set.times }, said: (what) => log(`card ${what}`),
     free,
     game: async () => {          // a guard that has stopped leaves its last word behind, so its age counts too, and so does a date in the future
-      const why = await paused();
-      try { if (Math.abs(Date.now() - statSync(set.guard_state).mtimeMs) > (set.times?.stale ?? 30) * 1000) return undefined; } catch { return undefined; }
-      return why === 'unreadable' ? undefined : why === 'game' ? 'a game is on' : why === 'remote' ? 'the remote block is on' : null;
+      let wrong = await age(); const why = wrong ? null : await paused();      // the age first, so waiting for it can't make the guard's word old
+      if (why === 'unreadable') wrong = 'its file is there, but what it says can\'t be read';
+      if (wrong && !guardWrong) log(`card guard can't be read: ${wrong}`);      // once, until it can be read again
+      guardWrong = !!wrong;
+      return wrong ? undefined : why === 'game' ? 'a game is on' : why === 'remote' ? 'the remote block is on' : null;
     },
   });
 
@@ -93,7 +128,8 @@ export function makeGate(set, { free = cardFree } = {}) {
     if (req.method === 'GET' && path === '/card/log') {
       const day = new URL(req.url, 'http://gate').searchParams.get('day') || '';
       if (!/^\d{4}-\d\d-\d\d$/.test(day)) return deny(res, 400, 'which day? day=2026-12-27');
-      let lines = []; try { lines = readFileSync(join(set.log_dir, `gate-${day}.log`), 'utf8').split('\n').filter((l) => /^\S+ (card|work|gate) /.test(l)); } catch {}
+      await log.written();
+      let lines = []; try { lines = (await readFile(join(set.log_dir, `gate-${day}.log`), 'utf8')).split('\n').filter((l) => /^\S+ (card|work|gate) /.test(l)); } catch {}
       return answer(res, 200, { day, lines });
     }
     // JSON only: a web page open on this computer can't send that here without asking first, and it would be refused.

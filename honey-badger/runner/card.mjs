@@ -32,6 +32,10 @@ export const TIMES = {      // seconds
   tight: 10,      // calls for the ready model let others go first when there has been no room for it for this long
 };
 
+// Looks in a row at which Ollama must fail to answer before the card counts as unknown. The Beast stalls for some seconds at times, and
+// Ollama was there again at the very next look after 24 of the 28 dropouts in the gate's log for 28 and 29 Dec 2026.
+const MISSES = 3;
+
 // Ollama says "name:latest" for "name", and doesn't mind capitals.
 export const norm = (m) => { const s = String(m).toLowerCase(); return s.slice(s.lastIndexOf('/') + 1).includes(':') ? s : s + ':latest'; };
 
@@ -109,7 +113,7 @@ export class Card {
     Object.assign(this, { settings, game, ollama, free, now, said, t: { ...TIMES, ...times } });
     this.turns = new Map(); this.turn = null; this.calls = new Set();
     this.sizes = new Map(); this.over = new Map(); this.adding = null; this.tightAt = null;
-    this.mine = null; this.renewed = 0; this.leaving = null; this.left_s = null;
+    this.missed = 0; this.mine = null; this.renewed = 0; this.leaving = null; this.left_s = null;
     this.started = this.busyAt = now();
     this.told = { state: 'off', reason: 'no ready model is set', since: now(), ready_model: null, loaded: null, free_mib: null };
   }
@@ -174,6 +178,13 @@ export class Card {
     }
   }
 
+  // Ollama didn't answer this look: leave everything as it is, a load under way too, and look again. Not when anything else is wrong:
+  // a game, a guard or card that can't be read, or JARVIS short of room is acted on at once.
+  holds(s, gaming, free) {
+    const { state } = this.told, ours = state === 'ready' || state === 'loading';
+    return this.missed > 0 && this.missed < MISSES && gaming === null && free !== null && !(ours && free < s.spare_mib) && !['off', 'unknown', 'game'].includes(state);
+  }
+
   // One look at everything, then act on it. Never waits for a load.
   async tick() {
     let s = null, state, reason, loaded = null, free = null;
@@ -187,6 +198,8 @@ export class Card {
       [gaming, loaded] = await Promise.all([this.game(), this.ollama.loaded()]);
       this.saw(loaded);
       if (s && !gaming) free = await this.free();
+      this.missed = loaded ? 0 : this.missed + 1;
+      if (s && this.holds(s, gaming, free)) { this.told.free_mib = free; return; }
       const now = this.now();
       for (const m of loaded ?? []) this.sizes.set(m.name, Math.max(m.mib, this.sizes.get(m.name) ?? 0));
       this.tidy(now);
