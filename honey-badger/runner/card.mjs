@@ -69,7 +69,7 @@ export const cardFree = () => new Promise((ok) => execFile('nvidia-smi', ['--que
   { timeout: 5000, windowsHide: true }, (e, out) => { const n = parseInt(out, 10); ok(e || !Number.isFinite(n) ? null : n); }));
 
 export class Ollama {
-  constructor(url) { this.url = new URL(url); this.load_ = null; this.unloading = new Set(); }
+  constructor(url) { this.url = new URL(url); this.load_ = null; this.unloading = new Set(); this.files = new Map(); }
 
   ask(path, body, ms, signal) {
     return new Promise((ok, no) => {
@@ -82,8 +82,19 @@ export class Ollama {
     });
   }
 
+  // Ollama can report far too little for a model: 2,627 MiB for one that filled the card (29 Dec 2026). So a model counts as at least the
+  // size of its file, asked for once per model, or a big one could pass for small and go in without a turn.
   // `until` moves each time a model is used, pinned or not (seen on the real one, 26 Dec 2026).
-  async loaded() { try { return (await this.ask('/api/ps', null, 3000)).models.map((m) => ({ name: norm(m.name), mib: m.size_vram > 0 ? m.size_vram / 2 ** 20 + EXTRA : 0, until: m.expires_at })); } catch { return null; } }
+  async loaded() {
+    try {
+      const { models } = await this.ask('/api/ps', null, 3000), id = (m) => `${norm(m.name)} ${m.digest}`;
+      if (models.some((m) => !this.files.has(id(m)))) {
+        for (const m of (await this.ask('/api/tags', null, 3000)).models) this.files.set(id(m), m.size / 2 ** 20);
+        for (const m of models) if (!(this.files.get(id(m)) >= 0)) this.files.set(id(m), Infinity);      // not in the list: never small
+      }
+      return models.map((m) => ({ name: norm(m.name), mib: Math.max(m.size_vram > 0 ? m.size_vram / 2 ** 20 + EXTRA : 0, this.files.get(id(m))), until: m.expires_at }));
+    } catch { return null; }
+  }
 
   loading() { return this.load_ !== null; }
 
@@ -231,7 +242,8 @@ export class Card {
     return loaded;
   }
 
-  // By what it took on the card when last seen there: a file's size says little, as the working space can be many times bigger.
+  // By the most it was seen to take on the card, or its file's size if that is more. The file alone says little, as the working space can
+  // be many times bigger.
   small(name, s) { return this.sizes.has(name) && this.sizes.get(name) <= s.small_mib; }
 
   isReady(name) { return this.on() && name === norm(this.told.ready_model ?? ''); }
