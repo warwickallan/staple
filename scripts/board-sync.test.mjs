@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { handClosed, CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, wantsCard } from './board-sync.mjs';
+import { closedAnyhow, handClosed, mergedOpen, CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, wantsCard } from './board-sync.mjs';
 
 const S = 'warwickallan/staple', M = 'FusionOSv2/mabel', C = 'FusionOSv2/cap', repos = [S, M, C];
 const link = (repo, n) => `https://github.com/${repo}/issues/${n}`;
@@ -478,6 +478,28 @@ test('a merge does not close a card whose last note says something is still off,
   assert.deepEqual((await make([], { merged: { [S]: [pr('It stays off until somebody turns it on.')] } }).run()).finished, []);
   assert.deepEqual((await make([], { said: { [`${S}#1`]: [{ body: 'Not live yet.', created_at: hoursAgo(1) }] } }).run()).finished, []);
   assert.deepEqual((await make([says('Seen working.')], { merged: { [S]: [pr('It stays off until somebody turns it on.')] } }).run()).finished, ['A'], 'what is on the card comes first');
+});
+test('an open card whose PRs have all merged with nothing said since goes on the daily list, and nowhere else', async () => {
+  const pr = (number, h, body = '') => ({ number, title: 'GH-1: x', body, head: { ref: 'gh-1-x' }, merged_at: h === null ? null : hoursAgo(h) });
+  const at = async (merged, comments = [], prs = []) => { const w = office({ cards: [kept('A', { description: link(S, 1), status: 'in_progress' }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: merged }, open: { [S]: prs }, comments: { A: comments } }), r = await w.run({ apply: false }); return [mergedOpen(r.closer, w.agents).map(m => [m.card, m.merged]), r.found.map(f => f.key)]; };
+  assert.deepEqual(await at([pr(5, 20), pr(6, 9)], [says('It is being checked now.', { createdAt: hoursAgo(10) })]), [[['A', hoursAgo(9)]], []], 'what was said before the last merge is old');
+  for (const [merged, comments, prs] of [[[pr(5, 9)], [says('Seen on the page.', { createdAt: hoursAgo(1) })]], [[pr(5, 1)]], [[pr(5, 9)], [], [pr(7, null)]], [[]], [[{ ...pr(5, 9), title: 'GH-2: y', head: { ref: 'gh-2-y' } }], []]]) assert.deepEqual((await at(merged, comments, prs))[0], [], JSON.stringify([merged, comments, prs]));
+  assert.equal((await at([{ ...pr(5, 9, 'Part of #2. Part of #1.'), title: 'GH-2: y', head: { ref: 'gh-2-y' } }]))[0].length, 1, 'a PR for two issues counts for both');
+});
+test('an issue that a merge closed is listed when the last thing written on it says it stays open, until somebody answers', () => {
+  const said = [{ body: 'Measured it.', created_at: hoursAgo(9) }, { body: '- **This issue stays open** for one more PR.', created_at: hoursAgo(3) }], shut = { state: 'closed', closed_at: hoursAgo(1) };
+  const look = (words = said, i = shut, before = null, reads = []) => closedAnyhow({ github: { said: (r, n) => { reads.push(n); return words; } }, issuesByRepo: { [S]: [issue(1, i)] }, cards: [kept('A', { description: link(S, 1), status: 'done' })], agents: [ASLEEP, MARLEY], repos, before, now: NOW });
+  const r = look(); assert.deepEqual(r.found.map(f => [f.key, f.tell]), [[`stays ${S}#1`, 'Keel']]); assert.match(r.found[0].says, /^staple#1 closed on .*, but the last thing written on it says it stays open\. Open it again, or say on it that it is finished$/);
+  assert.equal(look(said, shut, r.state).found.length, 1, 'still there');
+  for (const last of ['All three parts are in, so it is finished.', '> This issue stays open.', 'Keep it open until the PR merges.', 'The rest is part of #2, which stays open for it.']) assert.deepEqual(look([...said, { body: last, created_at: hoursAgo(2) }]).found, [], last);
+  assert.deepEqual(look([...said, { body: 'It is finished.', created_at: hoursAgo(0.5) }]).found, [], 'answered since');
+  assert.deepEqual(look(said, { state: 'open' }).found, []); assert.deepEqual(look(said, { ...shut, closed_at: hoursAgo(50) }).found, [], 'from before the first pass');
+  const reads = [], fine = look([], shut); look([], shut, fine.state, reads); assert.deepEqual(reads, [], 'one that was fine is not read again');
+});
+test('an undated wait on Warwick ends when the card is moved back into active work, not while it is parked or blocked', async () => {
+  const wait = says('**Waiting on Warwick** (asked by Moss)', { createdAt: hoursAgo(90) }), at = async (status, h, comment = wait) => { const w = office({ cards: [kept('A', { description: link(S, 1), status }), kept('B')], issues: { [S]: [issue(1)] }, comments: { A: [comment, says('Carry on.', { createdAt: hoursAgo(1) })] }, activity: { A: [moved('backlog', status, hoursAgo(h))] } }); w.board.approvals = async () => []; return (await w.report()).found.map(f => f.key).filter(k => k.startsWith('asked')); };
+  assert.deepEqual(await at('in_progress', 2), []);
+  assert.deepEqual(await at('in_progress', 95), ['asked A'], 'moved before it was written'); assert.deepEqual(await at('backlog', 2), ['asked A']);
 });
 test('a card closed by hand is looked at once it has settled, stays a finding until it is put right, and nothing from before the first pass is', async () => {
   const done = (id, h, x = {}) => kept(id, { status: 'done', completedAt: hoursAgo(h), description: link(S, 1), ...x }), tool = issue(1, { labels: [{ name: 'type:tool' }] });

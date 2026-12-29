@@ -23,7 +23,7 @@ export function saysOff(text) {
     const hit = [OFF, NOT_ON, GO_LIVE, WAITS].map(re => re.exec(s)).find(Boolean);
     const before = hit ? s.slice(0, hit.index) : '', waits = hit && WAITS.test(hit[0]);
     if (!hit || IF.test(before) || (waits && (LISTS.test(before) || OWN_END.test(s)))) return [];
-    return [{ says: s.trim().slice(0, 160), cards: line.match(CARD) ?? [] }];
+    return [{ says: s.trim().slice(0, 160), cards: line.match(CARD) ?? [], ...(waits && { waits: true }) }];
   }));
 }
 /** The newest "Switched on by:" line: { cards } it names, or { none: true } with a reason given; null with no such line. */
@@ -41,8 +41,13 @@ export function switchedOnBy(texts) {
 export function leftOff({ id, texts, answers = texts, counts = () => true }) {
   const by = switchedOnBy(answers), good = cards => cards.some(c => c !== id && counts(c));
   if (by && (by.none || good(by.cards))) return null;
-  return texts.flatMap(saysOff).find(x => !good(x.cards))?.says ?? null;
+  // A wait is over once somebody has written after it, so only the newest text's own waits count. "Not live" stays true until somebody says otherwise.
+  return texts.flatMap((t, i) => saysOff(t).filter(x => i === 0 || !x.waits)).find(x => !good(x.cards))?.says ?? null;
 }
+
+const STAYS = /\b(?:stays?|staying|remains?|(?:keep|keeps|keeping|kept|leave|leaves|leaving|left)(?: (?:it|this|this one|the issue))?) open\b(?![^.;]*\buntil\b[^.;]*\bmerge)/i;
+/** The sentence that says this issue stays open, or null: one that names another issue is about that one. "Open until it merges" is over with the merge, and a quoted line or code is somebody else's. */
+export const saysStaysOpen = (text, number) => String(text ?? '').replace(/```[\s\S]*?(?:```|$)/g, ' ').replace(/`[^`\n]*`/g, ' ').replace(/^\s*>.*$/gm, ' ').replace(/\*\*/g, '').split(/\r?\n|(?<=[.;!?])\s+/).find(s => STAYS.test(s) && !(s.match(/#\d+\b|\bGH-\d+\b/g) ?? []).some(n => Number(/\d+/.exec(n)[0]) !== number))?.trim().slice(0, 160) ?? null;
 
 const at = c => Date.parse(c.createdAt) || 0;
 /** Has anybody written on it? One comment by itself counts the same as a list of one: a script here once counted those cards as empty. */

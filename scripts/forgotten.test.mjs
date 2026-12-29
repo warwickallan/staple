@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { asksIn, main, quotesOf, readChat, readDecisions, recorded, report, stoppedCards, typed, unrecorded, unnamedAnswers } from './forgotten.mjs';
+import { asksIn, main, quotesOf, readChat, readDecisions, recorded, report, stoppedCards, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
 
 const NOW = Date.now(), HOUR = 3_600_000, DAY = 24 * HOUR;
 const ago = (ms) => new Date(NOW - ms).toISOString();
@@ -122,6 +122,39 @@ test('an answered question no decision note names is listed, with its words only
   assert.equal(list([]), 'None.'); assert.equal(list(null, 'off'), 'NOT checked: off');
 });
 
+test('a yes to one job is listed under whoever asked when its card is parked, dropped, gone, quiet, or silent about it', async () => {
+  const now = Date.parse('2026-12-20T12:00:00Z'), ago = d => new Date(now - d * 86_400_000).toISOString(), AP = '0a1b2c3d-1111-4222-8333-444455556666';
+  const note = (id, card, more = {}) => ({ id, text: ['---', ...Object.entries({ date: '2026-12-18T09:00:00Z', chat: 'Fern', answer: 'yes', lasts: 'once', ...(card === null ? {} : { card }), replaces: '', proof: 'c1 m1', ...more }).map(([k, v]) => `${k}: ${v}`), '---', '', 'card: STA-99 in the text is not the line'].join('\r\n') });
+  const c = (n, status, more = {}) => ({ id: `c${n}`, identifier: `STA-${n}`, status, description: '', updatedAt: ago(0.5), ...more }), says = (body, d = 0.5) => ({ body, createdAt: ago(d) });
+  const go = (notes, cards, comments = {}, more = {}) => yesesAdrift({ notes, cards: [c(50, 'done'), ...cards], comments: async x => comments[x.identifier] ?? [], agents: [{ id: 'm', name: 'Moss' }, { id: 'f', name: 'Fern' }], now, ...more });
+  const why = async (...x) => (await go(...x)).found.map(f => `${f.by} ${f.card} ${f.why}`);
+  const N = '2026-12-18-dig-pond', named = { 'STA-1': [says(`The yes: ${N}`)] };
+  assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'todo')], named), []);
+  assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'todo')], { 'STA-1': says(`The yes: ${N}`) }), [], 'one comment by itself reads the same');
+  assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'todo')]), ["Fern STA-1 doesn't mention the yes, so whoever has it may not know"]);
+  assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'todo', { description: 'cut', descriptionTruncated: true })], {}, { whole: async x => ({ ...x, description: `long text ${N}` }) }), [], 'the whole text is read');
+  assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'backlog')], named), ['Fern STA-1 is parked']);
+  assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'backlog')], named, { waits: [{ card: 'STA-1', on: 'Moss', until: ago(-1) }] }), ['Fern STA-1 is parked, waiting on Moss']);
+  assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'cancelled')]), ['Fern STA-1 was cancelled']);
+  assert.deepEqual(await why([note(N, 'STA-9')], []), ["Fern STA-9 isn't on the board"]);
+  assert.deepEqual(await why([note(N, 'MAB-9')], []), [], "another board's card can't be looked up here");
+  const old = [c(1, 'in_progress', { updatedAt: ago(5) })], quiet = { 'STA-1': [says(N, 3)] };
+  assert.deepEqual(await why([note(N, 'STA-1')], old, quiet), ['Fern STA-1 has had nothing on it for 3 days']);
+  assert.deepEqual(await why([note(N, 'STA-1')], old, quiet, { waits: [{ card: 'STA-1', on: 'Moss', until: ago(-1) }] }), [], 'it says what it waits for');
+  // Finished, not a yes to one job, replaced since, or with nothing to do: there is no job to lose.
+  assert.deepEqual(await go([note(N, 'STA-50'), note('a', null, { answer: 'no' }), note('b', null, { lasts: 'standing' }), note('c', 'none, it was a look'), note('d', null), note('e', 'STA-50', { replaces: 'd' })], []), { found: [], unlinked: [] });
+  assert.deepEqual((await go([note(N, null)], [])).unlinked, [N]);
+  // One answered in the app belongs to whoever asked there, and its card names it by the question's id, or by holding the question itself.
+  const app = [note(N, 'STA-1, STA-2', { chat: 'the Staple App', proof: `answered in the Staple App: approval ${AP}` })], approvals = [{ id: AP, requestedByAgentId: 'm' }];
+  assert.deepEqual(await why(app, [c(1, 'todo'), c(2, 'todo')], { 'STA-1': [says('approval 0a1b2c3d')] }, { approvals }), ["Moss STA-2 doesn't mention the yes, so whoever has it may not know"]);
+  assert.deepEqual(await why(app, [c(1, 'todo'), c(2, 'todo')], { 'STA-1': [says('approval 0a1b2c3d')] }, { approvals, cardsOf: async () => [{ id: 'c2' }] }), []);
+});
+test('the list shows yeses that could be lost and cards whose work has all merged, and says plainly when either is not known', () => {
+  const at = more => report({ chats: [], unread: [], board: { still: [], blocked: [], theirs: [] }, now: Date.parse('2026-12-20T12:00:00Z'), hours: 24, ...more }).text;
+  const text = at({ yeses: { found: [{ note: '2026-12-18-dig-pond', at: 0, by: 'Fern', card: 'STA-1', why: 'is parked' }], unlinked: ['x'] }, merged: [{ card: 'STA-3', status: 'in_progress', holder: 'Moss', merged: '2026-12-19T09:00:00Z' }] });
+  assert.match(text, /- Fern: STA-1 is parked\. The yes: 2026-12-18-dig-pond\n\(1 more don't say which card does the job: x\)/); assert.match(text, /- STA-3 \(in progress, Moss\), merged 2026-12-19 09:00Z/);
+  assert.match(at({ yesesError: 'it broke' }), /could be lost\nNOT checked: it broke[\s\S]*nothing said since\nNOT known/);
+});
 test('a wait set more than a day ahead is listed, a shorter one is not, and no list from the board check is said plainly', (t) => {
   const at = (waits) => /more than a day ahead\n([^#]*)\n\n##/.exec(report({ chats: [], unread: [], board: null, waits, now: NOW, hours: 24 }).text)[1], w = (card, set, until) => ({ card, on: 'Fern', set, until });
   assert.equal(at([w('STA-2', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z'), w('STA-1', '2026-12-20T10:00:00Z', '2026-12-21T11:00:00Z'), w('STA-3', '2026-12-20T10:00:01Z', '2026-12-21T10:01:00Z')]), '- STA-1 waits on Fern, looked at again 2026-12-21 11:00Z, set 2026-12-20 10:00Z\n- STA-2 waits on Fern, looked at again 2026-12-25 10:00Z, set 2026-12-20 10:00Z');
