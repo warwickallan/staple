@@ -6,6 +6,7 @@ from typing import Tuple
 ALLOWED_TOOLS: frozenset[str] = frozenset({
     "mcp__staple__list_cards",
     "mcp__staple__read_card",
+    "mcp__staple__sitrep",
     "mcp__staple__waiting_approvals",
     "mcp__staple__waiting_questions",
     "mcp__staple_brain__ask",

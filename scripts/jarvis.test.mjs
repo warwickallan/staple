@@ -123,6 +123,7 @@ print(json.dumps(sorted(ALLOWED_TOOLS)))
     'jarvis_usage_today',
     'mcp__staple__list_cards',
     'mcp__staple__read_card',
+    'mcp__staple__sitrep',
     'mcp__staple__waiting_approvals',
     'mcp__staple__waiting_questions',
     'mcp__staple_brain__ask',
@@ -5337,7 +5338,7 @@ test('jarvis persona: both copies fit the 2,500 characters Hermes allows, and na
   for (const at of ['jarvis/persona.md', 'jarvis/plugins/jarvis-guard/persona.md']) {
     const words = readFileSync(resolve(REPO_ROOT, at), 'utf8');
     assert.ok([...words].length <= 2500, `${at} has ${[...words].length} characters: over 2,500, Hermes drops all of it`);
-    assert.match(words, /`waiting_approvals`, `waiting_questions`\)/);
+    assert.match(words, /\(`sitrep`, `list_cards`, `read_card`, `waiting_approvals`, `waiting_questions`\)/);
   }
 });
 
