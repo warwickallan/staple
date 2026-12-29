@@ -22,6 +22,7 @@ import {
   runFinish,
   runServes,
   runUnlogged,
+  whoHas,
 } from './brief.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 
@@ -1954,4 +1955,14 @@ test('what is already known gives way before the last comment, and never costs a
   const bare = whole.text.indexOf('\n7. Already known'), tight = await go(bare); safe(tight); assert.ok(tight.text.length <= bare); not(tight, /Decision \d/);
   // Finish points and limits that don't fit by themselves are over the limit as before, and no more than before.
   const over = await go(500); assert.equal(over.overLimit, true); has(over, /end-12\./); has(over, /Never the pond\./); not(over, /Already known/);
+});
+
+test('a brief says who has the card: an agent by name, a person as a person, or nobody', async (t) => {
+  for (const [card, owner] of [[{}, 'BuilderOne'], [{ assigneeAgentId: 'agent-2' }, 'ReviewerTwo'], [{ assigneeAgentId: null, assigneeUserId: 'w-secret' }, 'a person'], [{ assigneeAgentId: null }, null], [{ assigneeAgentId: 'gone' }, "an agent whose name I couldn't read"]]) {
+    const w = await noPoints(t, card), io = captureIo();
+    assert.equal(await main(['WRK-1', '--json'], w.cfg, io.out, io.err), 0, io.stderr);
+    const said = JSON.parse(io.stdout);
+    assert.equal(said.brief.card.owner, owner); assert.ok(said.text.includes(`; who has it=${owner ?? 'nobody'}`), said.text); assert.ok(!io.stdout.includes('w-secret'));
+  }
+  assert.equal(whoHas({ assigneeAgentId: 'a' }, new Map()), "an agent whose name I couldn't read");
 });

@@ -355,6 +355,9 @@ function buildBlockers(card) {
   return { count: unresolved.length || (Number(card.unresolvedBlockerCount) > 0 ? Number(card.unresolvedBlockerCount) : 0), items: unresolved.map(b => ({ id: b.identifier ?? b.id ?? 'blocker', status: b.status ?? 'open', title: b.title ?? null })), executionBlocker: formatExecutionBlocker(card.executionBlocker), stalledCount: Array.isArray(card.stalledDependencies) ? card.stalledDependencies.length : 0 };
 }
 
+/** Who has a card, in words: an agent's name, a person (never by name), or null for nobody. An agent that can't be named is still somebody. */
+export const whoHas = (card, agentsById) => card.assigneeUserId ? 'a person' : card.assigneeAgentId ? (agentsById.get(card.assigneeAgentId)?.name ?? "an agent whose name I couldn't read") : null;
+
 const boardUrl = ({ board, env = process.env }) => parseBoardUrl(board ?? (env.STAPLE_URL?.trim() || env.PAPERCLIP_API_URL?.trim() || DEFAULT_BOARD));
 
 function createDeps(overrides = {}) {
@@ -429,7 +432,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
   const limitsMismatch = Boolean(!ghFail && ghSec?.limits && cardSec.limits && normCompare(ghSec.limits) !== normCompare(cardSec.limits));
   const brief = {
     ok: true, agent: ctx.agentName, readErrors,
-    card: { id: card.id, identifier: card.identifier ?? card.id, title: card.title ?? '', status: card.status ?? 'unknown', updatedAt: card.updatedAt ?? null, heldByPerson: Boolean(card.assigneeUserId) },
+    card: { id: card.id, identifier: card.identifier ?? card.id, title: card.title ?? '', status: card.status ?? 'unknown', updatedAt: card.updatedAt ?? null, heldByPerson: Boolean(card.assigneeUserId), owner: whoHas(card, ctx.agentsById) },
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
     projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
     taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
@@ -505,7 +508,7 @@ export function formatBriefText(brief, { omitLastComment = false, known = ALREAD
 
   const nn = brief.nowAndNext, eb = nn.blockers.executionBlocker;
   const blockerSummary = nn.blockers.count ? `${nn.blockers.count} unresolved (${nn.blockers.items.map(b => `${b.id} [${b.status}]`).join(', ') || 'count only'})` : (eb ? 'execution blocker' : 'none');
-  lines.push(`6. Now, and next: status=${nn.cardStatus}; blockers=${blockerSummary}${eb ? `; executionBlocker=${eb}` : ''}`);
+  lines.push(`6. Now, and next: status=${nn.cardStatus}; blockers=${blockerSummary}${eb ? `; executionBlocker=${eb}` : ''}; who has it=${brief.card.owner ?? 'nobody'}`);
   if (nn.agentsError) lines.push(`   ${nn.agentsError}.`);
   if (nn.commentsError) lines.push(`   ${nn.commentsError}.`);
   else if (nn.nextComment) {
