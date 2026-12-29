@@ -83,7 +83,7 @@ async function setUp(t, { model = READY, times = {} } = {}) {
   after(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   const o = await fakeOllama(t);
   const x = { dir, at, o, other: 700, blind: false, seen: [], dead: false };
-  x.set = (m) => fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: m, needs_mib: 13100, spare_mib: 1500 }));
+  x.set = (m, more = {}) => fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: m, needs_mib: 13100, spare_mib: 1500, ...more }));
   x.free = async () => (x.blind ? null : 24576 - x.other - [...o.loaded.keys()].reduce((n, m) => n + (SIZE[m] ?? 1000), 0));
   fs.writeFileSync(at('key'), 'k'.repeat(40)); x.set(model);
   x.config = { ollama: o.url, log_dir: at('log'), manage_key_file: at('key'), models_dir: dir, ready_model: at('ready-model.json'), allow_local: true, times: { ...T, ...times } };
@@ -292,6 +292,39 @@ for (const says of [0, 1500]) test(`a big model that Ollama says takes ${says} M
     await x.until(() => !x.o.has(CODER)); await x.ready();
   }
   assert.deepEqual(x.o.clash, []);
+});
+
+// The voice and ears take 6,600 MiB here, and leave when the test says so.
+const withVoice = async (t, more) => { const x = await setUp(t, more); x.set(READY, { job_free_mib: 22500 }); x.other = 7300; await x.ready(); return x; };
+
+test('a bigger model is not loaded until the voice and ears have left, and the ready one comes back after', async (t) => {
+  const x = await withVoice(t), call = x.call(CODER);
+  await x.until(() => x.gate.card.show().state === 'job' && !x.o.has(READY));
+  await x.never(() => x.o.loading.includes(CODER) || x.o.has(CODER), 1);
+  assert.match(x.gate.card.show().reason, /waiting for JARVIS's voice and ears to leave/); assert.ok(x.seen.includes('waiting for room'));
+  x.other = 700;
+  assert.equal((await call).status, 200); assert.ok(x.seen.includes('room made'));
+  await x.ready(); assert.ok(!x.o.has(CODER)); assert.deepEqual(x.o.clash, []);
+});
+
+test('a bigger model that never gets the room is refused with the reason, and the ready one comes back', async (t) => {
+  const x = await withVoice(t, { times: { wait: 1 } }), r = await x.call(CODER);
+  assert.equal(r.status, 503); assert.match((await r.json()).error, /voice and ears/);
+  assert.equal(x.o.loadsOf(CODER), 0); await x.ready();
+});
+
+test('a job of its own waits for the voice and ears too, and does not hold up the line for ever', async (t) => {
+  const x = await withVoice(t, { times: { wait: 1 } });
+  let asking = true, went = false; after(t, () => { asking = false; }); const job = (async () => { while (asking) { went ||= (await x.turn('job')).go; await sleep(0.1); } })();
+  await x.until(() => x.gate.card.show().state === 'job'); await sleep(0.2);
+  assert.equal((await x.call(TINY)).status, 200);                                 // in line behind it, and small, so needs no room
+  assert.equal(went, false); x.other = 700; await x.until(() => went);
+  asking = false; await job; await x.done('job'); await x.ready();
+});
+
+test('a small model, and one with no job_free_mib set, do not wait for the voice and ears', async (t) => {
+  const x = await withVoice(t); assert.equal((await x.call(TINY)).status, 200); assert.ok(!x.seen.includes('waiting for room'));
+  x.set(READY); await x.ready(); assert.equal((await x.call(CODER)).status, 200); assert.ok(!x.seen.includes('waiting for room'));
 });
 
 test('calls for a small model all day do not keep the ready one away', async (t) => {
