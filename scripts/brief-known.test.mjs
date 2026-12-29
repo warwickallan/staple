@@ -4,10 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, alreadyKnownAbout, askBrain, knownLines, mayAsk, questionFor } from './brief-known.mjs';
+import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, alreadyKnownAbout, askBrain, decisionsByWords, knownLines, mayAsk, questionFor, shortKnown } from './brief-known.mjs';
 
 const me = { name: 'Fern', companyId: 'c1' }, card = (over = {}) => ({ identifier: 'STA-7', companyId: 'c1', visibility: 'open', projectId: 'p1', title: 'GH-7: Water the ferns', description: '', ...over });
-const about = (over = {}) => ({ card: card(over), project: { name: 'Garden' }, me });
+const about = (over = {}) => ({ card: card(over), project: { name: 'Garden' }, me, words: async () => [] });
 const text = (k, n) => knownLines(k, n).map(l => l.quote ?? l).join('\n');
 const nothing = { now: [], found: [], history: [], unread: [], more: 'ask more' };
 
@@ -69,6 +69,50 @@ test('whatever goes wrong, the brief gets a line that says so', async () => {
   assert.match((await run(async () => { throw new Error('it is off'); })).unread.join(), /it is off/); assert.match((await run(async () => { throw null; })).unread.join(), /couldn't be asked/);
   for (const bad of [null, 7, {}, { now: 'x', found: [], history: [], unread: [] }, { now: [], found: [], history: [] }]) assert.match((await run(async () => bad)).unread.join(), /couldn't be read/, JSON.stringify(bad));
   assert.match((await run(async () => nothing, { me: { ...me, name: 'Two Words' } })).unread.join(), /name/);
+});
+
+const pond = { answer: 'no', state: 'stands', date: '2026-12-04', title: 'May Moss fill the pond?', says: 'No, never', covers: 'The pond', not: '', for: 'everyone', partly: [], source: '2026-12-04-pond' };
+const LATE = "Warwick's decisions: they couldn't be compared with this job in time";
+
+test('when the Brain is off, slow or cannot compare them, the decisions are still there, by their words, with what to run first', async () => {
+  const run = (ask, over = {}) => alreadyKnownAbout({ ...about(), env: {}, ask, words: async ({ question }) => { assert.equal(question, 'Water the ferns'); return [pond]; }, ...over });
+  const off = async () => { throw new Error('no reply'); }, part = async () => ({ ...nothing, found: [{ kind: 'a report', date: '2026-12-03', title: 'Ferns', says: 'They drink', source: 'r' }], unread: [LATE] });
+  for (const [what, k, answered] of [['off', await run(off), false], ['no time left', await run(off, { spentMs: 6_000 }), false], ['unreadable', await run(async () => 7), false], ['not compared', await run(part), true],
+    ['off, said by the tool', await run(async () => ({ ...nothing, unread: ["Staple's Brain can't be reached (no usable reply). That is not the same as it not knowing", LATE] })), false]]) {
+    const all = text(k); assert.match(all, /found by their words alone, so they may not be about this[^\n]*\n2026-12-04 NO \(stands\): May Moss fill the pond\?/, what); assert.match(all, /Ask it yourself before you start: node .*ask-staple/, what);
+    assert.equal(k.byWords, true, what); assert.equal(k.asked.answered, answered, what); assert.equal(typeof k.asked.ms, 'number', what);
+  }
+  assert.match(text(await run(part)), /They drink/, 'what the Brain did find stays');
+  // A Brain that compared them is believed, "nothing close" included, and the list isn't searched again.
+  let words = 0; const well = async () => { words++; return [pond]; };
+  for (const ask of [async () => nothing, async () => ({ ...nothing, now: [{ ...pond, source: 'by-meaning' }], unread: [LATE] })]) { const k = await run(ask, { words: well }); assert.equal(k.byWords, undefined); assert.doesNotMatch(text(k), /words alone|before you start/); assert.equal(k.asked.answered, true); }
+  assert.equal(words, 0);
+  for (const bad of [async () => { throw new Error('secret place'); }, () => new Promise(() => {})]) { const all = text(await run(off, { words: bad })); assert.match(all, /by their words either: the list couldn't be read/); assert.match(all, /before you start/); assert.doesNotMatch(all, /secret place/); }
+});
+
+test('a start that can spare longer gives the Brain longer, and what the board took still comes off it', async () => {
+  const ms = [], run = (within, spentMs = 0, patient = false) => alreadyKnownAbout({ ...about(), env: {}, within, spentMs, patient, ask: async a => { ms.push(a.ms); return nothing; } });
+  await run(20_000); await run(20_000, 4_000); await run(90_000); await run(9_000, 0, true);
+  assert.deepEqual(ms, [20_000 - KNOWN_LIMITS.margin, 16_000 - KNOWN_LIMITS.margin, KNOWN_LIMITS.askByHand, 9_000 - KNOWN_LIMITS.margin]);
+});
+
+test("the list is read with the Brain's own code, so what was replaced never shows as holding", async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'words-')); t.after(() => rmSync(dir, { recursive: true, force: true })); mkdirSync(join(dir, 'src/core'), { recursive: true });
+  const put = (f, body) => writeFileSync(join(dir, 'src/core', f), body), n = "{ id: 'n1', answer: 'yes', date: '2026-12-02T09:00Z', question: 'Ferns?', words: 'Yes', covers: 'Ferns', not: 'Moss', for: 'Fern', partly: [{ x: 1 }] }";
+  put('decisionRegister.mjs', `export const folderHere = async (d, v) => (d === 'none' ? null : v), readRegister = async () => ({ notes: [${n}, { id: 'old' }] }), textsOf = x => x, nearestFirst = ({ items, question }) => ({ ids: question === 'ferns' ? items.map(x => x.id) : [] }), stateOf = () => 'stands', partLine = () => 'at noon';`);
+  put('whatHolds.mjs', "export const sortDecisions = (notes, ids) => ({ now: notes.filter(x => ids.includes(x.id) && x.id !== 'old'), history: [{ id: 'old' }] });");
+  const ask = (question, DECISIONS_DIR) => decisionsByWords({ question, env: { STAPLE_BRAIN_DIR: dir, DECISIONS_DIR } });
+  assert.deepEqual(await ask('ferns'), [{ answer: 'yes', state: 'stands', date: '2026-12-02', title: 'Ferns?', says: 'Yes', covers: 'Ferns', not: 'Moss', for: 'Fern', partly: ['at noon'], source: 'n1' }]);
+  assert.deepEqual(await ask('gates'), []); await assert.rejects(ask('ferns', 'none'), /no list here/);
+  await assert.rejects(decisionsByWords({ question: 'ferns', env: { STAPLE_BRAIN_DIR: join(dir, 'none') } }));
+});
+
+test('the short form gives each decision a line, says how it was found and what to run, and says when none was read', () => {
+  const short = (k, n) => shortKnown({ ...nothing, ...k }, n)?.map(l => l.quote ?? l).join('\n'), two = [pond, { ...pond, title: 'x'.repeat(900), source: 'n2' }];
+  assert.match(short({}), /the list was read, and none in it is plainly about this job\.$/);
+  assert.match(short({ now: two }), /^7\. Warwick's decisions that hold, nearest first[^\n]*\n2026-12-04 NO \(stands\): May Moss fill the pond\? \| 2026-12-04-pond\n[^\n]{100,260} \| n2\n   Before you start, ask it yourself: ask more$/);
+  assert.match(short({ now: two, byWords: true, failed: true }, 1), /words alone[\s\S]*fill the pond[\s\S]*1 more not shown/);
+  assert.match(short({ failed: true }), /NOT READ/); assert.match(short({ failed: true, byWords: true }), /none shares a word/);
 });
 
 test('asked by hand it waits as long as the Brain needs; when that fails it says so and gives the command, question and all', async () => {

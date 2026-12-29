@@ -2009,7 +2009,7 @@ test('a card whose log line was written by hand is still closed, and gets no sec
 async function knownWorld(t, card = {}, known = {}) {
   const description = '## Outcome\nThe ferns are green.\n\n## Done when\n1. The ferns are watered.\n\n## Limits\n- Never the pond.';
   const mock = makeMockPlatform({ issues: { 'STA-7': { id: 'u7', identifier: 'STA-7', companyId: 'comp-a', projectId: 'proj-1', visibility: 'open', title: 'GH-7: Water the ferns', status: 'in_progress', assigneeAgentId: 'agent-1', updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [], description, ...card } }, comments: { u7: [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:15:00.000Z', body: 'Next step: fill the can.' }] } });
-  const asked = [], cfg = { ...(await mock.start()), askKnown: async (a) => { asked.push(a); if (known instanceof Error) throw known; return { now: [], found: [], history: [], unread: [], ...known }; } };
+  const asked = [], cfg = { ...(await mock.start()), askKnown: async (a) => { asked.push(a); if (known instanceof Error) throw known; return { now: [], found: [], history: [], unread: [], ...known }; }, knownWords: async () => [] };
   t.after(() => mock.stop());
   return { mock, asked, cfg };
 }
@@ -2046,6 +2046,23 @@ test('what is already known gives way before the last comment, and never costs a
   const bare = whole.text.indexOf('\n7. Already known'), tight = await go(bare); safe(tight); assert.ok(tight.text.length <= bare); not(tight, /Decision \d/);
   // Finish points and limits that don't fit by themselves are over the limit as before, and no more than before.
   const over = await go(500); assert.equal(over.overLimit, true); has(over, /end-12\./); has(over, /Never the pond\./); not(over, /Already known/);
+});
+
+test("a start keeps the nearest decisions, a line each, while anything else that may go is left, and gives them alone for a start with no more room", async (t) => {
+  const points = Array.from({ length: 12 }, (_, i) => `${i + 1}. Point ${i + 1} ${'word '.repeat(20)}end-${i + 1}.`).join('\n'), description = `## Outcome\nGreen.\n\n## Done when\n${points}\n\n## Limits\n- Never the pond.`;
+  const w = await knownWorld(t, { description }, new Error('no reply')), knownWords = async () => [decided(1), decided(2), decided(3)];
+  const go = (maxChars, over = {}) => runAgentBriefs('BuilderOne', { ...w.cfg, knownWords, card: 'STA-7', maxChars, keepDecisions: true, ...over }), whole = await go(20_000), bare = whole.text.indexOf('\n7. Already known');
+  assert.match(whole.text, /words alone[\s\S]*Warwick said[\s\S]*Decision 3[\s\S]*no reply/);
+  // The last comment goes before the decisions do; no finish point or limit ever does.
+  let r = whole, sizes = 0;
+  for (let max = whole.text.length - 1; !r.overLimit; max -= 40) {
+    r = await go(max); assert.match(r.text, /end-12\.[\s\S]*Never the pond\./); if (r.overLimit) break;
+    assert.ok(r.text.length <= max); if (/fill the can/.test(r.text)) { sizes++; assert.match(r.text, /Decision 1/, `at ${max}`); assert.match(r.text, /before you start/i); }
+  }
+  assert.ok(sizes > 5); assert.doesNotMatch(r.text, /Decision 1/, 'over the limit by the points alone: the caller has them from decisions()');
+  assert.match(r.decisions(3), /words alone[\s\S]*> 2026-12-20 YES \(stands\): Decision 1 \| note-1[\s\S]*Decision 3[\s\S]*Before you start/); assert.doesNotMatch(r.decisions(1), /Decision 2/);
+  assert.doesNotMatch((await go(bare, { keepDecisions: false })).text, /Decision \d/, 'only a start asks for this');
+  const shut = await knownWorld(t, { visibility: 'private' }, {}); assert.equal((await runAgentBriefs('BuilderOne', { ...shut.cfg, card: 'STA-7', keepDecisions: true })).decisions, null);
 });
 
 test('a brief says who has the card: an agent by name, a person as a person, or nobody', async (t) => {
