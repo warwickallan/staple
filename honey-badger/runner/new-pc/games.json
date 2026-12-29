@@ -1,5 +1,5 @@
 {
   "games": [],
   "gamePathPattern": "\\\\(steamapps\\\\common(?!\\\\(wallpaper_engine|CrosshairX)\\\\)|Epic Games(?!\\\\Launcher\\\\)|XboxGames|Riot Games(?!\\\\Riot Client\\\\)|EA Games|Ubisoft Game Launcher\\\\games|Rockstar Games(?!\\\\(Launcher|Social Club)\\\\)|GOG Galaxy\\\\Games)\\\\",
-  "notGames": ["UnityCrashHandler64", "CrashReportClient", "crashpad_handler", "gamelaunchhelper"]
+  "notGames": ["UnityCrashHandler64", "CrashReportClient", "crashpad_handler", "gamelaunchhelper", "EOSOverlayRenderer-Win64-Shipping", "EOSOverlayRenderer-Win32-Shipping"]
 }
