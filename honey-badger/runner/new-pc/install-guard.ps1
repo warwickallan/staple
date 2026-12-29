@@ -4,9 +4,10 @@ $ErrorActionPreference = 'Stop'
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this as administrator.' }
 $src = if (Test-Path (Join-Path $PSScriptRoot 'game-guard.ps1')) { $PSScriptRoot } else { Split-Path $PSScriptRoot }
-# input-heartbeat2.ps1 is left out on purpose: it hooks keyboard and mouse, and with it the guard closes a game left for an
-# hour. Without it no game is ever closed; idle and asleep modes still work from the plain heartbeat.
-$files = @('game-guard.ps1', 'game-guard-lib.ps1', 'input-heartbeat.ps1' | ForEach-Object { Join-Path $src $_ }) +
+# input-heartbeat2.ps1 hooks keyboard and mouse, and with it the guard CLOSES a game left for an hour, so unsaved progress
+# in that game is lost. The owner of this PC asked for that. It records only how long since the last input, never what
+# was typed.
+$files = @('game-guard.ps1', 'game-guard-lib.ps1', 'input-heartbeat.ps1', 'input-heartbeat2.ps1' | ForEach-Object { Join-Path $src $_ }) +
          @('guard-settings.json', 'games.json' | ForEach-Object { Join-Path $PSScriptRoot $_ })
 $files | ForEach-Object { if (-not (Test-Path $_)) { throw "Missing: $_" } }
 
@@ -31,9 +32,11 @@ Register-ScheduledTask -Force -TaskName 'Game Guard' -Settings $keep -Trigger (N
 $users = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
 # One copy per signed-in user: with IgnoreNew only the first to sign in got a heartbeat.
 $each = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -MultipleInstances Parallel -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -Force -TaskName 'Input Heartbeat' -Settings $each -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Principal $users `
-    -Action (New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe $ps C:\AI\input-heartbeat.ps1") | Out-Null
-'Input Heartbeat', 'Game Guard' | ForEach-Object { Stop-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName $_ }
+foreach ($h in @{ Task = 'Input Heartbeat'; Script = 'input-heartbeat.ps1' }, @{ Task = 'Input Heartbeat v2'; Script = 'input-heartbeat2.ps1' }) {
+    Register-ScheduledTask -Force -TaskName $h.Task -Settings $each -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Principal $users `
+        -Action (New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe $ps C:\AI\$($h.Script)") | Out-Null
+}
+'Input Heartbeat', 'Input Heartbeat v2', 'Game Guard' | ForEach-Object { Stop-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName $_ }
 
 # The proof: a fresh state file and a heartbeat for whoever is signed in.
 Start-Sleep 75
