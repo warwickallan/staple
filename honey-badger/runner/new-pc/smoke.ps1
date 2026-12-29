@@ -11,6 +11,9 @@ foreach ($f in Get-ChildItem $run -Recurse -Filter *.ps1) {
     if ($errs) { $bad += "parse $($f.Name): $($errs[0].Message)" }
 }
 
+# A game is never closed on time alone: the close must also ask whether a model is wanted.
+if ((Get-Content "$run\game-guard.ps1" -Raw) -notmatch '-ge \$closeAfterSec -and \(Test-CardWanted\)') { $bad += 'the guard would close a game on time alone' }
+
 $pat = (Get-Content "$PSScriptRoot\games.json" -Raw | ConvertFrom-Json).gamePathPattern
 $yes = 'D:\SteamLibrary\steamapps\common\Siege\Siege.exe', 'C:\Program Files\Epic Games\Fortnite\f.exe', 'C:\XboxGames\Forza\f.exe', 'C:\Riot Games\VALORANT\v.exe'
 $no = 'D:\SteamLibrary\steamapps\common\wallpaper_engine\wallpaper64.exe', 'D:\SteamLibrary\steamapps\common\CrosshairX\x.exe',

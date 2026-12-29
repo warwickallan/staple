@@ -4,9 +4,9 @@ $ErrorActionPreference = 'Stop'
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this as administrator.' }
 $src = if (Test-Path (Join-Path $PSScriptRoot 'game-guard.ps1')) { $PSScriptRoot } else { Split-Path $PSScriptRoot }
-# input-heartbeat2.ps1 hooks keyboard and mouse, and with it the guard CLOSES a game left for an hour, so unsaved progress
-# in that game is lost. The owner of this PC asked for that. It records only how long since the last input, never what
-# was typed.
+# input-heartbeat2.ps1 hooks keyboard and mouse. With it the guard CLOSES a game left untouched for an hour once a model is
+# asked for, never on time alone, and unsaved progress in that game is lost. The owner of this PC asked for that. It records
+# only how long since the last input, never what was typed.
 $files = @('game-guard.ps1', 'game-guard-lib.ps1', 'input-heartbeat.ps1', 'input-heartbeat2.ps1' | ForEach-Object { Join-Path $src $_ }) +
          @('guard-settings.json', 'games.json' | ForEach-Object { Join-Path $PSScriptRoot $_ })
 $files | ForEach-Object { if (-not (Test-Path $_)) { throw "Missing: $_" } }

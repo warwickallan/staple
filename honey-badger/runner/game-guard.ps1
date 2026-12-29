@@ -16,7 +16,7 @@ $lastGame = [datetime]::MinValue
 #   idle   - no input and no game GPU work for 20 min  -> small models only
 #   asleep - no input for 60 min                       -> all models
 # Any input, or any value the guard can't read, counts as "active".
-$closeAfterSec = 3600   # a game with no real input for an hour is closed
+$closeAfterSec = 3600   # untouched this long AND a model asked for: the game is closed
 $idleSec    = 1200
 $asleepSec  = 3600
 $asleepFrom = 0; $asleepTo = 24   # hours, local time
@@ -46,6 +46,12 @@ function Stop-Ollama {
 # settings; 0 in either leaves the card's own limit alone.
 $wModel = if ($null -ne $set.gpu_watts_model) { [int]$set.gpu_watts_model } else { 250 }
 $wIdle  = if ($null -ne $set.gpu_watts_idle)  { [int]$set.gpu_watts_idle }  else { 350 }
+# Warwick, 29 Dec 2026: never close a game on time alone. Only when it has been untouched for an hour AND a model has been
+# asked for. Models are unloaded while a game is active or idle, so one loaded after an hour means a real request.
+function Test-CardWanted {
+    try { @((Invoke-RestMethod "$($set.ollama)/api/ps" -TimeoutSec 3).models | Where-Object { $_ }).Count -gt 0 } catch { $false }
+}
+
 function Set-GpuLimit {
     param([bool]$gameUp)
     if (-not $wModel -or -not $wIdle) { return }
@@ -241,9 +247,9 @@ while ($true) {
         # Close an abandoned game.
         # Physical input only (input2): injected pad/Steam input can't keep it open, and no reading (-1) never closes anything.
         $idle2 = -1; try { $own = ((Get-Process -Id $g[0].Id -IncludeUserName -EA Stop).UserName -split '\\')[-1]; $idle2 = Get-OwnerIdleSeconds -Owner $own -Dir $stateDir -PhysicalOnly } catch {}
-        if ($idle2 -ge $closeAfterSec) {
+        if ($idle2 -ge $closeAfterSec -and (Test-CardWanted)) {
             $g | Stop-Process -Force -EA 0
-            Log "game '$name' CLOSED: no real keyboard/mouse/pad input from $own for $([int]($idle2/60)) min (closes after $([int]($closeAfterSec/60)) min)"
+            Log "game '$name' CLOSED: a model was asked for, and no real keyboard/mouse/pad input from $own for $([int]($idle2/60)) min"
         }
         if ($want) {
             if ($want -ne $mode) { Log "game '$name' left open, no input for $([int]($idle/60)) min, game GPU $([int]$gpu) %: '$want' mode ($(if ($want -eq 'asleep') {'all models'} else {'small models only'}))" }
