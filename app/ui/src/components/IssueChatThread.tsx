@@ -4,6 +4,7 @@ import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
 import { WorkspaceBaseRefRecoveryNotice } from "./WorkspaceBaseRefRecoveryNotice";
+import type { PassBackInteraction } from "./PassBack";
 import { DispositionRecoveryNotice, useDispositionRecoverySnapshot } from "./DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
@@ -336,6 +337,7 @@ interface IssueChatMessageContext {
   onCancelInteraction?: (
     interaction: AskUserQuestionsInteraction,
   ) => Promise<void> | void;
+  onPassBackInteraction?: PassBackInteraction;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
     interaction: IssueThreadInteraction,
@@ -746,6 +748,7 @@ interface IssueChatThreadProps {
   onCancelInteraction?: (
     interaction: AskUserQuestionsInteraction,
   ) => Promise<void> | void;
+  onPassBackInteraction?: PassBackInteraction;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
     interaction: IssueThreadInteraction,
@@ -3754,6 +3757,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     onRejectInteraction,
     onSubmitInteractionAnswers,
     onCancelInteraction,
+    onPassBackInteraction,
     onSubmitInteractionVerdicts,
     onUploadImage,
     externalReferences,
@@ -3822,6 +3826,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             onRejectInteraction={onRejectInteraction}
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}
             onCancelInteraction={onCancelInteraction}
+            onPassBackInteraction={onPassBackInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
@@ -5914,6 +5919,7 @@ export function IssueChatThread({
   onRejectInteraction,
   onSubmitInteractionAnswers,
   onCancelInteraction,
+  onPassBackInteraction,
   onSubmitInteractionVerdicts,
   composerRef,
   composerAccessory,
@@ -6590,6 +6596,7 @@ export function IssueChatThread({
     onSubmitInteractionAnswers,
   );
   const stableOnCancelInteraction = useStableEvent(onCancelInteraction);
+  const stableOnPassBackInteraction = useStableEvent(onPassBackInteraction);
   const stableOnSubmitInteractionVerdicts = useStableEvent(
     onSubmitInteractionVerdicts,
   );
@@ -6617,6 +6624,7 @@ export function IssueChatThread({
       onRejectInteraction: stableOnRejectInteraction,
       onSubmitInteractionAnswers: stableOnSubmitInteractionAnswers,
       onCancelInteraction: stableOnCancelInteraction,
+      onPassBackInteraction: stableOnPassBackInteraction,
       onSubmitInteractionVerdicts: stableOnSubmitInteractionVerdicts,
       onUploadImage: stableOnUploadImage,
       issueStatus,
@@ -6646,6 +6654,7 @@ export function IssueChatThread({
       stableOnRejectInteraction,
       stableOnSubmitInteractionAnswers,
       stableOnCancelInteraction,
+      stableOnPassBackInteraction,
       stableOnSubmitInteractionVerdicts,
       stableOnUploadImage,
       issueStatus,

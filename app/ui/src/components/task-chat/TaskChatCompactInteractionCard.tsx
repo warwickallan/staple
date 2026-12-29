@@ -70,6 +70,7 @@ import { questionResponseForInteraction, questionSetForInteraction } from "@/lib
 import { QuestionAnswerValue } from "./QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
+import { passBackSlot } from "../PassBack";
 import { InteractionQuestionForm } from "./InteractionQuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
@@ -1845,6 +1846,7 @@ export function TaskChatCompactInteractionCard({
   onRejectInteraction,
   onSubmitInteractionAnswers,
   onCancelInteraction,
+  onPassBackInteraction,
   onSubmitInteractionVerdicts,
   onUploadImage,
   externalReferences,
@@ -1967,6 +1969,7 @@ export function TaskChatCompactInteractionCard({
       ) : interaction.kind === "ask_user_questions" ? (
         <InteractionQuestionForm
           draftView="task"
+          footerSlot={passBackSlot(interaction, onPassBackInteraction)}
           interaction={interaction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
           onCancelInteraction={

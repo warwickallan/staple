@@ -32,6 +32,9 @@ import { approvalRoutes } from "../routes/approvals.js";
 import { issueRoutes } from "../routes/issues.js";
 import { ownerQuestionRoutes, phoneBodyParser, phoneClientRoutes } from "../routes/phone.js";
 import { approvalService } from "../services/approvals.js";
+import { attentionService } from "../services/attention.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { issueService } from "../services/issues.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -221,6 +224,43 @@ describeDb("GH-504 the owner passes a question back to the agent who asked", () 
     expect(await logged("issue.thread_interaction_answered")).toEqual([]);
     // A yes sent after it saves nothing.
     expect((await p.answer({ id, wording: shown!.wording, choice: "choice_1" })).status).toBe(409);
+  });
+
+  it("passing one back leaves everything else on the card waiting, on the phone and the board alike, until the person types there", async () => {
+    const OTHER = { ...ASK, question: "Which colour should the new button be?", choices: [{ label: "Blue" }, { label: "Green" }] };
+    const first = (await ask()).body.id;
+    const second = (await ask(OTHER)).body.id;
+    const approvalId = await askApproval();
+    const interactions = issueThreadInteractionService(db);
+    const confirmation = await interactions.create({ id: f.card, companyId: f.companyId }, {
+      kind: "request_confirmation", continuationPolicy: "wake_assignee",
+      payload: { version: 1, prompt: "Is the plan right?", supersedeOnUserComment: true },
+    }, { agentId: f.asker });
+    const p = await phone();
+    const onPhone = async () => (await p.feed()).questions.map((q) => q.id).sort();
+    const onBoard = async (kind = "ask_user_questions") => {
+      const { items } = await attentionService(db).list(f.companyId, { userId: f.owner });
+      const ids = new Set(items.filter((item) => item.sourceKind === "issue_thread_interaction").map((item) => item.subject.id));
+      const rows = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.card));
+      return rows.filter((row) => row.kind === kind && ids.has(row.id)).map((row) => row.id).sort();
+    };
+    expect(await onPhone()).toEqual([first, second].sort());
+    expect(await onBoard()).toEqual([first, second].sort());
+
+    expect((await request(board()).post(`/api/issues/${f.card}/interactions/${first}/withdraw`).send({ passedBack: true, reason: WHY })).status).toBe(200);
+    expect(await onPhone()).toEqual([second]);
+    expect(await onBoard()).toEqual([second]);
+    expect((await request(board()).post(`/api/approvals/${approvalId}/request-revision`).send({})).status).toBe(200);
+    expect(await notes(f.card)).toHaveLength(2);
+    expect(await onPhone()).toEqual([second]);
+    expect(await onBoard()).toEqual([second]);
+    expect(await interactions.expireRequestConfirmationsSupersededByHistoricalComments({ id: f.card, companyId: f.companyId })).toEqual([]);
+    expect(await onBoard("request_confirmation")).toEqual([confirmation.id]);
+
+    // What the person types themselves still works as it always has.
+    await issueService(db).addComment(f.card, "Leave all this, I've changed my mind.", { userId: f.owner });
+    expect(await onBoard()).toEqual([]);
+    expect(await onBoard("request_confirmation")).toEqual([]);
   });
 
   it("from the board: both kinds go back the same way, with or without a reason", async () => {

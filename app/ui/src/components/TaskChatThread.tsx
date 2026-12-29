@@ -18,7 +18,7 @@ import {
   scheduleIssueDetailPaintMeasure,
   recordIssueDetailReadiness,
 } from "@/lib/issue-detail-performance";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { hasWorkspaceRestoreFailure, isPassedBackNote } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
@@ -558,6 +558,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onRejectInteraction,
     onSubmitInteractionAnswers,
     onCancelInteraction,
+    onPassBackInteraction,
     onSkipInteraction,
     onSubmitInteractionVerdicts,
     externalReferences,
@@ -2903,7 +2904,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       : dismissedInputIds.has(input.key), [dismissedInputIds]);
   const [dismissError, setDismissError] = useState<string | null>(null);
   const latestUserComment = useMemo(() => comments
-    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
+    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId
+      && !isPassedBackNote(comment))
     .reduce<(typeof comments)[number] | null>((latest, comment) =>
       !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
   const currentPendingInputs = useMemo(() => pendingComposerInputs.filter(input =>
@@ -3144,6 +3146,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         onRejectInteraction={onRejectInteraction}
         onSubmitInteractionAnswers={onSubmitInteractionAnswers}
         onCancelInteraction={onCancelInteraction}
+        onPassBackInteraction={onPassBackInteraction}
         onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
         onUploadImage={imageUploadHandler}
         mentions={mentions}
@@ -3158,6 +3161,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       onRejectInteraction,
       onSubmitInteractionAnswers,
       onCancelInteraction,
+      onPassBackInteraction,
       onSubmitInteractionVerdicts,
       imageUploadHandler,
       mentions,
@@ -3217,6 +3221,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         onAcceptInteraction={onAcceptInteraction}
         onRejectInteraction={onRejectInteraction}
         onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+        onPassBackInteraction={onPassBackInteraction}
         onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
         onUploadImage={imageUploadHandler}
         mentions={mentions}

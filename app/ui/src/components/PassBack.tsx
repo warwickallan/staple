@@ -1,5 +1,6 @@
 import { useState, type ComponentProps } from "react";
 import { Loader2, Undo2 } from "lucide-react";
+import type { AskUserQuestionsInteraction, IssueThreadInteraction } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
 import { cn } from "@/lib/utils";
 import { Button } from "./ui/button";
@@ -99,6 +100,15 @@ export function PassBackButton({ title, onPassBack, disabled, size = "sm", varia
       <PassBackDialog open={open} onOpenChange={setOpen} title={title} onPassBack={onPassBack} />
     </>
   );
+}
+
+/** Saves a pass back. Rejects if it couldn't be saved, so the box stays open. */
+export type PassBackInteraction = (interaction: AskUserQuestionsInteraction, reason: string | undefined) => Promise<unknown>;
+
+/** The button for a question box's footer: only on an agent's question that is still waiting. */
+export function passBackSlot(interaction: IssueThreadInteraction, onPassBack: PassBackInteraction | undefined) {
+  if (!onPassBack || interaction.kind !== "ask_user_questions" || interaction.status !== "pending" || !interaction.createdByAgentId) return undefined;
+  return <PassBackButton title={interaction.title} onPassBack={(reason) => onPassBack(interaction, reason)} />;
 }
 
 /** What the server recorded when this question was passed back before, if it was. */

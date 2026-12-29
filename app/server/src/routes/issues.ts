@@ -32,7 +32,7 @@ import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../serv
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { withConversationReadState } from "../services/agent-chat-read-state.js";
-import { markIssueReadSchema } from "@paperclipai/shared";
+import { markIssueReadSchema, PASSED_BACK_NOTE_METADATA } from "@paperclipai/shared";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
@@ -2689,7 +2689,7 @@ async function tellAskerPassedBack(input: {
     const card = await issueService(db).getById(issue.id);
     // In an agent's own chat the question already shows it was passed back and why. A second message would read as a new instruction.
     if (card && !card.conversationAgentId) {
-      await issueService(db).addComment(issue.id, passedBackNote(question, null, reason), { userId: actor.actorId });
+      await issueService(db).addComment(issue.id, passedBackNote(question, null, reason), { userId: actor.actorId }, { metadata: PASSED_BACK_NOTE_METADATA });
     }
   } catch (err) {
     logger.warn({ err, issueId: issue.id, interactionId: interaction.id }, "failed to put a passed-back question on its card");
