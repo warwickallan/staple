@@ -9,7 +9,8 @@ export const PASSED_BACK_NOTE_REASON = "question_passed_back";
 export const PASSED_BACK_NOTE_METADATA: IssueCommentMetadata = {
   version: 1,
   authorizationReason: PASSED_BACK_NOTE_REASON,
-  sections: [],
+  // The board refuses a mark with no section. A person's comment never shows it.
+  sections: [{ title: "Pass back", rows: [{ type: "key_value", label: "Reason", value: PASSED_BACK_NOTE_REASON }] }],
 };
 
 export function isPassedBackNote(comment: { metadata?: unknown }): boolean {
