@@ -974,6 +974,35 @@ test('a ruling written after the comment that says what is next is shown with it
   const six = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-6' }); assert.ok(six.trimmed.includes('last_comment')); assert.match(six.text, /Rulings on this card.*\n.*: Ruling 4:/); assert.doesNotMatch(six.text, /THE COMMENT ABOVE/);
 });
 
+test('a new comment is shown whatever its first words, and every comment can be read in full', async (t) => {
+  const at = m => `2026-12-25T12:${String(m).padStart(2, '0')}:00.000Z`, say = (m, body, more = {}) => ({ id: `c${m}`, authorAgentId: 'agent-2', createdAt: at(m), body, ...more });
+  const card = (id, words = 0) => ({ id: `uuid-${id}`, identifier: id, companyId: 'comp-a', projectId: 'proj-1', title: 'Water the beds', status: 'in_progress', assigneeAgentId: 'agent-1', updatedAt: at(0), blockedBy: [], description: `## Outcome\nGreen beds.\n\n## Done when\n1. Beds are green ${'word '.repeat(words)}end.\n\n## Limits\n- No hoses.` });
+  // The two in the middle change the job, and neither starts with a word that says so.
+  const talk = [say(1, 'First of all.\n\nOldest detail.'), say(2, 'Second.'), say(3, 'Third.'), say(10, 'Ruling: use cans.'), say(20, 'Agreed: one try, with the pump left on.'), say(30, '**Simpler now: the pump just stays on** (ReviewerTwo)\n\nIts states are `full` and `low`.'), say(35, 'Gone', { deletedAt: at(36) }), say(40, 'Next step: water all twenty beds.')];
+  const mock = makeMockPlatform({
+    issues: Object.fromEntries([card('CARD-1'), card('CARD-2', 1_620), card('CARD-3')].map(c => [c.identifier, c])),
+    comments: { 'uuid-CARD-1': talk, 'uuid-CARD-2': talk, 'uuid-CARD-3': [say(1, `old ${'y'.repeat(9_000)}`), say(2, `new ${'z'.repeat(9_000)}`)] },
+  });
+  const cfg = await mock.start(); t.after(() => mock.stop());
+  const { text, brief } = await runBrief('CARD-1', cfg), others = text.slice(text.indexOf('Other new comments'));
+  assert.ok(others.indexOf('Simpler now: the pump just stays on') > 0 && others.indexOf('Agreed: one try') > others.indexOf('Simpler now'), text);
+  assert.doesNotMatch(text, /Gone|Its states|Second\./); assert.equal(text.match(/use cans/g).length, 1); assert.match(text, /brief\.mjs CARD-1 --full --as <you>/);
+  assert.deepEqual(brief.nowAndNext.ruled.recent.map(c => c.id), ['c40', 'c30', 'c20', 'c10', 'c3']);
+
+  const run = async (...argv) => { let said = ''; const w = { write: s => { said += s; } }; const code = await main(argv, cfg, w, w); return { code, said }; };
+  const hand = await run('CARD-1'); assert.equal(hand.code, 0);
+  assert.match(hand.said, /8\. The newest comments in full[\s\S]*Its states are `full` and `low`/); assert.match(hand.said, /\[2 older comment\(s\) not shown/); assert.doesNotMatch(hand.said, /Oldest detail|Gone/);
+  const full = await run('CARD-1', '--full'); assert.match(full.said, /Oldest detail/); assert.doesNotMatch(full.said, /Gone|not shown/);
+  // Too much to give: whole or not at all, and it says what is missing.
+  const long = await run('CARD-3'); assert.ok(long.said.includes('z'.repeat(9_000)) && !long.said.includes('y'.repeat(300))); assert.match(long.said, /\[1 older comment/);
+  await assert.rejects(run('--agent', 'BuilderOne', '--full'), /--full goes with one card/);
+
+  // At start-up there is room for first lines only, and they go before the newest ruling does.
+  const start = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-1' }); assert.match(start.text, /Simpler now/); assert.doesNotMatch(start.text, /Its states/);
+  const tight = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-2' }); assert.ok(tight.text.length <= 9500); assert.ok(tight.trimmed.includes('recent')); assert.match(tight.text, /use cans/); assert.match(tight.text, /more new comment\(s\), not shown/);
+  assert.match((await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-1', maxChars: 1e6 })).text, /Its states are/);
+});
+
 test('9,500-char limit cuts other-cards list and last comment first, while never cutting finish points or limits', async (t) => {
   const longDoneWhen = Array.from({ length: 20 }, (_, i) => `${i + 1}. Verify long acceptance condition ${i + 1} with ${'detail '.repeat(35)}end-${i + 1}.`).join('\n');
   const longLimits = Array.from({ length: 20 }, (_, i) => `- Limit rule ${i + 1}: ${'constraint '.repeat(35)}stop-${i + 1}.`).join('\n');
