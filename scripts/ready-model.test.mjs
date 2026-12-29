@@ -9,7 +9,7 @@ import os from 'node:os';
 import { once } from 'node:events';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { makeGate, logWriter } from '../honey-badger/runner/ollama-gate.mjs';
+import { makeGate, logWriter, ageReader } from '../honey-badger/runner/ollama-gate.mjs';
 import { norm } from '../honey-badger/runner/card.mjs';
 import { gameTimer, daySummary, historyFrom, during } from '../honey-badger/runner/card-watch.mjs';
 
@@ -428,6 +428,32 @@ test('a guard file dated in the future is stale', async (t) => {
   const x = await setUp(t); await x.ready();
   const ahead = new Date(Date.now() + 3600e3); fs.utimesSync(x.at('guard-state.json'), ahead, ahead);
   await x.until(() => !x.o.has(READY), 2); assert.equal(x.gate.card.show().reason, "can't read the game guard");
+});
+
+test("a guard's file missing for a moment takes nothing off the card, and a game in the file that replaces it counts at that same look", async (t) => {
+  const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x), file = x.at('guard-state.json');
+  const swap = (game) => { fs.rmSync(file); setTimeout(() => x.game(game), 300); };
+  swap(false); assert.equal(await look(), 'ready'); assert.ok(x.o.has(READY)); assert.equal(x.o.loadsOf(READY), 1);
+  swap(true); assert.equal(await look(), 'game'); await x.until(() => !x.o.has(READY), 1);
+});
+
+test("the log says once what is wrong with the guard's file, and again the next time", async (t) => {
+  const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x), file = x.at('guard-state.json');
+  const old = () => { const at = new Date(Date.now() - 45e3); fs.utimesSync(file, at, at); };
+  fs.rmSync(file); assert.equal(await look(), 'unknown'); await look();
+  x.game(false); await look();
+  old(); const from = secs(); assert.equal(await look(), 'unknown'); assert.ok(secs() - from < 0.15, 'an old file is not tried again');
+  await x.gate.log.written();
+  const said = fs.readFileSync(x.at(`log/gate-${new Date().toISOString().slice(0, 10)}.log`), 'utf8').split('\n').filter((l) => l.includes('card guard')).map((l) => l.slice(25));
+  assert.deepEqual(said, ["card guard can't be read: its file is missing", "card guard can't be read: its file was written 45 s ago"]);
+});
+
+test("the guard's file gets five tries before its age counts as unread, and only a missing file is called missing", async () => {
+  for (const [code, says] of [['ENOENT', 'its file is missing'], ['EACCES', "its file's age can't be read (EACCES)"]]) {
+    let n = 0, waits = 0; const read = (good) => { n = waits = 0; return ageReader({ staleMs: 30000, now: () => 1e6, wait: async () => { waits++; }, written: () => { if (++n < good) throw Object.assign(new Error('x'), { code }); return 1e6; } })(); };
+    assert.equal(await read(5), null); assert.deepEqual([n, waits], [5, 4]);
+    assert.equal(await read(6), says); assert.deepEqual([n, waits], [5, 4]);
+  }
 });
 
 test('a blank settings file means off', async (t) => {

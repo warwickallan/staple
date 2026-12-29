@@ -45,6 +45,15 @@ export const stateReader = ({ read, now = Date.now, wait = (ms) => new Promise((
     return good && now() - good.at < keepMs ? good.w : 'unreadable';
   };
 };
+// What is wrong with the state file's age, in words, or null. While the guard swaps the file its name is missing for a moment, so a file
+// that can't be found is tried again, as above. One that is there but too old is not: that is an answer.
+export const ageReader = ({ written, staleMs, now = Date.now, wait = (ms) => new Promise((ok) => setTimeout(ok, ms)), tries = 5, gapMs = 200 }) => async () => {
+  for (let i = 1; ; i++) {
+    try { const age = now() - written(); return Math.abs(age) > staleMs ? `its file was written ${Math.round(age / 1000)} s ago` : null; }
+    catch (e) { if (i >= tries) return e.code === 'ENOENT' ? 'its file is missing' : `its file's age can't be read (${e.code ?? e.name})`; }
+    await wait(gapMs);
+  }
+};
 export const WHY = {
   game: 'Beast is gaming: local models paused, try later',
   remote: 'Beast remote block is on: local models paused, try later',
@@ -77,6 +86,8 @@ export function makeGate(set, { free = cardFree } = {}) {
   const readState = () => readFileSync(set.guard_state, 'utf8');
   const paused = stateReader({ read: readState });
   const log = logWriter(set.log_dir);
+  const age = ageReader({ written: () => statSync(set.guard_state).mtimeMs, staleMs: (set.times?.stale ?? 30) * 1000 });
+  let guardWrong = false;
   let works = 0;
   const answer = (res, code, value) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); return code; };
   const deny = (res, code, error) => answer(res, code, { error });
@@ -85,9 +96,11 @@ export function makeGate(set, { free = cardFree } = {}) {
     settings: settingsFrom(set.ready_model), ollama: new Ollama(set.ollama), times: { idle: set.idle_s ?? 120, ...set.times }, said: (what) => log(`card ${what}`),
     free,
     game: async () => {          // a guard that has stopped leaves its last word behind, so its age counts too, and so does a date in the future
-      const why = await paused();
-      try { if (Math.abs(Date.now() - statSync(set.guard_state).mtimeMs) > (set.times?.stale ?? 30) * 1000) return undefined; } catch { return undefined; }
-      return why === 'unreadable' ? undefined : why === 'game' ? 'a game is on' : why === 'remote' ? 'the remote block is on' : null;
+      let wrong = await age(); const why = wrong ? null : await paused();      // the age first, so waiting for it can't make the guard's word old
+      if (why === 'unreadable') wrong = 'its file is there, but what it says can\'t be read';
+      if (wrong && !guardWrong) log(`card guard can't be read: ${wrong}`);      // once, until it can be read again
+      guardWrong = !!wrong;
+      return wrong ? undefined : why === 'game' ? 'a game is on' : why === 'remote' ? 'the remote block is on' : null;
     },
   });
 
