@@ -5,7 +5,7 @@
 // done twice. So it is a new closing only when both are new. The line carries them, so the log itself says which closings it has: a pass that died, ran twice or lost its
 // status file can't write one again. A line somebody else wrote is never touched. What couldn't be written is reported and tried on the next pass.
 import { readFileSync } from 'node:fs';
-import { addLogLine, extractPointProofs, extractProofRefs, findCardLogEntry, isToolWork, parseSections, resolveProjectLog, seenInUse } from './brief.mjs';
+import { addLogLine, extractPointProofs, extractProofRefs, findCardLogEntry, isToolWork, parseSections, pointsFor, resolveProjectLog, seenInUse } from './brief.mjs';
 import { sayWhen } from './waits.mjs';
 
 const MINUTE = 60_000, DAY = 86_400_000;
@@ -35,7 +35,7 @@ const sameClosing = (c, card) => c.version === card.statusVersion || c.at === ca
 /** The line for a closing: what was wanted, that it closed and what its finish note says, the proof, what is left. Only the record's own words, never a sentence made up. */
 export function closingLine({ card, comments, issue = null, agents, now, after = null }) {
   const said = comments.filter(c => !c.deletedAt && String(c.body ?? '').trim() && at(c) > (Date.parse(after ?? '') || 0)).sort((a, b) => at(b) - at(a));
-  const sec = parseSections(card.description), its = issue ? parseSections(issue.body) : null, points = its?.finishPoints.length ? its.finishPoints : sec.finishPoints;
+  const sec = parseSections(card.description), its = issue ? parseSections(issue.body) : null, { points } = pointsFor(card.description, issue?.body);
   const proofs = points.length ? [...extractPointProofs(said, points).values()].map(b => b.valid) : [];
   const note = said.find(c => AUTO.test(c.body)), one = note?.body.startsWith('**Closed on one proof**') ? note.body.split('\n').filter(l => l.startsWith('> ')).map(l => l.slice(2)).join(' ') : null;
   const by = note && nameOf(note, agents);

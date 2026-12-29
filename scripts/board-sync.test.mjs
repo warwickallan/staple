@@ -413,6 +413,8 @@ test('a card with a proof line for every point of its issue, or of its own, is f
   const body = '## Done when\n1. It opens.\n2. It shuts.\n', proof = n => ({ body: `Proof #${n}: opened https://github.com/warwickallan/staple/pull/1 on the test copy and saw the page open`, createdAt: hoursAgo(1) });
   const at = async (card, comments) => (await office({ cards: [kept('A', card)], issues: { [S]: card.description === body ? [] : [issue(1, { body })] }, comments: { A: comments } }).report()).found.map(f => f.key);
   for (const card of [{ description: link(S, 1) }, { description: body }]) { assert.deepEqual(await at(card, [proof(1), proof(2)]), ['proven A']); assert.deepEqual(await at(card, [proof(1)]), []); assert.deepEqual(await at(card, [{ body: 'All done!' }]), []); }
+  // GH-526: a card's own points come before its issue's, however many each has.
+  const own = { description: `${link(S, 1)}\n${body}3. It locks.\n` }; assert.deepEqual(await at(own, [proof(1), proof(2)]), []); assert.deepEqual(await at(own, [proof(1), proof(2), proof(3)]), ['proven A']);
 });
 
 test("a blocked card whose holder's key can't fill the field in says on whom in the holder's own comment, and nobody else's counts", async () => {

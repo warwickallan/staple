@@ -151,6 +151,9 @@ test('what the record does not say is not made up; words that came with the clos
   const old = { authorAgentId: 'agent-1', createdAt: '2026-12-20T10:54:00.000Z', body: 'All done!' };
   assert.match(at([old], { issue: { number: 9, state: 'open', body: '' } }), /\| Plant the hedge \| Closed, with no finish note on the card \| Proof: ABC-7 \| Still open: its issue #9 is still open \|/);
   assert.match(at([old, { authorAgentId: 'agent-2', createdAt: '2026-12-20T11:00:00.120Z', body: 'Closed with #9: "seen" growing.' }]), /\| Closed, with no finish note on the card\. Written with the closing \(Moss\): "Closed with #9: 'seen' growing\." \| Proof: ABC-7 \| Still open: not said on the card \|/);
+  // GH-526: proof of a card's own second point is kept, though its issue has only one.
+  const own = { card: { description: '## Done when\n1. It is dug.\n2. It is planted.' }, issue: { number: 9, state: 'closed', body: '## Done when\n1. It flowers.' } };
+  assert.match(at([{ ...old, body: '- Proof 2: I opened https://github.com/acme/garden/pull/8 and saw the hedge planted' }], own), /Proof: [^|]*pull\/8/);
   const tool = { card: { title: 'A pruning skill' } }, use = { authorAgentId: 'agent-1', createdAt: '2026-12-20T10:50:00.000Z', body: 'In use: opened https://github.com/acme/garden/pull/4 and saw it prune the roses' };
   assert.match(at([], tool), /Still open: the card does not say where it was seen in use \|/);
   assert.match(at([use], tool), /Still open: not said on the card \|/);

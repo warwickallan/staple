@@ -110,3 +110,39 @@ test('the finish check says its piece once, and says so when it cannot', async (
   const { points } = parseFinishPoints('1. a'), note = (x) => ({ body: `Finish check passed: x (points ${'0'.repeat(12)})`, createdAt: '2026-12-29T12:00:00Z', authorAgentId: 'fern', ...x }), read = c => acceptedFinish({ comments: [c], activity: [], points });
   assert.equal(read(note()).same, false); for (const x of [{ deletedAt: 'x' }, { authorAgentId: null }, { body: `> ${note().body}` }]) assert.equal(read(note(x)), null);
 });
+
+// The fault of 29 Dec 2026: five proofs of a card's own five points were taken, by number, as proof of its issue's five.
+const OWN = '## Done when\n1. The fence is up.\n2. The post is straight.\n';
+/** A world whose card has finish points of its own, beside its link to the issue. */
+const withOwn = (own, options) => { const w = world(options); w.A.description += `\n${own}`; return w; };
+
+test("a card with points of its own is checked on those, says so, and never counts as proof of its issue's", async () => {
+  const w = withOwn(OWN), r = await w.finish(); assert.equal(r.ok, true); assert.deepEqual(r.points.map(p => p.text), ['The fence is up.', 'The post is straight.']);
+  assert.match(r.text, /Checked against the card's own points:/); assert.match(r.text, /not those of its issue warwickallan\/staple#5, so they prove nothing there and it won't close by itself/); assert.doesNotMatch(r.text, /closes by itself/);
+  assert.equal(w.notes.A.length, 1, 'no note for the board check to act on'); w.move('done'); const p = await w.pass(); assert.deepEqual([p.closed, w.gh, about(p)], [[], [], [OPEN]]);
+  // More points than the issue has: proof of the issue's two is not enough for the card's three.
+  const more = withOwn(`${OWN}3. The latch clicks.\n`), short = await more.finish(); assert.equal(short.ok, false); assert.deepEqual(short.missingPoints, [3]); assert.equal(more.notes.A.length, 1);
+  // Fewer: the card can finish, and its issue still isn't proved.
+  const fewer = withOwn('## Done when\n1. The shed is green.\n'); assert.equal((await fewer.finish()).ok, true); fewer.move('done'); assert.deepEqual((await fewer.pass()).closed, []);
+});
+
+test("a card whose own points are the same as its issue's still closes it, and so does one with none", async () => {
+  for (const own of [BODY, BODY.replaceAll('\n', '\r\n').replace('shed is green', 'shed is\r\n   green'), BODY.replace('No pink.', 'No blue.')]) {
+    const w = withOwn(own), r = await w.finish(); assert.match(r.text, /the card's own points, which are the same as those of its issue warwickallan\/staple#5:/); w.move('done'); assert.deepEqual((await w.pass()).closed, ['staple#5']);
+  }
+  const none = world(), r = await none.finish(); assert.match(r.text, /Checked against the points of its issue warwickallan\/staple#5:/); none.move('done'); assert.deepEqual((await none.pass()).closed, ['staple#5']);
+});
+
+test("a note already left for the issue's points closes nothing when the card has others, even where the list cuts its text short", async () => {
+  const left = `${OPEN}. Left open: the card has its own points, which aren't the issue's`;
+  let x = await after(w => { w.A.description += `\n${OWN}`; }); assert.deepEqual([x.closed, x.w.gh, x.says], [[], [], [left]]);
+  x = await after(w => { w.A.descriptionTruncated = true; w.lastLook = { description: `${w.A.description}\n${OWN}` }; }); assert.deepEqual([x.closed, x.says], [[], [left]]);
+});
+
+test('when the issue cannot be read, the note is left with an if, and only the same points close it', async () => {
+  const unread = { ghReader: async () => ({ ok: false, kind: 'no_access', message: "I can't read it" }) };
+  for (const [own, closed] of [[BODY, ['staple#5']], [OWN, []]]) {
+    const w = withOwn(own), r = await w.finish('fern', unread); assert.equal(r.ok, true); assert.match(r.text, /closes by itself once this card is done, if its points are the same as these/); assert.match(w.notes.A.at(-1).body, /closes warwickallan\/staple#5, if its points are the same as these\.$/);
+    w.move('done'); assert.deepEqual((await w.pass()).closed, closed);
+  }
+});

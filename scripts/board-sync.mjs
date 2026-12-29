@@ -33,7 +33,7 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, roomFor, standingFail } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
-import { acceptedFinish, extractPointProofs, isToolWork, parseSections, seenInUse } from './brief.mjs';
+import { acceptedFinish, extractPointProofs, isToolWork, parseSections, pointsFor, seenInUse } from './brief.mjs';
 import { logClosings } from './closed-log.mjs';
 import { NOTHING, closedAnyway, hasWords, saysStaysOpen, whyNotClosed } from './closing-rule.mjs';
 import { namedIn, sayWhen, waitsOf } from './waits.mjs';
@@ -134,9 +134,11 @@ export async function closeIssues({ board, github: gh, issuesByRepo, cards, agen
     try {
       const comments = (await board.comments(card.id)).filter(c => !c.deletedAt), note = acceptedFinish({ comments, activity: await board.activity(card.id), points });
       if (!note) continue;
+      // An older note may have been left on the issue's points for proofs of the card's own.
+      const others = !pointsFor((card.descriptionTruncated ? await board.card(card.id) : card).description, issue.body).closes;
       const proofs = extractPointProofs(comments, points), under = cards.find(c => { const h = homeOf(c.description, repos); return h?.repo === p.repo && h.number === p.number && !finished.has(c.status); });
       const pr = Object.keys(REPOS).flatMap(from => gh.prs(from).map(x => ({ from, x }))).find(({ from, x }) => answers(x, from, p));
-      const why = !note.same ? 'the card was finished on other points than the issue has now' : !points.every(x => proofs.get(x.number).valid.length) ? 'a point no longer has its proof on the card'
+      const why = !note.same ? 'the card was finished on other points than the issue has now' : others ? "the card has its own points, which aren't the issue's" : !points.every(x => proofs.get(x.number).valid.length) ? 'a point no longer has its proof on the card'
         : issue.state_reason === 'reopened' ? 'somebody opened it again after it was closed' : pr ? `${refOf(pr.from, pr.x.number)} for it is still open` : under ? `${under.identifier} for it is still open` : null;
       if (why) { notes[ref] = `Left open: ${why}`; continue; }
       if (!apply) { log(`would close ${ref}: ${card.identifier} is finished`); notes[ref] = 'The next pass closes it'; continue; }
@@ -513,8 +515,8 @@ export async function lookCloser({ board, github: gh, issuesByRepo, cards, agent
   const more = new Map(), add = (c, x) => more.set(c.id, { ...more.get(c.id), ...x });
   for (const c of cards.filter(x => !finished.has(x.status))) {
     const h = homeOf(c.description, repos), issue = h && issuesByRepo[h.repo]?.find(i => i.number === h.number);
-    let points = parseSections(issue?.body).finishPoints, whole = null;
-    if (['blocked', 'backlog'].includes(c.status) || (!points.length && c.descriptionTruncated)) whole = await board.card(c.id);
+    let whole = null;
+    if (['blocked', 'backlog'].includes(c.status) || c.descriptionTruncated) whole = await board.card(c.id);
     if (c.status === 'blocked') {
       const waits = { unblockDescriptor: whole.unblockDescriptor, blockedBy: whole.blockedBy };
       add(c, saysOnWhom(waits) ? waits : { ...waits, holderSays: holderSays({ ...c, blockedTransitionAt: whole.blockedTransitionAt }, await read(c.id)) });
@@ -523,7 +525,7 @@ export async function lookCloser({ board, github: gh, issuesByRepo, cards, agent
     add(c, waits);
     // A day's grace from when it was put there, as for every other card nobody has written on.
     if (c.status === 'backlog' && !waits.live.length && !waits.ended.length && now - Math.max(Date.parse(whole.createdAt) || now, movedAt(await board.activity(c.id))) > QUIET_HOURS * 3_600_000) add(c, { parked: true });
-    if (!points.length) points = parseSections((whole ?? c).description).finishPoints;
+    const { points } = pointsFor((whole ?? c).description, issue?.body);
     if (!points.length) continue;
     const proofs = extractPointProofs(await read(c.id), points);
     if (points.every(p => proofs.get(p.number).valid.length)) add(c, { proven: true });
