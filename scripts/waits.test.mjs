@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { audit, endOf, lookCloser, nextStatus, pass, reportText, tellWaits, branchReader } from './board-sync.mjs';
+import { datedWaits, endOf, nextStatus, pass, reportText, tellWaits, branchReader } from './board-sync.mjs';
 import { main as brief, runWait } from './brief.mjs';
 import { namedIn, readOn, readWaits, readWhen, sayWhen, waitsOf } from './waits.mjs';
 
@@ -75,7 +75,7 @@ const at = h => NOW + h * 3_600_000, on = (h, body, by = 'keel') => ({ body, aut
 test('when the time passes the holder is told once and Marley a day later; writing on the card, or moving it, ends that', async () => {
   const w = office({ cards: [kept('A', { updatedAt: ago(-60) })], comments: { A: [said(PAX)] } });
   assert.deepEqual(await w.pass(), ['@Pax\n- A (Keel) waits on you until 30 December 2026, 18:00Z']); assert.deepEqual(await w.pass(at(28.9)), []);
-  const [first] = await w.pass(at(29)); assert.match(first, /^Cards for you to look at:\n\n@Keel\n- A \(in progress, Keel\) was waiting on Pax until 30 December 2026, 18:00Z, and that time has passed\./); assert.match(first, /brief\.mjs wait/); assert.doesNotMatch(first, /which day/, "never the card's own words");
+  const [first] = await w.pass(at(29)); assert.match(first, /^Cards for you to look at:\n\n@Keel\n- A \(in progress, Keel\) was waiting on Pax until 30 December 2026, 18:00Z, and that time has passed\./); assert.match(first, /brief\.mjs wait .*--until 2h .*not how long the work takes/); assert.doesNotMatch(first, /which day/, "never the card's own words");
   assert.deepEqual(await w.pass(at(30)), []); assert.match((await w.pass(at(53))).join(), /^@Marley still there a day later:\n- A/); assert.deepEqual(await w.pass(at(54)), []);
   w.comments.A.push(on(55, 'Pax said Tuesday, so I built it.')); assert.deepEqual(await w.keys(at(56)), []);
   w.comments.A.pop(); w.activity.A = [{ createdAt: new Date(at(55)).toISOString(), details: { status: 'in_progress', _previous: { status: 'blocked' } } }]; assert.deepEqual(await w.keys(at(56)), []);
@@ -86,6 +86,23 @@ test('when the time passes the holder is told once and Marley a day later; writi
 test('a comment written after the wait but before it ended has not picked it up', async () => {
   const w = office({ cards: [kept('A')], comments: { A: [said(PAX), on(2, 'still working on the rest')] } });
   assert.deepEqual((await w.keys(at(30)))[0], ['ended A Pax 2026-12-30T18:00:00.000Z', 'Keel']);
+});
+
+test('an agent who writes on the card has answered, so the wait ends then, whatever its date says; the holder of the card does not end it', async () => {
+  const w = office({ cards: [kept('A'), kept('B')], comments: { A: [said('@Keel an old note', 5, { authorAgentId: 'pax' }), said(PAX)], B: [said('Waiting on Keel until 30 December, 18:00Z: x', 1, { authorAgentId: 'marley' }), on(0.5, 'half done')] } });
+  assert.deepEqual(await w.keys(at(1)), []); assert.deepEqual(datedWaits((await w.look(at(1))).closer), [{ card: 'A', on: 'Pax', set: ago(1), until: '2026-12-30T18:00:00.000Z' }, { card: 'B', on: 'Keel', set: ago(1), until: '2026-12-30T18:00:00.000Z' }]);
+  w.comments.A.push(on(2, 'Tuesday.', 'pax')); assert.deepEqual((await w.look(at(3))).waits.map(f => [f.tell, f.says]), [['Keel', 'A (in progress, Keel) was waiting for Pax, who has written on it since. Carry on with it, or say what it waits for now']]);
+  assert.deepEqual(datedWaits((await w.look(at(3))).closer).map(x => x.card), ['B']);
+  w.comments.A.push(on(4, 'Thanks, Tuesday it is.')); assert.deepEqual(await w.keys(at(5)), []);
+  w.comments.A.at(-2).deletedAt = ago(0); assert.deepEqual(await w.keys(at(5)), []); assert.equal(datedWaits((await w.look(at(5))).closer).length, 2, 'a comment taken away answers nothing');
+});
+
+test('the waits the daily list reads hold only those with a time, and a failed pass keeps the last ones', () => {
+  const wait = (name, until) => ({ on: [{ name }], at: Date.parse(ago(1)), until }), until = Date.parse('2026-12-30T18:00:00Z');
+  const waits = datedWaits([{ identifier: 'A', live: [wait('Warwick', null), wait('Pax', until)] }, { identifier: 'B', live: [wait('STA-9', null)] }, { identifier: 'C' }]);
+  assert.deepEqual(waits, [{ card: 'A', on: 'Pax', set: ago(1), until: '2026-12-30T18:00:00.000Z' }]);
+  const { status } = nextStatus(null, { now: ago(0), waits }); assert.deepEqual(status.waits, waits);
+  assert.deepEqual(nextStatus(status, { now: ago(0), error: 'x' }).status.waits, waits); assert.deepEqual(nextStatus(status, { now: ago(0), waits: [] }).status.waits, []);
 });
 
 test('a card, an issue or a PR that finishes ends the wait before its time, and the message names what ended', async () => {
@@ -177,7 +194,7 @@ test('the report names each kind, and GitHub is asked for an issue or PR once a 
 });
 
 // brief.mjs wait
-function desk({ status = 'in_progress', refuse = 0, github = {}, approvals = [] } = {}) {
+function desk({ status = 'in_progress', refuse = 0, github = {}, approvals = [], now = NOW } = {}) {
   const writes = [], cards = { 'STA-1': { id: 'c1', identifier: 'STA-1', status }, 'STA-2': { id: 'c2', identifier: 'STA-2', status: 'todo' }, 'STA-3': { id: 'c3', identifier: 'STA-3', status: 'done' } };
   const fetchImpl = async (url, init = {}) => {
     const path = new URL(url).pathname.replace('/api', ''), reply = (s, b) => new Response(JSON.stringify(b), { status: s });
@@ -188,7 +205,7 @@ function desk({ status = 'in_progress', refuse = 0, github = {}, approvals = [] 
     const c = cards[path.split('/')[2]]; return c ? reply(200, c) : reply(404, {});
   };
   const ghReader = async ref => github[`${ref.fullRepo}#${ref.number}`] ?? { ok: false, kind: 'missing', message: 'missing' };
-  const deps = { fetchImpl, ghReader, token: 'k', board: 'http://127.0.0.1:1', env: {}, clock: { now: () => NOW } };
+  const deps = { fetchImpl, ghReader, token: 'k', board: 'http://127.0.0.1:1', env: {}, clock: { now: () => now } };
   return { writes, deps, wait: (card, x) => runWait(card, { ...deps, on: 'Pax', until: '30 December, 18:00Z', why: 'which day?', ...x }) };
 }
 const LINE = 'Waiting on Pax until 30 December 2026, 18:00Z: which day?';
@@ -197,6 +214,8 @@ test("one command writes the line, with its year, and on a blocked card in the b
   const d = desk(); assert.equal((await d.wait('STA-1')).line, LINE); assert.deepEqual(d.writes, [['POST', '/issues/c1/comments', { body: LINE }]]);
   const b = desk({ status: 'blocked' }); await b.wait('STA-1'); assert.deepEqual(b.writes, [['PATCH', '/issues/c1', { unblockDescriptor: { owner: { agentId: 'keel' }, action: LINE }, comment: LINE }]]);
   const no = desk({ status: 'blocked', refuse: 403 }); assert.equal((await no.wait('STA-1')).ok, true); assert.deepEqual(no.writes[1], ['POST', '/issues/c1/comments', { body: LINE }], "a key that can't fill the field in still writes the comment");
+  for (const [until, want] of [['2h', '15:00Z'], ['+90 min', '14:30Z'], ['1.5 hours', '14:30Z']]) { const r = await desk().wait('STA-1', { until }); assert.equal(r.line, `Waiting on Pax until 29 December 2026, ${want}: which day?`); assert.deepEqual(r.notes, []); }
+  assert.deepEqual((await desk({ now: NOW + 1000 }).wait('STA-1', { until: '24h' })).notes, []); assert.match((await desk().wait('STA-1', { until: '26h' })).text, /more than a day away.*not how long the work takes/); assert.match((await desk().wait('STA-1', { until: '0h' })).text, /already passed/);
   await assert.rejects(desk({ status: 'blocked', refuse: 500 }).wait('STA-1'), /HTTP 500/);
   const out = []; const c = desk(); assert.equal(await brief(['wait', 'STA-1', '--on', 'pax', '--until', '30 December, 18:00Z', '--why', 'which day?'], c.deps, { write: t => out.push(t) }), 0); assert.match(out.join(''), /^Written on STA-1: Waiting on Pax until/);
   await assert.rejects(brief(['wait', 'STA-1', '--on', 'Pax'], c.deps), /usage: brief\.mjs wait/);

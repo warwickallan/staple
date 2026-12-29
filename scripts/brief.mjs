@@ -5,7 +5,7 @@
 //   node scripts/brief.mjs serves <card> <point> "<what I'm about to do>" [--json]
 //   node scripts/brief.mjs finish <card> [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]
 //   node scripts/brief.mjs finish <card> --proof "<what was seen, and where>" --log "..."   closes a card that has no finish points
-//   node scripts/brief.mjs wait <card> --on <who, card, issue or PR> --until "<30 December 2026, 18:00Z>" --why "<what for>"   says what a card waits for (GH-524)
+//   node scripts/brief.mjs wait <card> --on <who, card, issue or PR> --until <2h, or "30 December, 18:00Z"> --why "<what for>"   says what a card waits for (GH-524)
 //   node scripts/brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]
 // Options: [--as <you>] [--board <url>] [--company <id>] [--key <file>] [--projects-dir <dir>]
 // Auth: --as <you> finds your own board key in your own folder (only ever use your own name). Otherwise: --key <file>, STAPLE_BOARD_KEY_FILE, PAPERCLIP_API_KEY_FILE, PAPERCLIP_KEY_FILE,
@@ -672,17 +672,20 @@ export async function runWait(cardRef, { on, until, why, ...depsOverrides } = {}
       if (!got.ok) notes.push(`I couldn't check ${n.name}: ${got.message}.`);
     }
   }
-  const warwick = names.some(n => n.kind === 'warwick'), when = until === undefined ? null : readWhen(until, now);
+  const warwick = names.some(n => n.kind === 'warwick'), hours = /^\+?(\d+(?:\.\d+)?) ?(m|min|minutes?|h|hours?)$/i.exec(String(until ?? '').trim());
+  // The time is when to look again, not how long the work takes, so hours are the plain way to give it. Rounded up to the minute the line shows, so 24h can be up to a minute more than a day.
+  const when = until === undefined ? null : hours ? Math.ceil((now + Number(hours[1]) * (/^m/i.test(hours[2]) ? 60_000 : 3_600_000)) / 60_000) * 60_000 : readWhen(until, now);
   if (until === undefined) {
-    if (!warwick || names.length > 1) return refuse('--until says when to look again, such as "30 December, 18:00Z". Only a question to Warwick in the Staple App needs none');
+    if (!warwick || names.length > 1) return refuse('--until says when to look again, such as 2h. Only a question to Warwick in the Staple App needs none');
     const { body: asked } = await boardRequest(deps.fetchImpl, `${at}${encodeURIComponent(card.id)}/approvals`, deps.token);
     if (!asked.some(a => a.status === 'pending')) return refuse('no question for Warwick is open on this card in the Staple App. Ask it there first, once, or, if Warwick only has to do something, say when to look again with --until');
   }
-  if (until !== undefined && when === null) return refuse(`I can't read "${until}" as a time. Write it as "30 December, 18:00Z"`);
+  if (until !== undefined && when === null) return refuse(`I can't read "${until}" as a time. Write it as 2h, or as "30 December, 18:00Z" for something with a real clock`);
   if (when !== null && when <= now) return refuse(`${sayWhen(when)} has already passed`);
   const line = `Waiting on ${names.map(n => n.name).join(' and ')}${when === null ? '' : ` until ${sayWhen(when)}`}: ${reason}`;
   if (readWaits(line, ctx.agents, now).length !== 1) return refuse('the board check couldn\'t read that line back');
   if (warwick) notes.push('Nobody chases Warwick: when the time comes, whoever holds this card looks again.');
+  if (when - now > 86_460_000) notes.push('That is more than a day away. The time is when to look again, not how long the work takes: make it hours, unless it waits for something with a real clock.');
   // On a blocked card the board keeps its own field for this. A key that may not fill it in still leaves the comment.
   let posted = false;
   if (card.status === 'blocked') try {
@@ -1207,7 +1210,7 @@ export async function main(argv, depsOverrides = {}, out = process.stdout, err =
   if (opts.agent) { if (pos.length) throw new Error('usage: brief.mjs --agent <name> [--card <card>] [--json]'); res = await runAgentBriefs(opts.agent, { ...deps, card: opts.card ?? deps.card }); }
   else if (pos[0] === 'serves') { if (pos.length < 4) throw new Error('usage: brief.mjs serves <card> <point> "<what I\'m about to do>" [--json]'); res = await runServes(pos[1], pos[2], pos.slice(3).join(' '), deps); }
   else if (pos[0] === 'finish') { if (pos.length !== 2) throw new Error('usage: brief.mjs finish <card> [--proof "<what was seen, and where>"] [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]'); res = await runFinish(pos[1], { ...deps, ...(opts.log !== undefined ? { log: opts.log } : {}), ...(opts.proof !== undefined ? { proof: opts.proof } : {}) }); }
-  else if (pos[0] === 'wait') { if (pos.length !== 2 || opts.on === undefined || opts.why === undefined) throw new Error('usage: brief.mjs wait <card> --on <who, card, issue or PR> --until "<30 December, 18:00Z>" --why "<what for>" [--json]'); res = await runWait(pos[1], { ...deps, on: opts.on, why: opts.why, ...(opts.until !== undefined ? { until: opts.until } : {}) }); }
+  else if (pos[0] === 'wait') { if (pos.length !== 2 || opts.on === undefined || opts.why === undefined) throw new Error('usage: brief.mjs wait <card> --on <who, card, issue or PR> --until <2h, or "30 December, 18:00Z"> --why "<what for>" [--json]'); res = await runWait(pos[1], { ...deps, on: opts.on, why: opts.why, ...(opts.until !== undefined ? { until: opts.until } : {}) }); }
   else if (pos[0] === 'unlogged') { if (pos.length !== 1) throw new Error('usage: brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]'); res = await runUnlogged({ ...deps, ...(opts.days !== undefined ? { days: opts.days } : {}) }); }
   else if (pos.length === 1) res = await runBrief(pos[0], deps);
   else throw new Error('usage: brief.mjs <card> | --agent <name> | serves <card> <point> "<work>" | finish <card> [--proof "..."] [--log "..."] | wait <card> --on <who> --until <when> --why "..." | unlogged [--days N] [--json]');
