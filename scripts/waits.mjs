@@ -15,6 +15,8 @@ const WHEN = `\\d{4}-\\d{2}-\\d{2}(?:(?:T|,? )\\d{1,2}:\\d{2}(?::\\d{2}(?:\\.\\d
 const START = '^[\\s*_-]*(?:unblock owner:[^\\n]{1,60}?\\.\\s*)?waiting on\\s+';
 const DATED = new RegExp(`${START}([^\\n]+?)\\s+until\\s+(${WHEN})\\s*[*_]*:[*_]*\\s*\\S`, 'i'), WARWICK = new RegExp(`${START}Warwick\\b`, 'i');
 const AGAIN = new RegExp(`${START}([^\\n]+?)\\s*[*_]*:[*_]*\\s+\\S[^\\n]*\\blooked at again (?:on|at) (${WHEN})(?![\\w:])`, 'i');
+// "Waiting on Warwick, with no question: STA-1 (Fern), STA-2 (Moss)" is a list of other cards' waits, not this card's.
+const OTHERS = /:[\s*_]*[A-Z][A-Z0-9]{1,5}-\d+\b[^\n]*\b[A-Z][A-Z0-9]{1,5}-\d+\b/;
 const HALF_YEAR = 182 * 86_400_000;
 
 /** A date as people write it, in UTC. With no year, the one that puts it nearest to `now`; with no time, the end of that day. Null if it isn't a real date. */
@@ -53,7 +55,7 @@ export function readWaits(text, agents, now) {
   return String(text ?? '').split(/\r?\n/).flatMap(line => {
     const m = AGAIN.exec(line) ?? DATED.exec(line), until = m ? readWhen(m[2], now) : null;
     if (until !== null) { const on = readOn(m[1], agents); return on.length ? [{ on, until, key: `${on.map(o => o.name).join('+')} ${new Date(until).toISOString()}` }] : []; }
-    return WARWICK.test(line) ? [{ on: [{ kind: 'warwick', name: 'Warwick' }], until: null, key: 'Warwick' }] : [];
+    return WARWICK.test(line) && !OTHERS.test(line) ? [{ on: [{ kind: 'warwick', name: 'Warwick' }], until: null, key: 'Warwick' }] : [];
   });
 }
 

@@ -132,6 +132,11 @@ test('a yes to one job is listed under whoever asked when its card is parked, dr
   assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'todo')], named), []);
   assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'todo')], { 'STA-1': says(`The yes: ${N}`) }), [], 'one comment by itself reads the same');
   assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'todo')]), ["Fern STA-1 doesn't mention the yes, so whoever has it may not know"]);
+  // The card may carry the yes in Warwick's own words instead. Too few words, or a pressed button's, tie it to nothing.
+  for (const [words, body, ok] of [['Yes, paint all four', 'Warwick\'s yes: "Yes, paint all four", in Fern\'s chat', true], ['Yes, paint all four', 'Shall we paint all four?', false], ['Yes all', 'yes all of it', false], ['Yes (pressed, with nothing typed)', 'Yes (pressed, with nothing typed)', false]]) {
+    const n = note(N, 'STA-1'); n.text += `\n## Warwick's words\n> ${words}\n\n## What it covers\nPaint\n`;
+    assert.equal((await why([n], [c(1, 'todo')], { 'STA-1': [says(body)] })).length, ok ? 0 : 1, words);
+  }
   assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'todo', { description: 'cut', descriptionTruncated: true })], {}, { whole: async x => ({ ...x, description: `long text ${N}` }) }), [], 'the whole text is read');
   assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'backlog')], named), ['Fern STA-1 is parked']);
   assert.deepEqual(await why([note(N, 'STA-1')], [c(1, 'backlog')], named, { waits: [{ card: 'STA-1', on: 'Moss', until: ago(-1) }] }), ['Fern STA-1 is parked, waiting on Moss']);
