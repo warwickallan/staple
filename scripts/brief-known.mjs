@@ -65,7 +65,7 @@ export function knownLines({ now, found, history, unread, more }, items = ALREAD
     ...(x.for && !/^everyone$/i.test(flat(x.for)) ? [quote(`For: ${flat(x.for)}`)] : []), ...parts(x), quote(`Source: ${flat(x.source)}`)]);
   put('Reports, lessons and earlier jobs:', found, x => [quote(`${x.date ?? 'no date'}, ${flat(x.kind)}: ${flat(x.title)}`), quote(x.says), ...parts(x), ...(x.newer ? [quote(`There is a newer report on the same card, from ${x.newer}`)] : []), quote(`Source: ${flat(x.source)}`, 400)]);
   put('Replaced or ended: history, not an answer:', history, x => [quote(`${x.date ?? 'no date'} (${flat(x.state)}): ${flat(x.title)} | Source: ${flat(x.source)}`, 400)]);
-  if (!total) lines.push(unread.length ? '   Nothing found in what could be read.' : '   Nothing decided or found about this job yet.');
+  if (!total) lines.push(unread.length ? '   Nothing found in what could be read.' : "   Nothing close to this job was found. Open cards aren't searched.");
   if (total > items) lines.push(`   [cut to fit: ${total - Math.max(0, items)} more not shown]`);
   if (unread.length) lines.push('   NOT READ:', ...unread.map(u => quote(u, 300)));
   lines.push(`   Ask more: ${more}`);

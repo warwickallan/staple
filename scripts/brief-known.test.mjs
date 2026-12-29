@@ -47,7 +47,7 @@ test('decisions come first with dates and sources, a replaced one only as histor
   }, all = text(k);
   let at = -1;
   for (const m of ['7. Already known', 'decisions that hold', '2026-12-02 YES (stands, but replaced in part): May Fern water?', 'Warwick said: "Yes she can"', 'Covers: Watering | Not: The pond', 'For: Fern', 'HISTORY, at noon', 'Source: note-1', 'Reports, lessons', '2026-12-03, a report, not a decision: Ferns', 'newer report on the same card, from 2026-12-09', 'Source: https://x.example/r', 'history, not an answer', '2026-12-01 (replaced by note-1): May Moss water? | Source: note-0', 'NOT READ', 'the shelf', 'Ask more: ask more']) { const i = all.indexOf(m, at + 1); assert.ok(i > at, `${m} in\n${all}`); at = i; }
-  assert.match(text(nothing), /Nothing decided or found about this job yet/); assert.match(text({ ...nothing, unread: ['x'] }), /Nothing found in what could be read/); assert.doesNotMatch(text({ ...nothing, unread: ['x'] }), /about this job yet/);
+  assert.match(text(nothing), /Nothing close to this job was found\. Open cards aren't searched\./); assert.match(text({ ...nothing, unread: ['x'] }), /Nothing found in what could be read/); assert.doesNotMatch(text({ ...nothing, unread: ['x'] }), /Nothing close|aren't searched/);
   const one = text(k, 1); assert.match(one, /May Fern water/); assert.doesNotMatch(one, /Ferns|May Moss/); assert.match(one, /2 more not shown/); assert.match(one, /the shelf/); assert.match(one, /Ask more/);
   assert.equal(text(k, ALREADY_KNOWN_LINES.all), all);
 });
