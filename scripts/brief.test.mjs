@@ -21,6 +21,7 @@ import {
   runAgentBriefs,
   runBrief,
   runFinish,
+  putOff,
   runServes,
   runUnlogged,
   whoHas,
@@ -182,6 +183,12 @@ function makeMockPlatform(initialState = {}) {
         state.posts.push({ cardId: card.id, body: parsed.body });
         return json(201, created);
       }
+    }
+
+    const activityMatch = /^\/api\/issues\/([^/]+)\/activity$/.exec(path);
+    if (req.method === 'GET' && activityMatch && state.activity) {
+      const ref = decodeURIComponent(activityMatch[1]), card = Object.values(state.issues).find(i => i.id === ref || i.identifier === ref);
+      return json(200, state.activity[card.id] ?? []);
     }
 
     const issueMatch = /^\/api\/issues\/([^/]+)$/.exec(path);
@@ -2039,4 +2046,66 @@ test('a brief says who has the card: an agent by name, a person as a person, or 
     assert.equal(said.brief.card.owner, owner); assert.ok(said.text.includes(`; who has it=${owner ?? 'nobody'}`), said.text); assert.ok(!io.stdout.includes('w-secret'));
   }
   assert.equal(whoHas({ assigneeAgentId: 'a' }, new Map()), "an agent whose name I couldn't read");
+});
+
+// GH-435 point 2: a new chat read "moved to the backlog" among the comments of a card and planned the week's work anyway.
+const MOVED = '2026-12-20T14:52:17.000Z';
+const moved = (from, to, at = MOVED, who = { actorType: 'agent', actorId: 'agent-2' }) => ({ action: 'issue.updated', createdAt: at, ...who, details: { status: to, _previous: { status: from } } });
+const putOffWorld = async (t, { status = 'backlog', activity = [moved('in_progress', 'backlog')], comments, failRoutes = {} } = {}) => {
+  const mock = makeMockPlatform({
+    failRoutes, activity: { 'uuid-off': activity },
+    issues: { 'CARD-OFF': { id: 'uuid-off', identifier: 'CARD-OFF', companyId: 'comp-a', projectId: 'proj-1', title: 'Shared notes', status, assigneeAgentId: 'agent-1', blockedBy: [], description: '## Done when\n1. The notes are shared.' } },
+    comments: { 'uuid-off': comments ?? [
+      { id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-18T09:00:00.000Z', body: 'Next step: finish the trial this week.' },
+      { id: 'c2', authorAgentId: 'agent-2', createdAt: '2026-12-20T14:52:18.000Z', body: 'Moved to backlog. The gardens come first.' },
+      { id: 'c3', authorAgentId: 'agent-1', createdAt: '2026-12-20T14:53:00.000Z', body: 'Somebody else, a minute later.' },
+    ] },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+  return { mock, cfg, name: mock.state.agents.find(a => a.id === 'agent-2').name };
+};
+
+test('GH-435: a card that was put off says so first, with who put it off, when and in their words', async (t) => {
+  const { cfg, name } = await putOffWorld(t), { text } = await runBrief('CARD-OFF', cfg), lines = text.split('\n');
+  assert.equal(lines[2], `THIS CARD WAS PUT OFF. ${name} moved it to the backlog on 20 December 2026, 14:52Z (it was in progress).`);
+  assert.equal(lines[4], '> Moved to backlog. The gardens come first.', 'the words of whoever moved it, nearest the move, not the next comment or an older one');
+  assert.match(lines[5], /^Any plan you write for this card says this first/);
+  assert.match(lines[6], /^1\. Company aim/);
+  const started = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-OFF', maxChars: 900 });
+  assert.match(started.text, /THIS CARD WAS PUT OFF[^]*The gardens come first/, 'never cut for room in a start-up message');
+});
+
+test('GH-435: work recorded for a put-off card says it was put off before it says what is planned', async (t) => {
+  const { mock, cfg } = await putOffWorld(t), res = await runServes('CARD-OFF', '1', 'Share the first ten notes', cfg), said = mock.state.posts[0].body;
+  assert.ok(res.ok && /THIS CARD WAS PUT OFF/.test(res.text));
+  assert.ok(said.startsWith('**[serves #1]') && said.indexOf('THIS CARD WAS PUT OFF') > 0 && said.indexOf('The gardens come first') < said.indexOf('Share the first ten notes'));
+});
+
+test('GH-435: a card taken out of the backlog, or one that never left it, says nothing about being put off', async (t) => {
+  for (const world of [
+    { status: 'in_progress', activity: [moved('in_progress', 'backlog'), moved('backlog', 'in_progress', '2026-12-21T09:00:00.000Z')] },
+    { activity: [{ action: 'issue.created', createdAt: MOVED, actorType: 'agent', actorId: 'agent-2', details: { status: 'backlog' } }] },
+  ]) {
+    const { cfg } = await putOffWorld(t, world);
+    assert.doesNotMatch((await runBrief('CARD-OFF', cfg)).text, /PUT OFF|IN THE BACKLOG/);
+  }
+});
+
+test('GH-435: what could not be read or was never written is said, not guessed', async (t) => {
+  const unread = await putOffWorld(t, { failRoutes: { '/api/issues/CARD-OFF/activity': 500 } });
+  assert.match((await runBrief('CARD-OFF', unread.cfg)).text, /THIS CARD IS IN THE BACKLOG, and the board's record doesn't show whether it was put off or by whom/);
+  // The board writes its record apart from the move, so a row can be missing.
+  for (const activity of [[], [moved('todo', 'in_progress')]]) assert.match((await runBrief('CARD-OFF', (await putOffWorld(t, { activity })).cfg)).text, /THIS CARD IS IN THE BACKLOG, and the board's record doesn't show/);
+  const noComments = await putOffWorld(t, { failRoutes: { '/api/issues/CARD-OFF/comments': 500 } });
+  assert.match((await runBrief('CARD-OFF', noComments.cfg)).text, /PUT OFF[^\n]*\nI couldn't read the comments, so I can't give their words\./);
+  const silent = await putOffWorld(t, { comments: [{ id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-20T09:00:00.000Z', body: 'Hours before.' }] });
+  assert.match((await runBrief('CARD-OFF', silent.cfg)).text, /PUT OFF[^\n]*\nNothing was written on the card with it\./);
+});
+
+test('GH-435: the newest move counts, a deleted comment does not, and a person is never named', () => {
+  const card = { status: 'backlog' }, person = { actorType: 'user', actorId: 'user-9' }, later = '2026-12-22T10:00:00.000Z';
+  const p = putOff({ card, activity: [moved('in_progress', 'backlog'), moved('todo', 'backlog', later, person), moved('backlog', 'todo', '2026-12-21T10:00:00.000Z')],
+    comments: [{ authorUserId: 'user-9', createdAt: later, body: 'Taken back.', deletedAt: later }, { authorUserId: 'user-9', createdAt: '2026-12-22T10:04:00.000Z', body: 'Not this month.' }] });
+  assert.deepEqual(p, { by: 'a person', at: later, from: 'todo', words: 'Not this month.', commentsUnread: false });
 });
