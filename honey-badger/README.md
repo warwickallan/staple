@@ -39,6 +39,7 @@ Gives one small coding job at a time to a local model, and keeps the result only
 - **If the gate stops,** nobody renews the ready model's lease and Ollama drops it within 2 minutes.
 - **Way back:** empty `model` in `ready-model.json`. It is unloaded, and everything below is as it was.
 - **Small models** (`small_mib` or less on the card, by the most this gate has seen them take, or their file's size if that is more; the first call after a restart takes a turn) may stay beside others while there is room.
+- **Room for a bigger model** (`job_free_mib`): it isn't loaded until this much of the card is free, so JARVIS's voice and ears go first (2 quiet minutes). If the room never comes, a call is refused after 10 minutes, with the reason. Leave it out, or 0, for no wait. 22,500 suits the Beast's 24 GB card: about 23,300 is free with nothing loaded.
 - **Left over:** any other model in the way that nobody asked the gate for is unloaded after 2 minutes unused, or 5 minutes in all. A program that calls Ollama directly for longer must ask for a turn, or it is unloaded between its answers.
 - **Can't tell:** if the card, Ollama or `ready-model.json` can't be read, calls are refused after 5 seconds, with the reason. A blank `ready-model.json` means off.
 - **Not covered:** a program that calls Ollama directly. The ready model leaves when it sees a big one loaded, but for a moment both can be there. The gate refuses calls from another computer, and from Windows apps unless `allow_local` is set, so those programs do call Ollama directly.

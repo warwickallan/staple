@@ -53,15 +53,17 @@ const EXTRA = 270;
 
 // {"model": "", "needs_mib": 13100, "spare_mib": 1500, "small_mib": 2000}: what the model takes on the card, what must stay free
 // for JARVIS, and the most another model may take and still count as small (0: none does).
+// "job_free_mib" (0 or left out: no wait): a bigger model isn't loaded until this much is free, so JARVIS's voice and ears, which leave
+// when the state is `job`, have gone first (STA-391).
 // null when off: no file, a blank one, or no model. Throws when the file is there and can't be understood.
 export const settingsFrom = (file) => () => {
   if (!file || !existsSync(file)) return null;
   const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
   if (!text.trim()) return null;
-  const s = JSON.parse(text), small_mib = s.small_mib ?? 2000;
+  const s = JSON.parse(text), small_mib = s.small_mib ?? 2000, job_free_mib = s.job_free_mib ?? 0;
   if (s.model === '' || s.model == null) return null;
-  if (typeof s.model !== 'string' || !(s.needs_mib > 0) || !(s.spare_mib >= 0) || !(small_mib >= 0)) throw new Error('settings');
-  return { model: s.model, needs_mib: s.needs_mib, spare_mib: s.spare_mib, small_mib };
+  if (typeof s.model !== 'string' || !(s.needs_mib > 0) || !(s.spare_mib >= 0) || !(small_mib >= 0) || !(job_free_mib >= 0)) throw new Error('settings');
+  return { model: s.model, needs_mib: s.needs_mib, spare_mib: s.spare_mib, small_mib, job_free_mib };
 };
 
 // MiB free on the graphics card, or null when it can't be read.
@@ -95,6 +97,9 @@ export class Ollama {
       return models.map((m) => ({ name: norm(m.name), mib: Math.max(m.size_vram > 0 ? m.size_vram / 2 ** 20 + EXTRA : 0, this.files.get(id(m))), until: m.expires_at }));
     } catch { return null; }
   }
+
+  // The size of a model's file in MiB, or Infinity if it isn't known yet.
+  file(name) { for (const [id, mib] of this.files) if (id.startsWith(`${name} `)) return mib; return Infinity; }
 
   loading() { return this.load_ !== null; }
 
@@ -161,6 +166,16 @@ export class Card {
         if (!next.going && !(alone && (clear || own(next)))) {
           this.late(block, now); return ['job', block.length ? `making room for ${next.who}: ${names(block)} is still loaded` : `making room for ${next.who}`];
         }
+        // Wait for JARVIS's voice and ears to leave, or a big model would run partly from ordinary memory. A small one needn't.
+        const there = loaded.some((m) => m.name === next.model);
+        if (!next.going && next.model !== model && !there && free < s.job_free_mib && this.ollama.file(next.model) > s.small_mib) {
+          this.late(block, now);
+          if (next.roomFrom === undefined) { next.roomFrom = now; this.said(`waiting for room: ${next.who} needs ${s.job_free_mib} MiB free, ${free} is`); }
+          // A call is refused after this long (enter). A job asks for ever, so it goes to the back of the line.
+          if (next.job && now - next.roomFrom >= this.t.wait) this.turns.delete(next.id);
+          return ['job', `making room for ${next.who}: ${free} of ${s.job_free_mib} MiB free, waiting for JARVIS's voice and ears to leave`];
+        }
+        if (next.roomFrom !== undefined) this.said(`room made: ${free} MiB free after ${Math.round(now - next.roomFrom)} s`);
         this.turn = next; next.granted = now;
       }
     }
