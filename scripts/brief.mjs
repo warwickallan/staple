@@ -213,6 +213,17 @@ export function extractPointProofs(comments, finishPoints, agentsById = new Map(
   return byPoint;
 }
 
+/** The finish points as one short mark, so two readings of them can be compared. */
+const pointsMark = points => createHash('sha256').update(points.map(p => `${p.number}. ${String(p.text).replace(/\s+/g, ' ').trim()}`).join('\n')).digest('hex').slice(0, 12);
+const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
+/** GH-526: the note `finish` left on a card, as { by, at, same }: who ran it, and whether these are the points it proved. Null when it was never
+ *  run, or the card was opened again since, because then the work it accepted was not the end of it. */
+export function acceptedFinish({ comments, activity, points }) {
+  const opened = Math.max(0, ...activity.filter(a => a.details?._previous?.status === 'done' && a.details.status && a.details.status !== 'done').map(a => Date.parse(a.createdAt)));
+  const note = sortComments(comments, true).find(c => !c.deletedAt && c.authorAgentId && Date.parse(c.createdAt) > opened && FINISHED_NOTE.test(c.body));
+  return note ? { by: note.authorAgentId, at: note.createdAt, same: FINISHED_NOTE.exec(note.body)[1] === pointsMark(points) } : null;
+}
+
 async function boardRequest(fetchImpl, url, token, { method = 'GET', body = null } = {}) {
   const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
   const init = { method, headers, redirect: 'error' };
@@ -944,7 +955,20 @@ async function closeOnProof(brief, proof, deps, ctx) {
 
 /** Verify every finish point has concrete proof on the card; optionally check or write the project Log.md. With no points, `proof` closes it. */
 export async function runFinish(cardRef, depsOverrides = {}) {
-  const { deps, ctx, brief } = await loadSingleCard(cardRef, depsOverrides), points = brief.finishedWhen.points;
+  const loaded = await loadSingleCard(cardRef, depsOverrides), res = await finishCard(loaded, depsOverrides);
+  return res.ok && loaded.brief.finishedWhen.points.length && loaded.brief.taskFor.linkedRef ? noteFinished(loaded, res) : res;
+}
+/** GH-526: says on the card that this check passed, and on which points. The board check closes the card's issue by it once the card is done. */
+async function noteFinished({ deps, brief }, res) {
+  const url = `${deps.baseUrl}/api/issues/${encodeURIComponent(brief.card.id)}`, points = brief.finishedWhen.points, say = line => ({ ...res, text: `${res.text}\n${line}` });
+  try {
+    const { body: activity } = await boardRequest(deps.fetchImpl, `${url}/activity`, deps.token);
+    if (!acceptedFinish({ comments: brief.comments, activity, points })?.same) await boardRequest(deps.fetchImpl, `${url}/comments`, deps.token, { method: 'POST', body: { body: `Finish check passed: ${points.length === 1 ? 'its one finish point has' : `all ${points.length} finish points have`} a proof line (points ${pointsMark(points)}). Once this card is done, the board check closes ${brief.taskFor.linkedRef}.` } });
+    return say(`Its issue ${brief.taskFor.linkedRef} closes by itself once this card is done.`);
+  } catch (e) { return say(`I couldn't write on the card that this check passed (${e.message}), so ${brief.taskFor.linkedRef} won't close by itself. Run this again.`); }
+}
+async function finishCard({ deps, ctx, brief }, depsOverrides) {
+  const points = brief.finishedWhen.points;
   const blockerErr = brief.readErrors?.comments ?? brief.readErrors?.goal ?? brief.readErrors?.project;
   if (blockerErr) return { ok: false, card: brief.card.identifier, reason: blockerErr, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${blockerErr}.` };
   const hasProof = depsOverrides.proof !== undefined && depsOverrides.proof !== null, proof = String(depsOverrides.proof ?? '').trim();
