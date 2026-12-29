@@ -122,6 +122,14 @@ test('an answered question no decision note names is listed, with its words only
   assert.equal(list([]), 'None.'); assert.equal(list(null, 'off'), 'NOT checked: off');
 });
 
+test('lines that need Warwick with no source go in the list with their file and owner, and what was not looked at is said', () => {
+  const page = (more) => report({ chats: [], unread: [], board: null, now: NOW, hours: 24, ...more }).text;
+  const x = (owner, says) => ({ where: 'a/b.md', line: 3, owner, says }), pages = { needs: [x('Fern', 'It needs a yes.'), x('Travers', 'private words')], dead: [{ where: 'a/b.md', line: 9, owner: 'Moss', path: 'C:/x.md', why: 'is gone' }], unread: [{ where: 'g/down', why: 'HTTP 404' }] };
+  const text = page({ pages });
+  for (const s of ['- a/b.md:3 (Fern): It needs a yes.', '- a/b.md:3 (Travers): (words left out)', '- a/b.md:9 (Moss): C:/x.md is gone', '- g/down: HTTP 404']) assert.ok(text.includes(s), s);
+  assert.doesNotMatch(text, /private words/); assert.match(page({ pagesError: 'off' }), /with no source beside it\nNOT checked: off/);
+});
+
 test('a yes to one job is listed under whoever asked when its card is parked, dropped, gone, quiet, or silent about it', async () => {
   const now = Date.parse('2026-12-20T12:00:00Z'), ago = d => new Date(now - d * 86_400_000).toISOString(), AP = '0a1b2c3d-1111-4222-8333-444455556666';
   const note = (id, card, more = {}) => ({ id, text: ['---', ...Object.entries({ date: '2026-12-18T09:00:00Z', chat: 'Fern', answer: 'yes', lasts: 'once', ...(card === null ? {} : { card }), replaces: '', proof: 'c1 m1', ...more }).map(([k, v]) => `${k}: ${v}`), '---', '', 'card: STA-99 in the text is not the line'].join('\r\n') });
@@ -224,6 +232,11 @@ test("the list shows unrecorded words, hides a private card's, and says so in Bu
   const go = (args, extra = {}) => main(['--key', key, ...args], { root, out, decisions, rules, sync, now: NOW, env: {}, fetchImpl, say: () => {}, post: (s) => posts.push(s), ...extra }), text = () => readFileSync(join(out, readdirSync(out).find(f => f.endsWith('.md'))), 'utf8');
   assert.equal(await go([]), 0); assert.deepEqual(posts, []); assert.match(text(), /- STA-1: "plant the roses by the wall"\n- STA-7: \(private, words left out\)/);
   assert.equal(await go(['--tell', 'Fern']), 0); assert.equal(posts.length, 1); assert.match(posts[0], /0 answered questions in no decision note\./); assert.match(posts[0], /^@Marley the daily list .* ready\. 3 of 5 messages .* 2 of Warwick's words on cards not in/); assert.doesNotMatch(posts[0], /roses|shed|Zebra/);
+  // A page that couldn't be read, or a check that failed, is never a clean run.
+  const seen = { needs: [{ where: 'a.md', line: 1, owner: 'Fern', says: 'secret words' }], dead: [], unread: [] };
+  assert.equal(await go(['--tell', 'Fern'], { look: () => seen }), 0); assert.match(posts.at(-1), /1 lines say something needs Warwick with no source, 0 point/); assert.doesNotMatch(posts.at(-1), /secret words/);
+  assert.equal(await go(['--tell', 'Fern'], { look: () => ({ ...seen, unread: [{ where: 'b', why: 'off' }] }) }), 1); assert.equal(await go(['--tell', 'Fern'], { look: () => { throw new Error('off'); } }), 1); assert.match(posts.at(-1), /RULES AND NOTES WERE NOT CHECKED/);
+  posts.splice(1);
   assert.equal(await go(['--tell', 'Fern'], { decisions: join(out, 'nowhere') }), 1); assert.match(posts[1], /THE DECISIONS LIST WAS NOT CHECKED/); assert.match(text(), /NOT checked: /);
   await assert.rejects(go(['--tell', '../Fern']), /usage/); await assert.rejects(go(['--tell', 'Fern'], { post: () => { throw new Error('Buzz: down'); } }), /Buzz: down/);
   const last = join(out, 'sync.json'); writeFileSync(last, JSON.stringify({ waits: [{ card: 'STA-9', on: 'Moss', set: ago(DAY), until: ago(-DAY) }] })); await go([], { sync: last }); assert.match(text(), /- STA-9 waits on Moss, looked at again/);

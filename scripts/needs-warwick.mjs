@@ -2,7 +2,7 @@
 // (STA-483, part of GH-524). A made-up "needs Warwick" stops work that Warwick never stopped. It only lists: the line, the file and whose it is. Nothing
 // is changed or held up, no model is used, and a file a line points to is never opened: only its name is read, and whether it is there.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const NEEDS = /\b(?:needs?|requires?|without|until|waits? for|waits on|awaits|only (?:with|on|after))\b.{0,50}?\b(?:Warwick['’]s|his)\s+(?:own\s+)?(?:yes|ok|words?|say(?:-so)?|approval|permission|go-ahead)\b/i;
 const NOTHING = /\b(?:nothing|none)\b.*\b(?:waits?|needs?)\b|\b(?:doesn['’]t|don['’]t|no longer|never|not) needs?\b/i;
@@ -44,7 +44,7 @@ export function needsWarwick(text, { notes = new Set(), skipLimits = false } = {
   return found;
 }
 
-const RETIRED = /(?:^|[\s._()-])(?:archived?|retired|old|backup|bak)(?=$|[\s._()\d-])/i, FILE = /\.(?:md|mjs|cjs|js|ts|tsx|py|ps1|cmd|sh|json|jsonl|yml|yaml|html|txt|base)$/i;
+const RETIRED = /(?:^|[\s._()-])(?:archived?|retired|old|backup|bak)(?=$|[\s._()\d-])/i, FILE = /\.(?:md|mjs|cjs|js|ts|tsx|py|ps1|cmd|sh|json|jsonl|yml|yaml|html|txt|base)(?:\.bak[\w.-]*)?$/i;
 const DRIVE = /(?<![\w/])[A-Za-z]:[\\/][^\s"'`]+/g, FULL = /^(?:[A-Za-z]:)?[\\/]/;
 /** The paths a line points to: a full Windows one, one in backticks, or a link to a file. One with a blank to fill in isn't a pointer. */
 function pathsIn(line) {
@@ -98,7 +98,7 @@ export function lookThrough({ vault, agents, github, notes, repos = REPOS }) {
   const needs = [], dead = [], unread = [];
   let pages = 0;
   const look = (where, owner, text, there) => {
-    const skipLimits = basename(where) === 'AGENTS.md'; pages++;
+    const skipLimits = /\bAGENTS\.md$/.test(where); pages++;
     needs.push(...needsWarwick(text, { notes, skipLimits }).map(x => ({ ...x, where, owner })));
     dead.push(...deadPointers(text, { there, skipLimits }).map(x => ({ ...x, where, owner })));
   };
