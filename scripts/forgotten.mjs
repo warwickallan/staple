@@ -203,7 +203,9 @@ export async function yesesAdrift({ notes, cards, approvals = [], agents = [], c
       if (c.status === 'backlog') say(name, wait ? `is parked, waiting on ${wait.on}` : 'is parked');
       else if (c.status !== 'blocked' && !wait && now - moved >= STILL_DAYS * DAY) say(name, `has had nothing on it for ${Math.floor((now - moved) / DAY)} days`);
       const text = [(await whole(c)).description, ...said.map(m => m.body)].join('\n').toLowerCase();
-      if (!text.includes(n.id.toLowerCase()) && !(id && (text.includes(id.slice(0, 8)) || (await cardsOf({ id })).some(x => x.id === c.id)))) say(name, "doesn't mention the yes, so whoever has it may not know");
+      // Warwick's own words on the card tie it to the yes as well. A few words, or a pressed button's, could be about anything.
+      const words = plain((/^## Warwick's words\r?\n((?:>.*(?:\r?\n|$))+)/m.exec(n.text)?.[1] ?? '').replace(/^>/gm, '')), quoted = words.split(' ').length >= 4 && !/\bpressed\b/.test(words) && ` ${plain(text)} `.includes(` ${words} `);
+      if (!quoted && !text.includes(n.id.toLowerCase()) && !(id && (text.includes(id.slice(0, 8)) || (await cardsOf({ id })).some(x => x.id === c.id)))) say(name, "doesn't mention the yes, so whoever has it may not know");
     }
   }
   return { found: found.sort((a, b) => a.by.localeCompare(b.by) || a.at - b.at), unlinked };

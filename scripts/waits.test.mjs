@@ -36,6 +36,7 @@ test('a wait is one line with who, until when and why; a quoted line, one with n
   // What it waits for comes first, and when to look again last (GH-443). The older way is still read.
   assert.deepEqual(keys('Waiting on Pax: which day? Looked at again on 30 December 2026, 18:00Z if nothing has happened.'), ['Pax 2026-12-30T18:00:00.000Z']); assert.deepEqual(keys('**Waiting on Pax and STA-9:** run until 28 December: x. Looked at again on 30 December, 18:00Z if nothing has happened.'), ['Pax+STA-9 2026-12-30T18:00:00.000Z']);
   assert.deepEqual(keys('Waiting on Warwick: one press. Looked at again on 30 December, 18:00Z if nothing has happened.'), ['Warwick 2026-12-30T18:00:00.000Z']); assert.deepEqual(keys('> Waiting on Pax: x. Looked at again on 30 December, 18:00Z'), []);
+  assert.deepEqual(keys('- **Waiting on Warwick, with no question in the app:** STA-7 (Fern), STA-8 (Moss).'), [], "a list of other cards' waits"); assert.deepEqual(keys('Waiting on Warwick: STA-7 needs a day'), ['Warwick']);
   assert.deepEqual(keys('Waiting on Warwick: which day?'), ['Warwick']); assert.deepEqual(keys('Unblock owner: Pax. Waiting on Warwick: which day?'), ['Warwick']);
   for (const no of ['> Waiting on Pax until 30 December, 18:00Z: x', 'Waiting on Pax: which day?', 'I am waiting on Pax until 30 December, 18:00Z: x', 'Waiting on Pax until Friday: x', 'Waiting on Pax until 30 December, 18:00Z:', 'Still open and waiting on Warwick', '', null]) assert.deepEqual(keys(no), [], String(no));
 });
