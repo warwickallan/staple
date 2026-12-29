@@ -1,4 +1,4 @@
-r"""Unit tests for hb_runner.py pure logic (gate counting, scope, secret scrub, key parsing, guard state).
+r"""Unit tests for hb_runner.py pure logic (gate counting, scope, secret scrub, key parsing).
 
 Stdlib only, CPU only, no network, no aider/ollama, never touches the live runner, C:\HB\runner.key or
 C:\HB\jobs (temp dirs + monkeypatched paths). Run:
@@ -126,15 +126,14 @@ class ScrubSecrets(unittest.TestCase):
             self.assertEqual(hb.scrub_secrets(root), [])
 
 
-class KeyAndGuard(unittest.TestCase):
+class Key(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
-        self._kf, self._gs = hb.KEY_FILE, hb.GUARD_STATE
+        self._kf = hb.KEY_FILE
         hb.KEY_FILE = os.path.join(self.t.name, "runner.key")
-        hb.GUARD_STATE = os.path.join(self.t.name, "guard-state.json")
 
     def tearDown(self):
-        hb.KEY_FILE, hb.GUARD_STATE = self._kf, self._gs
+        hb.KEY_FILE = self._kf
         self.t.cleanup()
 
     def test_key_forms(self):
@@ -142,18 +141,6 @@ class KeyAndGuard(unittest.TestCase):
         _w(hb.KEY_FILE, 'HB_RUNNER_KEY="abc"\n'); self.assertEqual(hb._key(), "abc")
         _w(hb.KEY_FILE, "bare-value\n"); self.assertEqual(hb._key(), "bare-value")
         _w(hb.KEY_FILE, "   \n"); self.assertIsNone(hb._key())
-
-    def test_guard_fresh_stale_missing(self):
-        self.assertIsNone(hb.guard_state())
-        _w(hb.GUARD_STATE, json.dumps({"gaming": True, "remote_block": False}), "utf-8-sig")
-        self.assertEqual(hb.guard_state()["gaming"], True)               # BOM tolerated (PowerShell writes one)
-        old = time.time() - 120
-        os.utime(hb.GUARD_STATE, (old, old))
-        self.assertIsNone(hb.guard_state())                             # stale -> fallback path
-
-    def test_guard_corrupt_is_none(self):
-        _w(hb.GUARD_STATE, "{not json")
-        self.assertIsNone(hb.guard_state())
 
 
 class Choices(unittest.TestCase):
