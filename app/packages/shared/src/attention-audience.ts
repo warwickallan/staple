@@ -53,7 +53,7 @@ export const ATTENTION_RECEIPT_OUTCOME_TEXT: Record<AttentionReceiptOutcome, str
   approved: "Approved",
   rejected: "Rejected",
   changes_requested: "Changes requested",
-  revision_requested: "Revision requested",
+  revision_requested: "Passed back",
   decided: "Decided",
   withdrawn: "Withdrawn",
   skipped: "Skipped",

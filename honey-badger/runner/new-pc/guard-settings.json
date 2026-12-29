@@ -1,0 +1,17 @@
+{
+  "games": ["javaw", "Minecraft.Windows", "RobloxPlayerBeta"],
+  "enabled_flag": "C:\\AI\\ollama.enabled",
+  "log": "C:\\AI\\guard-log.txt",
+  "state_dir": "C:\\AI\\state",
+  "library": "C:\\AI\\game-guard-lib.ps1",
+  "monitor_config": "C:\\AI\\games.json",
+  "ollama": "http://127.0.0.1:11434",
+  "ollama_port": 11434,
+  "ollama_task": "Ollama",
+  "gpu_watts_model": 0,
+  "gpu_watts_idle": 0,
+  "idle_models": [],
+  "game_models": [],
+  "cpu_ollama_pid_file": "",
+  "allow_models_flag": ""
+}

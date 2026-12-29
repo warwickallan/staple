@@ -1499,7 +1499,12 @@ export interface AskUserQuestionsPayload {
   /** Correlates a recovered interaction with the live runtime request it replaces. */
   runtimeRequestId?: string | null;
   /** Set by the server on a question an agent asks the owner outside a run (GH-409). */
-  ownerQuestion?: { because: string; neededBy?: string | null };
+  ownerQuestion?: {
+    because: string;
+    neededBy?: string | null;
+    /** The question this one asks again in new words, after it was passed back (GH-504). */
+    passedBack?: { id: string; at: string; reason: string | null };
+  };
 }
 
 export interface AskUserQuestionsAnswer {
@@ -1513,6 +1518,8 @@ export interface AskUserQuestionsResult {
   workLookup?: { sources: string | null; name: string; domain: string };
   version: 1;
   outcome?: "skipped" | "withdrawn" | "issue_closed" | "addressee_deleted";
+  /** With outcome "withdrawn": a person passed it back to the agent who asked. It is never an answer (GH-504). */
+  passedBack?: true;
   reason?: string | null;
   answers: AskUserQuestionsAnswer[];
   cancelled?: true;

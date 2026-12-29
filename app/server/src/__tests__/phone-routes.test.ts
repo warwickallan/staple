@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
   agents,
+  approvalComments,
   approvals,
   authUsers,
   companies,
@@ -172,6 +173,7 @@ describeEmbeddedPostgres("GH-241 phone pairing, feed, signed decide, and revocat
     await db.delete(externalObjects);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
+    await db.delete(approvalComments);
     await db.delete(approvals);
     await db.delete(agents);
     await db.delete(companyMemberships);
@@ -867,7 +869,9 @@ describeEmbeddedPostgres("GH-241 phone pairing, feed, signed decide, and revocat
       );
     }
     for (const item of needsYou) {
-      expect(Object.keys(item).sort()).toEqual(["createdAt", "detail", "id", "kind", "title", "url"]);
+      // A release from GitHub has nobody to pass it back to, so it carries no wording (GH-504).
+      const wording = item.id === awaitingReleaseObj!.id ? [] : ["wording"];
+      expect(Object.keys(item).sort()).toEqual(["canPassBack", "createdAt", "detail", "id", "kind", "passedBack", "title", "url", ...wording]);
     }
     for (const item of info) {
       expect(Object.keys(item).sort()).toEqual(["at", "id", "kind", "status", "title", "url"]);

@@ -65,7 +65,9 @@ POST /api/approvals/{approvalId}/reject
 { "decisionNote": "Budget too high for this role." }
 ```
 
-## Request Revision
+## Pass Back
+
+Sends the request back to the agent who asked, with or without a reason. It is never a yes or a no: the status becomes `revision_requested`, so anything waiting on it keeps waiting. The question and the reason go on the linked task, and the agent is woken.
 
 ```
 POST /api/approvals/{approvalId}/request-revision
@@ -78,6 +80,17 @@ POST /api/approvals/{approvalId}/request-revision
 POST /api/approvals/{approvalId}/resubmit
 { "payload": { "updated": "config..." } }
 ```
+
+An agent can resubmit only its own request, and only in new words. It then shows that it was passed back before.
+
+## Withdraw
+
+```
+POST /api/approvals/{approvalId}/cancel
+{ "reason": "Settled another way." }
+```
+
+A user can withdraw any open approval. An agent can withdraw only its own, and must give a reason.
 
 ## Linked Issues
 

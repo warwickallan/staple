@@ -6,10 +6,14 @@
 // Token: --key <file> (plain text or JSON {"token": ...}), else STAPLE_BOARD_KEY, else PAPERCLIP_API_KEY.
 // URL:   --board <url>, else STAPLE_URL, else PAPERCLIP_API_URL, else http://127.0.0.1:3100.
 // Company: --company <id>, else STAPLE_COMPANY_ID, else PAPERCLIP_COMPANY_ID, else GET /api/agents/me.
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_BOARD = 'http://127.0.0.1:3100';
+export const DEFAULT_AGENT_ROOT = 'C:/Paperclip/Agents';
+/** The key files an agent's own folder may hold, in the order _kit/questions.mjs tries them. */
+const KEY_FILES = ['staple-key.json', 'claim-response.json', 'staple/claim-response.json'];
 
 export function parseBoardUrl(raw) {
   let u;
@@ -38,6 +42,27 @@ export function readToken({ keyFile = null, env = process.env, readFile = readFi
   if (!tok) throw new Error('reading the board needs STAPLE_BOARD_KEY, PAPERCLIP_API_KEY, or --key <file>');
   if (/[\r\n]/.test(tok)) throw new Error('board token must be single-line');
   return tok;
+}
+
+/** `--as <you>`: that agent's own key file, and the name the board gives whoever holds it. It is the first key the board accepts for this
+ *  company, as an old key or another board's may lie beside it. When there is none it says why, and never the path or what a file holds. */
+export async function ownKey({ me, url, prefix, env = process.env, fetchImpl = fetch }) {
+  if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(me ?? '')) throw new Error('--as takes your own name, as your folder has it: letters, numbers and dashes only.');
+  const root = String(env.STAPLE_AGENT_ROOT ?? '').trim() || DEFAULT_AGENT_ROOT, files = KEY_FILES.map(f => join(root, me, f)).filter(f => existsSync(f));
+  if (!files.length) throw new Error(`${me} has no board key for Staple in its own folder. Ask Mack for one.`);
+  for (const file of files) {
+    let token;
+    try { token = readToken({ keyFile: file }); } catch { continue; }
+    const read = async (path) => {
+      let r;
+      try { r = await fetchImpl(`${url}/api${path}`, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } }); if (r.ok) return await r.json(); } catch { r = null; }
+      if ([401, 403, 404].includes(r?.status)) return null;   // refused: not a key for this board
+      throw new Error(`The board didn't answer, so ${me}'s key couldn't be tried. Try again in a minute.`);
+    };
+    const who = await read('/agents/me'), company = who?.companyId && await read(`/companies/${encodeURIComponent(who.companyId)}`);
+    if (company?.issuePrefix === prefix) return { keyFile: file, name: String(who.name ?? me) };
+  }
+  throw new Error(`The board doesn't accept any key in ${me}'s own folder. Ask Mack to look at it.`);
 }
 
 async function getJson(fetchImpl, url, token) {

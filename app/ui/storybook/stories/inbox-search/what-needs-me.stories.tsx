@@ -136,7 +136,7 @@ const POPULATED: AttentionItem[] = [
       decisionVerbs: [
         { id: "approve", label: "Approve", description: null },
         { id: "reject", label: "Reject", description: null },
-        { id: "request_revision", label: "Request revision", description: null },
+        { id: "request_revision", label: "Pass back", description: null },
       ],
     },
   ),

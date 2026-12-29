@@ -7,10 +7,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
-import { BLOCKERS, RULES, briefText, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass } from './programme.mjs';
+import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
@@ -20,7 +20,7 @@ const ms = (o = {}) => ({ number: 1, state: 'open', title: 'Release 5: Name', de
 const issue = (o = {}) => ({ number: 9, state: 'open', title: 'T', labels: ['type:tool', 'risk:normal', 'ready-to-build'], body: '## Done when\n1. a\n2. b', milestone: null, ...o });
 const pr = (o = {}) => ({ number: 3, body: 'Built by: Keel / Claude Code / claude-opus-5-5', head: { sha: SHA }, ...o });
 const feature = (o = {}) => issue({ labels: ['type:feature', 'risk:normal', 'ready-to-build'], milestone: ms(), ...o });
-const job = (o = {}) => ({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), issuePrs: 1, siblings: null, ...o });
+const job = (o = {}) => ({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), siblings: null, ...o });
 const has = (list, re) => assert.ok(list.some(p => re.test(p)), `${re} not in ${JSON.stringify(list)}`);
 const say = (body, login = 'carbon-wa[bot]') => ({ body, user: { login } });
 const verdict = (v, rest = '', who = 'Carbon, Gemini 3 Pro', sha = SHA.slice(0, 8)) => say(`Cross-family check (${who}, at \`${sha}\`): **${v}**\n${rest}`);
@@ -45,7 +45,6 @@ test('a PR is refused for each rule it breaks', () => {
     [{ issue: issue({ state: 'closed' }) }, /is closed/],
     [{ issue: issue({ body: 'no list' }) }, /no "Done when"/],
     [{ issue: issue({ body: `## Done when\n${'1. x\n'.repeat(RULES.maxDoneWhen + 1)}` }) }, /the most is 5/],
-    [{ issuePrs: RULES.maxPrs + 1 }, /the most is 3/],
     [{ pr: pr({ body: 'Built by:' }) }, /Built by/],
     [{ issue: issue({ labels: ['type:tool', 'risk:high', 'ready-to-build'] }) }, /Way back/],
     [{ issue: issue({ labels: ['type:hotfix', 'risk:normal', 'ready-to-build'], milestone: ms() }) }, /sits in/],
@@ -136,7 +135,7 @@ test('parsers', () => {
 
 test('it never writes as Warwick, and the printed rules use the live limits', () => {
   assert.throws(() => github({}, () => '').write(['pr', 'merge', '1']), /STAPLE_GH/);
-  for (const n of ['no item limit', `1 to ${RULES.maxDoneWhen}`, `At most ${RULES.maxPrs} PRs`, 'goes into use when it merges', 'new chat', ...BLOCKERS]) assert.ok(rulesText().includes(n), n);
+  for (const n of ['no item limit', `1 to ${RULES.maxDoneWhen}`, 'as many PRs as it needs', 'goes into use when it merges', 'new chat', ...BLOCKERS]) assert.ok(rulesText().includes(n), n);
 });
 
 test('the checker is judged by agent and provider, never by model version (Warwick, 19 Dec)', () => {
@@ -168,7 +167,9 @@ test('a patch from the checker, applied unchanged, needs no re-check; anything e
   has(c(failed, [{ ...applied[0], patch: applied[0].patch + '\n+more' }]), /older version/);
   has(c([verdict('FAIL', 'Blocks: now broken: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8))], applied), /older version/);
   assert.equal(sameChanges('--- a/f\n+++ b/f\n--- gone sql comment\n+x', [{ filename: 'f', patch: '@@\n--- gone sql comment\n+x' }]), true);
-  has(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro')]), /fresh session/);
+  assert.deepEqual(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro')]), [], 'a re-check at this commit counts without the word (Warwick, 27 Dec)');
+  has(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8))]), /older version/, 'but never one for an older commit');
+  has(checkProblems({ ...job(), comments: [failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro')], repo: 'FusionOSv2/cap' }), /fresh session/, 'CAP keeps its rule');
   assert.deepEqual(c([failed[0], verdict('PASS', '', 'Carbon, Gemini 3 Pro, fresh re-check')]), []);
 });
 
@@ -176,13 +177,15 @@ test('the checker who wrote the patch may confirm it, unchanged, without a fresh
   const patch = '```diff\n--- a/scripts/x.mjs\n+++ b/scripts/x.mjs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n```';
   const failed = verdict('FAIL', `Blocks: now broken: x\n${patch}`, 'Carbon, Gemini 3 Pro', OLD.slice(0, 8));
   const applied = [{ filename: 'scripts/x.mjs', patch: '@@ -1,2 +1,2 @@\n keep\n-old\n+new' }];
-  const c = (comments, files = applied) => checkProblems({ ...job(), comments, compare: () => files });
-  assert.deepEqual(c([failed, verdict('PASS', '', 'Carbon')]), [], 'same checker, only its patch since the FAIL');
-  has(c([failed, verdict('PASS', '', 'Carbon')], [{ ...applied[0], patch: applied[0].patch + '\n+more' }]), /fresh session/);
-  has(c([failed, verdict('PASS', '', 'Gravity')]), /fresh session/, 'another checker is not the patch\'s author');
-  has(c([failed, { ...verdict('PASS', '', 'Carbon'), user: { login: 'gravity-wa[bot]' } }]), /fresh session/, 'posted by someone else');
-  has(c([verdict('FAIL', 'Blocks: now broken: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS', '', 'Carbon')]), /fresh session/, 'no patch, no shortcut');
-  has(checkProblems({ ...job(), comments: [failed, verdict('PASS', '', 'Carbon')] }), /fresh session/, 'no compare, no shortcut');
+  const on = repo => (comments, files = applied, compare = () => files) => checkProblems({ ...job(), comments, compare, repo }), c = on(REPO), cap = on('FusionOSv2/cap');
+  const passed = (who = 'Carbon') => verdict('PASS', 'Ran: unit', who);
+  for (const go of [c, cap]) assert.deepEqual(go([failed, passed()]), [], 'same checker, only its patch since the FAIL');
+  // On CAP these still need a fresh session. Everywhere else the verdict names this commit, and that is what matters.
+  for (const [why, ...x] of [['more than the patch', [failed, passed()], [{ ...applied[0], patch: applied[0].patch + '\n+more' }]],
+    ['another checker is not the patch\'s author', [failed, passed('Gravity')]],
+    ['posted by someone else', [failed, { ...passed(), user: { login: 'gravity-wa[bot]' } }]],
+    ['no patch, no shortcut', [verdict('FAIL', 'Blocks: now broken: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), passed()]],
+    ['no compare, no shortcut', [failed, passed()], undefined, null]]) { has(cap(...x), /fresh session/, why); assert.deepEqual(c(...x), [], why); }
   has(c([failed, verdict('PASS', '', 'Carbon', OLD.slice(0, 8))]), /older version/, 'the confirming PASS must be at the head');
   has(c([failed, verdict('FAIL', 'Blocks: now broken: y', 'Carbon')]), /failed twice|checker failed it/, 'a confirming FAIL still fails');
   // A same-provider checker keeps its FAIL's standing: a fresh one may confirm; one that never was fresh may not.
@@ -214,7 +217,7 @@ test('a new check after a PASS on older code is a first check, not a re-check (P
   const c = comments => checkProblems({ ...job(), comments });
   assert.deepEqual(c([verdict('PASS', '', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS')]), []);
   has(c([verdict('PASS', '', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('FAIL', 'Blocks: leak: x')]), /checker failed it/);
-  has(c([verdict('FAIL', 'Blocks: leak: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS')]), /fresh session/);
+  has(checkProblems({ ...job(), comments: [verdict('FAIL', 'Blocks: leak: x', 'Carbon, Gemini 3 Pro', OLD.slice(0, 8)), verdict('PASS')], repo: 'FusionOSv2/cap' }), /fresh session/);
 });
 
 test('#245: only app changes count as the release\'s builders', () => {
@@ -1012,6 +1015,67 @@ test("GH-449: a branch name can't close an issue when its PR merges", () => {
   for (const b of ['gh-443-fixes-more', 'gh-7-prefix', 'gh-8-disclose', undefined]) assert.deepEqual(mergeSubject('9', b), [], String(b));
 });
 
+test('GH-443: a PR means to close an issue only when a sentence of its own says so', () => {
+  const means = (body, repo) => meansToClose(body, repo).map(x => x.replace('warwickallan/staple', ''));
+  // As real PRs here have written it.
+  for (const b of ['Closes #443.', '**Closes #443**', '- Fixes #443', 'Built by: Keel (Opus) \u00b7 Closes #443', 'Part of #409. Closes #443. Goes in Release 11.', 'Requirement: https://github.com/warwickallan/staple/issues/443. Closes #443.',
+    'Closes: #443', 'resolves GH-443', 'Closes https://github.com/warwickallan/staple/issues/443', 'Closes warwickallan/staple#443', 'Outcome\r\nCloses #443\r\n']) assert.deepEqual(means(b), ['#443'], b);
+  assert.deepEqual(means('Closes #1, closes #2 and #3'), ['#1', '#2', '#3']);
+  // PR 453's own words, and others like them.
+  for (const b of ['Part of #443. GitHub read that as "fixes GH-443" and closed #443', 'GitHub read it as \u201cfixes #443\u201d', 'It says `Closes #443` there', '```\nCloses #443\n```', '> Closes #443', '<!-- Closes #443 -->', '"It works. Closes #443"',
+    'the merge that fixes #443 by accident', 'Closes #443\nPart of #443', 'Closes #4431', 'Part of #443', 'See #443', '', undefined]) assert.equal(means(b).includes('#443'), false, String(b));
+  assert.deepEqual(meansToClose('Closes #8', MABEL), ['fusionosv2/mabel#8']);
+});
+
+test("GH-443: GitHub's list is held to what the PR says it closes", () => {
+  const problems = (body, refs, total = refs.length, repo = REPO) => closingProblems({ pr: { body }, closing: { total, refs }, repo });
+  assert.deepEqual(problems('Part of #443', []), []);
+  assert.deepEqual(problems('Closes #8', ['warwickallan/staple#8']), []);
+  const one = problems('Part of #449\nIt read as "fixes GH-443"', ['warwickallan/staple#443']);
+  assert.equal(one.length, 1); assert.match(one[0], /^merging this would close #443, and the PR doesn't say it means to/);
+  assert.equal(problems('Closes #8. It read as "fixes GH-443"', ['warwickallan/staple#8', 'warwickallan/staple#443']).length, 1, 'only the one not meant');
+  assert.match(problems('Closes #8', [`${REPO}#8`], 1, MABEL)[0], /close warwickallan\/staple#8/, 'the same number in another repo is another issue');
+  assert.match(problems('Closes #8', [`${REPO}#8`], 2)[0], /names 1 of them/, 'an issue GitHub counts but does not name is never let through');
+});
+
+test('GH-443: the list is read from GitHub, and an answer without one stops the merge', () => {
+  const seen = [], env = { STAPLE_GH: 'node C:/x/85-gh-as.mjs Marley' }, reply = closingIssuesReferences => (file, args) => { seen.push([file, ...args]); return JSON.stringify({ data: { repository: { pullRequest: { closingIssuesReferences } } } }); };
+  assert.deepEqual(github(env, reply({ totalCount: 1, nodes: [{ number: 443, repository: { nameWithOwner: REPO } }] })).closing('453'), { total: 1, refs: [`${REPO}#443`] });
+  assert.deepEqual(seen[0].slice(0, 5), ['node', 'C:/x/85-gh-as.mjs', 'Marley', 'api', 'graphql']); assert.match(seen[0].at(-1), /owner:"warwickallan",name:"staple".*number:453/);
+  assert.deepEqual(github(env, reply({ totalCount: 1, nodes: [null] })).closing('5'), { total: 1, refs: [] });
+  for (const bad of [null, {}, { totalCount: 1 }]) assert.throws(() => github(env, reply(bad)).closing('5'), /didn't say which issues/);
+});
+
+test("GH-443: a commit's message, or the PR's title, can't close an issue the PR doesn't say it closes", () => {
+  const problems = (body, messages, more = {}) => commitClosingProblems({ pr: { body, title: 'GH-8: x', ...more }, commits: messages.map(message => ({ sha: SHA, commit: { message } })) });
+  assert.deepEqual(problems('Closes #8', ['GH-8: done\n\nCloses #8', 'fix GH-8']), [], 'the PR says so too');
+  for (const m of ['fixes #443', 'Tidy\n\nCloses: #443', 'it read as "fixes GH-443"', 'Merge branch gh-1-small-fixes\n\nGH-443: x', 'resolved warwickallan/staple#443', 'close https://github.com/warwickallan/staple/issues/443']) {
+    const p = problems('Part of #443', ['fine', m]); assert.equal(p.length, 1, m); assert.match(p[0], /^commit [0-9a-f]+ says .*would close #443, and the PR doesn't say it means to/, m);
+  }
+  for (const m of ['GH-443: a fix', 'Part of #443', 'prefix #443', 'fixes the list in #443', 'disclose #443', '']) assert.deepEqual(problems('Part of #443', [m]), [], m);
+  assert.equal(problems('Part of #443', ['fixes #443', 'fixes GH-443']).length, 1, 'said once for each issue');
+  assert.match(problems('Part of #443', [], { title: 'Fixes #443' })[0], /^the PR's title says/);
+  assert.match(problems('', ['one'], { commits: 300 })[0], /only 1 of the PR's 300/);
+});
+
+test('GH-443: merge refuses before anything is written when the wrong issue would close', () => {
+  const run = (body, closing, commits = []) => {
+    const writes = [], pr = { number: 5, title: 'GH-259: rebuild', body: `${body}\n\nBuilt by: Keel (Opus)`, state: 'open', draft: false, changed_files: 1, created_at: '2026-12-19T18:00:00Z', head: { sha: SHA, ref: 'gh-259-rebuild' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+    const pass = say(`Cross-family check (Carbon, at \`${SHA.slice(0, 8)}\`): **PASS**\nRan: npm test, 115/115 pass`, 'carbon-wa[bot]');
+    const brain = { repo: BRAIN, closing, get: p => (p === 'pulls/5' ? pr : null), write: args => { writes.push(args); return ''; },
+      list: p => (p.startsWith('pulls/5/files') ? [{ filename: 'src/core/rebuild.mjs' }] : p.startsWith('issues/5/comments') ? [pass] : p.startsWith('pulls/5/commits') ? commits.map(message => ({ sha: SHA, commit: { message } })) : p.startsWith('pulls?') ? [pr] : []) };
+    const go = () => main(['merge', 'brain#5'], { repo: REPO, get: p => (p === 'issues/259' ? issue({ number: 259 }) : null), list: () => [] }, () => brain);
+    return { go: () => quietly(go), writes };
+  };
+  const wrong = run('It read as "fixes warwickallan/staple#443"', () => ({ total: 1, refs: [`${REPO}#443`] })), r = wrong.go();
+  assert.equal(r.code, 1); assert.match(r.logs.join('\n'), /would close warwickallan\/staple#443/); assert.deepEqual(wrong.writes, []);
+  const down = run('Part of warwickallan/staple#259', () => { throw new Error('HTTP 502'); }); assert.throws(down.go, /502/); assert.deepEqual(down.writes, []);
+  const none = () => ({ total: 0, refs: [] }), commit = run('Part of warwickallan/staple#259', none, ['A clean one', 'Tidy\n\nfixes warwickallan/staple#443']), c = commit.go();
+  assert.equal(c.code, 1); assert.match(c.logs.join('\n'), /would close warwickallan\/staple#443/); assert.deepEqual(commit.writes, []);
+  const fine = run('Closes warwickallan/staple#259', none, ['Fixes warwickallan/staple#259']); assert.equal(fine.go().code, 0); assert.equal(fine.writes.length, 1);
+  const meant = run('Closes warwickallan/staple#259', () => ({ total: 1, refs: [`${REPO}#259`] })); assert.equal(meant.go().code, 0); assert.equal(meant.writes.length, 1);
+});
+
 // ---- GH-296: MABEL (FusionOSv2/mabel) runs on this process like brain: no CI, so a PASS carries a "Ran:" line ----
 const quietly = fn => { const logs = [], real = console.log; console.log = m => logs.push(String(m)); try { return { code: fn(), logs }; } finally { console.log = real; } };
 test('GH-296: mabel#n and FusionOSv2/mabel#n name the MABEL repo', () => {
@@ -1184,11 +1248,9 @@ test('GH-301: merge, pr and brief read a MABEL PR\'s issue from the repo it mean
   const none = run('merge', 'No reference at all');
   assert.equal(none.code, 1); assert.match(none.text, /the PR names no issue/); assert.deepEqual(none.reads, []); assert.deepEqual(none.writes, []);
 
-  // The most-PRs rule counts PRs for this same issue: staple's #8 and MABEL's #8 are two issues.
+  // However many PRs an issue has, none is refused for it (Warwick, 27 Dec 2026).
   const other = (n, body) => ({ number: n, title: 'o', body, state: 'closed', merged_at: '2026-12-21T00:00:00Z', created_at: '2026-12-20T20:00:00Z', head: { ref: 'o' } });
-  const three = b => [1, 2, 3].map(n => other(n, b));
-  assert.equal(run('pr', 'Closes #8', { mabelIssues: { 8: eight }, others: three('Part of warwickallan/staple#8') }).code, 0);
-  assert.match(run('pr', 'Closes #8', { mabelIssues: { 8: eight }, others: three('Part of #8') }).text, /#8 would have 4 PRs/);
+  for (const command of ['pr', 'merge']) assert.equal(run(command, 'Closes #8', { mabelIssues: { 8: eight }, others: [1, 2, 3, 4, 5].map(n => other(n, 'Part of #8')) }).code, 0);
 });
 
 test('GH-301: a MABEL PR titled "GH-1:" is not a merged PR of staple\'s #1; a brain one still is', () => {
@@ -1274,9 +1336,9 @@ test('GH-24: ready refuses a PR that is not ready, says why, and posts nothing',
   assert.throws(() => readyCase({ sayOk: false }).go(), /did not confirm the message/);
 });
 
-test('GH-24: after a FAIL and a new commit, ready asks for a fresh re-check, first from whoever failed it', () => {
+test('GH-24: after a FAIL and a new commit, ready asks for a re-check, first from whoever failed it', () => {
   const fail = say(`Cross-family check (Carbon, at \`${OLD}\`): **FAIL**\nBlocks: done-when`, 'carbon-wa[bot]');
-  const c = readyCase({ comments: [fail] }); assert.equal(who(c), 'Carbon'); assert.match(c.room[0], /RE-CHECK of a FAIL: use a new chat and say "fresh"/);
+  const c = readyCase({ comments: [fail] }); assert.equal(who(c), 'Carbon'); assert.match(c.room[0], /RE-CHECK of a FAIL: rule on the fix, and name this commit/);
   // Saying "fresh" would let the builder's own provider pass at normal risk, but a mention can't open a fresh chat.
   const own = readyCase({ comments: [fail] }); assert.match(own.go('--to', 'Veritas').text, /Veritas's verdict wouldn't count here/); assert.deepEqual(own.asks, []);
   // The checker's own patch, applied unchanged, needs no re-check (rule 5).
@@ -1496,7 +1558,8 @@ test('GH-308: the same checker confirms its patch plus added test lines, with no
   assert.deepEqual(after([fixed, added()], undefined, { repo: MABEL }), []);
 });
 
-test('GH-308: anything more than added test lines still needs a fresh re-check', () => {
+test('GH-308: on CAP, anything more than added test lines still needs a fresh re-check; elsewhere a verdict at this commit is enough', () => {
+  const strict = { repo: CAP };
   const refused = {
     'a test line removed': [fixed, added(undefined, { additions: 1, deletions: 1, patch: '@@ -5,2 +5,2 @@\n a\n-b\n+c' })],
     'only removals': [fixed, added(undefined, { additions: 0, deletions: 1, patch: '@@ -5,2 +5,1 @@\n a\n-b' })],
@@ -1512,17 +1575,18 @@ test('GH-308: anything more than added test lines still needs a fresh re-check',
     'the patch left out': [added()],
     'more files than GitHub lists': [fixed, ...Array.from({ length: 299 }, (_, i) => added(`tools/test-loop${i}.js`))],
   };
-  for (const [why, files] of Object.entries(refused)) has(after(files), /fresh session/, why);
-  has(after([fixed, added()], [failWith(), verdict('PASS', 'Ran: test-loop', 'Gravity')]), /fresh session/, 'another checker');
+  for (const [why, files] of Object.entries(refused)) { has(after(files, undefined, strict), /fresh session/, why); assert.deepEqual(after(files), [], why); }
+  const another = [failWith(), verdict('PASS', 'Ran: test-loop', 'Gravity')];
+  has(after([fixed, added()], another, strict), /fresh session/, 'another checker'); assert.deepEqual(after([fixed, added()], another), []);
   has(after([fixed, added()], [failWith(), confirms(undefined, { sha: OLD.slice(0, 8) })]), /older version/);
   has(after([fixed, added()], [failWith()]), /older version/, 'added tests are never waved through without a verdict');
   assert.deepEqual(after(refused['a test line removed'], [failWith(), verdict('PASS', '', 'Carbon, fresh re-check')]), [], 'a fresh re-check still settles it');
 });
 
-test('GH-308: the confirming verdict names every added test and has a "Ran:" line', () => {
-  const c = rest => after([fixed, added()], [failWith(), confirms(rest)]);
+test('GH-308: on CAP, the confirming verdict names every added test and has a "Ran:" line', () => {
+  const strict = { repo: CAP }, c = rest => after([fixed, added()], [failWith(), confirms(rest)], strict);
   for (const rest of ['', 'The test-loop test is good.', 'Ran: everything', 'Ran: test-loop-extra', 'Ran: my-test-loop']) has(c(rest), /must name them \(tools\/test-loop\.js\) and say what it ran on a "Ran:" line/, rest);
-  has(after([fixed, added(), added('tools/test-b.js')]), /must name them \(tools\/test-loop\.js, tools\/test-b\.js\)/);
+  has(after([fixed, added(), added('tools/test-b.js')], undefined, strict), /must name them \(tools\/test-loop\.js, tools\/test-b\.js\)/);
   assert.deepEqual(after([fixed], [failWith(), confirms('')]), [], 'the patch alone needs neither, as before');
 });
 
@@ -1530,6 +1594,8 @@ test('GH-308: a checker from the builder\'s own provider keeps its FAIL\'s stand
   const pass = say(`Cross-family check (Veritas, at \`${SHA.slice(0, 8)}\`): **PASS**\nRan: test-loop`, 'veritas-wa[bot]');
   assert.deepEqual(after([fixed, added()], [failWith('Veritas, fresh', 'veritas-wa[bot]'), pass]), []);
   has(after([fixed, added()], [failWith('Veritas', 'veritas-wa[bot]'), pass]), /fresh checker whose verdict says "fresh"/);
+  has(after([fixed, added()], [failWith('Veritas, fresh', 'veritas-wa[bot]'), { ...pass, body: pass.body.replace('test-loop', 'everything') }]), /must name them/);
+  has(after([fixed, added('tools/other.js')], [failWith('Veritas, fresh', 'veritas-wa[bot]'), pass]), /fresh checker whose verdict says "fresh"/, 'the builder\'s own provider always needs a fresh chat');
 });
 
 test('GH-308: one narrow rule says what a test file is, and `rules` prints it', () => {
@@ -1546,12 +1612,12 @@ test('GH-308: ready and brief tell the checker it can confirm in the same chat, 
   assert.match(c.room[0], /Only your patch and added tests \(tools\/test-loop\.js\) changed, so you can confirm in the same chat/);
   assert.ok(!/use a new chat/.test(c.room[0]));
   const other = readyCase({ comments: [fail], compare: [fixed, added('tools/other.js')] });
-  assert.equal(who(other), 'Carbon'); assert.match(other.room[0], /use a new chat and say "fresh"/);
+  assert.equal(who(other), 'Carbon'); assert.match(other.room[0], /rule on the fix, and name this commit/); assert.ok(!/fresh|same chat/.test(other.room[0]));
   const another = readyCase({ comments: [fail], compare: [fixed, added()] }); another.go('--to', 'Gravity');
-  assert.match(another.room[0], /^@Gravity[\s\S]*use a new chat and say "fresh"/, 'not the one who wrote the patch');
+  assert.match(another.room[0], /^@Gravity[\s\S]*rule on the fix, and name this commit/, 'not the one who wrote the patch');
   const b = fix => briefText({ pr: pr(), files: [], issue: issue(), comments: [fail], fix, ci: [] });
   assert.match(b([fixed, added()]), /added tests \(tools\/test-loop\.js\) changed\. Whoever failed it can confirm in the same chat/);
-  assert.ok(!/same chat/.test(b([fixed, added('tools/other.js')])));
+  assert.match(b([fixed, added('tools/other.js')]), /leave out "fresh": the verdict still counts, unless your provider built this PR/);
 });
 
 // ---- GH-310: a FAIL stands until a PASS that answers it ----------------------------------------------------------------
@@ -1564,14 +1630,20 @@ const steps = (toMid, toHead) => (_sha, to) => (to && MID.startsWith(to) ? toMid
 const three = (last, { mid = midPass(), toMid = [fixed, removedLines], toHead = [fixed, added()], ...o } = {}) => checkProblems({ ...job(), comments: [failWith(), mid, ...(last ? [last] : [])], compare: steps(toMid, toHead), ...o });
 
 test('GH-310: a PASS that did not count leaves the FAIL standing, and the change is measured from that FAIL', () => {
-  assert.deepEqual(three(confirms()), [], 'the patch plus added tests, from the FAIL to the head');
-  has(three(confirms('Ran: everything')), /must name them/);
-  has(three(confirms(), { toHead: [fixed, added('tools/other.js')] }), /fresh session/, 'an unrelated file since the FAIL');
-  has(three(confirms(), { toHead: [fixed, removedLines] }), /fresh session/);
-  has(three(verdict('PASS', 'Ran: all', 'Gravity')), /fresh session/, 'another checker still has to be fresh');
-  assert.deepEqual(three(verdict('PASS', '', 'Gravity, fresh re-check')), []);
-  has(checkProblems({ ...job(), comments: [verdict('FAIL', 'Blocks: leak: x', 'Carbon', OLD.slice(0, 8)), verdict('PASS'), verdict('PASS')] }), /fresh session/, 'saying PASS twice is not an answer');
-  has(three(confirms(), { mid: say('Cross-family check (Carbon, fresh): **PASS**'), toHead: [fixed, added('tools/other.js')] }), /fresh session/, 'a PASS that names no commit answers nothing');
+  // On CAP, where a re-check still has to be fresh; what an uncounted PASS leaves behind is the same everywhere.
+  const onCap = (last, o) => three(last, { repo: CAP, ...o });
+  assert.deepEqual(onCap(confirms()), [], 'the patch plus added tests, from the FAIL to the head');
+  has(onCap(confirms('Ran: everything')), /must name them/);
+  has(onCap(confirms(), { toHead: [fixed, added('tools/other.js')] }), /fresh session/, 'an unrelated file since the FAIL');
+  has(onCap(confirms(), { toHead: [fixed, removedLines] }), /fresh session/);
+  has(onCap(verdict('PASS', 'Ran: all', 'Gravity')), /fresh session/, 'another checker still has to be fresh');
+  assert.deepEqual(onCap(verdict('PASS', 'Ran: all', 'Gravity, fresh re-check')), []);
+  has(checkProblems({ ...job(), comments: [verdict('FAIL', 'Blocks: leak: x', 'Carbon', OLD.slice(0, 8)), verdict('PASS'), verdict('PASS')], repo: CAP }), /fresh session/, 'saying PASS twice is not an answer');
+  has(onCap(confirms(), { mid: say('Cross-family check (Carbon, fresh): **PASS**'), toHead: [fixed, added('tools/other.js')] }), /fresh session/, 'a PASS that names no commit answers nothing');
+  // Elsewhere: a PASS that names no commit, or by the builder's own provider without a fresh chat, still answers nothing.
+  const own = { ...verdict('PASS', 'Ran: all', 'Veritas', MID.slice(0, 8)), user: { login: 'veritas-wa[bot]' } };
+  for (const mid of [say('Cross-family check (Carbon): **PASS**'), own]) assert.ok(standingFail({ ...job(), comments: [failWith(), mid], compare: () => [fixed, added()] }), mid.body);
+  assert.equal(standingFail({ ...job(), comments: [failWith(), midPass('Gravity')], compare: () => [fixed] }), null, 'one that counted does');
 });
 
 test('GH-310: a FAIL that was answered stays answered, and a later PASS is a first check', () => {
@@ -1586,14 +1658,14 @@ test('GH-310: a FAIL that was answered stays answered, and a later PASS is a fir
 });
 
 test('GH-310: ready and brief treat it as a re-check, and ask for a verdict that will count', () => {
-  const comments = [failWith(), midPass('Carbon', 'Ran: everything')];   // names no added test, so it never counted
+  const comments = [failWith(), say('Cross-family check (Carbon): **PASS**')], answered = [failWith(), midPass()];   // the first names no commit, so it never counted
   const same = readyCase({ comments, compare: [fixed, added()] });
   assert.equal(who(same), 'Carbon'); assert.match(same.room[0], /you can confirm in the same chat/);
   const other = readyCase({ comments, compare: [fixed, added('tools/other.js')] });
-  assert.equal(who(other), 'Carbon'); assert.match(other.room[0], /use a new chat and say "fresh"/);
-  const brief = (toMid, toHead) => briefText({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), comments, compare: steps(toMid, toHead), fix: toHead, ci: [] });
-  assert.match(brief([fixed, removedLines], [fixed, added()]), /^RE-CHECK[\s\S]*Blocks: now broken: x/);
-  assert.match(brief([fixed], [fixed, added('tools/other.js')]), /^CHECK/, 'answered: an ordinary brief');
+  assert.equal(who(other), 'Carbon'); assert.match(other.room[0], /rule on the fix, and name this commit/);
+  const brief = (toMid, toHead, comments) => briefText({ pr: pr(), files: ['carbon-buzz/x.mjs'], issue: issue(), comments, compare: steps(toMid, toHead), fix: toHead, ci: [] });
+  assert.match(brief([fixed, removedLines], [fixed, added()], comments), /^RE-CHECK[\s\S]*Blocks: now broken: x/);
+  assert.match(brief([fixed], [fixed, added('tools/other.js')], answered), /^CHECK/, 'answered: an ordinary brief');
 });
 
 // Real git, with real merges, answering as GitHub's compare does: from the merge base, with each file's blob, counts and patch.
@@ -1966,4 +2038,57 @@ test('mismatches: a work package under its issue\'s card isn\'t a second card, a
   const alone = { id: 'c', identifier: 'STA-3', status: 'todo', title: 'An ask', description: '' }, gh = { list: () => issuesByRepo[REPO] };
   const r = quietly(() => main(['mismatches', '--repo', REPO], gh, () => gh, undefined, undefined, undefined, () => [main5, alone]));
   assert.equal(r.code, 0); assert.match(r.logs.join('\n'), /^No mismatches\.\nOpen cards with no issue \(1\)/);
+});
+
+// ---- Warwick, 27 Dec 2026: "Where agents can't do their jobs ... because of the stupid artificial rules, chance the rules." ----
+test('a label counts in bold or plain, and an empty one never does', () => {
+  const looks = l => [`${l}: `, `**${l}:** `, `**${l}**: `, `- **${l}:** `, `* ${l}: `];
+  const high = body => prProblems(job({ issue: issue({ labels: ['type:tool', 'risk:high', 'ready-to-build'] }), pr: pr({ body }) }));
+  for (const l of looks('Way back')) { assert.deepEqual(high(`**Built by:** Keel (Opus)\n${l}revert`), [], l); has(high(`Built by: Keel (Opus)\n${l}`), /Way back/); }
+  has(high('**Way back:** revert\n**Built by:**'), /no "Built by:" line/);
+  has(high('**Built by:** Keel (Opus)\n**Way back: **'), /Way back/); assert.deepEqual(high('**Built by: Keel (Opus)**\n**Way back: revert**'), []);
+  has(high('Built by: Keel (Opus)\nThere is no **way back:** at all'), /Way back/, 'only at the start of a line');
+  const brain = (rest, v = 'PASS') => checkProblems({ ...job({ files: ['src/x.mjs'], repo: BRAIN }), comments: [verdict(v, rest)] });
+  for (const l of looks('Ran')) { assert.deepEqual(brain(`${l}npm test, 5 pass`), [], l); assert.deepEqual(brain(`${l}\n- npm test, 5 pass`), [], l); has(brain(l), /its own|checker's own test run/, l); }
+  for (const l of looks('Blocks')) { has(brain(`${l}leak: x`, 'FAIL'), /checker failed it: leak: x/, l); has(brain(l, 'FAIL'), /none of the allowed reasons/); }
+  for (const l of looks('Risk')) assert.equal(riskOf({ files: ['scripts/programme.mjs'], issue: issue(), comments: [say(`${l}low`, 'warwickallan')] }), 'low', l);
+  const at = `Warwick, Marley's chat, 2026-12-30 10:00Z, for ${SHA}`;
+  for (const l of looks('Yes')) { assert.deepEqual(yesProblems(releaseOf(ms({ description: `**Commit:** ${SHA}\n${l}${at}` })), SHA), [], l); has(yesProblems(releaseOf(ms({ description: `Commit: ${SHA}\n${l}` })), SHA), /no go-live yes/); }
+});
+
+test('what stays: a FAIL, the builder\'s own provider, high risk, an old commit and no verdict still stop a merge', () => {
+  const failed = verdict('FAIL', 'Blocks: leak: x', 'Carbon', OLD.slice(0, 8)), vet = who => ({ ...verdict('PASS', 'Ran: all', who), user: { login: 'veritas-wa[bot]' } });
+  const c = (comments, o) => checkProblems({ ...job(o), comments, compare: () => [fixed, added('tools/other.js')] });
+  assert.deepEqual(c([failed, verdict('PASS')]), []);
+  has(c([]), /no checker's verdict yet/); has(c([failed]), /older version/);
+  has(c([failed, verdict('PASS', '', 'Carbon', OLD.slice(0, 8))]), /older version/);
+  has(c([failed, say('Cross-family check (Carbon): **PASS**')]), /names no commit/);
+  has(c([failed, verdict('FAIL', 'Blocks: leak: y')]), /failed twice/);
+  has(c([failed, vet('Veritas')]), /fresh checker whose verdict says "fresh"/); assert.deepEqual(c([failed, vet('Veritas, fresh')]), []);
+  has(c([failed, vet('Veritas, fresh')], { files: ['scripts/programme.mjs'] }), /high risk needs a checker from another provider/);
+});
+
+test('status notes an issue with many PRs, and that is not a problem', () => {
+  const one = n => ({ number: n, title: 'GH-9: part', body: '', state: 'open', created_at: '2026-12-26T00:00:00Z', head: { ref: `gh-9-${n}` } });
+  const status = n => { const r = quietly(() => main(['status'], { repo: REPO, get: () => null, list: p => (p.startsWith('pulls?') ? Array.from({ length: n }, (_, i) => one(i + 20)) : p.startsWith('issues?state=open') ? [issue()] : []) }, null, () => [], () => ({ checks: [], problems: [] }))); return { code: r.code, text: r.logs.join('\n') }; };
+  assert.match(status(RULES.manyPrs + 1).text, /Note: #9 has 4 PRs/); assert.equal(status(RULES.manyPrs + 1).code, status(0).code);
+  assert.doesNotMatch(status(RULES.manyPrs).text, /Note:/);
+});
+
+test('GH-506: a verdict goes to Marley and to whoever built the PR, on a first check and a re-check', () => {
+  const i = issue({ body: '## Done when\n1. a', title: 'Thing' }), failed = [verdict('FAIL', 'Blocks: leak: y', 'Carbon', OLD.slice(0, 8))];
+  const says = (line, comments) => briefText({ pr: pr({ body: line }), files: ['scripts/x.mjs'], issue: i, comments, fix: [] }).split('\n').at(-1);
+  for (const comments of [[], failed]) {
+    assert.match(says('Built by: Keel (Opus)', comments), /@mention Marley in Buzz #staple with the verdict, and @mention Keel, who built it, in the same message\.$/);
+    assert.match(says('Built by: Marley (Claude)', comments), /@mention Marley in Buzz #staple with the verdict\.$/, 'nobody is mentioned twice');
+    assert.match(says('No builder here', comments), /with the verdict\. Marley alone: the PR names no builder\.$/);
+  }
+  assert.match(rulesText(), /@mentions Marley and the builder with the verdict/);
+});
+
+test('GH-506: the builder is the first agent the "Built by" line names, never a model, a company or whoever pushed it', () => {
+  const of = line => builderOf({ body: line });
+  for (const [line, name] of [['Built by: Keel (Opus). Part of #443.', 'Keel'], ['**Built by:** Percy (Claude); pushed by Marley', 'Percy'], ['Built by: **Stark** (Claude Opus 5.6), starting from a draft by GPT', 'Stark'],
+    ['Built by: Carbon / Antigravity / Gemini', 'Carbon'], ['Built by: Antigravity (Gemini)', 'Carbon'], ['Built by: Travers / Claude Opus 5.6 (pushed by Carbon)', 'Travers'], ['Built by: Honey Badger (Hermes), finished by Keel (Opus)', 'Honey Badger'], ['Built by: GPT', 'GPT'],
+    ['Built by: Claude Opus 5.6', null], ['Built by: Gemini', null], ['Built by: nobody yet', null], ['Built by: None', null], ['Built by:', null], ['', null]]) assert.equal(of(line), name, line);
 });

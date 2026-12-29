@@ -13,6 +13,10 @@ describe("shouldQueueFollowupForRunningIssueWake", () => {
     })).toBe(true);
   });
 
+  it.each(["approval_revision_requested", "question_passed_back"])("GH-504: %s waits for the running turn instead of joining it", (wakeReason) => {
+    expect(shouldQueueFollowupForRunningIssueWake({ contextSnapshot: { wakeReason }, wakeCommentId: null })).toBe(true);
+  });
+
   it("still coalesces a generic issue wake without new input", () => {
     expect(shouldQueueFollowupForRunningIssueWake({
       contextSnapshot: { wakeReason: "issue_commented" },

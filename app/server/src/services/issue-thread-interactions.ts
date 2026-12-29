@@ -1416,6 +1416,7 @@ function buildAdministrativeOutcomeResult(
   row: IssueThreadInteractionRow,
   outcome: "withdrawn" | "issue_closed" | "addressee_deleted",
   reason: string | null = null,
+  passedBack = false,
 ) {
   if (row.kind === "connection_intent") {
     return { version: 1, outcome: "expired", reason } as const;
@@ -1424,6 +1425,7 @@ function buildAdministrativeOutcomeResult(
     return {
       version: 1,
       outcome,
+      ...(passedBack ? { passedBack: true as const } : {}),
       reason,
       answers: [],
       summaryMarkdown: null,
@@ -7059,6 +7061,9 @@ export function issueThreadInteractionService(
         throw interactionNotFoundError();
       }
       if (current.status !== "pending") throw interactionTerminalError(current);
+      if (data.passedBack && !(humanActor && current.kind === "ask_user_questions")) {
+        throw forbidden("Only a person can pass a question back");
+      }
 
       const reason = data.reason?.trim() || null;
       const now = new Date();
@@ -7125,6 +7130,7 @@ export function issueThreadInteractionService(
               current,
               "withdrawn",
               reason,
+              data.passedBack,
             ),
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,

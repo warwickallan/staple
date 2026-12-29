@@ -225,6 +225,7 @@ export function buildIssueThreadInteractionSummary(
     ? interaction.result.outcome
     : null;
   if (administrativeOutcome === "skipped") return "Skipped interaction";
+  if (interaction.kind === "ask_user_questions" && interaction.result?.passedBack) return "Passed back to the agent who asked";
   if (administrativeOutcome === "withdrawn") return "Withdrawn interaction";
   if (administrativeOutcome === "issue_closed") return "Expired when issue closed";
   if (administrativeOutcome === "addressee_deleted") return "Cancelled when addressee was deleted";

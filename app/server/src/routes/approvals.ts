@@ -9,7 +9,8 @@ import {
   resolveApprovalSchema,
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
+import { badRequest, forbidden, notFound, unprocessable } from "../errors.js";
+import { formatApprovalDetail, formatApprovalTitle, passedBackNote } from "../lib/approval-words.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
@@ -87,7 +88,12 @@ export function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof hea
     lostIssueIds: Set<string>;
     alreadyWoken?: { agentId: string; issueId: string } | null;
     requestedByUserId: string;
+    /** Set when an agent withdrew its own request; otherwise a person did it. */
+    requestedByAgentId?: string | null;
   }) {
+    const by = input.requestedByAgentId
+      ? { actorType: "agent" as const, actorId: input.requestedByAgentId }
+      : { actorType: "user" as const, actorId: input.requestedByUserId };
     for (const issue of input.linkedIssues) {
       if (!input.lostIssueIds.has(issue.id) || !issue.assigneeAgentId) continue;
       if (
@@ -108,8 +114,8 @@ export function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof hea
             issueId: issue.id,
             ...approvalReviewPathContext(input.approvalId),
           },
-          requestedByActorType: "user",
-          requestedByActorId: input.requestedByUserId,
+          requestedByActorType: by.actorType,
+          requestedByActorId: by.actorId,
           contextSnapshot: {
             source: `approval.${input.approvalStatus}`,
             approvalId: input.approvalId,
@@ -123,8 +129,7 @@ export function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof hea
 
         await logActivity(db, {
           companyId: input.companyId,
-          actorType: "user",
-          actorId: input.requestedByUserId,
+          ...by,
           action: "approval.review_path_wakeup_queued",
           entityType: "approval",
           entityId: input.approvalId,
@@ -142,8 +147,7 @@ export function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof hea
         );
         await logActivity(db, {
           companyId: input.companyId,
-          actorType: "user",
-          actorId: input.requestedByUserId,
+          ...by,
           action: "approval.review_path_wakeup_failed",
           entityType: "approval",
           entityId: input.approvalId,
@@ -172,12 +176,19 @@ export async function cancelApprovalAndNotify(input: {
   db: Db;
   heartbeat: ReturnType<typeof heartbeatService>;
   approvalId: string;
-  userId: string;
   reason?: string | null;
   /** Who the card was for, read before the cancel (PAP-749 plan §6). Omitted: read here. */
   handledFor?: AttentionHandledFor | null;
-}) {
-  const { db, heartbeat, userId } = input;
+} & (
+  | { userId: string; byAgent?: undefined }
+  /** GH-504: the agent who asked takes its own request back. Callers check that it is the one who asked. */
+  | { userId?: undefined; byAgent: { agentId: string; runId?: string | null; agentApiKeyId?: string | null } }
+)) {
+  const { db, heartbeat } = input;
+  const by = input.byAgent
+    ? { actorType: "agent" as const, actorId: input.byAgent.agentId, ...input.byAgent }
+    : { actorType: "user" as const, actorId: input.userId };
+  const userId = input.byAgent ? null : input.userId;
   const svc = approvalService(db);
   const existing = await svc.getById(input.approvalId);
   if (!existing) throw notFound("Approval not found");
@@ -210,8 +221,7 @@ export async function cancelApprovalAndNotify(input: {
   const lostReviewIssueIds = await reviewPath.lostReviewPathIssueIds(approval.companyId, linkedIssues);
   await logActivity(db, {
     companyId: approval.companyId,
-    actorType: "user",
-    actorId: userId,
+    ...by,
     action: "approval.cancelled",
     entityType: "approval",
     entityId: approval.id,
@@ -224,68 +234,168 @@ export async function cancelApprovalAndNotify(input: {
     },
   });
 
-  let primaryReviewPathWakeCovered = false;
-  if (approval.requestedByAgentId) {
-    const primaryReviewPathContext = primaryIssueId && lostReviewIssueIds.has(primaryIssueId)
-      ? reviewPath.approvalReviewPathContext(approval.id)
-      : null;
+  // The agent who took back its own request doesn't need telling.
+  const primaryReviewPathWakeCovered = userId
+    ? await tellRequester({ db, heartbeat, approval, userId, wakeReason: "approval_cancelled", source: "approval.cancelled", reason, linkedIssueIds, lostReviewIssueIds })
+    : false;
+
+  await reviewPath.queueAdditionalApprovalReviewPathWakes({
+    approvalId: approval.id,
+    approvalStatus: approval.status,
+    companyId: approval.companyId,
+    linkedIssues,
+    lostIssueIds: lostReviewIssueIds,
+    alreadyWoken: primaryReviewPathWakeCovered && approval.requestedByAgentId && primaryIssueId
+      ? { agentId: approval.requestedByAgentId, issueId: primaryIssueId }
+      : null,
+    requestedByUserId: userId ?? "board",
+    requestedByAgentId: input.byAgent?.agentId ?? null,
+  });
+  return { approval, issueId: primaryIssueId };
+}
+
+/** Wake the agent who asked, with the person's reason. True when that wake also covers the linked task's lost review path. */
+async function tellRequester(input: {
+  db: Db;
+  heartbeat: ReturnType<typeof heartbeatService>;
+  approval: NonNullable<Awaited<ReturnType<ReturnType<typeof approvalService>["getById"]>>>;
+  userId: string;
+  wakeReason: "approval_cancelled" | "approval_revision_requested";
+  source: "approval.cancelled" | "approval.revision_requested";
+  reason: string | null;
+  linkedIssueIds: string[];
+  lostReviewIssueIds: Set<string>;
+}): Promise<boolean> {
+  const { db, heartbeat, approval, userId, wakeReason, source, reason, linkedIssueIds } = input;
+  if (!approval.requestedByAgentId) return false;
+  const primaryIssueId = linkedIssueIds[0] ?? null;
+  const primaryReviewPathContext = primaryIssueId && input.lostReviewIssueIds.has(primaryIssueId)
+    ? approvalReviewPathWakes(db, heartbeat).approvalReviewPathContext(approval.id)
+    : null;
+  try {
+    const wakeRun = await heartbeat.wakeup(approval.requestedByAgentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: wakeReason,
+      payload: {
+        approvalId: approval.id,
+        approvalStatus: approval.status,
+        reason,
+        issueId: primaryIssueId,
+        issueIds: linkedIssueIds,
+        ...(primaryReviewPathContext ?? {}),
+      },
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      contextSnapshot: {
+        source,
+        approvalId: approval.id,
+        approvalStatus: approval.status,
+        issueId: primaryIssueId,
+        issueIds: linkedIssueIds,
+        taskId: primaryIssueId,
+        wakeReason,
+        ...(primaryReviewPathContext ?? {}),
+      },
+    });
+    await logActivity(db, {
+      companyId: approval.companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "approval.requester_wakeup_queued",
+      entityType: "approval",
+      entityId: approval.id,
+      details: { requesterAgentId: approval.requestedByAgentId, wakeRunId: wakeRun?.id ?? null, linkedIssueIds },
+    });
+    return Boolean(wakeRun && primaryReviewPathContext);
+  } catch (err) {
+    logger.warn(
+      { err, approvalId: approval.id, requestedByAgentId: approval.requestedByAgentId, wakeReason },
+      "failed to queue requester wakeup after an approval was withdrawn or passed back",
+    );
+    await logActivity(db, {
+      companyId: approval.companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "approval.requester_wakeup_failed",
+      entityType: "approval",
+      entityId: approval.id,
+      details: {
+        requesterAgentId: approval.requestedByAgentId,
+        linkedIssueIds,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    });
+    return false;
+  }
+}
+
+/**
+ * GH-504: a person passes an approval back to the agent who asked, with or
+ * without a reason. It is never a yes or a no: the status every gate already
+ * holds on stays in place. The question and the reason go on the linked card
+ * word for word, and the agent is woken. The board route and the phone share
+ * this one path. Callers authorize the person first.
+ */
+export async function passBackApprovalAndNotify(input: {
+  db: Db;
+  heartbeat: ReturnType<typeof heartbeatService>;
+  approvalId: string;
+  userId: string;
+  reason?: string | null;
+  /** Recorded with it, such as which phone it came from. */
+  via?: Record<string, unknown>;
+}) {
+  const { db, heartbeat, userId } = input;
+  const svc = approvalService(db);
+  const existing = await svc.getById(input.approvalId);
+  if (!existing) throw notFound("Approval not found");
+  const reason = input.reason?.trim() ? input.reason : null;
+  // Who the card was for, read before it leaves the list (PAP-749 plan §6).
+  const handledFor = await attentionHandledFor(db, existing.companyId, { sourceKind: "approval", sourceId: existing.id }, userId);
+  const approval = await svc.requestRevision(input.approvalId, userId, reason);
+
+  const reviewPath = approvalReviewPathWakes(db, heartbeat);
+  const linkedIssues = await issueApprovalService(db).listIssuesForApproval(approval.id);
+  const linkedIssueIds = linkedIssues.map((issue) => issue.id);
+  const primaryIssueId = linkedIssueIds[0] ?? null;
+  await logActivity(db, {
+    companyId: approval.companyId,
+    actorType: "user",
+    actorId: userId,
+    action: "approval.revision_requested",
+    entityType: "approval",
+    entityId: approval.id,
+    details: {
+      type: approval.type,
+      reason,
+      requestedByAgentId: approval.requestedByAgentId,
+      linkedIssueIds,
+      ...(input.via ?? {}),
+      ...attentionHandledDetails(handledFor, "revision_requested", { reason }),
+    },
+  });
+
+  // On the card first, so it is there to read whether or not the agent can be woken.
+  const shown = redactEventPayload(approval.payload) ?? {};
+  const note = passedBackNote(formatApprovalTitle(approval.type, shown), formatApprovalDetail(approval.type, shown), reason);
+  // Never carry a private card's question onto one that everybody can read.
+  const onPrivate = linkedIssues.filter((issue) => issue.visibility === "private");
+  let told = 0;
+  for (const issue of onPrivate.length > 0 ? onPrivate : linkedIssues) {
     try {
-      const wakeRun = await heartbeat.wakeup(approval.requestedByAgentId, {
-        source: "automation",
-        triggerDetail: "system",
-        reason: "approval_cancelled",
-        payload: {
-          approvalId: approval.id,
-          approvalStatus: approval.status,
-          reason,
-          issueId: primaryIssueId,
-          issueIds: linkedIssueIds,
-          ...(primaryReviewPathContext ?? {}),
-        },
-        requestedByActorType: "user",
-        requestedByActorId: userId,
-        contextSnapshot: {
-          source: "approval.cancelled",
-          approvalId: approval.id,
-          approvalStatus: approval.status,
-          issueId: primaryIssueId,
-          issueIds: linkedIssueIds,
-          taskId: primaryIssueId,
-          wakeReason: "approval_cancelled",
-          ...(primaryReviewPathContext ?? {}),
-        },
-      });
-      primaryReviewPathWakeCovered = Boolean(wakeRun && primaryReviewPathContext);
-      await logActivity(db, {
-        companyId: approval.companyId,
-        actorType: "user",
-        actorId: userId,
-        action: "approval.requester_wakeup_queued",
-        entityType: "approval",
-        entityId: approval.id,
-        details: { requesterAgentId: approval.requestedByAgentId, wakeRunId: wakeRun?.id ?? null, linkedIssueIds },
-      });
+      await issueService(db).addComment(issue.id, note, { userId });
+      told += 1;
     } catch (err) {
-      logger.warn(
-        { err, approvalId: approval.id, requestedByAgentId: approval.requestedByAgentId },
-        "failed to queue requester wakeup after approval cancel",
-      );
-      await logActivity(db, {
-        companyId: approval.companyId,
-        actorType: "user",
-        actorId: userId,
-        action: "approval.requester_wakeup_failed",
-        entityType: "approval",
-        entityId: approval.id,
-        details: {
-          requesterAgentId: approval.requestedByAgentId,
-          linkedIssueIds,
-          error: err instanceof Error ? err.message : String(err),
-        },
-      });
+      logger.warn({ err, approvalId: approval.id, issueId: issue.id }, "failed to put a passed-back approval on its card");
     }
   }
+  if (told === 0) await svc.addComment(approval.id, note, { userId });
 
+  const lostReviewIssueIds = await reviewPath.lostReviewPathIssueIds(approval.companyId, linkedIssues);
+  const primaryReviewPathWakeCovered = await tellRequester({
+    db, heartbeat, approval, userId, wakeReason: "approval_revision_requested", source: "approval.revision_requested", reason, linkedIssueIds, lostReviewIssueIds,
+  });
   await reviewPath.queueAdditionalApprovalReviewPathWakes({
     approvalId: approval.id,
     approvalStatus: approval.status,
@@ -297,7 +407,7 @@ export async function cancelApprovalAndNotify(input: {
       : null,
     requestedByUserId: userId,
   });
-  return { approval, issueId: primaryIssueId };
+  return approval;
 }
 
 export function approvalRoutes(
@@ -636,32 +746,33 @@ export function approvalRoutes(
         res.status(404).json({ error: "Approval not found" });
         return;
       }
-      const decidedByUserId = req.actor.userId ?? "board";
-      const handledFor = await approvalHandledFor(id, req.actor.userId);
-      const approval = await svc.requestRevision(id, decidedByUserId, req.body.decisionNote);
-
-      await logActivity(db, {
-        companyId: approval.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "approval.revision_requested",
-        entityType: "approval",
-        entityId: approval.id,
-        details: {
-          type: approval.type,
-          ...attentionHandledDetails(handledFor, "revision_requested", { reason: req.body.decisionNote }),
-        },
+      const approval = await passBackApprovalAndNotify({
+        db, heartbeat, approvalId: id, userId: req.actor.userId ?? "board", reason: req.body.decisionNote,
       });
-
       res.json(redactApprovalPayload(approval));
     },
   );
 
-  // Withdraw an out-of-date approval (PAP-749 plan §2, Rule 6). Board users
-  // only; it never approves. 409 when it was already resolved.
+  // Withdraw an out-of-date approval (PAP-749 plan §2, Rule 6). A board user
+  // can withdraw any; an agent only its own, with a reason (GH-504). It never
+  // approves. 409 when it was already resolved.
   router.post("/approvals/:id/cancel", validate(cancelApprovalSchema), async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
+    if (req.actor.type === "agent" && req.actor.agentId) {
+      const own = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
+      if (!own) return;
+      if (!(await assertApprovalMutationAllowedByRunContext(req, res, own.companyId))) return;
+      if (own.requestedByAgentId !== req.actor.agentId) throw forbidden("Only the agent who asked can withdraw this approval");
+      if (!req.body.reason) throw badRequest("Say why you're withdrawing it");
+      const actor = getActorInfo(req);
+      const { approval } = await cancelApprovalAndNotify({
+        db, heartbeat, approvalId: id, reason: req.body.reason,
+        byAgent: { agentId: req.actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId },
+      });
+      res.json(redactApprovalPayload(approval));
+      return;
+    }
+    assertBoard(req);
     if (!(await requireApprovalAccess(req, id))) {
       res.status(404).json({ error: "Approval not found" });
       return;
@@ -696,7 +807,7 @@ export function approvalRoutes(
           )
         : req.body.payload
       : undefined;
-    const approval = await svc.resubmit(id, normalizedPayload);
+    const approval = await svc.resubmit(id, normalizedPayload, { byAgent: req.actor.type === "agent" });
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: approval.companyId,

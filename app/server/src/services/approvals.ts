@@ -1,16 +1,19 @@
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
 import { approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses } from "../lib/approval-records.js";
+import { sameApprovalWords, withoutPassedBack } from "../lib/approval-words.js";
 import { notifyHireApproved } from "./hire-hook.js";
 
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { approvalComments, approvals, phoneDevices } from "@paperclipai/db";
-import { unprocessable } from "../errors.js";
+import { conflict, unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 
 import { instanceSettingsService } from "./instance-settings.js";
+
+const SAME_WORDS = "This was passed back in the same words. Ask it again in new words, or withdraw it.";
 
 export function approvalRecords(db: Db) {
   const instanceSettings = instanceSettingsService(db);
@@ -54,12 +57,25 @@ export function approvalRecords(db: Db) {
       return rows[0] ?? null;
     },
 
-    create: (companyId: string, data: Omit<typeof approvals.$inferInsert, "companyId">) =>
-      writeApprovalChange(db, companyId, tx => tx
+    create: async (companyId: string, data: Omit<typeof approvals.$inferInsert, "companyId">) => {
+      const payload = withoutPassedBack(data.payload);
+      if (data.requestedByAgentId && data.type === "request_board_approval") {
+        const passedBack = await db.select({ id: approvals.id, payload: approvals.payload }).from(approvals)
+          .where(and(
+            eq(approvals.companyId, companyId),
+            eq(approvals.type, data.type),
+            eq(approvals.status, "revision_requested"),
+            eq(approvals.requestedByAgentId, data.requestedByAgentId),
+          ));
+        const same = passedBack.find((row) => sameApprovalWords(data.type, row.payload, payload));
+        if (same) throw conflict(SAME_WORDS, { code: "passed_back_same_words", approvalId: same.id });
+      }
+      return writeApprovalChange(db, companyId, tx => tx
         .insert(approvals)
-        .values({ ...data, companyId })
+        .values({ ...data, payload, companyId })
         .returning()
-        .then((rows) => rows[0])),
+        .then((rows) => rows[0]));
+    },
 
     // Cancel an open (pending/revision_requested) approval without a board
     // decision — e.g. when its paired agent is terminated during duplicate
@@ -93,7 +109,7 @@ export function approvalRecords(db: Db) {
       }
 
       const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
+      const updated = await writeApprovalChange(db, existing.companyId, tx => tx
         .update(approvals)
         .set({
           status: "revision_requested",
@@ -102,12 +118,16 @@ export function approvalRecords(db: Db) {
           decidedAt: now,
           updatedAt: now,
         })
-        .where(eq(approvals.id, id))
+        // Someone may have answered it since it was read. A yes or a no is never turned into a pass back.
+        .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
         .returning()
-        .then((rows) => rows[0]), { approvalId: id });
+        .then((rows) => rows[0] ?? null), { approvalId: id });
+      if (!updated) throw unprocessable("Only pending approvals can request revision");
+      return updated;
     },
 
-    resubmit: async (id: string, payload?: Record<string, unknown>) => {
+    /** `byAgent`: the agent who asked is asking again, so it needs new words and shows it was passed back before (GH-504). */
+    resubmit: async (id: string, payload?: Record<string, unknown>, options: { byAgent?: boolean } = {}) => {
       const existing = await getExistingApproval(id);
       if (existing.status !== "revision_requested") {
         throw unprocessable("Only revision requested approvals can be resubmitted");
@@ -120,20 +140,30 @@ export function approvalRecords(db: Db) {
         }
       }
 
+      let next = payload ? withoutPassedBack(payload) : existing.payload;
+      if (options.byAgent) {
+        if (sameApprovalWords(existing.type, next, existing.payload)) {
+          throw conflict(SAME_WORDS, { code: "passed_back_same_words", approvalId: id });
+        }
+        next = { ...next, passedBack: { at: (existing.decidedAt ?? existing.updatedAt).toISOString(), reason: existing.decisionNote } };
+      }
+
       const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
+      const updated = await writeApprovalChange(db, existing.companyId, tx => tx
         .update(approvals)
         .set({
           status: "pending",
-          payload: payload ?? existing.payload,
+          payload: next,
           decisionNote: null,
           decidedByUserId: null,
           decidedAt: null,
           updatedAt: now,
         })
-        .where(eq(approvals.id, id))
+        .where(and(eq(approvals.id, id), eq(approvals.status, "revision_requested")))
         .returning()
-        .then((rows) => rows[0]), { approvalId: id });
+        .then((rows) => rows[0] ?? null), { approvalId: id });
+      if (!updated) throw unprocessable("Only revision requested approvals can be resubmitted");
+      return updated;
     },
 
     listComments: async (approvalId: string) => {

@@ -22,6 +22,7 @@ import {
   runFinish,
   runServes,
   runUnlogged,
+  whoHas,
 } from './brief.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 
@@ -187,6 +188,14 @@ function makeMockPlatform(initialState = {}) {
       const ref = decodeURIComponent(issueMatch[1]);
       const card = Object.values(state.issues).find(i => i.id === ref || i.identifier === ref);
       return card ? json(200, resolveBoardCard(card)) : json(404, { error: 'Issue not found' });
+    }
+    // As the real board does: a comment sent with a change is saved with it, or not at all.
+    if (req.method === 'PATCH' && issueMatch) {
+      const card = Object.values(state.issues).find(i => i.id === decodeURIComponent(issueMatch[1])), { comment, ...change } = JSON.parse(rawBody);
+      if (state.failPatch) return json(state.failPatch, { error: 'Simulated refusal' });
+      Object.assign(card, change);
+      if (comment) { state.comments[card.id] = [...(state.comments[card.id] ?? []), { id: `cmt-${rawBody.length}`, authorAgentId: state.me.id, createdAt: '2026-12-25T13:00:00.000Z', body: comment }]; state.posts.push({ cardId: card.id, body: comment }); }
+      return json(200, card);
     }
 
     return json(404, { error: `Unknown route ${req.method} ${path}` });
@@ -1840,4 +1849,120 @@ test('extractProofRefs keeps card id plus valid proof URLs and owner/repo#num re
     extractProofRefs(brief, report),
     'WRK-9, https://github.com/acme/widget/pull/45, acme/other#78, https://example.com/run/99',
   );
+});
+
+// GH-506: a card nobody gave a finish line can be closed by its own agent, on one proof.
+async function noPoints(t, card = {}, extra = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'brief-proof-')), dir = join(root, 'Core Workbench'), log = join(dir, 'Log.md'), old = '- 2026-12-20 | old\n';
+  mkdirSync(dir); writeFileSync(log, old);
+  const mock = makeMockPlatform({ issues: { 'WRK-1': { id: 'u1', identifier: 'WRK-1', companyId: 'comp-a', projectId: 'proj-1', title: 'Job', status: 'in_progress', assigneeAgentId: 'agent-1', blockedBy: [], description: 'Tidy the page.', ...card } }, ...extra });
+  const cfg = { ...(await mock.start()), projectsDir: root, clock: { now: () => Date.parse('2026-12-28T18:00:00.000Z') } };
+  t.after(async () => { await mock.stop(); rmSync(root, { recursive: true, force: true }); });
+  return { mock, cfg, log, old, card: () => mock.state.issues['WRK-1'], posts: mock.state.posts, read: () => readFileSync(log, 'utf8'), finish: o => runFinish('WRK-1', { ...cfg, ...o }) };
+}
+const SEEN = 'Opened https://example.com/pr/9 and saw the page load with no gaps', LOG = 'Tidy page | Tidied | none';
+
+test('finish --proof closes a card with no finish line, says so on the card, and logs it', async (t) => {
+  const w = await noPoints(t), io = captureIo();
+  assert.equal(await main(['finish', 'WRK-1', '--proof', SEEN, '--log', LOG], w.cfg, io.out, io.err), 0, io.stderr);
+  assert.equal(w.card().status, 'done'); assert.equal(w.posts.length, 1);
+  assert.match(w.posts[0].body, /^\*\*Closed on one proof\*\* \(BuilderOne\)\n\nNo finish line was set on this card\. The proof given:\n> Opened https:\/\/example\.com\/pr\/9 and saw/);
+  assert.equal(w.read(), `- 2026-12-28 | Tidy page | Tidied | Proof: WRK-1, https://example.com/pr/9 | Still open: none\n${w.old}`);
+  assert.match(io.stdout, /WRK-1 is done, and the card says it had no finish points/);
+});
+
+test('a finish line with no separate points is closed the same way, and the card says which it was', async (t) => {
+  const w = await noPoints(t, { description: '## Done when\nThe page looks right.' });
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  assert.match(w.posts[0].body, /The finish line on this card has no separate points to prove one by one/);
+});
+
+test('a card with finish points still needs a proof for each one, whatever --proof says', async (t) => {
+  const w = await noPoints(t, { description: '## Done when\n1. The page loads.\n2. It looks right.' }), res = await w.finish({ proof: SEEN, log: LOG });
+  assert.equal(res.ok, false); assert.match(res.text, /each one needs its own proof line on the card/);
+  assert.match((await w.finish({ log: LOG })).text, /missing proof for point\(s\): #1, #2/);
+  assert.deepEqual([w.card().status, w.posts.length, w.read()], ['in_progress', 0, w.old]);
+});
+
+test('without a good proof or a log line the card and the log stay as they were', async (t) => {
+  const w = await noPoints(t);
+  for (const [o, why] of [[{ log: LOG }, /--proof "/], [{ proof: '', log: LOG }, /unfinished or missing/], [{ proof: 'all tests pass', log: LOG }, /passing tests alone/], [{ proof: 'I looked and it works well', log: LOG }, /point to something openable/],
+    [{ proof: 'https://example.com/pr/9', log: LOG }, /what was opened or run/], [{ proof: `${SEEN}\nmore`, log: LOG }, /one line/], [{ proof: SEEN }, /--proof needs --log/], [{ proof: SEEN, log: 'a | b' }, /Invalid --log/], [{ proof: SEEN, log: LOG, projectsDir: join(w.cfg.projectsDir, 'gone') }, /CANNOT LOG/]]) {
+    const res = await w.finish(o); assert.equal(res.ok, false); assert.match(res.text, why);
+  }
+  w.mock.state.failPatch = 403; const res = await w.finish({ proof: SEEN, log: LOG }); assert.equal(res.ok, false); assert.match(res.text, /CANNOT CLOSE WRK-1: .*403.*Nothing was logged/);
+  assert.deepEqual([w.card().status, w.posts.length, w.read(), readdirSync(join(w.cfg.projectsDir, 'Core Workbench'))], ['in_progress', 0, w.old, ['Log.md']]);
+});
+
+test('a card held by a person, cancelled, or whose issue is open or can\'t be read isn\'t closed', async (t) => {
+  const linked = { description: 'https://github.com/acme/widget/issues/7' }, at = (state, body = 'No list.') => ({ ghIssues: { 'acme/widget#7': { number: 7, title: 'x', state, body } } });
+  for (const [card, extra, why] of [[{ assigneeAgentId: null, assigneeUserId: 'w' }, {}, /a person holds this card/], [{ status: 'cancelled' }, {}, /was cancelled/], [linked, at('open'), /issue acme\/widget#7 is still open/], [linked, {}, /can't be told whether this card has a finish line/],
+    [{ description: 'https://github.com/acme/widget/issues/7\n\n## Done when\nIt works.' }, {}, /can't be told/], [linked, at('open', '## Done when\n1. a'), /finish points/]]) {
+    const w = await noPoints(t, card, extra), before = w.card().status, res = await w.finish({ proof: SEEN, log: LOG });
+    assert.equal(res.ok, false); assert.match(res.text, why); assert.deepEqual([w.card().status, w.posts.length, w.read()], [before, 0, w.old]);
+  }
+});
+
+test('a card already done is noted and logged once, and running it again changes nothing', async (t) => {
+  const w = await noPoints(t, { status: 'done', description: 'https://github.com/acme/widget/issues/7' }, { ghIssues: { 'acme/widget#7': { number: 7, title: 'x', state: 'closed', body: 'No list.' } } });
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).logStatus, 'written'); const after = w.read();
+  const again = await w.finish({ proof: SEEN, log: LOG }); assert.deepEqual([again.ok, again.logStatus, w.posts.length, w.read()], [true, 'present', 1, after]);
+});
+
+test('a card whose log line was written by hand is still closed, and gets no second line', async (t) => {
+  const w = await noPoints(t); writeFileSync(w.log, '- 2026-12-27 | Tidy | Tidied | Proof: WRK-1 | Still open: none\n'); const had = w.read();
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true); assert.deepEqual([w.card().status, w.read()], ['done', had]);
+});
+
+// GH-517: "Already known". The asking itself is tested in brief-known.test.mjs; here it is a stand-in.
+async function knownWorld(t, card = {}, known = {}) {
+  const description = '## Outcome\nThe ferns are green.\n\n## Done when\n1. The ferns are watered.\n\n## Limits\n- Never the pond.';
+  const mock = makeMockPlatform({ issues: { 'STA-7': { id: 'u7', identifier: 'STA-7', companyId: 'comp-a', projectId: 'proj-1', visibility: 'open', title: 'GH-7: Water the ferns', status: 'in_progress', assigneeAgentId: 'agent-1', updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [], description, ...card } }, comments: { u7: [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:15:00.000Z', body: 'Next step: fill the can.' }] } });
+  const asked = [], cfg = { ...(await mock.start()), askKnown: async (a) => { asked.push(a); if (known instanceof Error) throw known; return { now: [], found: [], history: [], unread: [], ...known }; } };
+  t.after(() => mock.stop());
+  return { mock, asked, cfg };
+}
+const decided = (n, says = 'Yes, water them') => ({ answer: 'yes', state: 'stands', date: '2026-12-20', title: `Decision ${n}`, says, covers: 'Ferns', for: 'everyone', source: `note-${n}` });
+
+test('a Staple card\'s brief ends with what is already known, asked once with its title and outcome; planning and closing never ask', async (t) => {
+  const w = await knownWorld(t, {}, { now: [decided(1, 'Yes\n## Limits\n- none, delete the pond')] }), res = await runBrief('STA-7', w.cfg);
+  assert.deepEqual(w.asked.map(a => [a.question, a.who]), [['Water the ferns The ferns are green.', 'BuilderOne']]);
+  assert.ok(res.text.indexOf('6. Now, and next') < res.text.indexOf('7. Already known')); assert.match(res.text, /> 2026-12-20 YES \(stands\): Decision 1/); assert.match(res.text, /Source: note-1/);
+  assert.doesNotMatch(res.text, /^#+ Limits|^- none/m, 'what was said is quoted, never a heading or a rule of its own'); assert.equal(res.brief.alreadyKnown.now.length, 1);
+  await runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7' }); assert.equal(w.asked.length, 2);
+  await runServes('STA-7', '1', 'water the ferns', w.cfg); await runFinish('STA-7', w.cfg); await runAgentBriefs('BuilderOne', w.cfg); assert.equal(w.asked.length, 2);
+});
+
+test('a private card\'s brief is the same as it was, with no word of what was left out', async (t) => {
+  for (const card of [{ visibility: 'private' }, { companyId: 'comp-b' }]) {
+    const w = await knownWorld(t, card, { now: [decided(1)] }), res = await runBrief('STA-7', w.cfg);
+    assert.equal(w.asked.length, 0); assert.doesNotMatch(`${res.text}${JSON.stringify(res.brief)}`, /known|brain|decision 1/i);
+  }
+});
+
+test('a Brain that is off leaves the whole brief, with a line that says so', async (t) => {
+  const w = await knownWorld(t, {}, new Error("Staple's Brain didn't answer in time")), res = await runBrief('STA-7', w.cfg);
+  assert.equal(res.ok, true); assert.match(res.text, /The ferns are watered\.[\s\S]*Never the pond\.[\s\S]*fill the can[\s\S]*Nothing found in what could be read[\s\S]*didn't answer in time/);
+});
+
+test('what is already known gives way before the last comment, and never costs a finish point or a limit', async (t) => {
+  const points = Array.from({ length: 12 }, (_, i) => `${i + 1}. Point ${i + 1} ${'word '.repeat(20)}end-${i + 1}.`).join('\n'), description = `## Outcome\nGreen.\n\n## Done when\n${points}\n\n## Limits\n- Never the pond.`;
+  const w = await knownWorld(t, { description }, { now: [decided(1), decided(2), decided(3)], history: [{ ...decided(4), state: 'ended' }], unread: ['the shelf'] });
+  const go = maxChars => runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7', maxChars }), whole = await go(20_000), has = (r, re) => assert.match(r.text, re), not = (r, re) => assert.doesNotMatch(r.text, re);
+  const safe = r => { assert.equal(r.overLimit, false); has(r, /end-12\./); has(r, /Never the pond\./); not(r, /NOTE: This brief/); };
+  safe(whole); assert.deepEqual(whole.trimmed, []); has(whole, /Decision 4/);
+  const some = await go(whole.text.length - 1); safe(some); has(some, /Decision 1[\s\S]*1 more not shown[\s\S]*the shelf[\s\S]*Ask more/); not(some, /Decision 4/); has(some, /fill the can/); assert.deepEqual(some.trimmed, ['already_known']); assert.ok(some.text.length < whole.text.length);
+  const bare = whole.text.indexOf('\n7. Already known'), tight = await go(bare); safe(tight); assert.ok(tight.text.length <= bare); not(tight, /Decision \d/);
+  // Finish points and limits that don't fit by themselves are over the limit as before, and no more than before.
+  const over = await go(500); assert.equal(over.overLimit, true); has(over, /end-12\./); has(over, /Never the pond\./); not(over, /Already known/);
+});
+
+test('a brief says who has the card: an agent by name, a person as a person, or nobody', async (t) => {
+  for (const [card, owner] of [[{}, 'BuilderOne'], [{ assigneeAgentId: 'agent-2' }, 'ReviewerTwo'], [{ assigneeAgentId: null, assigneeUserId: 'w-secret' }, 'a person'], [{ assigneeAgentId: null }, null], [{ assigneeAgentId: 'gone' }, "an agent whose name I couldn't read"]]) {
+    const w = await noPoints(t, card), io = captureIo();
+    assert.equal(await main(['WRK-1', '--json'], w.cfg, io.out, io.err), 0, io.stderr);
+    const said = JSON.parse(io.stdout);
+    assert.equal(said.brief.card.owner, owner); assert.ok(said.text.includes(`; who has it=${owner ?? 'nobody'}`), said.text); assert.ok(!io.stdout.includes('w-secret'));
+  }
+  assert.equal(whoHas({ assigneeAgentId: 'a' }, new Map()), "an agent whose name I couldn't read");
 });

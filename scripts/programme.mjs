@@ -27,7 +27,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { issueOfPr, parseVerdict, summariseCi, traceLine } from './trace.mjs';
+import { issueOfPr, labelled, parseVerdict, summariseCi, traceLine } from './trace.mjs';
 import { DISK, diskCheck } from './disk-room.mjs';
 import { EXIT_FINDINGS, REPORT_DIR } from './memory-routine.mjs';
 import { firstIssueNumber, plan as cardSyncPlan } from './github-card-sync.mjs';
@@ -38,7 +38,7 @@ export const RULES = Object.freeze({
   start: '2026-12-17T13:00:00Z', // PRs opened before this are not judged by it
   maxHotfixItems: 1,
   maxDoneWhen: 5,                // acceptance points on an issue
-  maxPrs: 3,                     // PRs per issue
+  manyPrs: 3,                    // more PRs than this on one issue and `status` says so; it stops nothing
   checksBeforeRuling: 2,         // one check and one re-check, then Marley rules
   sameProviderReview: '2027-01-18', // STA-111: compare same-provider and other-provider checks; status flags it from then
   // GH-407, Warwick, 24 Dec 2026: "temporarily relax the checks by another provider rule - route all checks to veritas once
@@ -112,6 +112,7 @@ export function parseTarget(arg) {
   const repo = m[1] ? Object.keys(REPOS).find(r => r.toLowerCase() === `${m[1]}/${m[2]}`.toLowerCase()) : SHORT[m[2].toLowerCase()];
   return repo ? { repo, number: Number(m[3]) } : null;
 }
+const keepsFresh = repo => Boolean(rulesFor(repo).checkers);   // CAP: a re-check there is always a fresh session
 const rulesFor = repo => REPOS[repo] ?? (() => { throw new Error(`${repo} is not a repo these rules govern`); })();
 // Which issue a PR answers, as { repo, number }. Where the issues live here but the PR doesn't (brain, staple-app), a
 // bare "#n" would mean that repo's own issue, so only "GH-<n>:" in the title, a gh-<n>- branch, or an explicit
@@ -393,7 +394,7 @@ export function modelFamily(text) {
 // changes; otherwise low. A risk label may raise it. Only a comment from Warwick ("Risk: low") may lower it.
 export function riskOf({ files, issue, comments = [], repo = REPO }) {
   const said = comments.filter(c => c.user?.login === 'warwickallan')
-    .map(c => /^[\s*]*Risk:\s*(low|normal|high)\b/im.exec(c.body ?? '')?.[1].toLowerCase()).filter(Boolean).at(-1);
+    .map(c => /^(low|normal|high)\b/i.exec(labelled(c.body, 'Risk')?.[1] ?? '')?.[1].toLowerCase()).filter(Boolean).at(-1);
   if (said) return said;
   const type = issue ? typed(issue, TYPES) : [];
   const R = rulesFor(repo);
@@ -435,7 +436,9 @@ export function testsBeside(patch, files = []) {
   const onlyAdds = f => { const l = changesOf([f]).get(f.filename); return ['added', 'modified'].includes(f.status) && f.deletions === 0 && l.length > 0 && l.length === f.additions; };
   return extra.every(f => isTestFile(f.filename) && onlyAdds(f)) ? extra.map(f => f.filename) : null;
 }
-const RAN = /^[\s*-]*Ran:\s*\S/im;
+// What a verdict says after a label: on the same line, or on the next line with anything on it. null when nothing follows.
+const stated = (body, key) => { const l = labelled(body, key); return l ? l[1] || l[2].trim().split('\n')[0] || null : null; };
+const ran = body => Boolean(stated(body, 'Ran'));
 // Does a verdict name this test file, by its path, its name, or its name without the ending?
 const namesFile = (body, f) => new RegExp(`(?<![\\w-])${f.split('/').at(-1).replace(/(\.test)?\.\w+$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(body ?? '');
 // The patch a checker attached to a FAIL, in ```diff or ```patch blocks.
@@ -458,7 +461,7 @@ export function doneWhen(body) {
 export function releaseOf(milestone) {
   const m = /^(Release|Hot fix) (\d+): \S/.exec(milestone?.title ?? '');
   if (!m) return null;
-  const line = key => new RegExp(`^${key}:[ \\t]*(.+)$`, 'im').exec(String(milestone.description ?? '').replace(/\r/g, ''))?.[1].trim() ?? null;
+  const line = key => labelled(milestone.description, key)?.[1] || null;
   return { hotfix: m[1] === 'Hot fix', number: Number(m[2]), title: milestone.title, purpose: line('Purpose'), commit: line('Commit'), yes: line('Yes'), live: line('Live'), tested: line('Tested'), reviewed: line('Reviewed'), wanted: line('Wanted'), hold: line('On hold'), open: milestone.state === 'open' };
 }
 
@@ -489,7 +492,7 @@ export function releaseProblems(milestone, issues) {
 export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f));
 export const inApp = f => f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f);
 
-export function prProblems({ pr, files, issue, issuePrs, siblings, comments = [], repo = REPO }) {
+export function prProblems({ pr, files, issue, siblings, comments = [], repo = REPO }) {
   if (wordsOnly(files)) return [];
   if (!issue) return ['the PR names no issue: start the title "GH-<n>:" or write "Part of #<n>"'];
   const out = issueProblems(issue);
@@ -500,7 +503,6 @@ export function prProblems({ pr, files, issue, issuePrs, siblings, comments = []
   const points = doneWhen(issue.body);
   if (!points) out.push(`#${issue.number} has no "Done when" list`);
   else if (points > RULES.maxDoneWhen) out.push(`#${issue.number} has ${points} "done when" points; the most is ${RULES.maxDoneWhen}`);
-  if (issuePrs > RULES.maxPrs) out.push(`#${issue.number} would have ${issuePrs} PRs; the most is ${RULES.maxPrs}. Put fixes in the open PR`);
   if (issue.milestone && siblings) out.push(...releaseProblems(issue.milestone, siblings).filter(p => !out.includes(p) && !/^#/.test(p)));
   if (/MISSING|:\s*$/.test(traceLine(pr.body, 'Built by'))) out.push('the PR has no "Built by:" line');
   if (riskOf({ files, issue, comments, repo }) === 'high' && /MISSING|:\s*$/.test(traceLine(pr.body, 'Way back'))) out.push('high risk: the PR needs a "Way back:" line');
@@ -551,7 +553,7 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     const who = whoOf(c.body), poster = agentOf(c.user.login);
     const barred = passedOver(repo, who, poster, pr);
     if (barred) { over = barred; continue; }
-    verdicts.push({ ...v, at, given: c.created_at, body: c.body, poster, who, blocks: /^[\s*-]*Blocks:\s*(.+)$/im.exec(c.body)?.[1] ?? null });
+    verdicts.push({ ...v, at, given: c.created_at, body: c.body, poster, who, blocks: stated(c.body, 'Blocks') });
   }
   const last = verdicts.at(-1);
   if (!last) return [over ? `no checker's verdict yet: ${named(over)}'s doesn't count on ${repo}${rulesFor(repo).never.includes(over) ? '' : ', because it built this'}` : 'no checker\'s verdict yet'];
@@ -571,13 +573,15 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     && prev.poster === last.poster ? testsBeside(prevPatch, compare(prev.sha) ?? []) : null;
   const patchOnly = Boolean(beside), unnamed = (beside ?? []).filter(f => !namesFile(last.body, f));
   const fresh = /\bfresh\b/i.test(last.who) || (patchOnly && /\bfresh\b/i.test(prev.who));
-  if (recheck && !fresh && !patchOnly) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
-  if (beside?.length && !/\bfresh\b/i.test(last.who) && (unnamed.length || !RAN.test(last.body ?? '')))
+  // Warwick, 27 Dec 2026: a re-check that names this commit counts, "fresh" or not. CAP keeps its own rule, and so does a checker
+  // of the builder's own provider (below).
+  if (keepsFresh(repo) && recheck && !fresh && !patchOnly) return ['a re-check is a fresh session given only the blocker, the fix and the test results ("programme.mjs brief"); its verdict says "fresh"'];
+  if ((keepsFresh(repo) || builder === checker) && beside?.length && !/\bfresh\b/i.test(last.who) && (unnamed.length || !ran(last.body)))
     return [`the change since the FAIL is the checker's patch plus tests, so the verdict must name them (${beside.join(', ')}) and say what it ran on a "Ran:" line`];
   if (builder === checker) {
     if (risk === 'high' && !relieved(repo, last.who, last.given)) return [`high risk needs a checker from another provider; builder and checker are both ${builder}`];
     if (!fresh) return [`builder and checker are both ${builder}: use another provider, or a fresh checker whose verdict says "fresh"`];
-    if (!recheck && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return ['a fresh checker lists the tests it ran, and any it couldn\'t, on a "Ran:" line'];
+    if (!recheck && !ran(last.body)) return ['a fresh checker lists the tests it ran, and any it couldn\'t, on a "Ran:" line'];
     if (last.poster === /[a-z]+/i.exec(built)?.[0].toLowerCase()) return ['a fresh checker is started and posted by someone other than the builder'];
   }
   if (!last.sha || last.sha.length < 7) return ['the last verdict names no commit; ask the checker to restate it'];
@@ -587,7 +591,7 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     return [older];
   }
   if (last.verdict === 'PASS') {
-    if (!rulesFor(repo).ci && !/^[\s*-]*Ran:\s*\S/im.test(last.body ?? '')) return [`${repo} has no CI, so the PASS must state the checker's own test run on a "Ran:" line`];
+    if (!rulesFor(repo).ci && !ran(last.body)) return [`${repo} has no CI, so the PASS must state the checker's own test run on a "Ran:" line`];
     return [];
   }
   if (!BLOCKERS.some(b => last.blocks?.toLowerCase().includes(b))) return [`the FAIL names none of the allowed reasons on a "Blocks:" line (${BLOCKERS.join('; ')}); ask the checker to restate it`];
@@ -721,7 +725,7 @@ export const NO_ISSUE_LABELS = Object.freeze(['no-issue', 'operations', 'researc
 // Cards that properly have no GitHub issue (operations, research) can carry "No issue: <reason>" in their description
 // or one of the NO_ISSUE_LABELS on the card itself.
 export function cardHasNoIssueMark(card) {
-  if (/^\s*No issue:\s*\S/im.test(String(card?.description ?? ''))) return true;
+  if (labelled(card?.description, 'No issue')?.[1]) return true;
   return (card?.labels ?? []).some(l => NO_ISSUE_LABELS.includes(String(typeof l === 'string' ? l : l?.name ?? '').trim().toLowerCase()));
 }
 
@@ -849,6 +853,18 @@ const hasGitHub = name => TRUSTED.has(`${name.toLowerCase()}-wa[bot]`);
 const verdictsOn = ({ pr, comments = [], repo = REPO }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login) })).filter(x => x.v)
   .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: whoOf(x.body) })).filter(x => !passedOver(repo, x.who, x.poster, pr));
 const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
+// GH-506: the agent the "Built by" line names first, as Buzz knows them, or null when it names none: "Stark (Claude); pushed by
+// Marley" is Stark. A model's or a company's name isn't an agent's, and Antigravity on its own is Carbon, as in buildersOf.
+export function builderOf(pr) {
+  const who = /^[\s*_`@]*([A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*)/.exec(builtBy(pr))?.[1] ?? '';
+  if (/^antigravity$/i.test(who)) return 'Carbon';
+  return !who || /^(none|nobody|unknown|missing|tbc|tbd)$/i.test(who) || (!Object.hasOwn(NAMES, who.toLowerCase()) && MODELS.some(([, re]) => re.test(who))) ? null : who;
+}
+// Who hears a verdict: Marley, who merges it, and whoever built it, so nobody has to pass it on.
+const tellVerdict = (pr, repo) => {
+  const who = builderOf(pr), to = `Then @mention Marley in Buzz #${verdictRoom(repo)} with the verdict`;
+  return !who ? `${to}. Marley alone: the PR names no builder.` : who === 'Marley' ? `${to}.` : `${to}, and @mention ${who}, who built it, in the same message.`;
+};
 
 // Who could give a PASS that counts? Each checker's PASS is tried against checkProblems itself, so the asking and the
 // merging can't disagree. A checker of the builder's own provider is never asked, even at normal risk: that verdict needs
@@ -903,7 +919,8 @@ export function askText({ name, pr, repo = REPO, risk, recheck, confirm, nobody 
   return [`${askStart(name, pr)}. Risk ${risk.toUpperCase()}.`, `${plain(pr.title, 160)} (built by ${plain(builtBy(pr), 80)})`,
     ...(nobody ? [nobody] : []),
     ...(confirm ? [`This is a RE-CHECK of your FAIL. Only your patch and added tests (${plain(confirm.join(', '), 300)}) changed, so you can confirm in the same chat: name those tests and say what you ran on a "Ran:" line.`]
-      : recheck ? ['This is a RE-CHECK of a FAIL: use a new chat and say "fresh" in the verdict, or it won\'t count.']
+      : recheck && (keepsFresh(repo) || family(name) === family(builtBy(pr))) ? ['This is a RE-CHECK of a FAIL: use a new chat and say "fresh" in the verdict, or it won\'t count.']
+      : recheck ? ['This is a RE-CHECK of a FAIL: rule on the fix, and name this commit in the verdict.']
       : family(name) === family(builtBy(pr)) && !nobody ? ['You and the builder have the same provider: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
     ...(nobody || rulesFor(repo).ci ? [] : ['This repo has no CI: put your own test run on a "Ran:" line.']),
     ...(isNext(name) && !nobody ? [`You have no GitHub account here, so give your verdict in #${verdictRoom(repo)} and Marley copies it to the PR. Name yourself as "${RULES.next.checker}".`] : []),
@@ -927,8 +944,9 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     '', 'The fix:', ...(fix ?? []).map(f => `--- ${f.filename}\n${f.patch ?? '(no text diff)'}`),
     '', 'Tests on this commit:', ...(ci ?? []).map(r => `  ${r.status}  ${r.name}`),
     '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.', ...only, ...noCi,
-    ...(confirm ? ['', `Only the checker's own patch and added tests (${confirm.join(', ')}) changed. Whoever failed it can confirm in the same chat, leaving out "fresh re-check": name those tests and put what you ran on a "Ran:" line.`] : []),
-    `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), `Then @mention Marley in Buzz #${verdictRoom(repo)} with the verdict.`,
+    ...(confirm ? ['', `Only the checker's own patch and added tests (${confirm.join(', ')}) changed. Whoever failed it can confirm in the same chat, leaving out "fresh re-check": name those tests and put what you ran on a "Ran:" line.`]
+      : keepsFresh(repo) ? [] : ['', 'In the same chat that failed it, leave out "fresh": the verdict still counts, unless your provider built this PR.']),
+    `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), tellVerdict(pr, repo),
   ].join('\n');
   const intro = String(issue?.body ?? '').replace(/\r/g, '').split(/\n\s*\n|\n#/)[0].trim();
   const done = section(issue?.body, '(done when|acceptance)'), risks = section(issue?.body, 'risks?');
@@ -944,7 +962,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
     'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check. If you also ask for a test, you can confirm both in the same chat.',
     'At most 5 findings, ranked; each note one line. Out of scope: style, naming, refactors, anything outside the diff.',
-    verdict(''), `A new chat from the builder's own provider adds ", fresh". Then @mention Marley in Buzz #${verdictRoom(repo)} with the verdict.`,
+    verdict(''), `A new chat from the builder's own provider adds ", fresh". ${tellVerdict(pr, repo)}`,
   ].join('\n');
 }
 
@@ -961,7 +979,7 @@ export function rulesText() {
    (Warwick, 24 Dec 2026), and never more than one a day (hot fixes aside).
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. Dispatch work only through
    "programme.mjs dispatch <issue>" (with --gap "<unmet items>" if PRs have already merged); the builder's brief carries the gap line.
-   At most ${R.maxPrs} PRs an issue; fixes stay in the open PR.
+   Fixes stay in the open PR. An issue may have as many PRs as it needs; "status" names any with more than ${R.manyPrs}.
    Builders: Keel builds Staple (this repo, staple-app, brain and cockpit); Percy builds MABEL (FusionOSv2/mabel);
    Travers leads CAP (FusionOSv2/cap) and Antigravity (Gemini) builds it.
 4. CHECK by risk, which the script sets from the files and the type. A label may raise it; only Warwick may lower it.
@@ -978,8 +996,8 @@ export function rulesText() {
    and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. It never checks CAP.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
    own instructions, not here. A fresh one says "fresh", before or after the commit: Marley asks the usual checker to start a new chat, never a
-   one-off run. The builder asks with "programme.mjs ready <PR> --as <you>": it picks a checker whose verdict will count and
-   mentions them in Buzz (#mabel for MABEL, #cap for CAP, else #staple), once for each commit. The checker @mentions Marley in Buzz #staple with the verdict.
+   one-off run. The board check tells the builder when the tests end. "programme.mjs ready <PR> --as <you>" then asks a checker
+   whose verdict will count (#mabel for MABEL, #cap for CAP, else #staple), once a commit, who @mentions Marley and the builder with the verdict.
    CAP is checked by ${checkersFor('FusionOSv2/cap').join(', or by ')} if ${checkersFor('FusionOSv2/cap')[0]} built it, in a fresh chat when the builder is Gemini too. The builder,
    Veritas and the Grok seats (Kimbal, Elon) never check it: their verdicts there don't count. When nobody may, as at high risk
    for a Gemini build, "ready" asks Marley who does. Its verdicts go to #cap, not #staple.
@@ -988,12 +1006,17 @@ export function rulesText() {
    diff block; if the builder applies it unchanged, no re-check, and the same checker may confirm it at the new
    commit without a fresh session, while the change since its FAIL is exactly that patch, or that patch plus lines added
    to test files (*.test.js/ts and kin, tools/test-*.js, app/src/test*/...Test.kt). Then its verdict names those test files and
-   has a "Ran:" line. A test line removed or changed, or any other file, needs a fresh one. Merging the base branch in isn't
+   has a "Ran:" line. That limit is for CAP and for a checker of the builder's own provider: there, a test line removed or
+   changed, or any other file, needs a fresh one. Everywhere else a re-check counts when it names the newest commit, "fresh" or
+   not (Warwick, 27 Dec 2026). Merging the base branch in isn't
    the builder's change; a conflict settled by hand is. A FAIL stands until a PASS that answers it: one that was refused
-   changes nothing. Otherwise one re-check by a fresh session given
+   changes nothing. Otherwise one re-check given
    only the blocker, the fix and the test results ("programme.mjs brief <PR>"), then Marley rules.
+   Every label ("Way back:", "Built by:", "Ran:", "Blocks:" and the rest) counts in bold or plain.
    On ${R.sameProviderReview}, compare what same-provider and other-provider checks let through, and decide whether to keep them.
 6. MERGE with "programme.mjs merge <PR>", never by hand. Merging never changes the app on live.
+   It refuses if GitHub would close an issue the PR doesn't say it closes, in a sentence of its own: quoting "fixes" beside a number is enough,
+   in the description or in a commit's message.
    The same rules govern ${Object.keys(REPOS).filter(r => r !== REPO).join(' and ')}: "brief|pr|ready|merge <owner/name>#<PR>".
    Issues live here, except MABEL's, CAP's and Commercial's: in a MABEL PR, "#n" is MABEL's own issue (theirs likewise) and "${REPO}#n" is one here.
    Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
@@ -1039,6 +1062,13 @@ export function github(env = process.env, run = exec, repo = REPO) {
         if (items.length < 100) return out;
       }
     },
+    // The issues GitHub will close when this PR merges (GH-443). The REST API doesn't give them.
+    closing(n) {
+      const [owner, name] = repo.split('/'), query = `query{repository(owner:"${owner}",name:"${name}"){pullRequest(number:${Number(n)}){closingIssuesReferences(first:100){totalCount nodes{number repository{nameWithOwner}}}}}}`;
+      const c = JSON.parse(run(read[0], [...read.slice(1), 'api', 'graphql', '-f', `query=${query}`])).data?.repository?.pullRequest?.closingIssuesReferences;
+      if (!Number.isInteger(c?.totalCount) || !Array.isArray(c.nodes)) throw new Error("GitHub didn't say which issues this PR closes");
+      return { total: c.totalCount, refs: c.nodes.filter(Boolean).map(i => `${i.repository.nameWithOwner}#${i.number}`) };
+    },
     write(args) {
       if (!own.length) throw new Error('set STAPLE_GH to your own GitHub identity first; this never acts as Warwick');
       return run(own[0], [...own.slice(1), ...args]);
@@ -1048,7 +1078,7 @@ export function github(env = process.env, run = exec, repo = REPO) {
 
 // GH-24: who is running `ready`, and from the name alone, their settings. Whatever the environment sets wins; it can't
 // contradict the name. The folders are where the HP keeps them, as in carbon-buzz/config.json and gh-as.mjs.
-const GH_AS = 'C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs', BUZZ_DIR = 'C:/ClaudeStuff/ClaudeHP/buzz-bell', AGENT_ROOT = 'C:/Paperclip/Agents';
+export const GH_AS = 'C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs', BUZZ_DIR = 'C:/ClaudeStuff/ClaudeHP/buzz-bell', AGENT_ROOT = 'C:/Paperclip/Agents';
 const ghAgent = gh => { const w = String(gh ?? '').split(' ').filter(Boolean), at = w.findIndex(x => /gh-as\.mjs$/i.test(x)); return at < 0 ? null : w[at + 1] ?? null; };
 export function callerEnv(argv, env = process.env, exists = existsSync) {
   if (argv[0] !== 'ready') return env;
@@ -1127,9 +1157,7 @@ const recentPrs = gh => gh.list('pulls?state=all&sort=created&direction=desc').f
 function judgePr(gh, n, staple = gh, ghFor) {
   const x = loadPr(gh, n, staple, ghFor);
   const siblings = x.issue?.milestone ? issuesIn(readerOf(x.issueRepo, gh, staple, ghFor), x.issue.milestone) : null;
-  const same = p => { const r = issueRef(p, x.repo); return r?.repo === x.issueRepo && r.number === x.issue.number; };
-  const issuePrs = x.issue ? recentPrs(gh).filter(same).length : 0;
-  return { ...x, problems: prProblems({ ...x, issuePrs, siblings }) };
+  return { ...x, problems: prProblems({ ...x, siblings }) };
 }
 
 const checked = (gh, x) => checkProblems({ ...x, compare: compareTo(gh, x.pr) });
@@ -1146,6 +1174,36 @@ export function ciOn(gh, sha) {
 // GitHub's merge message puts the branch name just before the title, so "gh-443-small-fixes" then "GH-443: ..." read as
 // "fixes GH-443" and closed the issue. A branch name ending in one of GitHub's closing words is left out of the message.
 export const mergeSubject = (n, branch) => (/(^|[^a-z])(clos(e|es|ed)|fix(es|ed)?|resolv(e|es|ed))$/i.test(branch ?? '') ? ['--subject', `Merge pull request #${n}`] : []);
+
+// GH-443: GitHub closes an issue when a description so much as quotes "fixes GH-443", even where the PR says "Part of" it.
+// A PR means to close an issue only when a sentence of its own says so: "Closes #8" at the start of a line, or after a full
+// stop, colon, semicolon, bar or dot. Quoted words and code don't count, nor does an issue it also says it is part of.
+const REF = String.raw`(?:(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:#|\/issues\/)|#|GH-)(\d+)(?!\d)`, CLOSING = '(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)';
+export function meansToClose(body, repo = REPO) {
+  const own = String(body ?? '').replace(/<!--[\s\S]*?-->|^[ \t]*(```|~~~)[\s\S]*?^[ \t]*\1.*$|`[^`\n]*`|"[^"\n]*"|\u201c[^\u201d\n]*\u201d/gm, ' x ').replace(/^\s*>.*$/gm, '').replace(/\*\*|__/g, '');
+  const refs = text => [...text.matchAll(new RegExp(REF, 'gi'))].map(m => `${m[1] ?? repo}#${m[2]}`.toLowerCase());
+  const said = start => [...own.matchAll(new RegExp(`${start}:?\\s+${REF}(?:(?:\\s*,\\s*(?:and\\s+)?|\\s+and\\s+)(?:${CLOSING}:?\\s+)?${REF})*`, 'gim'))].flatMap(m => refs(m[0]));
+  const part = said('\\bpart of');
+  return said(`(?:^[ \\t]*(?:[-*+]\\s+)?|[.:;|\u00b7]\\s+)${CLOSING}`).filter(x => !part.includes(x));
+}
+// closing: GitHub's own list for the PR, as { total, refs: ["owner/name#n"] }.
+export function closingProblems({ pr, closing, repo = REPO }) {
+  if (closing.refs.length !== closing.total) return [`GitHub says merging this closes ${closing.total} issue(s) but names ${closing.refs.length} of them, so they can't be checked`];
+  const meant = meansToClose(pr.body, repo), show = x => (x.toLowerCase().startsWith(`${repo.toLowerCase()}#`) ? x.slice(repo.length) : x);
+  return closing.refs.filter(x => !meant.includes(x.toLowerCase())).map(x => `merging this would close ${show(x)}, and the PR doesn't say it means to. Reword the closing word beside ${show(x)} in the description, or unlink it under "Development" on the PR. If it should close, say "Closes ${show(x)}" in a sentence of its own, and not "Part of"`);
+}
+
+// GitHub also closes an issue when a commit that reaches the main branch has a closing word beside it, and leaves it off that
+// list. Quotes don't save it there, so every closing word counts. The PR's title goes into the merge commit, so it's read too.
+export function commitClosingProblems({ pr, commits, repo = REPO }) {
+  if (Number.isInteger(pr.commits) && commits.length !== pr.commits) return [`only ${commits.length} of the PR's ${pr.commits} commit messages could be read, so what they close can't be checked`];
+  const meant = meansToClose(pr.body, repo), out = new Map(), closes = new RegExp(`(?<![a-z])${CLOSING}:?\\s+${REF}`, 'gi');
+  for (const [where, text] of [...commits.map(c => [`commit ${c.sha.slice(0, 10)}`, c.commit.message]), ["the PR's title", pr.title]]) for (const m of (text ?? '').matchAll(closes)) {
+    const own = !m[1] || m[1].toLowerCase() === repo.toLowerCase(), key = `${own ? repo : m[1]}#${m[2]}`.toLowerCase(), show = own ? `#${m[2]}` : `${m[1]}#${m[2]}`;
+    if (!meant.includes(key) && !out.has(key)) out.set(key, `${where} says "${m[0].replace(/\s+/g, ' ')}", so merging this would close ${show}, and the PR doesn't say it means to. If it should close, say "Closes ${show}" in a sentence of its own in the description. If not, ${where.startsWith('commit') ? 'ask Marley: a pushed commit can\'t be reworded, so the work needs a new branch without that message' : 'reword the title'}`);
+  }
+  return [...out.values()];
+}
 
 // Is the repo's CI green for this commit? A repo with no CI relies on the checker's "Ran:" line instead (checkProblems).
 export function ciProblems(repo, ci) {
@@ -1276,7 +1334,10 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
         console.log(`  ${state.padEnd(8)} #${i.number} ${i.title} [${[...typed(i, TYPES), ...typed(i, RISKS)].join(', ')}]`);
       }
     }
-    for (const i of gh.list('issues?state=open').filter(i => !i.pull_request && !i.milestone)) {
+    const openIssues = gh.list('issues?state=open').filter(i => !i.pull_request), prsOf = new Map();
+    for (const p of recentPrs(gh)) { const n = issueOf(p); if (n) prsOf.set(n, (prsOf.get(n) ?? 0) + 1); }
+    for (const i of openIssues) if (prsOf.get(i.number) > RULES.manyPrs) console.log(`Note: #${i.number} has ${prsOf.get(i.number)} PRs. Is each one worth its own? ${i.title}`);
+    for (const i of openIssues.filter(i => !i.milestone)) {
       if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map', 'type:tool'].includes(l))) problems.push(`#${i.number} is app work in no release, and not parked or a decision: ${i.title}`);
     }
     if (new Date().toISOString() >= RULES.sameProviderReview) problems.push(`due since ${RULES.sameProviderReview}: compare same-provider and other-provider checks (STA-111), then change or keep the rule by PR`);
@@ -1330,6 +1391,8 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     const defaultBranch = x.pr.base?.repo?.default_branch ?? 'main';
     const basePrs = x.pr.base?.ref && x.pr.base.ref !== defaultBranch ? g.list(`pulls?state=all&head=${x.repo.split('/')[0]}:${x.pr.base.ref}`) : [];
     problems.push(...stackProblems({ pr: x.pr, basePrs, defaultBranch }));
+    if (g.closing) problems.push(...closingProblems({ pr: x.pr, closing: g.closing(n), repo: x.repo }));   // github() always has it
+    problems.push(...commitClosingProblems({ pr: x.pr, commits: g.list(`pulls/${n}/commits`), repo: x.repo }));
     if (problems.length) return say(problems);
     g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha, ...mergeSubject(n, x.pr.head.ref)]);
     console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? ' until this is released' : ''}.`);

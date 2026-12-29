@@ -14,7 +14,8 @@ import {
 } from "./issue-filters";
 import { formatAssigneeUserLabel } from "./assignees";
 
-export const ACTIONABLE_APPROVAL_STATUSES = new Set(["pending", "revision_requested"]);
+// GH-504: one that was passed back waits on the agent who asked, not on you.
+export const ACTIONABLE_APPROVAL_STATUSES = new Set(["pending"]);
 export const DISMISSED_KEY = "paperclip:inbox:dismissed";
 export const READ_ITEMS_KEY = "paperclip:inbox:read-items";
 export const INBOX_LAST_TAB_KEY = "paperclip:inbox:last-tab";
