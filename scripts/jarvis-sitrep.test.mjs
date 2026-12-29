@@ -5,31 +5,50 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { forJarvis, main, publicCopy, publicIssues, shorter, withKey } from '../jarvis/sitrep.mjs';
+import { boardGet } from '../scripts/sitrep.mjs';
+import { asFetch, forJarvis, guarded, main, publicCopy, publicIssues, shorter } from '../jarvis/sitrep.mjs';
 
 const NOW = Date.parse('2030-01-10T12:00:00Z'), LIVE = 'a'.repeat(40), OLD = 'b'.repeat(40), STAPLE = 'warwickallan/staple';
 const MAP = { number: 6, body: '- **First in the order: the shed.** Paint it.', html_url: 'https://github.example/6' };
-const card = (n, status, more) => ({ id: `c${n}`, identifier: `STA-${n}`, title: `Shed job ${n}`, status, visibility: 'open', projectId: 'p-shed', assigneeAgentId: 'ann', updatedAt: '2030-01-10T08:00:00Z', completedAt: '2030-01-10T08:00:00Z', ...more });
-const ask = (id, on, who = 'Ann') => ({ id, kind: 'approval', title: `May we ${id}?`, who, card: on, since: '2030-01-10T08:00:00Z', link: `https://board.example/${id}` });
+const card = (n, status, more) => ({ id: `c${n}`, identifier: `STA-${n}`, title: `Shed job ${n}`, status, visibility: 'open', projectId: 'p-shed', assigneeAgentId: 'ann', updatedAt: '2030-01-10T08:00:00Z', completedAt: '2030-01-10T08:00:00Z', unblockDescriptor: null, ...more });
+const ask = (id, on, by = 'ann', more) => ({ id, type: 'request_board_approval', status: 'pending', requestedByAgentId: by, createdAt: '2030-01-10T08:00:00Z', payload: { title: `May we ${id}?` }, on: [on].flat().filter(Boolean), ...more });
+const question = (id, on, more) => ({ id, state: 'open', private: false, issueId: `c${on}`, card: `STA-${on}`, cardTitle: `Shed job ${on}`, question: `Shall I ${id}?`, askedBy: { id: 'ann', name: 'Ann' }, askedAt: '2030-01-10T08:00:00Z', ...more });
 
-async function told({ cards = [], needs = [], askers = {}, on = {}, over = {}, copy = {}, issue, page } = {}) {
-  const asked = [], people = [['ann', 'Ann'], ['cru', 'Crumpet']].map(([id, name]) => ({ id, name }));
+/** Reads what the cockpit's own reader reads (it isn't in this repo), in the same order, and joins the same ask on two cards as it does. */
+const boardReader = (_settings, { fetchImpl }) => {
+  const get = async (path) => { const r = await fetchImpl(`https://board.example/api${path}`, { headers: { Authorization: 'Bearer stand-in' } }); if (!r.ok) throw new Error(`answered ${r.status}`); return JSON.parse(await r.text()); };
+  const needsYou = async () => {
+    const [approvals, blocked, { questions }] = await Promise.all([get('/companies/co/approvals?status=pending'), get('/companies/co/issues?status=blocked&limit=1000&offset=0'), get('/companies/co/owner-questions')]);
+    const items = await Promise.all(approvals.map(async a => ({ id: a.id, kind: 'approval', title: a.payload.title, who: 'Ann', card: (await get(`/approvals/${a.id}/issues`))[0]?.identifier, since: a.createdAt, link: `https://board.example/${a.id}` })));
+    for (const c of blocked) {
+      const why = c.unblockDescriptor?.action ?? (await get(`/issues/${c.id}/comments`)).find(n => /waiting on warwick/i.test(n.body))?.body, same = items.find(i => i.kind === 'blocked' && i.title === why);
+      if (why && same) same.also = [{ card: c.identifier }]; else if (why) items.push({ id: c.id, kind: 'blocked', title: why, card: c.identifier, link: 'https://board.example/x' });
+    }
+    for (const q of questions) { await get(`/issues/${q.issueId}`); items.push({ id: q.id, kind: 'question', title: q.question, who: q.askedBy.name, card: q.card, link: 'https://board.example/x' }); }
+    return { items, notRead: [] };
+  };
+  return { needsYou, happening: async () => { await get('/companies/co/live-runs?limit=50'); return { agents: [{ name: 'Ann', state: 'working' }, { name: 'Crumpet', state: 'working' }] }; } };
+};
+
+async function told({ cards = [], needs = [], questions = [], notes = {}, over = {}, copy = {}, issue, page } = {}) {
+  const asked = [], people = [['ann', 'Ann'], ['cru', 'Crumpet']].map(([id, name]) => ({ id, name, status: 'idle' }));
   const get = async (path) => {
     asked.push(path);
     const list = /\/issues\?(?:status=(\w+)&)?limit=(\d+)&offset=(\d+)$/.exec(path), one = /^\/(issues|approvals)\/([^/]+)(?:\/(\w+))?$/.exec(path);
-    const all = () => cards.filter(c => !list[1] || c.status === list[1]), size = page ?? Number(list?.[2]);
+    const all = () => cards.filter(c => !list[1] || c.status === list[1]), size = page ?? Number(list?.[2]), find = (id) => cards.find(c => [c.id, c.identifier].includes(id));
     const v = path in over ? over[path] : path === '/agents/me' ? { companyId: 'co', name: 'JARVIS' } : path === '/companies/co/agents' ? people
-      : path.startsWith('/companies/co/projects') ? [{ id: 'p-cap', name: 'CAP' }] : path === '/health' ? { version: '9.9', commit: LIVE } : list ? all().slice(Number(list[3]), Number(list[3]) + size)
-      : one?.[1] === 'approvals' ? (one[3] === 'issues' ? (on[one[2]] ?? []).map(identifier => ({ identifier })) : one[3] ? [] : { requestedByAgentId: askers[one[2]] ?? 'ann' })
-      : one?.[3] ? [] : cards.find(c => [c.id, c.identifier].includes(one?.[2]));
+      : path.startsWith('/companies/co/projects') ? [{ id: 'p-cap', name: 'CAP', visibility: 'open' }, { id: 'p-shed', name: 'Shed', visibility: 'open' }, { id: 'p-shut', name: 'Shut', visibility: 'private' }]
+      : path === '/health' ? { version: '9.9', commit: LIVE } : list ? all().slice(Number(list[3]), Number(list[3]) + size)
+      : path === '/companies/co/approvals?status=pending' ? needs : path === '/companies/co/owner-questions' ? { questions } : path.startsWith('/companies/co/live-runs') ? []
+      : one?.[1] === 'approvals' ? (one[3] === 'issues' ? needs.find(a => a.id === one[2]).on.map(n => ({ id: `c${n}`, identifier: `STA-${n}`, title: `Shed job ${n}` })) : one[3] ? notes[one[2]] ?? [] : needs.find(a => a.id === one[2]))
+      : one?.[3] === 'comments' ? notes[find(one[2]).id] ?? [] : one?.[3] ? needs.filter(a => a.on.includes(Number(one[2].slice(1)))) : find(one?.[2]);
     if (v instanceof Error) throw v;
     if (v === undefined) throw new Error('the board answered 404');
     return v;
   };
   const text = await forJarvis({
     cockpit: {
-      boardReader: () => ({ needsYou: async () => { if (needs instanceof Error) throw needs; return { items: needs, notRead: [] }; }, happening: async () => ({ agents: [{ name: 'Ann', state: 'working' }, { name: 'Crumpet', state: 'working' }] }) }),
-      githubReader: () => assert.fail('the cockpit\'s own GitHub reader needs a key'), londonMidnight: (t) => new Date(Math.floor(t / 86_400_000) * 86_400_000),
+      boardReader, githubReader: () => assert.fail('the cockpit\'s own GitHub reader needs a key'), londonMidnight: (t) => new Date(Math.floor(t / 86_400_000) * 86_400_000),
       panel: ({ read }) => ({ get: async () => { try { return { state: 'ok', data: await read() }; } catch (e) { return { state: 'down', why: e.message }; } } }),
     },
     board: { url: 'https://board.example', prefix: 'STA' }, keyFile: 'made-up', get, now: () => NOW,
@@ -37,34 +56,61 @@ async function told({ cards = [], needs = [], askers = {}, on = {}, over = {}, c
   });
   return { text, asked };
 }
+const waits = (action, more) => ({ unblockDescriptor: { owner: 'board', action }, ...more });
 
 test('jarvis sitrep: a private card is only counted, wherever it turns up, and none of its pages are opened', async () => {
-  const shut = (n, status, more) => card(n, status, { title: 'SECRET', visibility: 'private', ...more });
-  const { text, asked } = await told({ cards: [card(1, 'blocked'), card(9, 'todo'), shut(2, 'blocked'), shut(3, 'done'), shut(4, 'in_review'), shut(5, 'in_progress'), shut(6, 'todo'), card(7, 'done', { title: 'SECRET', visibility: undefined })], needs: [ask('paint', 'STA-2')] });
+  const shut = (n, status, more) => card(n, status, { title: 'SECRET', visibility: 'private', ...waits('SECRET'), ...more });
+  const { text, asked } = await told({ cards: [card(1, 'blocked'), card(9, 'todo'), shut(2, 'blocked'), shut(3, 'done'), shut(4, 'in_review'), shut(5, 'in_progress'), shut(6, 'todo'), card(7, 'done', { title: 'SECRET', visibility: undefined })], needs: [ask('paint', 2)] });
   assert.doesNotMatch(text, /SECRET|paint|undefined|STA-[2-7]\b/); assert.match(text, /STA-1 Shed job 1/);
   assert.match(text, /NOT KNOWN: 6 more that aren't open to all/); assert.match(text, /EVERY OTHER CARD, ONLY COUNTED \(1\)/);
   assert.match(text, /NOT KNOWN: 1 more waiting that JARVIS may only count/);
   assert.ok(!asked.some(p => /c[2-7]\/comments/.test(p)));
 });
 
-test('jarvis sitrep: Crumpet\'s questions and cards are never named, but still counted', async () => {
-  const held = (n, status) => card(n, status, { title: 'SECRET', assigneeAgentId: 'cru', unblockDescriptor: { owner: 'board', action: 'SECRET' } });
-  const { text } = await told({ cards: [card(1, 'todo'), held(2, 'blocked'), held(3, 'in_progress'), held(4, 'in_review'), held(5, 'done')], askers: { dentist: 'cru', gift: 'cru' }, over: { '/issues/c2/comments': [{ authorAgentId: 'cru', body: 'unblock owner: SECRET', createdAt: '2030-01-10T09:00:00Z' }] },
-    needs: [ask('paint', 'STA-1'), ask('dentist', 'STA-1', 'Crumpet'), ask('gift', 'STA-1', 'Ann'), { ...ask('c2', 'STA-2', 'Crumpet'), kind: 'blocked', title: 'SECRET', why: 'SECRET' }] });
-  assert.doesNotMatch(text, /SECRET|dentist|gift/); assert.match(text, /May we paint\?/); assert.match(text, /3 more waiting that JARVIS may only count/);
-  for (const n of [2, 3, 4, 5]) assert.match(text, new RegExp(`STA-${n} A personal card`)); assert.doesNotMatch(text, /No card in progress: .*Crumpet/);
+test('jarvis sitrep: a card is as private as its project, its channel and every card above it, but an ordinary sub-card is still named', async () => {
+  const under = (n, up, more) => card(n, 'in_progress', { title: 'SECRET', privacyParentIssueId: `c${up}`, ...more });
+  const { text } = await told({ cards: [card(1, 'in_progress'), card(2, 'in_progress', { privacyParentIssueId: 'c1' }), card(3, 'in_progress', { privacyParentIssueId: 'c2' }),
+    card(10, 'in_progress', { title: 'SECRET', visibility: 'private' }), under(11, 10), under(12, 11), card(13, 'in_progress', { title: 'SECRET', projectId: 'p-shut' }), under(14, 13), under(15, 99),
+    card(16, 'in_progress', { title: 'SECRET', privacyRootIssueId: 'c10' }), card(17, 'in_progress', { title: 'SECRET', projectId: 'p-gone' }), card(18, 'in_progress', { title: 'SECRET', channelId: 'ch' }), under(19, 20), under(20, 19)],
+    needs: [ask('fence', 2), ask('SECRET1', 12), ask('SECRET2', [1, 14])], questions: [question('SECRET', 11)] });
+  assert.doesNotMatch(text, /SECRET|STA-1\d\b|STA-20/); for (const n of [1, 2, 3]) assert.match(text, new RegExp(`STA-${n} Shed job ${n}`));
+  assert.match(text, /May we fence\?/); assert.match(text, /3 more waiting/); assert.match(text, /11 more that aren't open to all/);
 });
 
-test('jarvis sitrep: a question is named only if every card it is on is open, and whoever asked is known', async () => {
-  const cards = [card(1, 'todo'), card(2, 'todo', { visibility: 'private' }), card(3, 'todo', { assigneeAgentId: 'cru' })];
-  const { text } = await told({ cards, needs: [ask('fine', 'STA-1'), ask('alsoshut', 'STA-1'), ask('nocard', null), ask('nobody', 'STA-1'), ask('unread', 'STA-1'), { ...ask('beside', 'STA-1'), also: [{ card: 'STA-2' }] }, ask('hers', 'STA-3')], on: { alsoshut: ['STA-1', 'STA-2'] }, askers: { nobody: 'zz' }, over: { '/approvals/unread/issues': new Error('no') } });
-  assert.deepEqual([...text.matchAll(/May we (\w+)\?/g)].map(m => m[1]), ['fine']); assert.match(text, /6 more waiting/);
+test('jarvis sitrep: a card Crumpet holds, made or talks on keeps only its number, and so does one an unknown agent holds', async () => {
+  const hers = (n, status, more) => card(n, status, { title: 'SECRET', ...waits('SECRET'), ...more }), said = [{ authorAgentId: 'cru', body: 'unblock owner: Warwick. Waiting on Warwick: SECRET', createdAt: '2030-01-10T09:00:00Z' }];
+  const { text } = await told({ cards: [card(1, 'todo'), hers(2, 'blocked', { assigneeAgentId: 'cru' }), hers(3, 'in_progress', { assigneeAgentId: 'cru' }), hers(4, 'in_review', { assigneeAgentId: 'cru' }), hers(5, 'done', { assigneeAgentId: 'cru' }),
+    hers(6, 'blocked', { assigneeAgentId: null, assigneeUserId: 'w', createdByAgentId: 'cru' }), hers(7, 'in_review', { assigneeAgentId: null, assigneeUserId: 'w', createdByAgentId: 'cru' }), hers(8, 'blocked', { conversationAgentId: 'cru' }), hers(9, 'blocked', { assigneeAgentId: 'zz' }), hers(10, 'blocked', { createdByAgentId: 'zz' }), hers(11, 'in_progress', { privacyParentIssueId: 'c2' })],
+    notes: { c2: said, c6: said }, needs: [ask('paint', 1), ask('dentist', 1, 'cru'), ask('gift', [1, 3])], questions: [question('SECRET', 7)] });
+  assert.doesNotMatch(text, /SECRET|dentist|gift/); assert.match(text, /May we paint\?/); assert.match(text, /3 more waiting that JARVIS may only count/);
+  for (let n = 2; n <= 11; n++) assert.match(text, new RegExp(`STA-${n} (?:A personal card|is in review)`)); assert.doesNotMatch(text, /No card in progress: .*Crumpet/);
+});
+
+test('jarvis sitrep: a question or approval is named only if it is plainly not private, its cards are open and its asker is known', async () => {
+  const cards = [card(1, 'todo'), card(2, 'todo', { visibility: 'private' }), card(3, 'todo', { assigneeAgentId: 'cru' })], { private: _, ...unmarked } = question('unmarked', 1);
+  const { text } = await told({ cards, needs: [ask('fine', 1), ask('alsoshut', [1, 2]), ask('nocard', null), ask('nobody', 1, 'zz'), ask('unread', 1), ask('hers', 3)], over: { '/approvals/unread/issues': new Error('no') },
+    questions: [question('sweep', 1), question('marked', 1, { private: true }), unmarked, question('odd', 1, { private: null }), question('stranger', 1, { askedBy: { id: 'zz', name: 'Ann' } }), question('crumpets', 1, { askedBy: { id: 'cru', name: 'Ann' } }), question('noasker', 1, { askedBy: null }), question('shut', 2), question('personal', 3), question('swapped', 1, { card: 'STA-2' }), question('old', 1, { state: 'answered' })] });
+  assert.deepEqual([...text.matchAll(/(?:May we|Shall I) (\w+)\?/g)].map(m => m[1]), ['fine', 'sweep']); assert.match(text, /NOT KNOWN: 14 more waiting/);
+});
+
+test('jarvis sitrep: what one part holds back can\'t turn up in another', async () => {
+  // The same ask on an open card and a private one, and a card held by nobody: each open card is named in its own words, once.
+  const { text } = await told({ cards: [card(1, 'blocked', waits('pick a colour')), card(2, 'blocked', { visibility: 'private', ...waits('pick a colour') }), card(3, 'blocked', { assigneeAgentId: null, ...waits('choose a lock') }), card(4, 'blocked', { assigneeAgentId: null, assigneeUserId: 'w', visibility: 'private', ...waits('SECRET') })] });
+  assert.equal(text.match(/pick a colour/gi).length, 1); assert.equal(text.match(/choose a lock/gi).length, 1); assert.doesNotMatch(text, /SECRET|STA-2\b|STA-4\b/); assert.match(text, /BLOCKED ON SOMEBODY ELSE \(0\)/);
+});
+
+test('jarvis sitrep: what Crumpet wrote on an open card or question isn\'t quoted, but still counts as a later note', async () => {
+  const at = (h, authorAgentId, body) => ({ authorAgentId, body, createdAt: `2030-01-10T${h}:00:00Z` });
+  const yes = { ...ask('abcdefgh', 1), status: 'approved', decidedByUserId: 'w', decidedAt: '2030-01-10T09:00:00Z' };
+  const go = (who) => told({ cards: [card(1, 'blocked', waits('see abcdefgh')), card(2, 'todo')], needs: [ask('mow', 2)], over: { '/issues/c1/approvals': [yes] }, notes: { c1: [at('10', who, 'NOTE one')], mow: [at('09', 'ann', 'already answered: MOWN'), at('10', who, 'NOTE two')] } });
+  const hers = (await go('cru')).text; assert.doesNotMatch(hers, /NOTE/); assert.match(hers, /since then, Crumpet, .*"A personal note"/); assert.match(hers, /May we mow\?.*has a later note/); assert.doesNotMatch(hers, /MOWN/);
+  assert.doesNotMatch((await go('zz')).text, /NOTE/); assert.match((await go('ann')).text, /since then, Ann, .*"NOTE one"/);
 });
 
 test('jarvis sitrep: hidden cards don\'t end the list early', async () => {
   const cards = Array.from({ length: 2300 }, (_, n) => card(n + 1, 'todo', n % 2 ? {} : { visibility: 'private' }));
   assert.match((await told({ cards })).text, /EVERY OTHER CARD, ONLY COUNTED \(1150\)/);
-  const stuck = await told({ cards, over: Object.fromEntries(Array.from({ length: 40 }, (_, n) => [100, 200, 500, 1000].map(l => [`/companies/co/issues?limit=${l}&offset=${n * l}`, cards.slice(0, l)])).flat()) });
+  const stuck = await told({ cards, over: Object.fromEntries(Array.from({ length: 4 }, (_, n) => [`/companies/co/issues?limit=1000&offset=${n * 1000}`, cards.slice(0, 1000)])) });
   assert.match(stuck.text, /UNKNOWN: .*same page twice/);
 });
 
@@ -79,7 +125,7 @@ test('jarvis sitrep: only public repos are read, the private ones are named as n
 });
 
 test('jarvis sitrep: what can\'t be read is unknown, never nothing', async () => {
-  const no = new Error('the board didn\'t answer'), dead = await told({ over: { '/agents/me': no, '/health': no }, needs: no, copy: { merges: async () => { throw new Error('it is down'); } }, issue: async () => { throw new Error('GitHub\'s hourly limit is used up'); } });
+  const no = new Error('the board didn\'t answer'), dead = await told({ over: { '/agents/me': no, '/health': no }, copy: { merges: async () => { throw new Error('it is down'); } }, issue: async () => { throw new Error('GitHub\'s hourly limit is used up'); } });
   assert.doesNotMatch(dead.text, /- None\./); assert.equal(dead.text.match(/- UNKNOWN: /g).length, 10); assert.match(dead.text, /hourly limit/);
   const half = await told({ copy: { merges: async (r) => { if (r === STAPLE) throw new Error('it is down'); return []; } } });
   assert.match(half.text, /NOT KNOWN: staple: it is down, so what merged there is unknown/);
@@ -122,11 +168,11 @@ test('jarvis sitrep: it stops and says why without its settings or the cockpit\'
 });
 
 test('jarvis sitrep: the board key is sent only to the board, only to read, and is never written anywhere else', async () => {
-  const sent = [], go = withKey({ url: 'https://board.example', token: 'real', fetchImpl: async (u, o) => { sent.push([u, o.headers.Authorization, o.redirect]); } });
-  await go('https://board.example/api/health', { headers: { Authorization: 'Bearer stand-in' } });
-  assert.deepEqual(sent, [['https://board.example/api/health', 'Bearer real', 'error']]);
-  for (const [u, o] of [['https://board.example.evil/api/x'], ['https://api.github.com/x'], ['https://board.example/api/x', { method: 'POST' }]]) await assert.rejects(go(u, o), /only the board is read/);
-  assert.equal(sent.length, 1);
+  const url = 'https://board.example', sent = [], get = boardGet({ url, token: 'real', fetchImpl: async (u, o) => { sent.push([u, o.headers.Authorization, o.redirect, o.method]); return u.endsWith('/gone') ? { ok: false, status: 404 } : { ok: true, json: async () => ({ a: 1 }) }; } }), go = asFetch({ url, get });
+  assert.equal(await (await go(`${url}/api/health`, { headers: { Authorization: 'Bearer stand-in' } })).text(), '{"a":1}');
+  assert.deepEqual(sent, [[`${url}/api/health`, 'Bearer real', 'error', 'GET']]);
+  for (const [u, o] of [['https://board.example.evil/api/x'], ['https://api.github.com/x'], [`${url}/api/x`, { method: 'POST' }]]) await assert.rejects(go(u, o), /only the board is read/);
+  assert.equal(sent.length, 1); const gone = await go(`${url}/api/gone`); assert.deepEqual([gone.ok, gone.status], [false, 404]);
   const dir = mkdtempSync(join(tmpdir(), 'js-')), put = (f, t) => writeFileSync(join(dir, f), t);
   try {
     mkdirSync(join(dir, 'src/sources'), { recursive: true }); mkdirSync(join(dir, 'jb')); put('package.json', '{"type":"module"}'); put('jb/board.key', 'real-key\n');
@@ -135,6 +181,20 @@ test('jarvis sitrep: the board key is sent only to the board, only to read, and 
     await assert.rejects(main({ JB_DIR: join(dir, 'jb'), JB_BOARD: 'https://board.example', JS_COCKPIT: dir, JS_STORE: join(dir, 'store') }), /given .*stand-in\.json/);
     for (const f of readdirSync(join(dir, 'store'))) assert.doesNotMatch(readFileSync(join(dir, 'store', f), 'utf8'), /real-key/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('jarvis sitrep: a board page nobody planned for is refused, not passed on', async () => {
+  const get = async (p) => (p === '/agents/me' ? { companyId: 'co' } : assert.fail(`asked for ${p}`)), { get: safe } = guarded(get);
+  for (const p of ['/companies/co/secrets', '/companies/other/issues?limit=10&offset=0', '/companies/xx/agents', '/issues/c1/documents', '/companies/co/issues?q=x&limit=10&offset=0', '/agents/ann', '/approvals/a/x']) await assert.rejects(safe(p), /not something JARVIS's sitrep reads/, p);
+});
+
+test('jarvis sitrep: a question that may only be counted can\'t be opened by its number, and what isn\'t needed isn\'t handed on', async () => {
+  const note = { authorAgentId: 'cru', body: 'SECRET' }, board = { '/agents/me': { companyId: 'co' }, '/companies/co/agents': [{ id: 'ann', name: 'Ann' }, { id: 'cru', name: 'Crumpet' }], '/companies/co/projects?includeArchived=true': [{ id: 'p-shed', visibility: 'open' }], '/issues/c1': card(1, 'todo'),
+    '/issues/c1/approvals': [{ id: 'hers', status: 'pending', payload: { title: 'SECRET' } }], '/companies/co/live-runs?limit=50': [{ agentId: 'ann', status: 'running', issueTitle: 'SECRET' }], '/approvals/fine': ask('fine', 1), '/approvals/fine/issues': [{ id: 'c1' }], '/approvals/fine/comments': [note], '/approvals/hers': ask('SECRET', 1, 'cru'), '/approvals/hers/issues': [{ id: 'c1' }], '/approvals/hers/comments': [note] };
+  const { get } = guarded(async (p) => board[p] ?? assert.fail(`asked for ${p}`));
+  for (const p of ['/approvals/hers', '/approvals/hers/issues', '/approvals/hers/comments']) await assert.rejects(get(p), /may only be counted/);
+  assert.deepEqual(await get('/approvals/fine/comments'), [{ ...note, body: 'A personal note' }]);
+  assert.deepEqual([(await get('/issues/c1/approvals')).map(a => Object.keys(a).sort()), await get('/companies/co/live-runs?limit=50')], [[['decidedAt', 'decidedByUserId', 'id', 'status']], [{ agentId: 'ann', status: 'running' }]]);
 });
 
 test('jarvis sitrep: only what every line repeats is cut, and a different time or link stays', () => {

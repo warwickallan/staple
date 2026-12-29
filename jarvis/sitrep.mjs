@@ -18,85 +18,112 @@ export const PUBLIC = ['warwickallan/staple', 'FusionOSv2/staple-app'];
 /** Said by the sitrep itself, so not said twice. */
 const SAID = ['FusionOSv2/cap', 'FusionOSv2/commercial'];
 const PERSONAL = 'A personal card', SHA = /^[0-9a-f]{40}$/;
-// Crumpet looks after Warwick's personal life, so what Crumpet asks or holds stays between them (STA-275).
-const personal = (name) => /crumpet/i.test(name ?? '');
+// Crumpet looks after Warwick's personal life, so what Crumpet asks, makes, holds or says stays between them (STA-275). An agent the
+// board doesn't name to us could be Crumpet, so it counts as Crumpet.
+const personal = (name) => !name?.trim() || /crumpet/i.test(name);
 
-/** The board, as JARVIS may see it. A card that isn't plainly open to all is left out and counted; one of Crumpet's keeps its number only. */
+/** The board, as JARVIS may see it. Every board read goes through here, the cockpit's too, so what is held back in one part can't turn up
+ *  in another. A card that isn't plainly open to all is left out and counted; one of Crumpet's keeps its number only. */
 export function guarded(get) {
-  const hidden = new Set(), cards = new Map(), lists = new Map(); let people;
-  const names = () => (people ??= (async () => {
-    const { companyId } = await get('/agents/me'), all = await get(`/companies/${encodeURIComponent(companyId)}/agents`);
-    return new Map(all.map(a => [a.id, a.name]));
-  })());
-  const mine = async (c) => personal((await names()).get(c.assigneeAgentId));
+  const hidden = new Set(), withheld = new Set(), kept = new Map();
+  const once = (key, read) => { if (!kept.has(key)) kept.set(key, read()); return kept.get(key); };
+  const co = () => once('co', async () => `/companies/${encodeURIComponent((await get('/agents/me')).companyId)}`);
+  const names = () => once('names', async () => new Map((await get(`${await co()}/agents`)).map(a => [a.id, a.name])));
+  const openProjects = () => once('projects', async () => new Set((await get(`${await co()}/projects?includeArchived=true`)).filter(p => p.visibility === 'open').map(p => p.id)));
+  const raw = (id) => once(`card ${id}`, () => get(`/issues/${encodeURIComponent(id)}`));
+  /** 'open', 'personal' or 'shut'. The app's own rule (authorization.ts): a card is as private as its project and the cards above it. An
+   *  ordinary sub-card names the card above it too, so that alone hides nothing: the card above is looked at. */
+  const verdict = async (c, seen = []) => {
+    if (c?.visibility !== 'open' || c.privacyRootIssueId || c.channelId || (c.projectId && !(await openProjects()).has(c.projectId))) return 'shut';
+    const who = await names(), up = c.privacyParentIssueId;
+    const above = !up ? 'open' : seen.includes(up) ? 'shut' : await raw(up).then(p => verdict(p, [...seen, up]), () => 'shut');
+    return above === 'open' && [c.assigneeAgentId, c.createdByAgentId, c.conversationAgentId].some(id => id && personal(who.get(id))) ? 'personal' : above;
+  };
   const look = async (id) => {
-    if (!cards.has(id)) cards.set(id, get(`/issues/${encodeURIComponent(id)}`));
-    const c = await cards.get(id);
-    if (c?.visibility !== 'open') throw new Error('that card isn\'t open to all');
+    const c = await raw(id), v = await verdict(c);
+    if (v !== 'open') throw new Error(v === 'personal' ? 'that card is personal' : 'that card isn\'t open to all');
     return c;
   };
+  /** Kept in its place, as a later note can matter, but without its words. */
+  const quiet = async (notes) => { const who = await names(); return notes.map(n => (n.authorAgentId && personal(who.get(n.authorAgentId)) ? { ...n, body: 'A personal note' } : n)); };
+  /** A question or approval is named only if it's on a card, every card it's on is open, and whoever asked is known and isn't Crumpet. */
+  const mayName = async (key, asker, on) => {
+    try { if (personal((await names()).get(asker))) throw new Error('personal'); const ids = await on(); if (!ids.length) throw new Error('on no card'); await Promise.all(ids.map(look)); return true; } catch { withheld.add(key); return false; }
+  };
+  const only = async (all, ok) => { const yes = await Promise.all(all.map(ok)); return all.filter((_, n) => yes[n]); };
+  const cardsOf = (id) => once(`on ${id}`, () => get(`/approvals/${encodeURIComponent(id)}/issues`));
+  const mayApproval = (a) => once(`may ${a.id}`, () => mayName(a.id, a.requestedByAgentId, async () => (await cardsOf(a.id)).map(c => c.id)));
+  const list = (v) => { if (!Array.isArray(v)) throw new Error('the board gave no list'); return v; };
+
   const read = async (path) => {
-    const one = /^\/issues\/([^/?]+)(\/.*)?$/.exec(path);
+    if (path === '/health' || path === '/agents/me') return get(path);
+    const one = /^\/issues\/([^/?]+)(?:\/(comments|approvals))?$/.exec(path);
     if (one) {
       const c = await look(decodeURIComponent(one[1]));
-      if (await mine(c)) throw new Error('that card is personal');
-      return one[2] ? get(path) : c;
+      if (!one[2]) return c;
+      const got = list(await get(path));
+      return one[2] === 'comments' ? quiet(got) : got.map(({ id, status, decidedAt, decidedByUserId }) => ({ id, status, decidedAt, decidedByUserId }));
     }
-    const list = /^(\/companies\/[^/]+\/issues\?.*?)limit=(\d+)&offset=(\d+)$/.exec(path);
-    if (!list) return get(path);
+    const asked = /^\/approvals\/([^/?]+)(?:\/(issues|comments))?$/.exec(path);
+    if (asked) {
+      const id = decodeURIComponent(asked[1]), a = await get(`/approvals/${encodeURIComponent(id)}`);
+      if (!await mayApproval(a)) throw new Error('that question may only be counted');
+      return !asked[2] ? a : asked[2] === 'issues' ? cardsOf(id) : quiet(list(await get(path)));
+    }
+    if (!path.startsWith(`${await co()}/`)) throw new Error('not something JARVIS\'s sitrep reads');
+    const what = path.slice((await co()).length);
+    if (['/agents', '/projects?includeArchived=true'].includes(what)) return get(path);
+    if (/^\/live-runs\?limit=\d+$/.test(what)) return list(await get(path)).map(({ agentId, status }) => ({ agentId, status }));
+    if (what === '/approvals?status=pending') return only(list(await get(path)), mayApproval);
+    if (what === '/owner-questions') {
+      const who = await names(), waiting = list((await get(path))?.questions).filter(q => q.state === 'open');
+      const shown = await only(waiting, q => mayName(q.id, q.askedBy?.id, async () => { if (q.private !== false || (await look(q.issueId)).identifier !== q.card) throw new Error('private'); return [q.issueId]; }));
+      return { questions: shown.map(q => ({ ...q, askedBy: { id: q.askedBy.id, name: who.get(q.askedBy.id) } })) };
+    }
     // The pages are read here and cut again without the hidden cards, or the sitrep would take a page made shorter for the last one.
-    const [, base, limit, offset] = list, size = Number(limit);
-    if (!lists.has(base)) lists.set(base, (async () => {
+    const [, base, limit, offset] = /^(\/issues\?(?:status=\w+&)?)limit=(\d+)&offset=(\d+)$/.exec(what) ?? [], size = Number(limit);
+    if (!base) throw new Error('not something JARVIS\'s sitrep reads');
+    const shown = await once(`list ${base}`, async () => {
       const all = new Map();
       for (let at = 0; ; at += size) {
-        const got = await get(`${base}limit=${size}&offset=${at}`), before = all.size;
-        if (!Array.isArray(got)) throw new Error('the board gave no list');
+        const got = list(await get(`${await co()}${base}limit=${size}&offset=${at}`)), before = all.size;
         for (const c of got) all.set(c.id, c);
         if (got.length < size) break;
         if (all.size === before) throw new Error('the board gave the same page twice');
       }
-      const shown = [];
-      for (const c of all.values()) {
-        if (c.visibility !== 'open') hidden.add(c.id);
-        else shown.push(await mine(c) ? { ...c, title: PERSONAL, description: null, unblockDescriptor: null } : c);
-      }
-      return shown;
-    })());
-    return (await lists.get(base)).slice(Number(offset), Number(offset) + size);
+      const cards = [...all.values()], said = await Promise.all(cards.map(c => verdict(c)));
+      return cards.flatMap((c, n) => {
+        if (said[n] === 'shut') { hidden.add(c.id); return []; }
+        return [said[n] === 'personal' ? { ...c, title: PERSONAL, description: null, unblockDescriptor: null } : c];
+      });
+    });
+    return shown.slice(Number(offset), Number(offset) + size);
   };
-  /** Named only if every card it's on is plainly open to all, and whoever asked is known and isn't Crumpet. */
-  const mayName = async (i) => {
-    try {
-      const on = [i.card, ...(i.also ?? []).map(a => a.card)].filter(Boolean); let who = i.who;
-      if (i.kind === 'approval') {
-        const [asked, its] = await Promise.all([get(`/approvals/${encodeURIComponent(i.id)}`), get(`/approvals/${encodeURIComponent(i.id)}/issues`)]);
-        who = (await names()).get(asked.requestedByAgentId);
-        on.push(...its.map(c => c.identifier));
-      }
-      if (!on.length || !who?.trim() || personal(who)) return false;
-      for (const c of await Promise.all(on.map(look))) if (await mine(c)) return false;
-      return true;
-    } catch { return false; }
-  };
-  return { get: read, mayName, hidden };
+  return { get: read, hidden, withheld };
 }
 
-/** The cockpit's board reader, with the questions JARVIS may not name taken out and counted. */
-export const quietReader = (boardReader, mayName, deps) => (settings) => {
+/** The cockpit's board reader, with how many questions were kept from it said in its answer. */
+export const quietReader = (boardReader, withheld, deps) => (settings) => {
   const its = boardReader(settings, deps);
   return { ...its, needsYou: async (...a) => {
-    const got = await its.needsYou(...a), ok = await Promise.all(got.items.map(mayName)), more = ok.filter(x => !x).length;
-    return { ...got, items: got.items.filter((_, n) => ok[n]), notRead: [...got.notRead, ...(more ? [`${more} more waiting that JARVIS may only count, not name. The Staple App shows them.`] : [])] };
+    const got = await its.needsYou(...a);
+    return { ...got, notRead: [...got.notRead, ...(withheld.size ? [`${withheld.size} more waiting that JARVIS may only count, not name. The Staple App shows them.`] : [])] };
   } };
 };
 
-/** The cockpit's reader wants the key in a file of its own shape. The real one isn't copied: that file holds a stand-in, and the key goes on here. */
-export function withKey({ url, token, fetchImpl = fetch }) {
-  return (to, o = {}) => {
-    if (!String(to).startsWith(`${url}/api/`) || (o.method ?? 'GET') !== 'GET') return Promise.reject(new Error('only the board is read'));
-    return fetchImpl(to, { ...o, redirect: 'error', headers: { ...o.headers, Authorization: `Bearer ${token}` } });
-  };
-}
+/** The cockpit's reader asks as if over the web, with a key from a file. It gets the guarded board instead, and the key it sends is a
+ *  stand-in that goes nowhere. */
+export const asFetch = ({ url, get }) => async (to, o = {}) => {
+  if (!String(to).startsWith(`${url}/api/`) || (o.method ?? 'GET') !== 'GET') throw new Error('only the board is read');
+  const path = String(to).slice(`${url}/api`.length), answer = (status, v) => ({ ok: status === 200, status, text: async () => JSON.stringify(v) });
+  try { return answer(200, await get(path)); } catch (e) {
+    // It reads what a blocked card's holder said to see who it waits on. A personal card says nothing here, and has its own line further down.
+    if (e.message === 'that card is personal' && path.endsWith('/comments')) return answer(200, []);
+    const status = /^the board answered (\d+)$/.exec(e.message)?.[1];
+    if (status) return answer(Number(status), null);
+    throw e;
+  }
+};
 
 const run = (args) => new Promise((yes, no) => {
   execFile('git', args, { timeout: 45_000, maxBuffer: 64 * 1024 * 1024, env: { PATH: process.env.PATH, HOME: '/nonexistent', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' } }, (e, out) => (e ? no(Object.assign(new Error('the public copy of the code couldn\'t be read'), { code: e.code })) : yes(out)));
@@ -199,10 +226,10 @@ export function shorter(text, url, prefix) {
   return [first, `A card's page is ${link}/<its number>. Lines were read at ${top} unless they say otherwise.`, ...rest.map(cut)].join('\n');
 }
 
-export async function forJarvis({ cockpit, board, keyFile, boardFetch, get, copy, issue, now = Date.now }) {
-  const { get: safe, mayName, hidden } = guarded(get);
+export async function forJarvis({ cockpit, board, keyFile, get, copy, issue, now = Date.now }) {
+  const { get: safe, hidden, withheld } = guarded(get);
   const got = await sitrep({
-    cockpit: { ...cockpit, boardReader: quietReader(cockpit.boardReader, mayName, { fetchImpl: boardFetch, now }), githubReader: publicMerges(copy) },
+    cockpit: { ...cockpit, boardReader: quietReader(cockpit.boardReader, withheld, { fetchImpl: asFetch({ url: board.url, get: safe }), now }), githubReader: publicMerges(copy) },
     settings: { board }, keyFile, get: safe, gh: publicGh({ copy, issue }), now,
   });
   // The last part counts every other card, so what was left out is said there.
@@ -217,7 +244,7 @@ export async function main(env = process.env, { say = console.log, ...deps } = {
   const url = parseBoardUrl(env.JB_BOARD), token = readToken({ keyFile: join(env.JB_DIR, 'board.key') }), keyFile = join(env.JS_STORE, 'stand-in.json');
   mkdirSync(env.JS_STORE, { recursive: true });
   writeFileSync(keyFile, JSON.stringify({ token: 'stand-in-not-a-key' }));
-  const text = await forJarvis({ cockpit, board: { url, prefix: env.JB_PREFIX ?? 'STA' }, keyFile, boardFetch: withKey({ url, token }), get: boardGet({ url, token }), copy: publicCopy({ store: env.JS_STORE }), issue: publicIssues(), ...deps });
+  const text = await forJarvis({ cockpit, board: { url, prefix: env.JB_PREFIX ?? 'STA' }, keyFile, get: boardGet({ url, token }), copy: publicCopy({ store: env.JS_STORE }), issue: publicIssues(), ...deps });
   say(text);
 }
 

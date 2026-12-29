@@ -26,7 +26,10 @@ Restart `hermes-gateway` after installing `jarvis-guard` so the live Webapp/gate
 ## The sitrep, as JARVIS may see it
 `sitrep.mjs` runs `scripts/sitrep.mjs` for JARVIS's board service, which gives it to JARVIS as the read-only tool `sitrep`. JARVIS never holds the board key.
 
-- A card that isn't open to all is only counted. So is a question on one, one from Crumpet, and one whose asker isn't known.
+- A card that isn't open to all is only counted. A card is as private as its project, its channel and every card above it. So is a question on one, one from Crumpet, and one whose asker isn't known.
+- A card Crumpet holds, made or talks on keeps only its number, and so does any card under it. What Crumpet wrote on an open card isn't quoted. An agent the board doesn't name counts as Crumpet.
+- Every board read goes through `guarded()`, the cockpit's reader included. The board service's `list_cards`, `read_card`, `waiting_approvals` and `waiting_questions` keep the same rule in its own `server.py`, which isn't in this repo: change both together.
+- Limit: private matters written by somebody else on an open card can't be told apart by code. Those need a private card.
 - Only our public repos are read, without a key. What merged, and whether it is live, comes from a copy of the public code kept in `JS_STORE`, so each merge is fetched once. Private repos are named as not read.
 - What can't be read is said to be unknown.
 
