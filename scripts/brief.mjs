@@ -264,10 +264,12 @@ export function extractPointProofs(comments, finishPoints, agentsById = new Map(
 /** The finish points as one short mark, so two readings of them can be compared. */
 const pointsMark = points => createHash('sha256').update(points.map(p => `${p.number}. ${String(p.text).replace(/\s+/g, ' ').trim()}`).join('\n')).digest('hex').slice(0, 12);
 /** GH-526: the points a card is held to: its own where it has any, else its issue's. Proofs are matched by number, so its own must never be read as the issue's.
- *  `closes`: proving them proves the issue too, because they are the issue's or say the same. Null when the issue could not be read. */
+ *  `closes`: proving them proves the issue too, because they are the issue's or say the same. Null when the issue could not be read.
+ *  `differ`: both have points, and they aren't the same. */
 export function pointsFor(description, issueBody, { unread = false } = {}) {
   const own = parseSections(description).finishPoints, its = parseSections(issueBody).finishPoints;
-  return { points: own.length ? own : its, own: own.length > 0, closes: unread ? null : its.length > 0 && (!own.length || pointsMark(own) === pointsMark(its)) };
+  const differ = own.length > 0 && its.length > 0 && pointsMark(own) !== pointsMark(its);
+  return { points: own.length ? own : its, own: own.length > 0, differ, closes: unread ? null : its.length > 0 && !differ };
 }
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
 /** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by its title when it has no issue. */

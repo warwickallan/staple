@@ -81,7 +81,12 @@ test('a finished card is proven only with an accepted proof line for every point
   const said = (n) => lineOf(r, 'Delivered: finished', `TST-${n} `);
   assert.match(said(1), /PROVEN: a proof line for each of its 2 points/);
   assert.match(said(2), /proof not shown for 1 of 2/); assert.match(said(3), /proof not shown \(it has no numbered/); assert.match(said(4), /proof unknown/);
-  assert.match(said(5), /proof not shown for 1 of 3/, 'the issue\'s own points count, not an older copy on the card');
+  // GH-526: the same rule as `finish`. Where the card's points and its issue's differ, the line says which were counted, so an older copy on the card shows.
+  const others = / \(counted on the card's own points; warwickallan\/staple#9 has different ones, not counted here\)/;
+  assert.match(said(5), /PROVEN: a proof line for each of its 2 points \(counted/); assert.match(said(5), others);
+  const both = `https://github.com/warwickallan/staple/issues/9\n`, again = await world({ over: { ...over, 'issue 9': two, '/issues/c2/comments': [note(ann, proof(1))], '/issues/c7/comments': over['/issues/c5/comments'], '/issues/c8/comments': over['/issues/c5/comments'] }, done: [card(2, { description: `${both}${issue(['Wet', 'Open'])}` }), card(7, { description: `${both}${two}` }), card(8, { description: both })] }).run(), then = n => lineOf(again, 'Delivered: finished', `TST-${n} `);
+  assert.match(then(2), /proof not shown for 1 of 2 points \(counted on the card's own points/);
+  for (const n of [7, 8]) { assert.match(then(n), /PROVEN: a proof line for each of its 2 points/); assert.doesNotMatch(then(n), /counted on/, 'the same points, or none on the card'); }
   assert.equal(said(6), undefined);
 });
 

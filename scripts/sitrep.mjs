@@ -18,7 +18,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
 import { ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { holderSays } from './board-sync.mjs';
-import { extractGitHubIssueRef, extractPointProofs, parseSections } from './brief.mjs';
+import { extractGitHubIssueRef, extractPointProofs, pointsFor } from './brief.mjs';
 import { GH_AS, inApp, REPO, REPOS } from './programme.mjs';
 
 export const COCKPIT = 'C:/Paperclip/Agents/Keel/work/cockpit', MAP = 6;
@@ -231,10 +231,10 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), si
         const [whole, comments] = await Promise.all([get(`/issues/${encodeURIComponent(c.id)}`), get(`/issues/${encodeURIComponent(c.id)}/comments`)]);
         const ref = extractGitHubIssueRef(whole.description), repo = ref?.fullRepo;
         const issue = ref && !UNREAD_REPOS.some(r => r.toLowerCase() === repo.toLowerCase()) ? (await json(['issue', 'view', String(ref.number), '--repo', repo, '--json', 'body'])).body : null;
-        const points = [issue, whole.description].map(t => parseSections(t).finishPoints).find(p => p.length) ?? [];
+        const { points, differ } = pointsFor(whole.description, issue), whose = differ ? ` (counted on the card's own points; ${repo}#${ref.number} has different ones, not counted here)` : '';
         if (!points.length) return line('finished, proof not shown (it has no numbered finish points)');
         const proofs = extractPointProofs(list(comments, 'the board'), points), short = points.filter(p => !proofs.get(p.number).valid.length);
-        return line(short.length ? `finished, proof not shown for ${short.length} of ${points.length} points` : `PROVEN: a proof line for ${points.length === 1 ? 'its one point' : `each of its ${points.length} points`}`);
+        return line(`${short.length ? `finished, proof not shown for ${short.length} of ${points.length} points` : `PROVEN: a proof line for ${points.length === 1 ? 'its one point' : `each of its ${points.length} points`}`}${whose}`);
       } catch { return line('finished, proof unknown (it couldn\'t be read)'); }
     }));
   });
