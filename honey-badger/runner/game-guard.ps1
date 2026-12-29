@@ -1,7 +1,7 @@
 # The game guard: no local model uses the card while a game is being played, and guard-state.json says whether one is.
 # Runs as SYSTEM at boot. Every path, address and game name is in the settings file: guard-settings.json beside this script,
 # or -Settings <file>. See guard-settings.example.json.
-# The ready model's rule isn't here: it is card.mjs, in the Ollama gate, which reads guard-state.json (GH-457).
+# For a PC somebody plays on. The Beast has no guard: its card is shared by card.mjs, in the Ollama gate (GH-457).
 param([string]$Settings)
 if (-not $Settings) { $Settings = Join-Path $PSScriptRoot 'guard-settings.json' }
 try { $set = Get-Content $Settings -Raw -EA Stop | ConvertFrom-Json } catch { Write-Error "The guard can't start: $Settings can't be read: $($_.Exception.Message)"; exit 1 }
@@ -214,7 +214,7 @@ function Test-Heartbeats {
 }
 
 
-# The one source of truth for "is a game on": the gate, the ready model's rule and the runner read this file. gaming = a game is
+# The one source of truth for "is a game on". gaming = a game is
 # there, in any mode but 'asleep'; remote_block = the firewall rule's actual state; game_started = when its first process began.
 function Publish-State($g, $mode) {
     try {

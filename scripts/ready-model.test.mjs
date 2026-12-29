@@ -1,5 +1,5 @@
-// The ready-model rule (GH-457): the real rule and the real gate with a stand-in Ollama, graphics card and guard file, then the
-// real gate and the real guard started from their own files. Waits are about 60 times shorter than in life.
+// The ready-model rule (GH-457): the real rule and the real gate with a stand-in Ollama and graphics card, then the
+// real gate and the real guard (for a PC somebody plays on) started from their own files. Waits are about 60 times shorter than in life.
 //   node --test scripts/ready-model.test.mjs        PWSH=<path> if PowerShell isn't on the path; without it the guard's tests are skipped
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,9 +9,9 @@ import os from 'node:os';
 import { once } from 'node:events';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { makeGate, logWriter, ageReader } from '../honey-badger/runner/ollama-gate.mjs';
+import { makeGate, logWriter } from '../honey-badger/runner/ollama-gate.mjs';
 import { norm } from '../honey-badger/runner/card.mjs';
-import { gameTimer, daySummary, historyFrom, during } from '../honey-badger/runner/card-watch.mjs';
+import { daySummary, historyFrom, during } from '../honey-badger/runner/card-watch.mjs';
 
 const RUNNER = path.resolve(import.meta.dirname, '..', 'honey-badger', 'runner');
 const READY = 'ready:35b', CODER = 'coder:30b', SMALL = 'small:4b', TINY = 'search:300m', SIZE = { [READY]: 13000, [CODER]: 19000, [SMALL]: 4000, [TINY]: 900 };
@@ -83,10 +83,9 @@ async function setUp(t, { model = READY, times = {} } = {}) {
   const o = await fakeOllama(t);
   const x = { dir, at, o, other: 700, blind: false, seen: [], dead: false };
   x.set = (m) => fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: m, needs_mib: 13100, spare_mib: 1500 }));
-  x.game = (on) => fs.writeFileSync(at('guard-state.json'), JSON.stringify({ gaming: on, remote_block: false }));
   x.free = async () => (x.blind ? null : 24576 - x.other - [...o.loaded.keys()].reduce((n, m) => n + (SIZE[m] ?? 1000), 0));
-  fs.writeFileSync(at('key'), 'k'.repeat(40)); x.set(model); x.game(false);
-  x.config = { ollama: o.url, guard_state: at('guard-state.json'), log_dir: at('log'), manage_key_file: at('key'), models_dir: dir, ready_model: at('ready-model.json'), allow_local: true, times: { ...T, ...times } };
+  fs.writeFileSync(at('key'), 'k'.repeat(40)); x.set(model);
+  x.config = { ollama: o.url, log_dir: at('log'), manage_key_file: at('key'), models_dir: dir, ready_model: at('ready-model.json'), allow_local: true, times: { ...T, ...times } };
   x.start = async () => {
     const g = x.gate = makeGate(x.config, { free: x.free });
     const said = g.card.said; g.card.said = (w) => { x.seen.push(w.split(':')[0]); said(w); };
@@ -107,39 +106,23 @@ async function setUp(t, { model = READY, times = {} } = {}) {
   return x;
 }
 
-// 1. A game, or JARVIS
-test('a game takes the card from a ready model, and it returns after a quiet spell', async (t) => {
-  const x = await setUp(t); await x.ready();
-  x.game(true);
-  await x.until(() => !x.o.has(READY), 1);
-  await x.never(x.here, 1.2);
-  assert.equal(x.gate.card.show().state, 'game');
-  assert.ok(x.gate.card.show().left_s >= 0);
-  const r = await x.call(CODER);
-  assert.equal(r.status, 503); assert.match((await r.json()).error, /gaming/);
-  const ended = secs(); x.game(false); await x.ready();
-  assert.ok(secs() - ended >= T.quiet);
-});
-
-test('a game starting during the load breaks it off', async (t) => {
+// 1. JARVIS
+test('JARVIS short of room during the load breaks it off', async (t) => {
   const x = await setUp(t); x.o.load_s = 3;
   await x.until(() => x.o.loading.includes(READY));
-  x.game(true);
+  x.other = 23500;
   await x.until(() => !x.o.loading.length, 1);
   await x.never(x.here, 0.5);
 });
 
-test('a game cuts a long answer short, whichever model is giving it, and the caller is not left hanging', async (t) => {
+test('JARVIS short of room cuts a long answer from the ready model short, and the caller is not left hanging', async (t) => {
   const x = await setUp(t);
-  for (const m of [READY, CODER]) {
-    await x.ready();
-    const call = x.call(m, { answer_s: 20 }).then((r) => r.text()).then(() => 'whole', () => 'cut');
-    await x.until(() => x.o.answering.includes(m));
-    x.game(true);
-    assert.equal(await Promise.race([call, sleep(1.5).then(() => 'hanging')]), 'cut');
-    await x.until(() => !x.o.has(READY) && !x.o.answering.length, 1);
-    x.game(false);
-  }
+  await x.ready();
+  const call = x.call(READY, { answer_s: 20 }).then((r) => r.text()).then(() => 'whole', () => 'cut');
+  await x.until(() => x.o.answering.includes(READY));
+  x.other = 11000;
+  assert.equal(await Promise.race([call, sleep(1.5).then(() => 'hanging')]), 'cut');
+  await x.until(() => !x.o.has(READY) && !x.o.answering.length, 1);
 });
 
 test('JARVIS short of room sends the model away, and it stays away while there is none', async (t) => {
@@ -195,14 +178,6 @@ test('a job may ask for the ready model itself, and has it alone', async (t) => 
   const call = x.call(CODER); await x.never(() => !x.o.has(READY), T.hold); assert.ok(!x.o.has(CODER));
   clearInterval(beat); await x.done('A'); assert.equal((await call).status, 200);
   await x.ready(); assert.deepEqual(x.o.clash, []);
-});
-
-test('no turn is given while a game is on', async (t) => {
-  const x = await setUp(t); x.game(true);
-  await x.until(() => x.gate.card.show().state === 'game');
-  await x.never(async () => (await x.turn('A')).go, 0.5);
-  x.game(false);
-  await x.until(async () => (await x.turn('A')).go);
 });
 
 test('a model loaded by somebody who never asked is left alone at first, and ours goes', async (t) => {
@@ -306,14 +281,14 @@ test('calls for a small model go in beside the ready one, which stays', async (t
   await x.until(() => !x.gate.card.show().loaded.includes(TINY));
   for (let i = 0; i < 5; i++) { assert.equal((await x.call(TINY)).status, 200); assert.ok(x.o.has(READY)); await sleep(0.1); }
   assert.ok(!x.seen.includes('job'));
-  x.game(true); await x.until(() => !x.o.has(READY), 1);
+  x.other = 11000; await x.until(() => !x.o.has(READY), 1);
 });
 
 test('calls for a small model all day do not keep the ready one away', async (t) => {
-  const x = await setUp(t); x.game(true); await x.until(() => x.gate.card.show().state === 'game');
-  await send(`${x.o.url}/api/generate`, { model: TINY }); await x.until(() => x.gate.card.sizes.has(TINY)); x.game(false);
+  const x = await setUp(t); x.other = 23500; await x.until(() => !x.o.has(READY) && !x.o.loading.length);
+  await send(`${x.o.url}/api/generate`, { model: TINY }); await x.until(() => x.gate.card.sizes.has(TINY)); const before = x.o.loadsOf(READY); x.other = 0;
   let on = true; const calls = (async () => { while (on) { await (await x.call(TINY)).text(); await sleep(0.25); } })();
-  await x.ready(); on = false; await calls; assert.equal(x.o.loadsOf(READY), 1, 'and no call calls a load off');
+  await x.ready(); on = false; await calls; assert.equal(x.o.loadsOf(READY) - before, 1, 'and no call calls a load off');
 });
 
 test("calls for the ready model join the line, so another model's calls cannot starve them", async (t) => {
@@ -346,11 +321,9 @@ test('calls for the ready model do not hold up others while JARVIS leaves it no 
 });
 
 // 3 and 4. Restarts, and not being able to tell
-test('Ollama restarting brings the model back, but not during a game', async (t) => {
+test('Ollama restarting brings the model back', async (t) => {
   const x = await setUp(t), restart = async () => { x.o.up = false; x.o.loaded.clear(); await sleep(0.3); x.o.up = true; };
   await x.ready(); await restart(); assert.ok(x.seen.includes('unknown')); await x.ready();
-  x.game(true); await x.until(() => !x.o.has(READY), 1); await restart();
-  await x.never(x.here, 1.2);
 });
 
 // These take the looks one at a time.
@@ -366,13 +339,13 @@ test('two looks that Ollama does not answer change nothing, and the third does',
 });
 
 test('the gate freezing for 4 seconds while it asks takes nothing off the card, and breaks off no load', async (t) => {
-  const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x), { game } = x.gate.card;
-  const frozen = async () => { x.gate.card.game = async () => { await null; const end = Date.now() + 4000; while (Date.now() < end); return game(); }; const s = await look(); x.gate.card.game = game; return s; };
+  const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x);
+  const freeze = (o) => { const real = o.loaded; o.loaded = () => { const answer = real.call(o), end = Date.now() + 4000; while (Date.now() < end); return answer; }; return () => { o.loaded = real; }; };
+  const frozen = async () => { const thaw = freeze(x.gate.card.ollama), s = await look(); thaw(); return s; };
   assert.equal(await frozen(), 'ready'); assert.equal(x.gate.card.missed, 1, 'the freeze did cost it the answer');
   assert.equal(await look(), 'ready'); assert.ok(x.o.has(READY)); assert.equal(x.o.loadsOf(READY), 1);
-  const y = await setUp(t); y.o.load_s = 6; await y.until(() => y.o.loading.includes(READY)); const look2 = await byHand(y), g2 = y.gate.card.game;
-  y.gate.card.game = async () => { await null; const end = Date.now() + 4000; while (Date.now() < end); return g2(); };
-  assert.equal(await look2(), 'loading'); y.gate.card.game = g2; assert.equal(y.gate.card.missed, 1);
+  const y = await setUp(t); y.o.load_s = 6; await y.until(() => y.o.loading.includes(READY)); const look2 = await byHand(y), thaw2 = freeze(y.gate.card.ollama);
+  assert.equal(await look2(), 'loading'); thaw2(); assert.equal(y.gate.card.missed, 1);
   await y.until(() => y.o.has(READY), 8); assert.equal(await look2(), 'ready'); assert.equal(y.o.loadsOf(READY), 1);
 });
 
@@ -393,27 +366,24 @@ test('a look that Ollama does not answer does not break off a load, or take a jo
   x.blind = true; assert.equal(await look(1), 'unknown');     // but not when the card can't be read either
 });
 
-test('a game, a guard that cannot be read or JARVIS short of room is acted on at once, though Ollama does not answer', async (t) => {
-  for (const [breaks, state] of [[(x) => x.game(true), 'game'], [(x) => fs.rmSync(x.at('guard-state.json')), 'unknown'], [(x) => { x.blind = true; }, 'unknown'], [(x) => { x.other = 11000; }, 'unknown']]) {
+test('a card that cannot be read or JARVIS short of room is acted on at once, though Ollama does not answer', async (t) => {
+  for (const [breaks, state] of [[(x) => { x.blind = true; }, 'unknown'], [(x) => { x.other = 11000; }, 'unknown']]) {
     const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x);
     breaks(x); assert.equal(await look(1), state); await x.until(() => !x.o.has(READY), 1);
   }
 });
 
-test("a card, guard or setting that can't be read unloads it, keeps it off, and says so in one place", async (t) => {
-  const x = await setUp(t, { times: { stale: 1 } });
-  const beat = setInterval(() => { if (!x.quietGuard) x.game(false); }, 100); after(t, () => clearInterval(beat));
+test("a card or setting that can't be read unloads it, keeps it off, and says so in one place", async (t) => {
+  const x = await setUp(t);
   for (const [breaks, mends, words] of [
     [() => { x.blind = true; }, () => { x.blind = false; }, "can't read the graphics card"],
-    [() => { x.quietGuard = true; }, () => { x.quietGuard = false; }, "can't read the game guard"],           // stopped: its last word gets old
-    [() => { x.quietGuard = true; fs.rmSync(x.at('guard-state.json')); }, () => { x.quietGuard = false; }, "can't read the game guard"],
     [() => fs.writeFileSync(x.at('ready-model.json'), '{"model": "rea'), () => x.set(READY), "can't read the ready model's settings"],
   ]) {
     await x.ready(); breaks();
     await x.until(() => !x.here(), 3); await x.never(x.here, 1);
     const said = await (await fetch(`${x.url}/card`)).json();
     assert.deepEqual([said.state, said.reason], ['unknown', words]);
-    const asked = secs(), r = await x.call(CODER); assert.equal(r.status, 503); assert.ok(secs() - asked < 1.5, 'refused soon'); if (!words.includes('guard')) assert.match((await r.json()).error, new RegExp(words));
+    const asked = secs(), r = await x.call(CODER); assert.equal(r.status, 503); assert.ok(secs() - asked < 1.5, 'refused soon'); assert.match((await r.json()).error, new RegExp(words));
     mends();
   }
 });
@@ -422,38 +392,6 @@ test('one look that fails refuses nobody', async (t) => {
   const x = await setUp(t, { times: { doubt: 1 } }); await x.ready(); x.blind = true;
   await x.until(() => x.gate.card.show().state === 'unknown');
   const call = x.call(CODER); await sleep(0.2); x.blind = false; assert.equal((await call).status, 200);
-});
-
-test('a guard file dated in the future is stale', async (t) => {
-  const x = await setUp(t); await x.ready();
-  const ahead = new Date(Date.now() + 3600e3); fs.utimesSync(x.at('guard-state.json'), ahead, ahead);
-  await x.until(() => !x.o.has(READY), 2); assert.equal(x.gate.card.show().reason, "can't read the game guard");
-});
-
-test("a guard's file missing for a moment takes nothing off the card, and a game in the file that replaces it counts at that same look", async (t) => {
-  const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x), file = x.at('guard-state.json');
-  const swap = (game) => { fs.rmSync(file); setTimeout(() => x.game(game), 300); };
-  swap(false); assert.equal(await look(), 'ready'); assert.ok(x.o.has(READY)); assert.equal(x.o.loadsOf(READY), 1);
-  swap(true); assert.equal(await look(), 'game'); await x.until(() => !x.o.has(READY), 1);
-});
-
-test("the log says once what is wrong with the guard's file, and again the next time", async (t) => {
-  const x = await setUp(t, { times: { lease: 30 } }); await x.ready(); const look = await byHand(x), file = x.at('guard-state.json');
-  const old = () => { const at = new Date(Date.now() - 45e3); fs.utimesSync(file, at, at); };
-  fs.rmSync(file); assert.equal(await look(), 'unknown'); await look();
-  x.game(false); await look();
-  old(); const from = secs(); assert.equal(await look(), 'unknown'); assert.ok(secs() - from < 0.15, 'an old file is not tried again');
-  await x.gate.log.written();
-  const said = fs.readFileSync(x.at(`log/gate-${new Date().toISOString().slice(0, 10)}.log`), 'utf8').split('\n').filter((l) => l.includes('card guard')).map((l) => l.slice(25));
-  assert.deepEqual(said, ["card guard can't be read: its file is missing", "card guard can't be read: its file was written 45 s ago"]);
-});
-
-test("the guard's file gets five tries before its age counts as unread, and only a missing file is called missing", async () => {
-  for (const [code, says] of [['ENOENT', 'its file is missing'], ['EACCES', "its file's age can't be read (EACCES)"]]) {
-    let n = 0, waits = 0; const read = (good) => { n = waits = 0; return ageReader({ staleMs: 30000, now: () => 1e6, wait: async () => { waits++; }, written: () => { if (++n < good) throw Object.assign(new Error('x'), { code }); return 1e6; } })(); };
-    assert.equal(await read(5), null); assert.deepEqual([n, waits], [5, 4]);
-    assert.equal(await read(6), says); assert.deepEqual([n, waits], [5, 4]);
-  }
 });
 
 test('a blank settings file means off', async (t) => {
@@ -506,7 +444,7 @@ test('an empty setting unloads it, and the gate is as it was', async (t) => {
 });
 
 // A named pipe nobody reads: opening it to write waits for ever, as a file on a stalled disk can.
-test('a disk that has stalled under the log does not hold up noticing a game, or an answer', { skip: process.platform === 'win32' }, async (t) => {
+test('a disk that has stalled under the log does not hold up making room for JARVIS, or an answer', { skip: process.platform === 'win32' }, async (t) => {
   const x = await setUp(t); await x.ready(); await x.gate.log.written();
   const file = x.at(`log/gate-${new Date().toISOString().slice(0, 10)}.log`);
   fs.renameSync(file, file + '.before'); execFileSync('mkfifo', [file]);
@@ -517,10 +455,10 @@ test('a disk that has stalled under the log does not hold up noticing a game, or
   });
   after(t, free);
   x.gate.log('one that sticks'); await sleep(0.1);
-  x.game(true); await x.until(() => x.gate.card.show().state === 'game', 1); await x.until(() => !x.o.has(READY), 1);
+  x.other = 11000; await x.until(() => x.seen.includes('jarvis'), 1); await x.until(() => !x.o.has(READY), 1);
   assert.equal((await fetch(`${x.url}/card`)).status, 200);
   await free(); await x.gate.log.written();
-  assert.match(text, /one that sticks/); assert.match(fs.readFileSync(file, 'utf8'), /card game: a game is on/);
+  assert.match(text, /one that sticks/); assert.match(fs.readFileSync(file, 'utf8'), /card jarvis: JARVIS is short of room/);
 });
 
 test('the log keeps its lines in order, with the time each was said, and says how many it had to drop', async () => {
@@ -551,6 +489,13 @@ test('the log says what was loaded and when it worked, with the rule off too, an
   assert.equal((await fetch(`${x.url}/card/log?day=../../x`)).status, 400);
 });
 
+test("an old guard's file and setting change nothing, and /card has the field JARVIS's page looks for", async (t) => {
+  const x = await setUp(t); x.stop(); fs.writeFileSync(x.at('guard-state.json'), '{"gaming":true,"remote_block":true,"game_started":"2026-12-29T00:00:00Z"}');
+  x.config.guard_state = x.at('guard-state.json'); await x.start(); await x.ready();
+  assert.equal((await x.call(READY)).status, 200);
+  const c = await (await fetch(`${x.url}/card`)).json(); assert.deepEqual([c.state, c.game_started], ['ready', null]);
+});
+
 test('another model in the settings swaps it', async (t) => {
   const x = await setUp(t); await x.ready(); x.set(SMALL);
   await x.until(() => x.o.has(SMALL) && !x.o.has(READY)); await x.ready();
@@ -570,16 +515,6 @@ test("the gate's doors: turns are for jobs here that send JSON, managing needs t
 });
 
 // Measuring in real life
-test('the game timer times the next real start, and says when it could not', () => {
-  const c = (state, at, more = {}) => ({ state, at, since: at, ready_model: READY, loaded: [READY], game_started: null, ...more }), began = { game_started: new Date(1000e3).toISOString() };
-  let f = gameTimer(); assert.equal(f(c('ready', 999)), null); assert.equal(f(c('game', 1006, began)), null);
-  let r = f(c('game', 1008, { since: 1006, loaded: [], ...began }));
-  assert.deepEqual([r.result, r.total_s, r.noticing_s, r.leaving_s], ['inside the limit', 8, 6, 2]);
-  f = gameTimer(); f(c('ready', 999)); assert.equal(f(c('game', 1016, { loaded: [], ...began })).result, 'TOO SLOW');
-  f = gameTimer(); f(c('resting', 999)); assert.equal(f(c('game', 1008, { loaded: [], ...began })), null, 'no model was there, so nothing to time');
-  f = gameTimer(); f(c('ready', 999)); f(c('game', 1001, began)); assert.match(f(c('resting', 1003)).result, /ended before/);
-});
-
 const T0 = Date.parse('2026-12-27T00:00:00Z'), when = (m) => new Date(T0 + m * 60000).toISOString();
 // A look every 20 seconds, all day. `but` changes what is seen from one minute to another.
 const allDay = (from = 0, to = 0, but = {}) => Array.from({ length: 4320 }, (_, i) => ({ at: T0 + i * 20e3, card: 'ready', voice: true, ears: true, ...(i >= from * 3 && i < to * 3 ? but : {}) }));
@@ -790,8 +725,8 @@ test('the gate starts from its own file, keeps the model, and the model leaves w
 });
 
 const PWSH = [process.env.PWSH, 'pwsh', process.platform === 'win32' && 'powershell'].filter(Boolean).find((p) => spawnSync(p, ['-NoProfile', '-Command', '1']).status === 0);
-test('the guard starts from its own file, says a game is on before anything slow, and the real gate clears the card', { skip: WIN || (!PWSH && 'no PowerShell here'), timeout: 60_000 }, async (t) => {
-  const x = await setUp(t); x.stop(); fs.rmSync(x.at('guard-state.json'));
+test('the guard starts from its own file, and says a game is on before anything slow', { skip: WIN || (!PWSH && 'no PowerShell here'), timeout: 60_000 }, async (t) => {
+  const x = await setUp(t); x.stop();
   const q = (n) => `'${x.at(n)}'`;
   fs.writeFileSync(x.at('enabled'), ''); fs.writeFileSync(x.at('monitor.json'), '{"games":[]}');
   fs.writeFileSync(x.at('lib.ps1'), `function Select-LiveGames($p, $in, $ended) { $p }
@@ -820,16 +755,12 @@ function Start-Sleep { param($s) Microsoft.PowerShell.Utility\\Start-Sleep -Mill
 
   const p = start(), said = () => { try { return JSON.parse(fs.readFileSync(x.at('guard-state.json'), 'utf8')); } catch { return {}; } };
   await x.until(() => said().gaming === false, 20).catch((e) => assert.fail(`${e.message}\n${p.text}`));
-  const g = await realGate(t, x), card = async () => (await fetch(`${g.url}/card`)).json();
-  await x.until(async () => (await card()).state === 'ready');
   const at = secs(); fs.writeFileSync(x.at('game-on'), '');
-  await x.until(() => !x.o.has(READY), 2).catch((e) => assert.fail(`${e.message}\n${JSON.stringify(said())}\n${p.text}`));           // well before the 3-second firewall change ends
-  t.diagnostic(`left ${(secs() - at).toFixed(2)} s after the made-up game started`);
+  await x.until(() => said().gaming === true, 2).catch((e) => assert.fail(`${e.message}\n${JSON.stringify(said())}\n${p.text}`));           // well before the 3-second firewall change ends
+  t.diagnostic(`said so ${(secs() - at).toFixed(2)} s after the made-up game started`);
   await x.until(() => fs.existsSync(x.at('said-by-then')));
   for (const f of ['said-first', 'said-by-then']) assert.equal(JSON.parse(fs.readFileSync(x.at(f), 'utf8')).gaming, true, f);
-  const c = await card(); assert.equal(c.state, 'game'); assert.ok(Date.parse(c.game_started) > 0);
-  assert.equal((await send(`${g.url}/api/chat`, { model: READY })).status, 503);
-  await x.never(x.here, 1);
+  assert.ok(Date.parse(said().game_started) > 0);
   fs.rmSync(x.at('game-on'));
-  await x.until(async () => (await card()).state === 'ready', 15);
+  await x.until(() => said().gaming === false, 15);
 });

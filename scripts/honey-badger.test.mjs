@@ -37,7 +37,7 @@ async function startRunner(dir, installed, usual = '', layers = '', gate = '') {
   setCard(20e9, 3);
   const aider = path.join(dir, process.platform === 'win32' ? 'aider.cmd' : 'aider');
   fs.writeFileSync(aider, process.platform === 'win32' ? `@echo off\r\n"${PY}" "${stub}" %*\r\n` : `#!/bin/sh\nexec ${PY} "${stub}" "$@"\n`, { mode: 0o755 });
-  const boot = `import sys,threading\nsys.path.insert(0,${JSON.stringify(RUNNER)})\nimport hb_runner as hb\nhb.GUARD_STATE=${JSON.stringify(path.join(dir, 'guard-state.json'))}\nreal=hb.guard_state\nhb.guard_state=lambda:real() or {"gaming":False}\nimport json\nhb.graphics_card=lambda:json.load(open(${JSON.stringify(card)}))\nthreading.Thread(target=hb.worker,daemon=True).start()\ns=hb.ThreadingHTTPServer(("127.0.0.1",0),hb.H)\nprint(s.server_address[1],flush=True)\ns.serve_forever()`;
+  const boot = `import sys,threading\nsys.path.insert(0,${JSON.stringify(RUNNER)})\nimport hb_runner as hb\nimport json\nhb.graphics_card=lambda:json.load(open(${JSON.stringify(card)}))\nthreading.Thread(target=hb.worker,daemon=True).start()\ns=hb.ThreadingHTTPServer(("127.0.0.1",0),hb.H)\nprint(s.server_address[1],flush=True)\ns.serve_forever()`;
   const { NODE_TEST_CONTEXT, ...env } = process.env;   // or the job's own `node --test` reports to this run and prints no counts
   const p = spawn(PY, ['-B', '-c', boot], { env: { ...env, HB_HOME: dir, HB_AIDER: aider, SKY_EMBED_URL: ollama.url, HB_TOOL: usual, HB_LAYERS: layers, HB_CARD_URL: gate }, stdio: ['ignore', 'pipe', 'inherit'] });
   const port = await new Promise((ok, no) => { p.stdout.once('data', (d) => ok(String(d).trim())); p.once('exit', () => no(new Error('the runner did not start'))); });
@@ -287,17 +287,13 @@ test('a job waits while something else needs the graphics card, says so once, an
 test('beside a model kept ready, a job asks the gate for its turn: the model leaves, the job runs alone, the model comes back', async (t) => {
   const door = http.createServer().listen(0, '127.0.0.1'); await new Promise((ok) => door.once('listening', ok));
   const x = await setUp(t, { cards: [['ONE-1', FIRST], ['ONE-2', FIRST]], gate: `http://127.0.0.1:${door.address().port}` }), at = (n) => path.join(x.runner.home, n);
-  const game = (on) => fs.writeFileSync(at('guard-state.json'), JSON.stringify({ gaming: on, remote_block: false }));
-  const gate = makeGate({ ollama: x.runner.ollama, guard_state: at('guard-state.json'), log_dir: at('gate-log'), manage_key_file: at('none'), models_dir: x.runner.home, ready_model: at('ready-model.json'),
+  const gate = makeGate({ ollama: x.runner.ollama, log_dir: at('gate-log'), manage_key_file: at('none'), models_dir: x.runner.home, ready_model: at('ready-model.json'),
     times: { every: 0.1, quiet: 1, start: 0.2 } }, { free: async () => 20000 });
   door.on('request', gate.server.listeners('request')[0]);
   t.after(() => { gate.card.stop(); door.close(); door.closeAllConnections(); });
   const until = async (ok) => { for (let n = 0; n < 60 && !ok(); n++) await new Promise((r) => setTimeout(r, 200)); assert.ok(ok(), JSON.stringify([gate.card.show(), [...x.runner.loaded]])); };
   fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: 'ready:35b', needs_mib: 13100, spare_mib: 1500 }));
-  game(true); gate.card.run();
-  await until(() => gate.card.show().state === 'game');
-  assert.equal((await x.tick()).phase, 'deferred', 'a game still comes first');
-  game(false);
+  gate.card.run();
   await until(() => x.runner.loaded.has('ready:35b'));
   assert.equal((await x.tick()).phase, 'started');
   assert.ok(!x.runner.loaded.has('ready:35b'), 'the ready model left first');
