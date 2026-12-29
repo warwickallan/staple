@@ -234,6 +234,10 @@ export function extractPointProofs(comments, finishPoints, agentsById = new Map(
 /** The finish points as one short mark, so two readings of them can be compared. */
 const pointsMark = points => createHash('sha256').update(points.map(p => `${p.number}. ${String(p.text).replace(/\s+/g, ' ').trim()}`).join('\n')).digest('hex').slice(0, 12);
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
+/** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by its title when it has no issue. */
+export const isToolWork = ({ issue, title }) => (issue ? (issue.labels ?? []).some(l => (l.name ?? l) === 'type:tool') : /\b(?:tool|skill|guard|hook|script)s?\b/i.test(title ?? ''));
+/** GH-443: does a line say where it was seen in use? "In use: <where, and what was seen>", held to the same rules as any proof. A quoted line never counts. */
+export const seenInUse = comments => comments.some(c => !c.deletedAt && String(c.body ?? '').split(/\r?\n/).some(l => { const m = /^[\s*_-]*in use\s*[*_]*:[*_]*\s*(\S.*)$/i.exec(l); return m && !validateProof(m[1]); }));
 /** GH-526: the note `finish` left on a card, as { by, at, same }: who ran it, and whether these are the points it proved. Null when it was never
  *  run, or the card was opened again since, because then the work it accepted was not the end of it. */
 export function acceptedFinish({ comments, activity, points }) {
@@ -466,7 +470,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
     card: { id: card.id, identifier: card.identifier ?? card.id, title: card.title ?? '', status: card.status ?? 'unknown', updatedAt: card.updatedAt ?? null, heldByPerson: Boolean(card.assigneeUserId), owner: whoHas(card, ctx.agentsById) },
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
     projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
-    taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
+    taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, toolWork: isToolWork({ issue: ghIssue, title: card.title }), issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
     finishedWhen: !fwSec ? { status: ghResult.kind, message: ghResult.message, points: [], openingLine: null, rawText: null, changedSince: false, closed: false }
       : { status: fwSec.finishPoints.length || fwSec.doneWhen ? 'ok' : 'no_finish_line', source: fwSource, ...(ghFail ? { fromCardFallback: true } : {}), message: fwSec.finishPoints.length || fwSec.doneWhen ? null : 'This card has no finish line yet', openingLine: fwSec.openingLine, points: fwSec.finishPoints, rawText: fwSec.finishPoints.length ? null : fwSec.doneWhen, ...(finishMismatch ? { cardDiff: { openingLine: cardSec.openingLine, points: cardSec.finishPoints, rawText: cardSec.finishPoints.length ? null : cardSec.doneWhen } } : {}), changedSince, issueVersionStatus, closed: ghClosed, ...(ghIssue ? { stateReason: ghIssue.state_reason ?? null } : {}) },
     limits: limitsPrimary ? { status: 'ok', source: limitsSource, ...(ghFail ? { fromCardFallback: true } : {}), text: limitsPrimary, ...(limitsMismatch ? { cardDiff: cardSec.limits } : {}) }
@@ -970,6 +974,36 @@ export function insertLogEntry(rawContent, logLine) {
   return `${raw}${needsEol ? eol : ''}${logLine}${eol}`;
 }
 
+const CLAIM_STALE = 10 * 60_000;
+/** Only the holder of the claim may write a log. One left by a writer that died is taken over after ten minutes: what it held never reached the log. */
+function claimLog(claim, { writeFile = writeFileSync, stat = statSync } = {}) {
+  try { return writeFile(claim, '', { flag: 'wx' }); } catch (e) {
+    if (e?.code !== 'EEXIST') throw e;
+    let made;
+    try { made = stat(claim).mtimeMs; } catch { throw e; }
+    if (Date.now() - made < CLAIM_STALE) throw e;
+  }
+  rmSync(claim, { force: true });
+  writeFile(claim, '', { flag: 'wx' });
+}
+function readLog(logPath, readFile = readFileSync) {
+  const bytes = readFile(logPath), text = String(bytes);
+  if (Buffer.isBuffer(bytes) && !Buffer.from(text, 'utf8').equals(bytes)) throw new Error('it is not UTF-8, so rewriting it would damage it');
+  return text;
+}
+/** Adds one line to a log. `make` gets the log as it is once nobody else can write it, and returns the line, or null for none. The log changes whole or not at all. */
+export function addLogLine(logPath, make, { readFile, writeFile = writeFileSync, rename = renameSync, stat } = {}) {
+  const claim = `${logPath}.new`;
+  claimLog(claim, { writeFile, stat });
+  try {
+    const text = readLog(logPath, readFile), line = make(text);
+    if (line === null) { rmSync(claim, { force: true }); return null; }
+    writeFile(claim, insertLogEntry(text, line), 'utf8');
+    rename(claim, logPath);
+    return line;
+  } catch (e) { rmSync(claim, { force: true }); throw e; }
+}
+
 /** Extract concise deduplicated concrete proof references from valid proof comments (never card.status). */
 export function extractProofRefs(brief, report) {
   const refs = [], seen = new Set(), ghUrlIssues = new Set();
@@ -1061,6 +1095,12 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
   const proofsOk = missingPoints.length === 0;
   lines.push(hasProof ? `No finish points. Proof given: ${proof}` : proofsOk ? "Every point has a proof line. Someone else still has to check that they're true." : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
   if (!proofsOk) return { ok: false, card: brief.card.identifier, points: report, missingPoints, text: lines.join('\n') };
+  // Merged isn't in use: a skill sat merged and unused for nine days because nothing asked.
+  if (brief.taskFor.toolWork && !seenInUse([...brief.comments, { body: proof }])) {
+    const why = 'this is a tool, skill or guard, and no line on the card says where it was seen in use. Write one on it, with something that can be opened: "In use: <where, and what you saw>"';
+    lines.push(`CANNOT FINISH: ${why}.`);
+    return { ok: false, card: brief.card.identifier, reason: 'not_in_use', points: report, missingPoints, text: lines.join('\n') };
+  }
 
   const hasLog = depsOverrides.log !== undefined && depsOverrides.log !== null;
   const resolved = resolveProjectLog(brief.projectOutcome.project, deps);
@@ -1132,14 +1172,10 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
     lines.push(`CANNOT WRITE ${resolved.logPath} (${why}). Hand this log line to the project lead to add manually:\n${logLine}`);
     return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'write_error', logPath: resolved.logPath, logLine, reason: why, text: lines.join('\n') };
   };
-  try { deps.writeFile(claim, '', { flag: 'wx' }); } catch (e) { return cannotWrite(e); }
+  try { claimLog(claim, deps); } catch (e) { return cannotWrite(e); }
 
   let currentLog;
-  try {
-    const bytes = deps.readFile(resolved.logPath);
-    currentLog = String(bytes);
-    if (Buffer.isBuffer(bytes) && !Buffer.from(currentLog, 'utf8').equals(bytes)) throw new Error('it is not UTF-8, so rewriting it would damage it');
-  } catch (e) {
+  try { currentLog = readLog(resolved.logPath, deps.readFile); } catch (e) {
     drop();
     const why = e?.code || e?.message || String(e);
     lines.push(`CANNOT LOG ${brief.card.identifier}: could not read ${resolved.logPath} (${why}). Hand this log line to the project lead to add manually:\n${logLine}`);
