@@ -17,6 +17,8 @@
 // with nothing written on it for a day and no such line is put to its holder. Warwick is never chased. It also rings an agent whose
 // @name is in a new card comment, because a comment by itself reaches nobody.
 //
+// GH-526: when a card is done and `brief.mjs finish` accepted it on its issue's own points, it closes the issue, and says which card and who.
+//
 // GH-506: it also tells a PR's builder in Buzz when the tests on it finish, so nobody has to ask or pass it on.
 //
 // It replaces the github-card-sync plugin on live, which had no GitHub key for the private repos, waited for a `card` label,
@@ -26,7 +28,7 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, roomFor, standingFail } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
-import { extractPointProofs, parseSections } from './brief.mjs';
+import { acceptedFinish, extractPointProofs, parseSections } from './brief.mjs';
 import { namedIn, sayWhen, waitsOf } from './waits.mjs';
 
 export const PROJECTS = Object.freeze({ [REPO]: 'Staple Platform', 'FusionOSv2/mabel': 'MABEL', 'FusionOSv2/cap': 'CAP' });
@@ -112,6 +114,41 @@ export function openCards({ issuesByRepo, cards, repos = ISSUE_REPOS }) {
     const top = all.filter(c => { const seen = new Set([c.id]); for (let p = byId.get(c.parentId); p && !seen.has(p.id); p = byId.get(p.parentId)) { seen.add(p.id); if (all.includes(p)) return false; } return true; });
     return top.length === 1 && !twice.has(top[0].identifier ?? top[0].id) ? [{ repo, number, card: top[0] }] : [];
   }));
+}
+
+/** GH-526: closes an open issue whose one card is done, when `brief.mjs finish` accepted that card on the points the issue has now. Anything else stays
+ *  open, and `notes` says why where the finish check did pass. It never closes a card and never opens an issue again. */
+export async function closeIssues({ board, github: gh, issuesByRepo, cards, agents, repos = ISSUE_REPOS, apply = false, log = console.log }) {
+  const closed = [], notes = {};
+  for (const p of planAll({ issuesByRepo, cards, repos }).problems.filter(x => x.kind === 'finished-early' && x.cards.length === 1)) {
+    const ref = refOf(p.repo, p.number), issue = issuesByRepo[p.repo].find(i => i.number === p.number && !i.pull_request), card = cards.find(c => (c.identifier ?? c.id) === p.cards[0]);
+    const points = parseSections(issue.body).finishPoints;
+    if (!points.length || !wantsCard(issue)) continue;
+    try {
+      const comments = (await board.comments(card.id)).filter(c => !c.deletedAt), note = acceptedFinish({ comments, activity: await board.activity(card.id), points });
+      if (!note) continue;
+      const proofs = extractPointProofs(comments, points), under = cards.find(c => { const h = homeOf(c.description, repos); return h?.repo === p.repo && h.number === p.number && !finished.has(c.status); });
+      const pr = Object.keys(REPOS).flatMap(from => gh.prs(from).map(x => ({ from, x }))).find(({ from, x }) => answers(x, from, p));
+      const why = !note.same ? 'the card was finished on other points than the issue has now' : !points.every(x => proofs.get(x.number).valid.length) ? 'a point no longer has its proof on the card'
+        : issue.state_reason === 'reopened' ? 'somebody opened it again after it was closed' : pr ? `${refOf(pr.from, pr.x.number)} for it is still open` : under ? `${under.identifier} for it is still open` : null;
+      if (why) { notes[ref] = `Left open: ${why}`; continue; }
+      if (!apply) { log(`would close ${ref}: ${card.identifier} is finished`); notes[ref] = 'The next pass closes it'; continue; }
+      // Look once more just before closing: somebody may have changed either since they were read.
+      const now = gh.fresh(p.repo, p.number), its = await board.card(card.id);
+      if (now.state !== 'open' || now.state_reason === 'reopened' || now.body !== issue.body || its.status !== 'done') continue;
+      const who = agents.find(a => a.id === note.by)?.name ?? 'an agent';
+      gh.close(p.repo, p.number, `Done. Card ${card.identifier} is finished, and ${points.length === 1 ? 'the finish point here has' : `all ${points.length} finish points here have`} proof on it. Finished by ${who}. (Closed by the board check.)`);
+      issue.state = 'closed'; closed.push(ref); log(`closed ${ref}: ${card.identifier} is finished`);
+    } catch (e) { notes[ref] = 'Left open: something about it could not be read or written this time'; log(`couldn't close ${ref}: ${String(e.message).split('\n')[0].slice(0, 160)}`); }
+  }
+  return { closed, notes };
+}
+/** Is this open PR for that issue? By its title or branch, or any "Part of", "Closes" or "Fixes" in it, not only the first. */
+function answers(pr, from, { repo, number }) {
+  const main = issueRef(pr, from);
+  if (main?.repo === repo && main.number === number) return true;
+  return [...String(pr.body ?? '').matchAll(/\b(?:part of|close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)?(?:#|\/issues\/)(\d+)(?!\d)/gi)]
+    .some(([, r, n]) => Number(n) === number && (r ?? (REPOS[from].ownIssues ? from : REPO)).toLowerCase() === repo.toLowerCase());
 }
 
 /** Which issue a branch is for: gh-<n>-something, in the issue's own repo. */
@@ -315,7 +352,7 @@ const LEAD = 'Marley'; // Who hears what has nobody else to go to, and what is s
 
 /** Everything an audit of issues, cards and projects would find. Pure, and no model reads anything. Each finding says which check, what,
  *  and who it is for: the card's owner, else the project's lead. A card a person holds is for the project's lead too. */
-export function audit({ issuesByRepo, cards, projects, agents, refused = {}, repos = ISSUE_REPOS, now = Date.now() }) {
+export function audit({ issuesByRepo, cards, projects, agents, refused = {}, notes = {}, repos = ISSUE_REPOS, now = Date.now() }) {
   const name = id => agents.find(a => a.id === id)?.name ?? null, project = new Map(projects.map(p => [p.id, p])), found = [];
   const owner = c => name(c.assigneeAgentId), owned = c => Boolean(c.assigneeAgentId || c.assigneeUserId), lead = p => name(p?.leadAgentId);
   const live = cards.filter(c => !finished.has(c.status)), teller = c => (c && owner(c)) ?? lead(project.get(c?.projectId)) ?? LEAD;
@@ -325,7 +362,7 @@ export function audit({ issuesByRepo, cards, projects, agents, refused = {}, rep
   const plan = planAll({ issuesByRepo, cards, repos }), told = new Set(plan.problems.filter(p => p.kind === 'agent-running').flatMap(p => p.cards));
   for (const p of [...plan.problems.filter(x => x.kind !== 'agent-running'), ...plan.actions.map(a => ({ kind: a.type === 'create' ? 'missing' : 'unfinished', repo: a.repo, number: a.number, ...(a.type === 'finish' ? { cards: [a.identifier] } : {}) }))]) {
     for (const id of p.cards ?? []) told.add(id);
-    add('issue', refOf(p.repo, p.number), lineFor(p), p.cards ? teller(cards.find(c => p.cards.includes(c.identifier))) : lead(projects.find(x => x.name === PROJECTS[p.repo])) ?? LEAD);
+    add('issue', refOf(p.repo, p.number), `${lineFor(p)}${notes[refOf(p.repo, p.number)] ? `. ${notes[refOf(p.repo, p.number)]}` : ''}`, p.cards ? teller(cards.find(c => p.cards.includes(c.identifier))) : lead(projects.find(x => x.name === PROJECTS[p.repo])) ?? LEAD);
   }
   for (const c of live) {
     const h = homeOf(c.description, repos), i = h && (issuesByRepo[h.repo] ?? []).find(x => x.number === h.number && !x.pull_request), its = project.get(c.projectId);
@@ -515,9 +552,9 @@ export function reportText({ found, compared: n, offBoard }) {
 const WAITS = ['ended', 'asked', 'lost', 'quiet'];
 /** Tells each finding once to whoever it is for, and once more to Marley if it is still there a day later. Also speaks on the third
  *  failure in a row, and when all is well after either. */
-export function nextStatus(before, { now, error = null, lines = [], found = lines.map(l => ({ key: l, says: l, tell: LEAD })), made = [], finished: done = [], moved = [], labelled = [], fixed = [], refused, left, onMain, testsTold, waitsTold, namesRead, waits: waitsNow }) {
+export function nextStatus(before, { now, error = null, lines = [], found = lines.map(l => ({ key: l, says: l, tell: LEAD })), made = [], finished: done = [], closed = [], moved = [], labelled = [], fixed = [], refused, left, onMain, testsTold, waitsTold, namesRead, waits: waitsNow }) {
   const failures = error ? (before?.failures ?? 0) + 1 : 0, was = before?.findings ?? {}, failing = before?.told === 'failing';
-  const status = { at: now, agreedAt: !error && !found.length ? now : before?.agreedAt ?? null, failures, error, outOfStep: error ? before?.outOfStep ?? [] : found.map(f => f.says).sort(), findings: error ? was : {}, made, finished: done, moved, labelled, fixed,
+  const status = { at: now, agreedAt: !error && !found.length ? now : before?.agreedAt ?? null, failures, error, outOfStep: error ? before?.outOfStep ?? [] : found.map(f => f.says).sort(), findings: error ? was : {}, made, finished: done, closed, moved, labelled, fixed,
     refused: refused ?? before?.refused ?? {}, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], testsTold: testsTold ?? before?.testsTold, waitsTold: waitsTold ?? before?.waitsTold, namesRead: namesRead ?? before?.namesRead, waits: waitsNow ?? before?.waits, told: error && (failing || failures >= 3) ? 'failing' : '' };
   if (error) return { status, post: status.told && !failing ? `Card sync has failed ${failures} times in a row, so the board may be behind GitHub. ${error}` : null };
   const fresh = [], late = [];
@@ -576,7 +613,8 @@ export async function report({ board, github: gh = null, readIssues, refused = {
   if (empty.length) throw new Error(`GitHub listed no issues at all for ${empty.join(', ')}`);
   const cards = await board.cards(), projects = await board.projects(), agents = await board.agents();
   if (!cards.length || !projects.length) throw new Error(`the board listed no ${cards.length ? 'projects' : 'cards'} at all`);
-  return audit({ issuesByRepo, cards: await lookCloser({ board, github: gh, issuesByRepo, cards, agents, repos, ...(now ? { now } : {}) }), projects, agents, refused, repos, ...(now ? { now } : {}) });
+  const { notes } = gh ? await closeIssues({ board, github: gh, issuesByRepo, cards, agents, repos, log: () => {} }) : {};
+  return audit({ issuesByRepo, notes, cards: await lookCloser({ board, github: gh, issuesByRepo, cards, agents, repos, ...(now ? { now } : {}) }), projects, agents, refused, repos, ...(now ? { now } : {}) });
 }
 
 export async function pass({ board, readIssues, github: gh = null, repos = ISSUE_REPOS, apply = false, refused = {}, now, log = console.log }) {
@@ -594,10 +632,11 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
   };
   // Last, so that nothing it can't read holds up the cards themselves.
   const audited = async (cards, projects, agents, refused) => {
+    const { closed, notes } = gh ? await closeIssues({ board, github: gh, issuesByRepo, cards, agents, repos, apply, log }) : {};
     const closer = await lookCloser({ board, github: gh, issuesByRepo, cards, agents, repos, ...(now ? { now } : {}) });
-    return { found: audit({ issuesByRepo, cards: closer, projects, agents, refused, repos, ...(now ? { now } : {}) }).found, closer, agents, issuesByRepo };
+    return { closed, lines: outOfStep(planAll({ issuesByRepo, cards, repos })), found: audit({ issuesByRepo, notes, cards: closer, projects, agents, refused, repos, ...(now ? { now } : {}) }).found, closer, agents, issuesByRepo };
   };
-  if (!apply) return { lines: outOfStep(plan), made: [], finished: [], ...await started(cards), ...await audited(cards, await board.projects(), await board.agents(), refused) };
+  if (!apply) return { made: [], finished: [], ...await started(cards), ...await audited(cards, await board.projects(), await board.agents(), refused) };
   if (create.length > MAX_NEW) throw new Error(`${create.length} new cards in one pass is more than ${MAX_NEW}, so none were made`);
   const projects = await board.projects(), agents = await board.agents(), made = [], done = [];
   for (const a of create) {
@@ -614,7 +653,7 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
   }
   const after = await board.cards(), right = await putRight({ board, cards: after, projects, agents, issuesByRepo, repos, refused, log }), work = await started(after);
   for (const c of after) if (work.moved.includes(c.identifier)) c.status = 'in_progress';
-  return { lines: outOfStep(planAll({ issuesByRepo, cards: after, repos })), made, finished: done, ...right, ...work, ...await audited(after, projects, agents, right.refused) };
+  return { made, finished: done, ...right, ...work, ...await audited(after, projects, agents, right.refused) };
 }
 
 /** When the newest work on a branch that isn't on main was done, or null when main has it all. */
@@ -631,6 +670,14 @@ export function branchReader(open, known = [], room = null) {
     tests: (repo, sha) => ciOn(open(repo), sha),
     /** An issue or a PR, by its number. */
     item(repo, n) { const k = `${repo}#${n}`; if (!items.has(k)) items.set(k, open(repo).get(`issues/${n}`)); return items.get(k); },
+    /** An issue as it is this moment, never one read earlier in the pass. */
+    fresh: (repo, n) => open(repo).get(`issues/${n}`),
+    /** Says why, once, then closes. */
+    close(repo, n, text) {
+      const g = open(repo), at = `repos/${repo}/issues/${n}`;
+      if (!g.list(`issues/${n}/comments`).some(c => c.body === text)) g.write(['api', '-X', 'POST', `${at}/comments`, '-f', `body=${text}`]);
+      g.write(['api', '-X', 'PATCH', at, '-f', 'state=closed', '-f', 'state_reason=completed']);
+    },
     branches: repo => open(repo).list('branches'),
     ahead(repo, sha) {
       if (before.has(sha)) { seen.add(sha); return null; }
