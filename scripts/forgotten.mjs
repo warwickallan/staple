@@ -13,12 +13,15 @@
 // or its approval's id on it. A yes whose card is parked, dropped, quiet or silent about it is listed under whoever asked, and --tell names the card to them, with no words.
 // Open cards whose work has all merged, with nothing said since, come from the board check's last pass. Nothing here closes or changes a card.
 //
-// It reads the chat files on this PC and the board, and changes neither. The list has Warwick's own words in it, so it is
+// Last come lines in our own rules and notes that say something needs Warwick and give no source, and pointers to files that are gone or retired (needs-warwick.mjs, STA-483).
+//
+// It reads the chat files on this PC, those pages and the board, and changes none of them. The list has Warwick's own words in it, so it is
 // written to Marley's folder and nowhere else; the screen shows counts only. Private chats are listed by time and name.
 // Beside the lists, settings.json may hold { "url": the board's address, "names": { "<chat folder>": "<whose chat>" } }.
 //
 // It can't judge. A reply that names some other card hides a request, so the replies that named one are counted by chat
 // at the end of the list; and a remark that needed no card is listed.
+import { execFileSync } from 'node:child_process';
 import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +30,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { STAPLE_ROOM, holderSays } from './board-sync.mjs';
+import { lookThrough } from './needs-warwick.mjs';
 import { buzz } from './programme.mjs';
 
 const OUT = 'C:/Paperclip/Agents/Marley/forgotten', DECISIONS = 'C:/Vault/Decisions', RULES = 'C:/Staple/AGENTS.md', SYNC = 'C:/ClaudeStuff/ClaudeHP/logs/board-sync/status.json';
@@ -215,7 +219,7 @@ const readNotes = dir => readdirSync(dir).filter(f => /^\d{4}-\d{2}-\d{2}.*\.md$
 const time = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')}Z`;
 const clip = (s) => s.length > SHOWN ? `${s.slice(0, SHOWN)}… (${s.length} characters in all)` : s;
 
-export function report({ chats, unread, board, boardError, orders = null, ordersError = 'it was not asked for', answers = null, answersError = ordersError, yeses = null, yesesError = ordersError, merged = null, waits = null, now, hours }) {
+export function report({ chats, unread, board, boardError, orders = null, ordersError = 'it was not asked for', answers = null, answersError = ordersError, yeses = null, yesesError = ordersError, merged = null, waits = null, pages = null, pagesError = 'it was not asked for', now, hours }) {
   const missed = chats.flatMap(c => c.asks.filter(a => !a.card && enough(a.words)).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
   const all = chats.flatMap(c => c.asks), short = all.filter(a => !a.card && !enough(a.words)).length, named = all.filter(a => a.card).length;
   const several = chats.flatMap(c => c.asks.filter(a => a.cards?.size === 1 && a.wants > 1).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
@@ -239,6 +243,11 @@ export function report({ chats, unread, board, boardError, orders = null, orders
       : ['', '## All its work has merged, and nothing said since', "NOT known: the board check's last pass has no list of them."]),
     ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on}, looked at again ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
       : ['', '## Waits set more than a day ahead', "NOT known: the board check's last pass has no list of waits."]),
+    ...(pages ? [
+      ...part("Says something needs Warwick, with no source beside it (its owner adds the source, or takes the line out)", pages.needs.map(x => `- ${x.where}:${x.line} (${x.owner}): ${PRIVATE.test(x.owner) ? '(words left out)' : clip(x.says)}`), 'None.'),
+      ...part('Points to a file that is gone or retired', pages.dead.map(x => `- ${x.where}:${x.line} (${x.owner}): ${x.path} ${x.why}`), 'None.'),
+      ...(pages.unread.length ? part('Rules and notes that could not be read', pages.unread.map(x => `- ${x.where}: ${x.why}`)) : []),
+    ] : ['', '## Says something needs Warwick, with no source beside it', `NOT checked: ${pagesError}`]),
     ...(board ? [
       ...part(`In progress, nothing for ${STILL_DAYS} days`, board.still.map(c => card(c, ` (last moved ${time(c.moved)})`)), 'None.'),
       ...part('Blocked', [...board.blocked].sort((a, b) => onPerson(b) - onPerson(a)).map(c => card(c, on(c))), 'None.'),
@@ -250,7 +259,7 @@ export function report({ chats, unread, board, boardError, orders = null, orders
   return { text, asked: all.length, missed: missed.length, several: several.length };
 }
 
-export async function main(argv, { root = join(homedir(), '.claude', 'projects'), out = OUT, now = Date.now(), fetchImpl = fetch, env = process.env, say = console.log, decisions = DECISIONS, rules = RULES, sync = SYNC, post = null } = {}) {
+export async function main(argv, { root = join(homedir(), '.claude', 'projects'), out = OUT, now = Date.now(), fetchImpl = fetch, env = process.env, say = console.log, decisions = DECISIONS, rules = RULES, sync = SYNC, post = null, look = null } = {}) {
   const { flags, words } = parseArgs(argv, ['key', 'hours', 'tell']);
   const hours = Number(flags.hours ?? 24);
   if (words.length || !(hours > 0 && hours <= 24 * 14) || (flags.tell !== undefined && !/^[A-Za-z][A-Za-z0-9-]*$/.test(flags.tell))) throw new Error('usage: forgotten.mjs --key <your board key file> [--hours 24] [--tell <your own name>]');
@@ -278,7 +287,9 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
       try { yeses = await yesesAdrift({ notes: readNotes(decisions), approvals, agents, cards, comments, whole, cardsOf, waits, now }); } catch (e) { yesesError = e.message; }
     } catch (e) { answersError = e.message; yesesError = e.message; }
   } catch (e) { boardError = e.message; ordersError = e.message; answersError = e.message; yesesError = e.message; }
-  const r = report({ chats, unread, board, boardError, orders, waits, ordersError, answers, answersError, yeses, yesesError, merged, now, hours });
+  let pages = null, pagesError;
+  if (look) try { pages = look(new Set(readNotes(decisions).map(n => n.id))); } catch (e) { pagesError = e.message; }
+  const r = report({ chats, unread, board, boardError, pages, pagesError, orders, waits, ordersError, answers, answersError, yeses, yesesError, merged, now, hours });
   mkdirSync(out, { recursive: true });
   const to = join(out, `${new Date(now).toISOString().slice(0, 16).replace(':', '')}.md`);
   writeFileSync(to, r.text);
@@ -290,9 +301,10 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
     // Whoever asked hears which card and which yes, by its time. The words stay in the list.
     if (yeses?.found.length) send(`Warwick said yes to these, and the job could be lost. Put it right on the card:\n\n${[...new Set(yeses.found.map(y => y.by))].map(by => `@${by}\n${yeses.found.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (yes of ${time(y.at)})`).join('\n')}`).join('\n\n')}`);
   }
-  return board && orders && answers && yeses && !unread.length ? 0 : 1;
+  return board && orders && answers && yeses && !unread.length && (!look || (pages && !pages.unread.length)) ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { console.error(`forgotten: ${e.message}`); process.exitCode = 2; });
+  const look = notes => lookThrough({ vault: 'C:/Vault', agents: 'C:/Paperclip/Agents', notes, github: args => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }) });
+  main(process.argv.slice(2), { look }).then((code) => { process.exitCode = code; }, (e) => { console.error(`forgotten: ${e.message}`); process.exitCode = 2; });
 }
