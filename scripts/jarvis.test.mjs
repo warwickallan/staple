@@ -1401,6 +1401,39 @@ print(json.dumps({
   assert.equal(res.saved_setting, '/srv/fusion/brain');
 });
 
+test("jarvis setup: Staple's Brain is told where Warwick's decisions are, and only when a folder is given (GH-321)", () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from profile_config import apply_jarvis_profile_settings as apply
+import setup
+
+brain = "/srv/fusion/brain"
+env = lambda cfg, name="staple_brain": cfg["mcp_servers"][name]["env"]
+plain = apply(None, staple_brain_dir=brain)
+given = apply(plain, decisions_dir=" /srv/example/Decisions ")
+by_hand = apply(None, staple_brain_dir=brain)
+env(by_hand)["DECISIONS_DIR"] = "/srv/by-hand"
+with tempfile.TemporaryDirectory() as d:
+    r = setup.install_jarvis(Path(d), backup=False, staple_brain_dir=brain, decisions_dir="/srv/example/Decisions")
+    r = setup.install_jarvis(Path(d), backup=False)
+    again = setup.load_yaml_file(Path(r["config_path"]))
+print(json.dumps({
+    "plain": env(plain), "given": env(given), "warwick": env(given, "warwick_brain"), "again": env(again),
+    "by_hand": env(apply(by_hand)), "changed": env(apply(given, decisions_dir="/srv/other")), "off": env(apply(given, decisions_dir="")),
+}))
+`);
+  const key = { STAPLE_BRAIN_KEY_FILE: '${STAPLE_BRAIN_KEY_FILE}' };
+  assert.deepEqual(res.plain, key);
+  assert.deepEqual(res.given, { ...key, DECISIONS_DIR: '/srv/example/Decisions' });
+  assert.deepEqual(res.warwick, { WARWICK_BRAIN_KEY_FILE: '${WARWICK_BRAIN_KEY_FILE}' }, "Warwick's own Brain never gets it");
+  assert.deepEqual(res.again, res.given, 'setting up again keeps it');
+  assert.deepEqual(res.by_hand, { ...key, DECISIONS_DIR: '/srv/by-hand' }, 'one put in by hand is kept');
+  assert.deepEqual(res.changed, { ...key, DECISIONS_DIR: '/srv/other' });
+  assert.deepEqual(res.off, key, 'an empty one takes it out');
+});
+
 test('jarvis gui: Sources panel shows what the Brain tool returned (live & reload), and none when no Brain tool ran', { skip: SCREEN_SKIP }, async () => {
   const py = runPythonTest(`
 import asyncio, json, sqlite3, sys, tempfile

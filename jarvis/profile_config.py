@@ -34,6 +34,7 @@ def apply_jarvis_profile_settings(
     existing: dict[str, Any] | None,
     *,
     staple_brain_dir: str | None = None,
+    decisions_dir: str | None = None,
 ) -> dict[str, Any]:
     """Return a copy of *existing* config.yaml with JARVIS v1 rules applied.
 
@@ -114,6 +115,12 @@ def apply_jarvis_profile_settings(
                 if args and str(args[0]).endswith("src/bin/ask-staple-mcp.mjs"):
                     brain_dir = str(Path(str(args[0])).parents[2])
                     break
+    # Where Warwick's decisions are on this machine, so Staple's Brain can put them first. None keeps what is set; "" takes it out.
+    if decisions_dir is None:
+        old = (cfg.get("mcp_servers") or {}).get("staple_brain")
+        old_env = old.get("env") if isinstance(old, dict) else None
+        decisions_dir = old_env.get("DECISIONS_DIR") if isinstance(old_env, dict) else None
+    decisions_dir = str(decisions_dir or "").strip()
     if brain_dir:
         mcp_servers = cfg.setdefault("mcp_servers", {})
         if not isinstance(mcp_servers, dict):
@@ -126,6 +133,8 @@ def apply_jarvis_profile_settings(
             "env": {"STAPLE_BRAIN_KEY_FILE": "${STAPLE_BRAIN_KEY_FILE}"},
             "tools": {"include": ["ask"]},
         }
+        if decisions_dir:
+            mcp_servers["staple_brain"]["env"]["DECISIONS_DIR"] = decisions_dir
         mcp_servers["warwick_brain"] = {
             "command": "node",
             "args": [script_path],

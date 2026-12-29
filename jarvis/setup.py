@@ -55,6 +55,7 @@ def install_jarvis(
     write_soul: bool = False,
     backup: bool = True,
     staple_brain_dir: str | None = None,
+    decisions_dir: str | None = None,
 ) -> dict[str, str]:
     hermes_home = Path(hermes_home)
     hermes_home.mkdir(parents=True, exist_ok=True)
@@ -77,7 +78,7 @@ def install_jarvis(
         backup_path = str(bp)
 
     existing = load_yaml_file(cfg_path)
-    updated = apply_jarvis_profile_settings(existing, staple_brain_dir=staple_brain_dir)
+    updated = apply_jarvis_profile_settings(existing, staple_brain_dir=staple_brain_dir, decisions_dir=decisions_dir)
     save_yaml_file(cfg_path, updated)
 
     # 3. Optional SOUL.md copy (guarded behind --write-soul).
@@ -111,6 +112,11 @@ def main() -> int:
         default=os.environ.get("STAPLE_BRAIN_DIR") or None,
         help="Path to FusionOSv2/brain checkout for staple_brain MCP",
     )
+    ap.add_argument(
+        "--decisions-dir",
+        default=None,
+        help="Folder of Warwick's decisions that this account can open; staple_brain then puts them first. Left out: keep what is set. Empty: take it out",
+    )
     args = ap.parse_args()
 
     res = install_jarvis(
@@ -118,6 +124,7 @@ def main() -> int:
         write_soul=args.write_soul,
         backup=not args.no_backup,
         staple_brain_dir=args.staple_brain_dir,
+        decisions_dir=args.decisions_dir,
     )
     for k, v in res.items():
         if v:
