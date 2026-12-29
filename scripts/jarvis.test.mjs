@@ -2185,6 +2185,7 @@ async def main():
             hermes_home=td,
             webapp_url=f"http://127.0.0.1:{http_port}",
             ws_upstream_url=f"ws://127.0.0.1:{ws_port}",
+            voice_url="http://127.0.0.1:9/v1", ears_url="http://127.0.0.1:9/v1", card_url="",   # never the real ones: on the Beast they'd load and speak
             auth_checker=lambda r: True,
         )
         @app.get("/_test_calls")
@@ -3827,7 +3828,7 @@ with tempfile.TemporaryDirectory() as d:
 });
 
 // The real page's script on a small made-up document, with a made-up server behind it.
-async function openPage393({ hash = '', refuse = '', sound = null, shorten = {}, questions, nav } = {}) {
+async function openPage393({ hash = '', refuse = '', sound = null, shorten = {}, questions, nav, wake, doc = {} } = {}) {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   const els = {}, calls = [], fetched = [], socks = [];
@@ -3862,6 +3863,7 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {},
     fetched.push(url);
     if (sound && url.endsWith('/voice/tts')) return sound.answer(JSON.parse(opts.body).text, opts.signal);
     const id = (url.match(/^\/jarvis-api\/chats\/(.+)$/) || [])[1];
+    if (wake && url === '/jarvis-api/voice/wake') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => wake() };
     if (questions && url === '/jarvis-api/questions') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => questions() };
     const body = url === '/jarvis-api/chats' ? { chats, error: '' } : id ? chatOf(id)
       : url === '/jarvis-api/state' ? moved ? { active_brain: chatOf(moved).brain, thread: { session_id: moved, messages: chatOf(moved).messages } } : { active_brain: 'Claude', thread: { session_id: 'now', messages: [{ role: 'user', text: 'Question today' }, { role: 'assistant', text: 'Claude: Answer today.', brain: 'Claude' }] } }
@@ -3885,7 +3887,7 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {},
   }
   const location = { protocol: 'http:', host: 'x', pathname: '/', search: '', hash };
   const history = { replaceState: (a, b, url) => { location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; } };
-  const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => new El(), createElementNS: () => new El(), body: new El() };
+  const document = Object.assign(doc, { visibilityState: doc.visibilityState ?? 'visible', addEventListener: doc.addEventListener ?? (() => {}), getElementById: $, createElement: () => new El(), createElementNS: () => new El(), body: new El() });
   const window = { addEventListener() {}, innerWidth: 1200, AudioContext: sound?.AudioContext };
   const wait = () => new Promise((r) => setTimeout(r, 40));
   new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, window, fetch, WebSocket, location, history, nav ?? sound?.navigator ?? navigator);
@@ -5488,4 +5490,155 @@ test('jarvis gui: STA-275 none waiting, and a board that cannot be read, each sa
   assert.equal(label, 'Waiting');
   assert.match(text, /Couldn't read your questions/);
   assert.doesNotMatch(text, /Nothing is waiting/);
+});
+
+test('jarvis gui: STA-391 the voice and ears are woken early only when the card has room and nothing else wants it', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, socket, sys, tempfile, threading, time
+from pathlib import Path
+import httpx, uvicorn
+from fastapi import FastAPI, Request
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+servers = []
+def serve(app):
+    p = port(); srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=p, log_level="critical"))
+    t = threading.Thread(target=srv.run, daemon=True); t.start(); servers.append((srv, t))
+    while not srv.started: time.sleep(0.02)
+    return f"http://127.0.0.1:{p}"
+
+READY = {"state": "ready", "game_started": None, "turn": None, "waiting": [], "free_mib": 10330, "spare_mib": 1500}
+now = {"card": READY, "voice": False, "ears": False, "slow": 0}
+asked = []
+card, voice, ears = FastAPI(), FastAPI(), FastAPI()
+@card.get("/card")
+def get_card(): return now["card"]
+@voice.get("/health")
+def vh(): return {"ok": True, "loaded": now["voice"]}
+@voice.post("/warm")
+def warm(): asked.append("voice"); time.sleep(now["slow"]); return {"ok": True}
+@ears.get("/health")
+def eh(): return {"ok": True, "loaded": now["ears"]}
+@ears.post("/v1/audio/transcriptions")
+async def hear(req: Request):
+    f = (await req.form())["file"]; b = await f.read(); asked.append("ears"); now["sound"] = [b[:4].decode(), any(b[44:])]
+    return {"text": ""}
+
+with tempfile.TemporaryDirectory() as d:
+    home = Path(d); (home / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    v, e, c = serve(voice) + "/v1", serve(ears) + "/v1", serve(card) + "/card"
+    make = lambda **k: serve(create_app(hermes_home=home, webapp_url="http://127.0.0.1:9", ws_upstream_url="ws://127.0.0.1:9", **{"voice_url": v, "ears_url": e, "card_url": c, **k}, auth_checker=lambda r: "signed-out" not in r.headers))
+    screen, out, again = make(), {}, []
+    def go(name, base=screen, headers={}, wait=0.4, **k):
+        now.update({"card": READY, "voice": False, "ears": False, "slow": 0}); now.update(k); asked.clear()
+        t = time.time(); r = httpx.post(base + "/jarvis-api/voice/wake", headers=headers, timeout=20)
+        took = time.time() - t; time.sleep(wait)
+        out[name] = [r.status_code, r.json().get("woken"), sorted(asked)]
+        if r.json().get("again"): again.append(name)
+        return took
+    go("room")
+    out["silence"] = now["sound"]
+    go("resting", card={**READY, "state": "resting"})
+    for name, change in {"a game": {"state": "game"}, "a game just started": {"game_started": 5}, "a job": {"state": "job"}, "a turn": {"turn": "x"}, "someone waiting": {"waiting": ["x"]},
+        "loading": {"state": "loading"}, "short": {"state": "jarvis"}, "not known": {"state": "unknown"}, "just too little room": {"free_mib": 8299}, "free not known": {"free_mib": None}, "spare not known": {"spare_mib": None}}.items():
+        go(name, card={**READY, **change})
+    go("just enough room", card={**READY, "free_mib": 8300})
+    go("both there, card full", card={**READY, "free_mib": 1500}, voice=True, ears=True)
+    go("only ears to load", card={**READY, "free_mib": 2400}, voice=True)
+    go("nonsense from the gate", card=[1])
+    go("no gate named", base=make(card_url=""))
+    go("gate down", base=make(card_url="http://127.0.0.1:9/card"))
+    go("voice down", base=make(voice_url="http://127.0.0.1:9/v1"))
+    go("signed out", headers={"signed-out": "1"})
+    go("another site", headers={"origin": "https://elsewhere.example"})
+    out["again"] = sorted(again)
+    out["took"] = go("slow load", slow=1.5, wait=0)
+    now["card"] = {**READY, "free_mib": 5000}   # the load has begun to fill the card
+    r = httpx.post(screen + "/jarvis-api/voice/wake", timeout=20).json(); time.sleep(1.8)
+    out["second page"] = [r["woken"], asked.count("voice")]
+    now.update({"card": READY, "slow": 1}); asked.clear()
+    pages = [threading.Thread(target=httpx.post, args=(screen + "/jarvis-api/voice/wake",), kwargs={"timeout": 20}) for _ in range(6)]
+    for x in pages: x.start()
+    for x in pages: x.join()
+    time.sleep(1.3); out["six at once"] = sorted(asked)
+    for srv, t in servers: srv.should_exit = True
+    for srv, t in servers: t.join(10)
+    print(json.dumps(out))
+`);
+  const both = [200, true, ['ears', 'voice']], none = [200, false, []];
+  for (const k of ['room', 'resting', 'just enough room', 'both there, card full', 'only ears to load']) assert.deepEqual(res[k], both, k);
+  for (const k of ['a game', 'a game just started', 'a job', 'a turn', 'someone waiting', 'loading', 'short', 'not known', 'just too little room', 'free not known', 'spare not known', 'nonsense from the gate', 'no gate named', 'gate down', 'voice down']) assert.deepEqual(res[k], none, k);
+  assert.deepEqual(res.again, ['gate down', 'loading', 'nonsense from the gate', 'not known', 'voice down'], 'worth asking again soon: never for a game, a job or a full card');
+  assert.deepEqual(res.silence, ['RIFF', false], 'the ears are woken with silence, not anything said');
+  assert.deepEqual([res['signed out'][0], res['signed out'][2]], [401, []]);
+  assert.deepEqual([res['another site'][0], res['another site'][2]], [403, []]);
+  assert.ok(res.took < 1, `the page is answered at once (${res.took} s)`);
+  assert.deepEqual(res['second page'], [true, 1], 'two pages share one load');
+  assert.deepEqual(res['six at once'], ['ears', 'voice'], 'pages opened together too');
+});
+
+test('jarvis gui: STA-391 the page wakes the voice when it is opened or looked at again, and asks again at Talk or a message if it could not', async () => {
+  const wakes = (p) => p.fetched.filter((u) => u === '/jarvis-api/voice/wake').length;
+  const watched = () => { const heard = []; return { heard, doc: { addEventListener: (k, fn) => { if (k === 'visibilitychange') heard.push(fn); } } }; };
+  const realNow = Date.now; let ahead = 0; Date.now = () => realNow() + ahead;
+  try {
+    const a = watched(), p = await openPage393({ wake: () => ({ woken: true }), doc: a.doc });
+    assert.equal(wakes(p), 1, 'on opening');
+    a.heard.forEach((fn) => fn()); await p.wait(); await p.say('Hello');
+    assert.equal(wakes(p), 1, 'not again for a while');
+    ahead = 6 * 60000; await p.say('Still there?');
+    assert.equal(wakes(p), 2, 'after a pause, a message does it');
+    ahead = 12 * 60000; a.doc.visibilityState = 'hidden'; a.heard.forEach((fn) => fn()); await p.wait();
+    assert.equal(wakes(p), 2, 'never for a page nobody is looking at');
+    a.doc.visibilityState = 'visible'; a.heard.forEach((fn) => fn()); await p.wait();
+    assert.equal(wakes(p), 3, 'looked at again');
+
+    const no = await openPage393({ wake: () => ({ woken: false }) });
+    assert.equal(wakes(no), 1);
+    no.$('btnTalkStop').onclick(); await no.wait();
+    assert.equal(wakes(no), 2, 'Talk asks again');
+
+    const b = watched(); b.doc.visibilityState = 'hidden';
+    const back = await openPage393({ wake: () => ({ woken: true }), doc: b.doc });
+    assert.equal(wakes(back), 0, 'opened behind something else');
+
+    const bad = await openPage393({ wake: () => { throw new Error('made up'); } });
+    assert.match(bad.thread(), /Answer today/);
+    assert.doesNotMatch(bad.thread(), /made up/);
+  } finally { Date.now = realNow; }
+});
+
+test('jarvis gui: STA-391 the page asks again by itself, four times at most, while the card is loading or not known', async () => {
+  const wakes = (p) => p.fetched.filter((u) => u === '/jarvis-api/voice/wake').length;
+  const real = [globalThis.setTimeout, globalThis.clearTimeout], GAPS = [10000, 20000, 40000, 80000];
+  let held = [];
+  globalThis.setTimeout = (fn, ms, ...a) => { if (![...GAPS, 160000].includes(ms)) return real[0](fn, ms, ...a); const t = { fn, ms }; held.push(t); return t; };
+  globalThis.clearTimeout = (t) => { if (held.includes(t)) held = held.filter((x) => x !== t); else real[1](t); };
+  const next = async (p) => { const t = held.shift(); t.fn(); await p.wait(); return t.ms; };
+  try {
+    const p = await openPage393({ wake: () => ({ woken: false, again: true }) });
+    const gaps = []; while (held.length && gaps.length < 9) gaps.push(await next(p));
+    assert.deepEqual(gaps, GAPS);
+    assert.equal(wakes(p), 5, 'then it stops');
+    await p.say('Hello');
+    assert.deepEqual([wakes(p), held.map((t) => t.ms)], [6, [10000]], 'a message starts it afresh');
+    await p.say('Hello again');
+    assert.deepEqual([wakes(p), held.map((t) => t.ms)], [7, [10000]], 'one wait at a time');
+
+    held = []; let now = { woken: false, again: true };
+    const ok = await openPage393({ wake: () => now });
+    now = { woken: true }; await next(ok);
+    assert.deepEqual([wakes(ok), held.length], [2, 0], 'done once it has worked');
+
+    const no = await openPage393({ wake: () => ({ woken: false, again: false }) });
+    assert.deepEqual([wakes(no), held.length], [1, 0], 'a game, a job or a full card: it waits for him');
+
+    const doc = {}, away = await openPage393({ wake: () => ({ woken: false, again: true }), doc });
+    doc.visibilityState = 'hidden'; await next(away);
+    assert.deepEqual([wakes(away), held.length], [1, 0], 'never for a page nobody is looking at');
+  } finally { [globalThis.setTimeout, globalThis.clearTimeout] = real; }
 });
