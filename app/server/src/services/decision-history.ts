@@ -53,7 +53,7 @@ const HISTORY_OUTCOME_LABELS: Record<string, string> = {
 
 /** Approval labels by status (PAP-749 plan §3: approvals in history). */
 const APPROVAL_OUTCOME_LABELS: Record<string, string> = {
-  approved: "Approved", rejected: "Rejected", revision_requested: "Revision requested", cancelled: "Cancelled",
+  approved: "Approved", rejected: "Rejected", revision_requested: "Passed back", cancelled: "Cancelled",
 };
 
 /** History outcome filters that read `result.outcome`, not the status. */
@@ -120,6 +120,7 @@ export function decisionHistoryAction(row: { status: string; resolvedByUserId: s
 
 
 export function interactionHistoryLabel(row: { kind: string; status: string; result: unknown; resolvedByUserId: string | null }) {
+  if (readRecordValue(row.result, "passedBack") === true) return "Passed back";
   const resultOutcome = readRecordValue(row.result, "outcome");
   const outcome = typeof resultOutcome === "string" ? resultOutcome : row.status;
   const key = outcome === "withdrawn" && row.resolvedByUserId ? "withdrawn_by_user" : outcome;

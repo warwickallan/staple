@@ -559,7 +559,7 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       expect((await s.answer({ id, wording: await wordingOf(id), choice: "choice_1" })).status).toBe(200);
     });
 
-    it("its key does nothing else: no list, no approval, no phone answer; and a phone's key isn't a screen's", async () => {
+    it("its key does nothing else: no list, no approval, no phone answer, no passing back; and a phone's key isn't a screen's", async () => {
       const id = (await ask(SMALL)).body.id;
       const wording = await wordingOf(id);
       const s = await screen();
@@ -567,6 +567,7 @@ describeDb("GH-409 questions for the owner, both ways", () => {
       expect((await s.send("get", "/api/phone/feed")).status).toBe(403);
       expect((await s.send("post", "/api/phone/decide", { id: other.id, decision: "approve" })).status).toBe(403);
       expect((await s.send("post", "/api/phone/answer", { id, wording, choice: "choice_1" })).status).toBe(403);
+      expect((await s.send("post", "/api/phone/pass-back", { kind: "question", id, wording })).status).toBe(403);
       expect((await approvalService(db).getById(other.id))!.status).toBe("pending");
       expect(await open()).toEqual([id]);
       // An older server knows nothing of screens. It reads these two columns as keys, and neither is one.

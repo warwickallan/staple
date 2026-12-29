@@ -116,7 +116,7 @@ npx paperclipai approval approve <approval-id> [--decision-note "..."]
 # Reject
 npx paperclipai approval reject <approval-id> [--decision-note "..."]
 
-# Request revision
+# Pass back to the agent who asked
 npx paperclipai approval request-revision <approval-id> [--decision-note "..."]
 
 # Resubmit

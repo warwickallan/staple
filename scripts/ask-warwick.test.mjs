@@ -120,3 +120,57 @@ test('the asker is told which screen an answer came through, and nothing extra w
   assert.ok(messageFor(via).startsWith("@BeastLLM Warwick answered your question on STA-1, through JARVIS's screen.\n"));
   assert.ok(messageFor(answered()).startsWith('@BeastLLM Warwick answered your question on STA-1.\n'));
 });
+
+// GH-504: passed back.
+const passed = (over = {}) => q({ state: 'closed', passedBack: true, why: 'wtf you talking about lol', closedAt: iso(T0), ...over });
+const approval = (over = {}) => passed({ id: 'a1', approval: true, card: 'STA-2', question: 'May I switch it on?', ...over });
+function both(questions, approvals) {
+  const w = { questions, approvals, posts: [], notes: null };
+  const read = name => async () => { if (!w[name]) throw new Error(`board ${name}: HTTP 503`); return w[name]; };
+  w.pass = at => carry({ now: at, apply: true, before: w.notes, log: () => {}, save: s => { w.notes = structuredClone(s); }, board: { waiting: read('questions'), passedBack: read('approvals') }, say: t => { w.posts.push(t); } });
+  return w;
+}
+
+test('the asker is told once that a question or an approval was passed back, with the reason word for word, and Marley is not alarmed', async () => {
+  const w = both([passed()], [approval({ why: 'Passed back, no reason given' })]);
+  await w.pass(T0 + MIN);
+  assert.equal(w.posts.length, 2);
+  assert.ok(w.posts[0].startsWith('@BeastLLM ')); assert.ok(w.posts[0].includes('\nwtf you talking about lol\n')); assert.ok(w.posts[0].includes('Can it go live?')); assert.ok(w.posts[0].includes('--again q1'));
+  assert.ok(w.posts[1].includes('\nPassed back, no reason given\n')); assert.ok(w.posts[1].includes('May I switch it on?')); assert.ok(w.posts[1].includes('again a1 --title'));
+  for (const said of w.posts) { assert.match(said, /isn't a yes or a no/); assert.ok(!/answered/.test(said)); }
+  await w.pass(T0 + 20 * MIN); await w.pass(T0 + 90 * MIN);
+  assert.equal(w.posts.length, 2); assert.equal(check(w.notes, T0 + 90 * MIN), null);
+});
+
+test('an approval passed back a second time is told again, and one unreadable list never forgets what the other was told', async () => {
+  const w = both([], [approval()]);
+  await w.pass(T0 + MIN); w.approvals = null; await w.pass(T0 + 2 * MIN);
+  w.approvals = [approval()]; await w.pass(T0 + 3 * MIN); assert.equal(w.posts.length, 1);
+  w.approvals = [approval({ closedAt: iso(T0 + 5 * MIN), why: 'Still no' })]; await w.pass(T0 + 6 * MIN);
+  assert.equal(w.posts.length, 2); assert.ok(w.posts[1].includes('Still no'));
+});
+
+test('a private card\'s question and reason are never said in Buzz when it is passed back', () => {
+  for (const said of [messageFor(passed({ private: true })), messageFor(approval({ private: true }))]) { assert.ok(!/lol|go live|switch it on/.test(said)); assert.match(said, /The card is private/); }
+});
+
+test('passed-back approvals are read with their asker, card and reason; asking again and withdrawing go to the right place', async () => {
+  const calls = [], me = { id: 'a', companyId: 'co' };
+  const row = { id: 'a1', type: 'request_board_approval', requestedByAgentId: 'a', payload: { title: 'Old words', summary: 'Old', risks: ['r'] }, decisionNote: null, decidedAt: iso(T0), createdAt: iso(T0 - MIN) };
+  const replies = { '/agents/me': me, '/companies/co/approvals?status=revision_requested': [row, { ...row, id: 'a2', requestedByAgentId: 'b' }, { ...row, id: 'a3', requestedByAgentId: null }], '/companies/co/agents': [{ id: 'a', name: 'Keel' }], '/companies/co/owner-questions': { questions: [] },
+    '/approvals/a1/issues': [{ identifier: 'STA-2', visibility: 'private' }], '/approvals/a2/issues': [], '/approvals/a1': row };
+  const fetchImpl = async (url, init) => { const path = url.slice('http://b/api'.length); calls.push([init.method, path, init.body]); return new Response(JSON.stringify(init.method === 'GET' ? replies[path] : {}), { status: 200 }); };
+  const boardFor = () => client({ base: 'http://b', token: 'k', fetchImpl }), said = [], log = t => said.push(t);
+  const all = await boardFor().passedBack();
+  assert.deepEqual(all.map(a => [a.id, a.card, a.private, a.askedBy.name, a.question, a.why]), [['a1', 'STA-2', true, 'Keel', 'Old words', 'Passed back, no reason given'], ['a2', 'no card', false, undefined, 'Old words', 'Passed back, no reason given']]);
+  await run(['waiting', '--as', 'Keel'], { boardFor, log }); assert.match(said[0], /a1 on STA-2[\s\S]*Passed back at/); assert.ok(!said[0].includes('a2'));
+  await run(['again', 'a1', '--title', 'New words', '--summary', 'New', '--as', 'Keel'], { boardFor, log });
+  assert.deepEqual(calls.at(-1), ['POST', '/approvals/a1/resubmit', JSON.stringify({ payload: { title: 'New words', summary: 'New', risks: ['r'] } })]);
+  await run(['withdraw', 'a1', 'Settled', '--as', 'Keel'], { boardFor, log });
+  assert.deepEqual(calls.at(-1), ['POST', '/approvals/a1/cancel', '{"reason":"Settled"}']);
+  await assert.rejects(run(['again', 'a1', '--title', 'Only a title', '--as', 'Keel'], { boardFor, log }), /new words/);
+});
+
+test('asking a question again names the one that was passed back', () => {
+  assert.equal(questionFrom({ card: 'STA-1', question: 'Q', choice: ['A', 'B'], pick: '1', because: 'x', again: 'q1' }).again, 'q1');
+});

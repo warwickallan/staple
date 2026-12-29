@@ -8,7 +8,7 @@ ENFORCED (not requested):
   remote is removed so `git push` has nowhere to go. Nothing outside C:\HB\jobs\<job> is ever written (a live
   sentinel is checked). aider runs with --no-auto-commits and a scrubbed env (no cloud keys; local ollama only).
 - Edits outside the scope globs (or inside out_of_scope) are REVERTED before the patch is produced and listed.
-- Deferred when a game is running or Ollama is down.
+- Deferred when Ollama is down.
 - Receipt is NUMBERS + changed paths + accept exit code only (no transcript, no accept tail) -> no repo text leaves.
 
 Run: python hb_runner.py   (foreground; register as the scheduled task Beast-HoneyBadger-Runner)
@@ -48,13 +48,12 @@ OLLAMA = os.environ.get("SKY_EMBED_URL", "http://127.0.0.1:11434")
 # HB_AIDER exists so the kill-abort test can substitute a stub that simply sleeps, and assert the abort
 # without spending a GPU-bound model run. Default is unchanged.
 AIDER = os.environ.get("HB_AIDER") or os.path.join(os.environ["USERPROFILE"], ".local", "bin", "aider.exe")
-VERSION = "2026-12-23o-reason"   # bumped on every deploy so /health proves what's live
+VERSION = "2026-12-29a-no-guard"   # bumped on every deploy so /health proves what's live
 JOB_TIMEOUT = 1800          # 30-min hard cap for the aider step
 ACCEPT_TIMEOUT = int(os.environ.get("HB_ACCEPT_TIMEOUT", "150"))   # per accept run; hard tree-kill on hang (baseline+after <= 5 min)
 # Live files that must never change during a job, separated by ; on Windows. /health says how many are watched, so an
 # install that forgot them shows.
 SENTINELS = [p for p in os.environ.get("HB_SENTINELS", "").split(os.pathsep) if p]
-GAME_RE = re.compile(r"RainbowSix|Siege|RocketLeague|Fortnite|EpicGames", re.I)
 
 os.makedirs(JOBS, exist_ok=True)
 _jobs = {}                  # job_id -> dict(state, receipt, patch_path, ...)
@@ -148,44 +147,12 @@ def _key():
     return txt or None
 
 
-GUARD_STATE = r"C:\AI\state\guard-state.json"   # written every ~5 s by the game guard (one source of truth, 26 Oct)
-
-
-def guard_state():
-    """The game guard's published decision, or None when missing/stale (> 30 s)."""
-    try:
-        if time.time() - os.path.getmtime(GUARD_STATE) > 30:
-            return None
-        with open(GUARD_STATE, encoding="utf-8-sig") as f:
-            return json.load(f)
-    except Exception:
-        return None
-
-
-def gaming():
-    st = guard_state()
-    if st is not None:
-        return bool(st.get("gaming"))
-    try:   # fallback when the guard isn't publishing: the old process-name check
-        out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=10).stdout
-        return bool(GAME_RE.search(out))
-    except Exception:
-        return False
-
-
 def ollama_up():
     try:
         with urllib.request.urlopen(f"{OLLAMA}/api/version", timeout=5) as r:
             return r.status == 200
     except Exception:
         return False
-
-
-def gate():
-    st = guard_state()
-    return {"gaming": gaming(), "ollama_up": ollama_up(),
-            "remote_block": (bool(st.get("remote_block")) if st is not None else None),
-            "source": "guard" if st is not None else "tasklist"}
 
 
 def installed_models():
@@ -283,8 +250,6 @@ def ask_for_card(job_id, model):
             return card_busy(model)
         if told["go"]:
             return None
-        if told["why"] == "a game is on":
-            break
         time.sleep(1)
     return told["why"]
 
@@ -928,7 +893,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self._send(200, {"ok": True, "version": VERSION, "model": MODEL, "tool": TOOL, "gate": gate(), "sentinels": len(SENTINELS),
+            return self._send(200, {"ok": True, "version": VERSION, "model": MODEL, "tool": TOOL, "gate": {"ollama_up": ollama_up()}, "sentinels": len(SENTINELS),
                                     "running": next((j for j, v in _jobs.items() if v["state"] == "running"), None)})
         if not self._auth():
             return self._send(401, {"error": "bad key"})
@@ -989,9 +954,8 @@ class H(BaseHTTPRequestHandler):
             threading.Thread(target=_stop).start()
             return
         if self.path == "/run":
-            g = gate()
-            if g["gaming"] or not g["ollama_up"]:
-                return self._send(200, {"state": "deferred", "reason": "gaming" if g["gaming"] else "ollama_down"})
+            if not ollama_up():
+                return self._send(200, {"state": "deferred", "reason": "ollama_down"})
             problem = choice_problem(body)
             if problem:
                 return self._send(400, {"error": problem})

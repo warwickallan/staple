@@ -324,7 +324,7 @@ describe("inbox helpers", () => {
     expect(issues).toHaveLength(2);
   });
 
-  it("shows actionable approvals on mine, while recent and unread stay company-wide", () => {
+  it("shows approvals waiting for a person, and not one that was passed back to the agent who asked", () => {
     const approvals = [
       {
         ...makeApprovalWithTimestamps("approval-approved", "approved", "2026-03-11T02:00:00.000Z"),
@@ -341,18 +341,16 @@ describe("inbox helpers", () => {
     ];
 
     expect(getApprovalsForTab(approvals, "mine", "all", "user-1").map((approval) => approval.id)).toEqual([
-      "approval-revision",
       "approval-pending",
     ]);
     expect(getApprovalsForTab(approvals, "recent", "all").map((approval) => approval.id)).toEqual([
-      "approval-revision",
       "approval-pending",
     ]);
     expect(getApprovalsForTab(approvals, "unread", "all").map((approval) => approval.id)).toEqual([
-      "approval-revision",
       "approval-pending",
     ]);
     expect(getApprovalsForTab(approvals, "all", "resolved").map((approval) => approval.id)).toEqual([
+      "approval-revision",
       "approval-approved",
     ]);
   });

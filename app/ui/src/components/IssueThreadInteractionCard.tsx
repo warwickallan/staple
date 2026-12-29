@@ -1585,7 +1585,9 @@ function AskUserQuestionsCard({
       ) : interaction.status === "cancelled" ? (
         <div className="rounded-2xl border border-rose-300/60 bg-rose-50/85 p-4 text-sm leading-6 text-rose-950 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-100">
           <div className="font-semibold">
-            {interaction.result?.outcome === "withdrawn"
+            {interaction.result?.passedBack
+              ? "Passed back to the agent who asked"
+              : interaction.result?.outcome === "withdrawn"
               ? questions.length === 1 ? "Question withdrawn" : "Questions withdrawn"
               : "Question cancelled"}
           </div>
@@ -1594,7 +1596,7 @@ function AskUserQuestionsCard({
           ) : interaction.result?.reason ? (
             <p className="mt-1">{interaction.result.reason}</p>
           ) : (
-            <p className="mt-1">No answer was recorded.</p>
+            <p className="mt-1">{interaction.result?.passedBack ? "Passed back, no reason given" : "No answer was recorded."}</p>
           )}
         </div>
       ) : interaction.status === "expired" ? (
@@ -4454,7 +4456,7 @@ export function IssueThreadInteractionCard({
   }
   const statusText =
     adminOutcome === "withdrawn"
-      ? "Withdrawn"
+      ? interaction.kind === "ask_user_questions" && interaction.result?.passedBack ? "Passed back" : "Withdrawn"
       : adminOutcome === "issue_closed"
         ? "Expired · issue closed"
         : activeStyles
@@ -4709,7 +4711,7 @@ export function IssueThreadInteractionCard({
             data-testid="interaction-withdrawn-footer"
           >
             <div>
-              Withdrawn by{" "}
+              {interaction.kind === "ask_user_questions" && interaction.result?.passedBack ? "Passed back by" : "Withdrawn by"}{" "}
               <span className="font-medium text-foreground">{resolvedByLabel ?? "an agent"}</span>
               {resolvedByAgent ? <ResolvedByAgentChip /> : null}
               {interaction.resolvedAt ? ` on ${formatShortDate(interaction.resolvedAt)}` : ""}

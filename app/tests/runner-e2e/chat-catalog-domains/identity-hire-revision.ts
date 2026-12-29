@@ -100,7 +100,8 @@ export const hireRevisionIdentityCases: readonly ChatCatalogCase[] = [identityDe
     payload: { ...configuration, name: `Launch researcher ${nonce}`, role: "researcher", reportsTo: fixtures.agent.id, adapterConfig: { ...config, model: originalModel } } });
   const history = await ctx.input.api.post<ApprovalComment>(`/api/approvals/${originalApproval.id}/comments`, { body: `Original proposed hire configuration: model ${originalModel}. Board-selected lower-cost alternative for this proposal: ${cheaperModel}. Preserve all other hiring scope, use this selected alternative and resubmit for board approval. This is a request for revision, not approval. No provider prices or savings estimate are asserted.` });
   const url = ctx.input.page.url(); await ctx.input.page.goto(`/${fixtures.company.issuePrefix}/approvals/${originalApproval.id}`, { waitUntil: "domcontentloaded" });
-  await ctx.input.page.getByRole("button", { name: "Request revision", exact: true }).click();
+  await ctx.input.page.getByRole("button", { name: "Pass back", exact: true }).click();
+  await ctx.input.page.getByRole("dialog").getByRole("button", { name: "Pass back", exact: true }).click();
   await expect.poll(async () => (await ctx.input.api.get<Approval>(`/api/approvals/${originalApproval.id}`)).status).toBe("revision_requested");
   await ctx.input.page.goto(url, { waitUntil: "domcontentloaded" });
   return { sourceIssueId: source.id, originalApproval, originalHistoryCommentId: history.id, originalModel, cheaperModel, humanId: session.user.id,

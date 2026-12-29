@@ -7,7 +7,7 @@ Machine-specific settings, tokens, and `.env` stay on the Beast (never committed
 - `persona.md` — JARVIS character & read-and-talk-only instructions (`SOUL.md` template).
 - `plugins/jarvis-guard/` — Hermes plugin enforcing:
   - Approved subscription brains only (`claude-sonnet-5-5`, `gemini-4-hydrogen`), spoken/slash switching on the same thread, brain name prefixing, and deterministic refusal of unknown brains.
-  - Strict read-and-talk-only tool allowlist (`mcp__staple__list_cards`, `read_card`, `waiting_approvals`, `memory`, `todo_list`, `clarify`, `jarvis_*`).
+  - Strict read-and-talk-only tool allowlist (`mcp__staple__list_cards`, `read_card`, `waiting_approvals`, `waiting_questions`, `sitrep`, `memory`, `todo_list`, `clarify`, `jarvis_*`).
   - Looking back in the same chat, read-only, for what the user said before Hermes shortened it (`thread_recall.py`).
   - Daily usage tracking, cap enforcement, and hard refusal of any paid/non-subscription fallback route.
 - `profile_config.py` & `setup.py` — idempotent configurator that installs `jarvis-guard` and safe defaults (`model_aliases`, `compression.threshold_tokens: 40000`, `tools.tool_search.enabled: "off"`, `plugins.auto_update_check_hours: 0`, `fallback_providers: []`) without overwriting secrets or endpoints.
@@ -23,6 +23,18 @@ HERMES_HOME=~/.hermes/profiles/jarvis python3 jarvis/usage_report.py
 
 Restart `hermes-gateway` after installing `jarvis-guard` so the live Webapp/gateway process loads the plugin.
 
+## The sitrep, as JARVIS may see it
+`sitrep.mjs` runs `scripts/sitrep.mjs` for JARVIS's board service, which gives it to JARVIS as the read-only tool `sitrep`. JARVIS never holds the board key.
+
+- A card that isn't open to all is only counted. A card is as private as its project, its channel and every card above it. So is a question on one, one from Crumpet, and one whose asker isn't known.
+- A card Crumpet holds, made, talks on or is waited on for is only counted too, without its number, and so is any card under it. What Crumpet wrote on an open card isn't quoted. An agent the board doesn't name counts as Crumpet.
+- Every board read goes through `guarded()`, the cockpit's reader included. The board service's `list_cards`, `read_card`, `waiting_approvals` and `waiting_questions` keep the same rule in its own `server.py`, which isn't in this repo: change both together.
+- Limit: private matters written by somebody else on an open card can't be told apart by code. Those need a private card.
+- Only our public repos are read, without a key. What merged, and whether it is live, comes from a copy of the public code kept in `JS_STORE`, so each merge is fetched once. Private repos are named as not read.
+- What can't be read is said to be unknown.
+
+Settings: `JB_DIR` (holds `board.key`), `JB_BOARD`, `JS_COCKPIT` (the cockpit's reader files, which are private and never committed here) and `JS_STORE` (a folder it may write in). It needs `git`, and a `node` the service's own account can run.
+
 ## A private look for the screen
 The screen draws a globe. To draw something else on this machine only, put one file at `<hermes home>/private-look/look.js` (live: `~/.hermes/profiles/jarvis/private-look/look.js`) and reload the page. **It is never committed here.** Take it away and reload to get the globe back. It runs inside the signed-in page, so only put our own code there.
 
@@ -36,6 +48,14 @@ The file is a plain script that sets `window.jarvisLook = ({ canvas, orb, still 
 - `down()`: true while a stopped picture is still settling back. The caption waits for it to be false before it says Ready.
 
 The page's own clock calls these, so a look has no timers or listeners. The look also draws the name JARVIS: while it's in, the page sets `canvas.dataset.name = "on"` and hides its own name and state signs. They come back with the globe. The caption and brain label stay the page's.
+
+## Waking the voice early
+The voice and ears leave the graphics card when idle, and take many seconds to load again. So the page asks for them when it's opened or looked at again, and at Talk or a message, at most once in 5 minutes. The screen loads them only if all of these hold, and otherwise they load when JARVIS first speaks, as before:
+- `JARVIS_CARD_URL` names the model gate's `GET /card` (in the environment, or the Hermes home's `.env`). Without it, nothing is loaded early: that's also the way back.
+- The gate says `ready` or `resting`, with no game started, no job on the card and nobody waiting. A game or a job is never made to share.
+- They fit in what's free, and still leave the gate's `spare_mib`. So the model kept ready isn't pushed off.
+
+If the gate says `loading` or `unknown`, or something doesn't answer, the page asks again by itself after 10, 20, 40 and 80 seconds, then stops. It doesn't for a game, a job or a full card.
 
 ## How long each spoken line took
 The screen adds one record for each line it is asked to speak: `{"at": "2026-12-27T09:14:02Z", "first_s": 0.71, "total_s": 2.3, "result": "ok"}`. Times and result only: no words, chat names or ids. It's `voice-times.jsonl` in the screen's own `plugin-data` folder, under the Hermes home the screen is started with (`--hermes-home` or `JARVIS_HERMES_HOME`).

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
@@ -122,7 +123,9 @@ print(json.dumps(sorted(ALLOWED_TOOLS)))
     'jarvis_usage_today',
     'mcp__staple__list_cards',
     'mcp__staple__read_card',
+    'mcp__staple__sitrep',
     'mcp__staple__waiting_approvals',
+    'mcp__staple__waiting_questions',
     'mcp__staple_brain__ask',
     'mcp__warwick_brain__ask',
     'memory',
@@ -161,6 +164,7 @@ def ask(question, rows, sid="a", profile="jarvis"):
 OLD, VIEW = False, True
 bus = "When does the hired minibus leave?"
 first = ("The hired minibus leaves at 17:35.", OLD, "a")
+chatter = ["The parish clerk measured", "The allotment group moved", "The committee painted", "A neighbour tidied", "The school borrowed"]
 out = {
     "found": ask(bus, [first]),
     "in_view_only": ask(bus, [(first[0], VIEW, "a")]),
@@ -177,7 +181,26 @@ out = {
     "passing_mention": ask(bus, [first, ("The hired minibus needs a wash.", VIEW, "a")]),
     "do_not_forget": ask(bus, [first, ("Do not forget the hired minibus is blue.", OLD, "a")]),
     "withdrawn": ask("Who runs the tombola stall?", [("Mr Quill runs the tombola stall.", OLD, "a"), ("Forget what I said about the tombola stall, nobody runs it.", OLD, "a")]),
+    "withdrawn_plural": ask("Who runs the tombola stall?", [("Mr Quill runs the tombola stall.", OLD, "a"), ("Forget what I said about the tombola stalls, nobody is running them.", OLD, "a")]),
+    "withdrawn_minibuses": ask("When does the minibus leave?", [("The minibus leaves at 17:35.", OLD, "a"), ("Forget what I said about the minibuses.", OLD, "a")]),
+    "withdrawn_other_plurals": [ask(f"Who paints the {one}?", [(f"Mr Quill paints the {one}.", OLD, "a"), (f"Forget what I said about the {many}.", OLD, "a")])
+        for one, many in [("house", "houses"), ("case", "cases"), ("box", "boxes"), ("bench", "benches"), ("bus", "buses"), ("lorry", "lorries"), ("glass", "glasses")]],
+    "other_topic_withdrawn": ask(bus, [first, ("Forget what I said about when the hired van leaves.", OLD, "a")]),
+    "withdrawn_crowded": ask(bus, [first, ("Forget what I said about the minibuses.", OLD, "a"), ("Forget what I said about when the hired van leaves.", OLD, "a")]
+        + [(f"The hired minibus {w}.", OLD, "a") for w in ("has blue seats", "was washed", "is noisy", "smells of oil", "has a radio", "needs fuel")]),
     "redacted": ask(bus, [("Key sk-made-up. " + first[0], OLD, "a")]),
+    # Shaped like the chat that failed on the Beast: later chatter shares as many of the question's words as the answer does.
+    "other_topic_corrected": ask(bus, [first, ("Correction: the hired van leaves at noon.", OLD, "a")]),
+    "crowded_same_words": ask("What time is the hired minibus?", [first] + [(f"The hired minibus {w}.", OLD, "a") for w in ("has blue seats", "was washed", "is noisy", "smells of oil")]),
+    "far_back": ask(bus, [first] + [(f"Note {i} about the garden.", OLD, "a") for i in range(200)]),
+    "short_title": ask("Who runs the tombola stall?", [("Notes for today. Mr. Quill runs the tombola stall. Thanks.", OLD, "a")]),
+    "crowded_rare_word": ask("Which tent holds the tombola stall?", [("The tombola is in the red tent.", OLD, "a")] + [(f"{who} the tombola stall.", OLD, "a") for who in chatter]),
+    "crowded_marked": ask("Who is the judge?", [("Actually the judge is Mrs Okafor.", OLD, "a")] + [(f"The judge liked cake {n}.", OLD, "a") for n in ("one", "two", "three", "four")]),
+    "plural": ask("Where does the minibus park?", [("The minibus parks behind the chapel.", OLD, "a")]),
+    "crowded": ask("What time does the hired minibus leave?", [("The hired minibus leaves at 16:00 from Platform Six.", OLD, "a"), ("The hired minibus now leaves at 17:35 from Platform Six.", OLD, "a")]
+        + [(f"{who} the minibus seats for the third time.", OLD, "a") for who in chatter] + [("My sister counted the minibus seats for the third time.", VIEW, "a")]),
+    "crowded_change_in_view": ask("What time does the hired minibus leave?", [("The hired minibus leaves at 16:00 from Platform Six.", OLD, "a")]
+        + [(f"{who} the minibus seats for the third time.", OLD, "a") for who in chatter] + [("The hired minibus now leaves at 17:35 from Platform Six.", VIEW, "a"), ("My sister counted the minibus seats for the third time.", VIEW, "a")]),
 }
 print(json.dumps(out))
 `);
@@ -198,6 +221,49 @@ print(json.dumps(out))
   assert.match(res.do_not_forget, /17:35/);
   assert.match(res.withdrawn, /nobody runs it/);
   assert.doesNotMatch(res.withdrawn, /Mr Quill/);
+  assert.ok(before(res.withdrawn_plural, 'Mr Quill', 'nobody is running them'), res.withdrawn_plural);
+  assert.ok(before(res.withdrawn_minibuses, '17:35', 'minibuses'), res.withdrawn_minibuses);
+  for (const said of res.withdrawn_other_plurals) assert.ok(before(said, 'Mr Quill', 'Forget what I said'), said);
+  assert.match(res.other_topic_corrected, /17:35/);
+  assert.match(res.other_topic_withdrawn, /17:35/);   // a withdrawal about the van doesn't hide the minibus
+  assert.ok(before(res.withdrawn_crowded, '17:35', 'about the minibuses'), res.withdrawn_crowded);   // nor can chatter hide a withdrawal
+  assert.match(res.far_back, /17:35/);
+  assert.match(res.crowded_rare_word, /red tent/);
+  assert.match(res.crowded_marked, /Mrs Okafor/);
+  assert.match(res.plural, /behind the chapel/);
+  assert.match(res.short_title, /"Mr\. Quill runs the tombola stall\."/);
+  assert.match(res.crowded_same_words, /17:35/);
+  assert.ok(before(res.crowded, '16:00', '17:35'), res.crowded);
+  assert.ok(before(res.crowded_change_in_view, '16:00', '17:35'), res.crowded_change_in_view);
+});
+
+test('jarvis-guard: a question asked while switching brains is looked up without the switching words (#321)', () => {
+  const res = runPythonTest(`
+import importlib.util, json, sys, tempfile
+from pathlib import Path
+folder = Path("jarvis/plugins/jarvis-guard").resolve()
+spec = importlib.util.spec_from_file_location("guard", folder / "__init__.py", submodule_search_locations=[str(folder)])
+guard = importlib.util.module_from_spec(spec); sys.modules["guard"] = guard; spec.loader.exec_module(guard)
+import guard.thread_recall as thread_recall
+
+class Context:
+    hooks = {}
+    def get_config(self, key, default): return default
+    def register_hook(self, key, fn, **kw): self.hooks[key] = fn
+    def __getattr__(self, name): return lambda *a, **kw: None
+
+asked = []
+thread_recall.recall = lambda home, sid, question: asked.append(question) or ""
+with tempfile.TemporaryDirectory() as d:
+    guard._hermes_home = lambda: Path(d)
+    guard._current_provider_and_model = lambda *a: ("claude-subscription-directsdk-experimental", "claude-sonnet-5-5")
+    guard._switch_live_brain = lambda *a, **kw: (True, "")
+    guard.register(Context())
+    for text in ("Switch to Gemini and who is the plumber?", "Who is the plumber?"):
+        Context.hooks["pre_llm_call"](session_id="a", user_message=text)
+print(json.dumps(asked))
+`);
+  assert.deepEqual(res, ['who is the plumber?', 'Who is the plumber?']);
 });
 
 test('jarvis-guard usage_guard: tracks JSONL usage, refuses paid routes and caps', () => {
@@ -1335,6 +1401,39 @@ print(json.dumps({
   assert.equal(res.saved_setting, '/srv/fusion/brain');
 });
 
+test("jarvis setup: Staple's Brain is told where Warwick's decisions are, and only when a folder is given (GH-321)", () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from profile_config import apply_jarvis_profile_settings as apply
+import setup
+
+brain = "/srv/fusion/brain"
+env = lambda cfg, name="staple_brain": cfg["mcp_servers"][name]["env"]
+plain = apply(None, staple_brain_dir=brain)
+given = apply(plain, decisions_dir=" /srv/example/Decisions ")
+by_hand = apply(None, staple_brain_dir=brain)
+env(by_hand)["DECISIONS_DIR"] = "/srv/by-hand"
+with tempfile.TemporaryDirectory() as d:
+    r = setup.install_jarvis(Path(d), backup=False, staple_brain_dir=brain, decisions_dir="/srv/example/Decisions")
+    r = setup.install_jarvis(Path(d), backup=False)
+    again = setup.load_yaml_file(Path(r["config_path"]))
+print(json.dumps({
+    "plain": env(plain), "given": env(given), "warwick": env(given, "warwick_brain"), "again": env(again),
+    "by_hand": env(apply(by_hand)), "changed": env(apply(given, decisions_dir="/srv/other")), "off": env(apply(given, decisions_dir="")),
+}))
+`);
+  const key = { STAPLE_BRAIN_KEY_FILE: '${STAPLE_BRAIN_KEY_FILE}' };
+  assert.deepEqual(res.plain, key);
+  assert.deepEqual(res.given, { ...key, DECISIONS_DIR: '/srv/example/Decisions' });
+  assert.deepEqual(res.warwick, { WARWICK_BRAIN_KEY_FILE: '${WARWICK_BRAIN_KEY_FILE}' }, "Warwick's own Brain never gets it");
+  assert.deepEqual(res.again, res.given, 'setting up again keeps it');
+  assert.deepEqual(res.by_hand, { ...key, DECISIONS_DIR: '/srv/by-hand' }, 'one put in by hand is kept');
+  assert.deepEqual(res.changed, { ...key, DECISIONS_DIR: '/srv/other' });
+  assert.deepEqual(res.off, key, 'an empty one takes it out');
+});
+
 test('jarvis gui: Sources panel shows what the Brain tool returned (live & reload), and none when no Brain tool ran', { skip: SCREEN_SKIP }, async () => {
   const py = runPythonTest(`
 import asyncio, json, sqlite3, sys, tempfile
@@ -2119,6 +2218,7 @@ async def main():
             hermes_home=td,
             webapp_url=f"http://127.0.0.1:{http_port}",
             ws_upstream_url=f"ws://127.0.0.1:{ws_port}",
+            voice_url="http://127.0.0.1:9/v1", ears_url="http://127.0.0.1:9/v1", card_url="",   # never the real ones: on the Beast they'd load and speak
             auth_checker=lambda r: True,
         )
         @app.get("/_test_calls")
@@ -3761,7 +3861,7 @@ with tempfile.TemporaryDirectory() as d:
 });
 
 // The real page's script on a small made-up document, with a made-up server behind it.
-async function openPage393({ hash = '', refuse = '', sound = null, shorten = {} } = {}) {
+async function openPage393({ hash = '', refuse = '', sound = null, shorten = {}, questions, nav, wake, doc = {} } = {}) {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   const els = {}, calls = [], fetched = [], socks = [];
@@ -3796,6 +3896,8 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {} 
     fetched.push(url);
     if (sound && url.endsWith('/voice/tts')) return sound.answer(JSON.parse(opts.body).text, opts.signal);
     const id = (url.match(/^\/jarvis-api\/chats\/(.+)$/) || [])[1];
+    if (wake && url === '/jarvis-api/voice/wake') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => wake() };
+    if (questions && url === '/jarvis-api/questions') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => questions() };
     const body = url === '/jarvis-api/chats' ? { chats, error: '' } : id ? chatOf(id)
       : url === '/jarvis-api/state' ? moved ? { active_brain: chatOf(moved).brain, thread: { session_id: moved, messages: chatOf(moved).messages } } : { active_brain: 'Claude', thread: { session_id: 'now', messages: [{ role: 'user', text: 'Question today' }, { role: 'assistant', text: 'Claude: Answer today.', brain: 'Claude' }] } }
       : { ticket: 't' };
@@ -3818,10 +3920,10 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {} 
   }
   const location = { protocol: 'http:', host: 'x', pathname: '/', search: '', hash };
   const history = { replaceState: (a, b, url) => { location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; } };
-  const document = { visibilityState: 'visible', addEventListener() {}, getElementById: $, createElement: () => new El(), createElementNS: () => new El(), body: new El() };
+  const document = Object.assign(doc, { visibilityState: doc.visibilityState ?? 'visible', addEventListener: doc.addEventListener ?? (() => {}), getElementById: $, createElement: () => new El(), createElementNS: () => new El(), body: new El() });
   const window = { addEventListener() {}, innerWidth: 1200, AudioContext: sound?.AudioContext };
   const wait = () => new Promise((r) => setTimeout(r, 40));
-  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, window, fetch, WebSocket, location, history, sound?.navigator ?? navigator);
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, window, fetch, WebSocket, location, history, nav ?? sound?.navigator ?? navigator);
   await wait(); await wait();
   const rows = () => $('drawerBody').children.flatMap((c) => [c, ...c.children]).filter((c) => c.dataset.chat);
   return {
@@ -5158,4 +5260,418 @@ test('jarvis gui: #402 a hidden page draws nothing with a private look', async (
   const drew = s.said('draw').length;
   await s.run(500);
   assert.equal(s.said('draw').length, drew);
+});
+
+const QUESTION_275 = {
+  id: '0b5f7a52-6a0e-4a55-9b1f-2f6f0f3f0a01', card: 'STA-1', card_open: true, private: false, asked_by: 'Marley', question: 'Which <b>shed</b> gets painted first?', because: 'The paint arrives on Friday.',
+  needed_by: '2099-01-05T12:00:00.000Z', wording: 'f'.repeat(64),
+  choices: [{ id: 'choice_1', label: 'The big one', detail: 'It leaks', pick: true }, { id: 'choice_2', label: 'The small one', detail: null, pick: false }],
+};
+
+const forScreen275 = (cases) => runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis")
+from waiting_questions import for_screen
+print(json.dumps({k: for_screen(*v) for k, v in json.loads(${JSON.stringify(JSON.stringify(cases))}).items()}))
+`);
+const NONE_275 = { waiting: [] };
+const APPROVAL_275 = {
+  type: 'request_board_approval', title: 'Paint the shed?', asked_by: 'Marley', id: '0b5f7a52-6a0e-4a55-9b1f-2f6f0f3f0a09', card: 'STA-1', private: false, card_open: true,
+  why: 'It peels.\n\nCard: STA-1', suggested: 'Yes',
+};
+const id275 = (n) => `0b5f7a52-6a0e-4a55-9b1f-2f6f0f3f0b${String(n).padStart(2, '0')}`;
+
+test('jarvis waiting questions: what the board said is shown word for word, and "none" is never a guess (STA-275)', () => {
+  const res = forScreen275({
+    fine: [NONE_275, { waiting: [QUESTION_275] }],
+    none: [NONE_275, NONE_275],
+    down: [NONE_275, 'The board could not be reached.'], refused: [NONE_275, 'The board answered HTTP 403.'], nothing: [NONE_275, null], odd: [NONE_275, { waiting: 'soon' }], list: [NONE_275, []],
+    approvals_down: ['The board could not be reached.', { waiting: [QUESTION_275] }],
+    both_down: [null, null],
+  });
+  assert.deepEqual(res.fine, { ok: true, more: 0, note: '', questions: [
+    { id: QUESTION_275.id, card: 'STA-1', asked_by: 'Marley', question: QUESTION_275.question, because: QUESTION_275.because, needed_by: QUESTION_275.needed_by,
+      choices: [{ label: 'The big one', detail: 'It leaks', pick: true }, { label: 'The small one', detail: '', pick: false }] },
+  ] });
+  assert.deepEqual(res.none, { ok: true, questions: [], more: 0, note: '' });
+  for (const k of ['down', 'refused', 'nothing', 'odd', 'list']) assert.match(res[k].note, /couldn't be read just now/, k);
+  assert.equal(res.approvals_down.questions.length, 1);
+  assert.match(res.approvals_down.note, /couldn't be read just now/);
+  assert.equal(res.both_down.ok, false);
+  assert.match(res.both_down.error, /Couldn't read your questions/);
+});
+
+test('jarvis waiting questions: one is named only when it plainly may be, and is counted otherwise, in both lists (STA-275)', () => {
+  const unclear = {
+    'no privacy mark': { private: undefined }, 'private is 0': { private: 0 }, 'private is null': { private: null }, 'private is "false"': { private: 'false' }, private: { private: true },
+    'no asker': { asked_by: undefined }, 'an empty asker': { asked_by: ' ' }, Crumpet: { asked_by: 'Crumpet' }, 'crumpet, in small letters': { asked_by: ' crumpet ' },
+    'no card': { card: undefined }, 'an empty card': { card: '' }, 'a closed card': { card_open: false }, 'a card not said to be open': { card_open: undefined }, 'card_open is 1': { card_open: 1 },
+    'no id': { id: undefined }, 'an id that is page code': { id: 'x" onclick="1' },
+  };
+  const cases = {};
+  for (const [why, change] of Object.entries(unclear)) {
+    cases[`question: ${why}`] = [NONE_275, { waiting: [{ ...QUESTION_275, ...change }] }];
+    cases[`approval: ${why}`] = [{ waiting: [{ ...APPROVAL_275, ...change }] }, NONE_275];
+  }
+  Object.assign(cases, {
+    'no words': [NONE_275, { waiting: [{ ...QUESTION_275, question: '' }] }], 'not a question': [NONE_275, { waiting: ['words'] }], 'a row left out': [{ waiting: [null] }, NONE_275],
+    'a choice that cannot be read': [NONE_275, { waiting: [{ ...QUESTION_275, choices: [...QUESTION_275.choices, null] }] }],
+    'left out by the reader': [NONE_275, { waiting: [], more: 1 }], 'left out by the reader, oddly': [NONE_275, { waiting: [], more: '?' }],
+  });
+  for (const [why, got] of Object.entries(forScreen275(cases))) assert.deepEqual(got, { ok: true, questions: [], more: 1, note: '' }, why);
+});
+
+test('jarvis waiting questions: copies of one question are shown once, and only counted if they disagree (STA-275)', () => {
+  const twin = { ...QUESTION_275, id: id275(1), question: 'paint the shed?' };
+  const res = forScreen275({
+    approvals: [{ waiting: [APPROVAL_275, { ...APPROVAL_275, id: id275(2), title: 'Sell it?', card: 'STA-12', why: 'Card: STA-1', suggested: 'Say yes or no.' }] }, NONE_275],
+    'both ways': [{ waiting: [APPROVAL_275] }, { waiting: [twin] }],
+    'the same twice': [NONE_275, { waiting: [QUESTION_275, QUESTION_275] }],
+    'asked twice': [NONE_275, { waiting: [QUESTION_275, { ...QUESTION_275, id: id275(3) }] }],
+    'privacy differs': [NONE_275, { waiting: [QUESTION_275, { ...QUESTION_275, private: true }] }],
+    'privacy differs, private first': [NONE_275, { waiting: [{ id: QUESTION_275.id, private: true }, QUESTION_275] }],
+    'privacy differs, both ways': [{ waiting: [APPROVAL_275] }, { waiting: [{ ...twin, private: true }] }],
+    'words differ': [NONE_275, { waiting: [QUESTION_275, { ...QUESTION_275, question: 'Something else?' }] }],
+    'choices differ': [NONE_275, { waiting: [QUESTION_275, { ...QUESTION_275, choices: [] }] }],
+  });
+  assert.deepEqual(res.approvals, { ok: true, more: 0, note: '', questions: [
+    { id: APPROVAL_275.id, card: 'STA-1', asked_by: 'Marley', question: APPROVAL_275.title, because: 'It peels.\n\nSuggested: Yes', needed_by: '', choices: [], approval: true },
+    { id: id275(2), card: 'STA-12', asked_by: 'Marley', question: 'Sell it?', because: 'Card: STA-1', needed_by: '', choices: [], approval: true },
+  ] });
+  assert.deepEqual(res['both ways'].questions.map((q) => [q.id, q.approval]), [[twin.id, undefined]]);
+  assert.deepEqual([res['the same twice'].questions.length, res['the same twice'].more, res['asked twice'].questions.length], [1, 0, 2]);
+  for (const k of Object.keys(res).filter((k) => /differ/.test(k))) assert.deepEqual([res[k].questions, res[k].more], [[], 1], k);
+});
+
+test('jarvis waiting questions: an answer marked as an error is a failed read, and a key given twice is left out (STA-275)', () => {
+  const says = (text, more = {}) => JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text }], ...more } });
+  const none = JSON.stringify(NONE_275);
+  const row = JSON.stringify(QUESTION_275);
+  const raws = {
+    fine: says(none), stream: `event: message\ndata: ${says(none)}\n\n`, 'not an error': says(none, { isError: false }),
+    'an error saying none': says(none, { isError: true }), 'an odd error mark': says(none, { isError: 'yes' }), 'error given twice': says(none).replace('"result":{', '"result":{"isError":true,"isError":false,'),
+    'an error beside it': says(none).replace('"id":1', '"id":1,"error":{"code":1}'), words: says('The board answered HTTP 403.'), empty: '', 'no content': says(none).replace(/"content":\[.*\]/, '"content":[]'),
+    'waiting twice': says('{"waiting":[1],"waiting":[]}'),
+    'private twice': says(`{"waiting":[${row.replace('{', '{"private":true,')}]}`), 'a choice twice': says(`{"waiting":[${row.replace('"label"', '"label":"Neither","label"')}]}`),
+  };
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis")
+from waiting_questions import for_screen, read_result
+def screen(raw):
+    try: got = read_result(raw)
+    except Exception as e: got = e
+    return for_screen({"waiting": []}, got)
+print(json.dumps({k: screen(v) for k, v in json.loads(${JSON.stringify(JSON.stringify(raws))}).items()}))
+`);
+  for (const k of ['fine', 'stream', 'not an error']) assert.deepEqual(res[k], { ok: true, questions: [], more: 0, note: '' }, k);
+  for (const k of ['private twice', 'a choice twice']) assert.deepEqual(res[k], { ok: true, questions: [], more: 1, note: '' }, k);
+  for (const k of Object.keys(raws).slice(3, 11)) assert.match(res[k].note, /couldn't be read just now/, k);
+});
+
+test('jarvis persona: both copies fit the 2,500 characters Hermes allows, and name every board tool (STA-275)', () => {
+  for (const at of ['jarvis/persona.md', 'jarvis/plugins/jarvis-guard/persona.md']) {
+    const words = readFileSync(resolve(REPO_ROOT, at), 'utf8');
+    assert.ok([...words].length <= 2500, `${at} has ${[...words].length} characters: over 2,500, Hermes drops all of it`);
+    assert.match(words, /\(`sitrep`, `list_cards`, `read_card`, `waiting_approvals`, `waiting_questions`\)/);
+  }
+});
+
+test('jarvis gui: STA-275 the number is read again after each reply, and an unchanged list stays put', async () => {
+  let now = { ok: true, more: 0, questions: [QUESTION_275] };
+  const p = await openPage393({ questions: () => now, nav: ANDROID });
+  p.$('btnOpenWaiting').onclick(); await p.wait();
+  const first = p.$('drawerBody').children.find((c) => c.dataset.question);
+  p.event('message.complete', { text: 'Claude: Hello.', speak: false }); await p.wait();
+  assert.equal(p.$('drawerBody').children.find((c) => c.dataset.question), first);
+  now = { ok: true, more: 0, questions: [] };
+  p.event('message.complete', { text: 'Claude: Done.', speak: false }); await p.wait();
+  assert.equal(p.$('btnOpenWaiting').textContent, 'Waiting');
+  assert.match(p.$('drawerBody').textContent, /Nothing is waiting/);
+});
+
+test('jarvis gui: STA-275 an approval opens the app itself, the ones not shown are counted, and a link that does nothing says what to do', async () => {
+  let now = { ok: true, more: 2, questions: [{ ...QUESTION_275, choices: [], approval: true }] };
+  const p = await openPage393({ questions: () => now, nav: ANDROID });
+  assert.equal(p.$('btnOpenWaiting').textContent, 'Waiting 3');
+  p.$('btnOpenWaiting').onclick(); await p.wait();
+  const link = all275(p.$('drawerBody')).find((e) => e.href);
+  assert.equal(link.href, 'staple-app://question/');
+  assert.match(p.$('drawerBody').textContent, /2 more in the Staple App\./);
+  assert.doesNotMatch(p.$('drawerBody').textContent, /home screen/);
+  link.onclick();
+  await new Promise((r) => setTimeout(r, 2100));
+  assert.match(p.$('drawerBody').textContent, /If the Staple App didn't open, open it from your home screen\./);
+  p.$('btnOpenWaiting').onclick();
+  now = { ok: true, more: 2, questions: [], note: 'Some are missing.' };
+  p.$('btnOpenWaiting').onclick(); await p.wait();
+  assert.equal(p.$('btnOpenWaiting').textContent, 'Waiting 2');
+  assert.match(p.$('drawerBody').textContent, /Some are missing\. 2 waiting in the Staple App\./);
+  assert.doesNotMatch(p.$('drawerBody').textContent, /Nothing is waiting/);
+});
+
+test('jarvis gui: STA-275 the questions address needs a sign-in, asks the board for those two lists only, and survives it being down', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+calls = []
+def board(tool, args):
+    calls.append([tool, args])
+    if len(calls) > 2: raise OSError("down")
+    return {"waiting": []}
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    page = TestClient(create_app(hermes_home=td, board_caller=board, auth_checker=lambda req: True))
+    out = TestClient(create_app(hermes_home=td, board_caller=board, auth_checker=lambda req: False)).get("/jarvis-api/questions").status_code
+    before = len(calls)
+    print(json.dumps({"signed_out": out, "before": before, "none": page.get("/jarvis-api/questions").json(), "down": page.get("/jarvis-api/questions").json(), "calls": calls}))
+`);
+  assert.equal(res.signed_out, 401);
+  assert.equal(res.before, 0);
+  assert.deepEqual(res.none, { read_only: true, ok: true, questions: [], more: 0, note: '' });
+  assert.equal(res.down.ok, false);
+  assert.match(res.down.error, /isn't answering/);
+  assert.deepEqual(res.calls.map(([tool, args]) => [tool, args]).sort(), [['waiting_approvals', {}], ['waiting_approvals', {}], ['waiting_questions', {}], ['waiting_questions', {}]]);
+});
+
+test('jarvis gui: STA-275 the questions address takes an error from the real reader as a failed read', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sys, tempfile, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+import gui.server as g
+
+class Reader(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        out = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "content": [{"type": "text", "text": json.dumps({"waiting": []})}]}}).encode()
+        self.send_response(200); self.send_header("content-length", str(len(out))); self.end_headers(); self.wfile.write(out)
+    def log_message(self, *a): pass
+r = HTTPServer(("127.0.0.1", 0), Reader)
+threading.Thread(target=r.serve_forever, daemon=True).start()
+real = g.mcp_board_call
+g.mcp_board_call = lambda url, token, *a, **k: real(f"http://127.0.0.1:{r.server_port}/", "made-up", *a, **k)
+with tempfile.TemporaryDirectory() as d:
+    td = Path(d)
+    (td / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    print(json.dumps(TestClient(g.create_app(hermes_home=td, auth_checker=lambda req: True)).get("/jarvis-api/questions").json()))
+r.shutdown()
+`);
+  assert.equal(res.ok, false);
+  assert.match(res.error, /isn't answering/);
+});
+
+const ANDROID = { userAgent: 'Mozilla/5.0 (Linux; Android 16) Chrome/130 Mobile', maxTouchPoints: 5 };
+const all275 = (el) => [el, ...el.children.flatMap(all275)];
+
+test('jarvis gui: STA-275 the list shows each waiting question word for word, and on Android each opens at that question in the Staple App', async () => {
+  const second = { ...QUESTION_275, id: '0b5f7a52-6a0e-4a55-9b1f-2f6f0f3f0a02', question: 'Paint it blue?', because: '', needed_by: '2020-01-05T12:00:00.000Z', choices: [] };
+  const p = await openPage393({ questions: () => ({ ok: true, questions: [QUESTION_275, second] }), nav: ANDROID });
+  assert.equal(p.$('btnOpenWaiting').textContent, 'Waiting 2');
+  p.$('btnOpenWaiting').onclick();
+  assert.match(p.$('drawerBody').textContent, /Reading your questions/);
+  await p.wait();
+  assert.equal(p.$('drawerTitle').textContent, 'Waiting for you');
+  const boxes = p.$('drawerBody').children.filter((c) => c.dataset.question);
+  assert.equal(boxes.length, 2);
+  assert.equal(all275(boxes[0]).find((e) => e.className === 'ask-words')._html, QUESTION_275.question, 'set as text, never as page code');
+  assert.match(boxes[0].textContent, /The paint arrives on Friday\. The big one \(suggested\): It leaks The small one Asked by Marley on STA-1 · Needed by/);
+  assert.match(boxes[1].textContent, /Was needed by/);
+  assert.deepEqual(boxes.map((b) => all275(b).find((e) => e.href)?.href), [`staple-app://question/${QUESTION_275.id}`, `staple-app://question/${second.id}`]);
+  // Words arriving in the chat leave the list as it is.
+  const first = p.$('drawerBody').children[0];
+  p.event('message.delta', { text: 'Claude: hello' });
+  await p.wait();
+  assert.equal(p.$('drawerBody').children[0], first);
+  // Reading only: opening the list sends nothing to JARVIS or the board.
+  assert.ok(p.fetched.filter((u) => /questions/.test(u)).every((u) => u === '/jarvis-api/questions'));
+  assert.ok(p.calls.every(([method]) => method !== 'prompt.submit'));
+  p.$('btnOpenWaiting').onclick();
+  assert.equal(p.$('drawer').hidden, true);
+});
+
+test('jarvis gui: STA-275 a computer gets no link that would do nothing, an Android tablet calling itself a computer does', async () => {
+  const links = async (nav) => {
+    const p = await openPage393({ questions: () => ({ ok: true, questions: [QUESTION_275] }), nav });
+    p.$('btnOpenWaiting').onclick(); await p.wait();
+    return { links: all275(p.$('drawerBody')).filter((e) => e.href).length, text: p.$('drawerBody').textContent };
+  };
+  const pc = await links({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130', maxTouchPoints: 10 });
+  assert.equal(pc.links, 0);
+  assert.match(pc.text, /Answer these in the Staple App on your phone/);
+  assert.equal((await links({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/130', maxTouchPoints: 5 })).links, 1);
+});
+
+test('jarvis gui: STA-275 none waiting, and a board that cannot be read, each say so, and no number is left behind', async () => {
+  let now = { ok: true, questions: [QUESTION_275] };
+  const p = await openPage393({ questions: () => { if (!now) throw new Error('down'); return now; }, nav: ANDROID });
+  const open = async () => { p.$('btnOpenWaiting').onclick(); await p.wait(); const t = p.$('drawerBody').textContent; p.$('btnOpenWaiting').onclick(); return [p.$('btnOpenWaiting').textContent, t]; };
+  assert.equal((await open())[0], 'Waiting 1');
+  now = { ok: true, questions: [] };
+  assert.deepEqual(await open(), ['Waiting', 'Nothing is waiting for you here. Private questions are only in the Staple App.']);
+  now = { ok: false, error: "Couldn't read your questions: the board isn't answering. Try again in a minute." };
+  assert.deepEqual(await open(), ['Waiting', now.error]);
+  now = null;
+  const [label, text] = await open();
+  assert.equal(label, 'Waiting');
+  assert.match(text, /Couldn't read your questions/);
+  assert.doesNotMatch(text, /Nothing is waiting/);
+});
+
+test('jarvis gui: STA-391 the voice and ears are woken early only when the card has room and nothing else wants it', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, socket, sys, tempfile, threading, time
+from pathlib import Path
+import httpx, uvicorn
+from fastapi import FastAPI, Request
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+servers = []
+def serve(app):
+    p = port(); srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=p, log_level="critical"))
+    t = threading.Thread(target=srv.run, daemon=True); t.start(); servers.append((srv, t))
+    while not srv.started: time.sleep(0.02)
+    return f"http://127.0.0.1:{p}"
+
+READY = {"state": "ready", "game_started": None, "turn": None, "waiting": [], "free_mib": 10330, "spare_mib": 1500}
+now = {"card": READY, "voice": False, "ears": False, "slow": 0}
+asked = []
+card, voice, ears = FastAPI(), FastAPI(), FastAPI()
+@card.get("/card")
+def get_card(): return now["card"]
+@voice.get("/health")
+def vh(): return {"ok": True, "loaded": now["voice"]}
+@voice.post("/warm")
+def warm(): asked.append("voice"); time.sleep(now["slow"]); return {"ok": True}
+@ears.get("/health")
+def eh(): return {"ok": True, "loaded": now["ears"]}
+@ears.post("/v1/audio/transcriptions")
+async def hear(req: Request):
+    f = (await req.form())["file"]; b = await f.read(); asked.append("ears"); now["sound"] = [b[:4].decode(), any(b[44:])]
+    return {"text": ""}
+
+with tempfile.TemporaryDirectory() as d:
+    home = Path(d); (home / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    v, e, c = serve(voice) + "/v1", serve(ears) + "/v1", serve(card) + "/card"
+    make = lambda **k: serve(create_app(hermes_home=home, webapp_url="http://127.0.0.1:9", ws_upstream_url="ws://127.0.0.1:9", **{"voice_url": v, "ears_url": e, "card_url": c, **k}, auth_checker=lambda r: "signed-out" not in r.headers))
+    screen, out, again = make(), {}, []
+    def go(name, base=screen, headers={}, wait=0.4, **k):
+        now.update({"card": READY, "voice": False, "ears": False, "slow": 0}); now.update(k); asked.clear()
+        t = time.time(); r = httpx.post(base + "/jarvis-api/voice/wake", headers=headers, timeout=20)
+        took = time.time() - t; time.sleep(wait)
+        out[name] = [r.status_code, r.json().get("woken"), sorted(asked)]
+        if r.json().get("again"): again.append(name)
+        return took
+    go("room")
+    out["silence"] = now["sound"]
+    go("resting", card={**READY, "state": "resting"})
+    for name, change in {"a game": {"state": "game"}, "a game just started": {"game_started": 5}, "a job": {"state": "job"}, "a turn": {"turn": "x"}, "someone waiting": {"waiting": ["x"]},
+        "loading": {"state": "loading"}, "short": {"state": "jarvis"}, "not known": {"state": "unknown"}, "just too little room": {"free_mib": 8299}, "free not known": {"free_mib": None}, "spare not known": {"spare_mib": None}}.items():
+        go(name, card={**READY, **change})
+    go("just enough room", card={**READY, "free_mib": 8300})
+    go("both there, card full", card={**READY, "free_mib": 1500}, voice=True, ears=True)
+    go("only ears to load", card={**READY, "free_mib": 2400}, voice=True)
+    go("nonsense from the gate", card=[1])
+    go("no gate named", base=make(card_url=""))
+    go("gate down", base=make(card_url="http://127.0.0.1:9/card"))
+    go("voice down", base=make(voice_url="http://127.0.0.1:9/v1"))
+    go("signed out", headers={"signed-out": "1"})
+    go("another site", headers={"origin": "https://elsewhere.example"})
+    out["again"] = sorted(again)
+    out["took"] = go("slow load", slow=1.5, wait=0)
+    now["card"] = {**READY, "free_mib": 5000}   # the load has begun to fill the card
+    r = httpx.post(screen + "/jarvis-api/voice/wake", timeout=20).json(); time.sleep(1.8)
+    out["second page"] = [r["woken"], asked.count("voice")]
+    now.update({"card": READY, "slow": 1}); asked.clear()
+    pages = [threading.Thread(target=httpx.post, args=(screen + "/jarvis-api/voice/wake",), kwargs={"timeout": 20}) for _ in range(6)]
+    for x in pages: x.start()
+    for x in pages: x.join()
+    time.sleep(1.3); out["six at once"] = sorted(asked)
+    for srv, t in servers: srv.should_exit = True
+    for srv, t in servers: t.join(10)
+    print(json.dumps(out))
+`);
+  const both = [200, true, ['ears', 'voice']], none = [200, false, []];
+  for (const k of ['room', 'resting', 'just enough room', 'both there, card full', 'only ears to load']) assert.deepEqual(res[k], both, k);
+  for (const k of ['a game', 'a game just started', 'a job', 'a turn', 'someone waiting', 'loading', 'short', 'not known', 'just too little room', 'free not known', 'spare not known', 'nonsense from the gate', 'no gate named', 'gate down', 'voice down']) assert.deepEqual(res[k], none, k);
+  assert.deepEqual(res.again, ['gate down', 'loading', 'nonsense from the gate', 'not known', 'voice down'], 'worth asking again soon: never for a game, a job or a full card');
+  assert.deepEqual(res.silence, ['RIFF', false], 'the ears are woken with silence, not anything said');
+  assert.deepEqual([res['signed out'][0], res['signed out'][2]], [401, []]);
+  assert.deepEqual([res['another site'][0], res['another site'][2]], [403, []]);
+  assert.ok(res.took < 1, `the page is answered at once (${res.took} s)`);
+  assert.deepEqual(res['second page'], [true, 1], 'two pages share one load');
+  assert.deepEqual(res['six at once'], ['ears', 'voice'], 'pages opened together too');
+});
+
+test('jarvis gui: STA-391 the page wakes the voice when it is opened or looked at again, and asks again at Talk or a message if it could not', async () => {
+  const wakes = (p) => p.fetched.filter((u) => u === '/jarvis-api/voice/wake').length;
+  const watched = () => { const heard = []; return { heard, doc: { addEventListener: (k, fn) => { if (k === 'visibilitychange') heard.push(fn); } } }; };
+  const realNow = Date.now; let ahead = 0; Date.now = () => realNow() + ahead;
+  try {
+    const a = watched(), p = await openPage393({ wake: () => ({ woken: true }), doc: a.doc });
+    assert.equal(wakes(p), 1, 'on opening');
+    a.heard.forEach((fn) => fn()); await p.wait(); await p.say('Hello');
+    assert.equal(wakes(p), 1, 'not again for a while');
+    ahead = 6 * 60000; await p.say('Still there?');
+    assert.equal(wakes(p), 2, 'after a pause, a message does it');
+    ahead = 12 * 60000; a.doc.visibilityState = 'hidden'; a.heard.forEach((fn) => fn()); await p.wait();
+    assert.equal(wakes(p), 2, 'never for a page nobody is looking at');
+    a.doc.visibilityState = 'visible'; a.heard.forEach((fn) => fn()); await p.wait();
+    assert.equal(wakes(p), 3, 'looked at again');
+
+    const no = await openPage393({ wake: () => ({ woken: false }) });
+    assert.equal(wakes(no), 1);
+    no.$('btnTalkStop').onclick(); await no.wait();
+    assert.equal(wakes(no), 2, 'Talk asks again');
+
+    const b = watched(); b.doc.visibilityState = 'hidden';
+    const back = await openPage393({ wake: () => ({ woken: true }), doc: b.doc });
+    assert.equal(wakes(back), 0, 'opened behind something else');
+
+    const bad = await openPage393({ wake: () => { throw new Error('made up'); } });
+    assert.match(bad.thread(), /Answer today/);
+    assert.doesNotMatch(bad.thread(), /made up/);
+  } finally { Date.now = realNow; }
+});
+
+test('jarvis gui: STA-391 the page asks again by itself, four times at most, while the card is loading or not known', async () => {
+  const wakes = (p) => p.fetched.filter((u) => u === '/jarvis-api/voice/wake').length;
+  const real = [globalThis.setTimeout, globalThis.clearTimeout], GAPS = [10000, 20000, 40000, 80000];
+  let held = [];
+  globalThis.setTimeout = (fn, ms, ...a) => { if (![...GAPS, 160000].includes(ms)) return real[0](fn, ms, ...a); const t = { fn, ms }; held.push(t); return t; };
+  globalThis.clearTimeout = (t) => { if (held.includes(t)) held = held.filter((x) => x !== t); else real[1](t); };
+  const next = async (p) => { const t = held.shift(); t.fn(); await p.wait(); return t.ms; };
+  try {
+    const p = await openPage393({ wake: () => ({ woken: false, again: true }) });
+    const gaps = []; while (held.length && gaps.length < 9) gaps.push(await next(p));
+    assert.deepEqual(gaps, GAPS);
+    assert.equal(wakes(p), 5, 'then it stops');
+    await p.say('Hello');
+    assert.deepEqual([wakes(p), held.map((t) => t.ms)], [6, [10000]], 'a message starts it afresh');
+    await p.say('Hello again');
+    assert.deepEqual([wakes(p), held.map((t) => t.ms)], [7, [10000]], 'one wait at a time');
+
+    held = []; let now = { woken: false, again: true };
+    const ok = await openPage393({ wake: () => now });
+    now = { woken: true }; await next(ok);
+    assert.deepEqual([wakes(ok), held.length], [2, 0], 'done once it has worked');
+
+    const no = await openPage393({ wake: () => ({ woken: false, again: false }) });
+    assert.deepEqual([wakes(no), held.length], [1, 0], 'a game, a job or a full card: it waits for him');
+
+    const doc = {}, away = await openPage393({ wake: () => ({ woken: false, again: true }), doc });
+    doc.visibilityState = 'hidden'; await next(away);
+    assert.deepEqual([wakes(away), held.length], [1, 0], 'never for a page nobody is looking at');
+  } finally { [globalThis.setTimeout, globalThis.clearTimeout] = real; }
 });

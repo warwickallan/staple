@@ -1472,6 +1472,7 @@ const PUBLIC_OPERATIONS = new Set([
   "POST /api/phone/answer",
   "POST /api/phone/screen/pair",
   "POST /api/phone/screen/answer",
+  "POST /api/phone/pass-back",
   "GET /mcp/gateways/{gatewayPublicId}",
   "POST /mcp/gateways/{gatewayPublicId}",
   "GET /api/tool-gateway/gateways/{gatewayId}/mcp",
@@ -1556,7 +1557,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
-  "POST /api/approvals/{id}/cancel",
   "GET /api/phone/device/{deviceId}",
   "DELETE /api/phone/device/{deviceId}",
   "POST /api/issues/{id}/interactions/{interactionId}/dismiss",
@@ -6780,7 +6780,9 @@ registry.registerPath({
   method: "post",
   path: "/api/approvals/{id}/request-revision",
   tags: ["approvals"],
-  summary: "Request revision on an approval",
+  summary: "Pass an approval back to the agent who asked",
+  description:
+    "Requires a user. \"Pass back\" on the board, with the optional reason in decisionNote. It is never a yes or a no: the status becomes revision_requested, so every gate stays closed and the approval leaves the waiting list. The question and the reason go on the linked card word for word and the agent who asked is woken. It can then resubmit it in new words, or withdraw it.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(requestApprovalRevisionSchema),
@@ -6794,7 +6796,7 @@ registry.registerPath({
   tags: ["approvals"],
   summary: "Withdraw an out-of-date approval",
   description:
-    "Requires a user. Cancels an open approval without a decision: it is never an approval, so the gate stays closed. Records the user and reason, writes approval.cancelled and wakes the requesting agent. Hire requests are rejected instead (422). 409 with code attention_already_closed when it was already resolved.",
+    "A user can withdraw any open approval; an agent only one it asked for, and must give a reason. Cancels it without a decision: it is never an approval, so the gate stays closed. Records who and why, writes approval.cancelled and, when a user did it, wakes the requesting agent. Hire requests are rejected instead (422). 409 with code attention_already_closed when it was already resolved.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(cancelApprovalSchema),
@@ -6808,7 +6810,7 @@ registry.registerPath({
   tags: ["approvals"],
   summary: "Revise and resubmit a changes-requested approval",
   description:
-    "Replace the payload of an approval whose status is revision_requested, or resubmit its existing payload. " +
+    "Replace the payload of an approval whose status is revision_requested, or, for a user, resubmit its existing payload. An agent asking again must use new words (409 passed_back_same_words), and the approval then shows it was passed back before. " +
     "Use this operation to revise a changes-requested hire proposal, such as changing its agent configuration to a cheaper model, and send it back for review. " +
     "An agent must be the original requesting agent; board callers still need access to the company and approval. " +
     "The approval returns to pending. This operation does not approve the request or create or execute the hire.",
@@ -6855,8 +6857,11 @@ const phoneDecideBodySchema = z
     id: z.string().min(1),
     decision: z.enum(["approve", "reject"]),
     note: z.string().max(4000).optional().nullable(),
+    wording: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   })
   .strict();
+
+const phonePassedBackSchema = z.object({ at: z.string(), reason: z.string().nullable() }).nullable();
 
 const phoneSignatureHeadersSchema = z.object({
   "X-Staple-Device": z.string(),
@@ -6910,6 +6915,9 @@ registry.registerPath({
             detail: z.string(),
             createdAt: z.string(),
             url: z.string(),
+            wording: z.string().optional(),
+            canPassBack: z.boolean(),
+            passedBack: phonePassedBackSchema,
           }),
         ),
         info: z.array(
@@ -6984,6 +6992,37 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/phone/pass-back",
+  tags: ["approvals"],
+  summary: "Pass a question back to the agent who asked, from a paired phone",
+  description:
+    "Private network only. Signed with the device's decideKey, like /api/phone/decide. Works for approvals and for questions with choices, with an optional reason. It is never a yes or a no. Send the wording fingerprint from the feed: if the question changed, closed or was already answered, nothing is saved and the answer is 409. The same pass back sent twice is saved once.",
+  request: {
+    headers: phoneSignatureHeadersSchema,
+    body: jsonBody(
+      z.object({
+        kind: z.enum(["approval", "question"]),
+        id: z.string(),
+        wording: z.string().regex(/^[a-f0-9]{64}$/),
+        reason: z.string().max(4000).optional().nullable(),
+      }).strict(),
+    ),
+  },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    413: r.payloadTooLarge,
+    415: r.unsupportedMediaType,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/owner-questions",
   tags: ["issues"],
@@ -6998,7 +7037,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Ask the owner a question on a card, with an agent's own key and no run",
   description:
-    "Creates an ask_user_questions card that only a person can answer. It needs two to four choices, the asker's pick and the reason. A question like one already open or answered gets 409 with that one shown; naming its id in seen asks anyway.",
+    "Creates an ask_user_questions card that only a person can answer. It needs two to four choices, the asker's pick and the reason. A question like one already open or answered gets 409 with that one shown; naming its id in seen asks anyway. One of the asker's own that was passed back is refused in the same words (409 passed_back_same_words); in new words, or named in again, it comes back showing it was passed back before.",
   request: { params: z.object({ id: z.string() }), body: jsonBody(askOwnerSchema) },
   responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });

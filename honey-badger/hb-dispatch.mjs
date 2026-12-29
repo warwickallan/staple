@@ -2,7 +2,7 @@
 // Queue: the cards given to Honey Badger, status todo, on every board in settings.json, oldest first: one queue, ONE job at a
 // time. Per tick:
 //   - a job in flight -> poll its runner; when finished -> hb-apply (local branch hb/<card>) -> receipt comment -> hand over;
-//   - no job -> take the next card: parse its block, check it, hb-pack, POST /run. Gaming/Ollama down -> 'deferred', retried.
+//   - no job -> take the next card: parse its block, check it, hb-pack, POST /run. Ollama down -> 'deferred', retried.
 // A card may name its model, tool and computer. Each must be on the short list (choices.json, settings.json) and there now, or
 // the card is told why and no job starts. A card that names none runs on the usual computer with the runner's own model and tool.
 // A board with `reviewers` hands a passed branch to the card's reviewer. A board with `programme` (Staple) names an issue and an

@@ -37,7 +37,7 @@ import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
-import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
+import type { IssuePrivacyConstraints, IssueThreadInteraction, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import {
   childCreatedByRequest,
@@ -336,6 +336,7 @@ import {
   unprocessable,
 } from "../errors.js";
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
+import { passedBackNote } from "../lib/approval-words.js";
 import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 import {
   assertAuthenticated,
@@ -2570,6 +2571,8 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
    * read here. `null`: the caller found no other person.
    */
   handledFor?: AttentionHandledFor | null;
+  /** Recorded with it, such as which phone it came from. */
+  via?: Record<string, unknown>;
 }) {
   const { db, heartbeat, issue, actor } = input;
   const handledFor = input.handledFor !== undefined
@@ -2643,11 +2646,15 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
         interaction.result && "reason" in interaction.result
           ? (interaction.result.reason ?? null)
           : null,
+      ...(input.body.passedBack ? { passedBack: true } : {}),
+      ...(input.via ?? {}),
       ...attentionHandledDetails(handledFor, "withdrawn", {
         reason: interaction.result && "reason" in interaction.result ? interaction.result.reason : null,
       }),
     },
   });
+
+  if (input.body.passedBack) await tellAskerPassedBack({ db, heartbeat, issue, interaction, actor });
 
   if (actor.agentId !== issue.assigneeAgentId) {
     await queueResolvedInteractionContinuationWakeup({
@@ -2660,6 +2667,70 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
     });
   }
   return interaction;
+}
+
+/**
+ * GH-504: whoever asked hears that their question was passed back, whatever
+ * its continuation policy says. The words go on the card, so they are there
+ * even when the agent can't be woken.
+ */
+async function tellAskerPassedBack(input: {
+  db: Db;
+  heartbeat: ReturnType<typeof heartbeatService>;
+  issue: { id: string; companyId: string; assigneeAgentId: string | null; status: string };
+  interaction: IssueThreadInteraction;
+  actor: { actorType: "user" | "agent"; actorId: string };
+}) {
+  const { db, heartbeat, issue, interaction, actor } = input;
+  if (interaction.kind !== "ask_user_questions") return;
+  const reason = interaction.result?.reason ?? null;
+  const question = interaction.payload.questions.map((item) => item.prompt).join("\n");
+  try {
+    const card = await issueService(db).getById(issue.id);
+    // In an agent's own chat the question already shows it was passed back and why. A second message would read as a new instruction.
+    if (card && !card.conversationAgentId) {
+      await issueService(db).addComment(issue.id, passedBackNote(question, null, reason), { userId: actor.actorId });
+    }
+  } catch (err) {
+    logger.warn({ err, issueId: issue.id, interactionId: interaction.id }, "failed to put a passed-back question on its card");
+  }
+  const asker = interaction.createdByAgentId;
+  if (!asker) return;
+  // The usual continuation wake reaches the assignee. It is enough when that is who asked.
+  if (asker === issue.assigneeAgentId && interaction.continuationPolicy === "wake_assignee" && !isClosedIssueStatus(issue.status)) return;
+  let wakeRunId: string | null = null;
+  let error: string | null = null;
+  try {
+    const wakeRun = await heartbeat.wakeup(asker, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "question_passed_back",
+      idempotencyKey: `question-passed-back:${interaction.id}`,
+      payload: { issueId: issue.id, interactionId: interaction.id, reason },
+      requestedByActorType: "user",
+      requestedByActorId: actor.actorId,
+      contextSnapshot: {
+        source: "issue.interaction.passed_back",
+        issueId: issue.id,
+        taskId: issue.id,
+        interactionId: interaction.id,
+        wakeReason: "question_passed_back",
+      },
+    });
+    wakeRunId = wakeRun?.id ?? null;
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+    logger.warn({ err, issueId: issue.id, interactionId: interaction.id, agentId: asker }, "failed to wake the agent whose question was passed back");
+  }
+  await logActivity(db, {
+    companyId: issue.companyId,
+    actorType: "user",
+    actorId: actor.actorId,
+    action: error ? "issue.question_asker_wakeup_failed" : "issue.question_asker_wakeup_queued",
+    entityType: "issue",
+    entityId: issue.id,
+    details: { interactionId: interaction.id, askerAgentId: asker, wakeRunId, ...(error ? { error } : {}) },
+  });
 }
 
 const REQUEST_ITEM_VERDICTS_WAKE_COALESCE_WINDOW_MS = 2_000;
@@ -20121,6 +20192,8 @@ export function issueRoutes(
     "/issues/:id/interactions/:interactionId/withdraw",
     validate(withdrawIssueThreadInteractionSchema),
     async (req, res) => {
+      // Before anything else about the agent's run, so an agent always gets this answer (GH-504).
+      if (req.body.passedBack && req.actor.type === "agent") throw forbidden("Only a person can pass a question back");
       const id = req.params.id as string;
       const interactionId = req.params.interactionId as string;
       const issue = await getAccessibleResource(

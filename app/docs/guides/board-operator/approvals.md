@@ -31,7 +31,7 @@ pending -> approved
 4. You can:
    - **Approve** — the action proceeds
    - **Reject** — the action is denied
-   - **Request revision** — ask the agent to modify and resubmit
+   - **Pass back** — send it back to the agent who asked, with or without a reason. It isn't a yes or a no
 
 ## Reviewing Approvals
 

@@ -71,13 +71,12 @@ export function Approvals() {
 
   const filtered = (data ?? [])
     .filter(
-      (a) => statusFilter === "all" || a.status === "pending" || a.status === "revision_requested",
+      (a) => statusFilter === "all" || a.status === "pending",
     )
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-  const pendingCount = (data ?? []).filter(
-    (a) => a.status === "pending" || a.status === "revision_requested",
-  ).length;
+  // One that was passed back waits on the agent who asked, so it is under All (GH-504).
+  const pendingCount = (data ?? []).filter((a) => a.status === "pending").length;
 
   if (!selectedCompanyId) {
     return <p className="text-sm text-muted-foreground">Select an organization first.</p>;
@@ -142,6 +141,11 @@ export function Approvals() {
               requesterAgent={approval.requestedByAgentId ? (agents ?? []).find((a) => a.id === approval.requestedByAgentId) ?? null : null}
               onApprove={() => approveMutation.mutate(approval.id)}
               onReject={() => rejectMutation.mutate(approval.id)}
+              onPassBack={async (reason) => {
+                await approvalsApi.requestRevision(approval.id, reason);
+                setActionError(null);
+                await queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(selectedCompanyId!) });
+              }}
               detailLink={`/approvals/${approval.id}`}
               isPending={approveMutation.isPending || rejectMutation.isPending}
               pendingAction={

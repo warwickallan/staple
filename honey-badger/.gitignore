@@ -1,6 +1,8 @@
 settings.json
 gate-settings.json
 guard-settings.json
+# the new PC's settings are part of its installer, and hold nothing private
+!runner/new-pc/guard-settings.json
 ready-model.json
 state.json*
 jobs/

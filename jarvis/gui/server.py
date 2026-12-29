@@ -42,6 +42,7 @@ from brain_control import ALLOWED_BRAINS, parse_switch_intent, resolve_brain, un
 from character import load_character_state, set_dial  # noqa: E402
 from usage_report import build_daily_report  # noqa: E402
 from voice_client import summarize_for_speech  # noqa: E402
+import waiting_questions  # noqa: E402
 
 # The only two links the screen takes (#404), matched whole: nothing else in an address is ever passed on.
 OPEN_LINKS = {"open=talk": "?open=talk", "open=new": "?open=new"}
@@ -501,8 +502,10 @@ def has_dotdot_path(raw_path: str) -> bool:
     return any(seg == ".." or ".." in seg for seg in norm.split("/"))
 
 
-def mcp_board_call(board_url: str, token: str, tool_name: str, arguments: dict[str, Any] | None = None) -> Any:
-    """Call read-only jarvis-board MCP directly (zero local board copy)."""
+def mcp_board_call(
+    board_url: str, token: str, tool_name: str, arguments: dict[str, Any] | None = None, *, read: Callable[[str], Any] | None = None,
+) -> Any:
+    """Call read-only jarvis-board MCP directly (zero local board copy). `read` takes the raw answer in place of the usual reading."""
     if not token:
         raise RuntimeError("STAPLE_READ_TOKEN missing")
     body = json.dumps({
@@ -523,6 +526,8 @@ def mcp_board_call(board_url: str, token: str, tool_name: str, arguments: dict[s
     )
     with urllib.request.urlopen(req, timeout=8) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
+    if read is not None:
+        return read(raw)
     payload = None
     for line in raw.splitlines():
         if line.startswith("data: "):
@@ -1572,6 +1577,23 @@ class _SharedScreenHub:
             await self.close_if_idle()
 
 
+# What the voice and ears take on the graphics card, in MiB, rounded up (5,911 and 736 when measured, 29 Dec 2026).
+VOICE_MIB, EARS_MIB = 6000, 800
+# A moment of silence as a sound file: the ears load for the first thing they're given.
+SILENCE = b"RIFF" + (36 + 12800).to_bytes(4, "little") + b"WAVEfmt " + bytes((16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0x3E, 0, 0, 0, 0x7D, 0, 0, 2, 0, 16, 0)) + b"data" + (12800).to_bytes(4, "little") + bytes(12800)
+
+
+def _card_has_room(card: Any, need: int) -> bool:
+    """May the voice and ears load before they're needed? Only when nothing else has the card or is asking for it, and they'd leave spare what
+    the gate keeps spare. Anything unclear is a no: they then load when JARVIS speaks, as they always did."""
+    if not isinstance(card, dict) or card.get("state") not in ("ready", "resting"):
+        return False
+    if any(card.get(k, True) for k in ("game_started", "turn", "waiting")):
+        return False
+    free, spare = card.get("free_mib"), card.get("spare_mib")
+    return isinstance(free, (int, float)) and isinstance(spare, (int, float)) and free >= need + spare
+
+
 def _read_private_look(home: Path) -> bytes:
     """The private look, or nothing if it's missing, unreadable, empty, too big or a link to somewhere else."""
     try:
@@ -1595,6 +1617,7 @@ def create_app(
     board_url: str = "http://127.0.0.1:8461/mcp",
     voice_url: str = "http://127.0.0.1:8463/v1",
     ears_url: str = "http://127.0.0.1:8464/v1",
+    card_url: str | None = None,
     board_caller: Callable[[str, dict[str, Any]], Any] | None = None,
     auth_checker: Callable[[Request], bool | Awaitable[bool]] | None = None,
 ) -> FastAPI:
@@ -1602,6 +1625,7 @@ def create_app(
     hermes_origin = resolve_hermes_public_origin(home, explicit=hermes_public_origin)
     env_map = _load_env_map(home)
     board_token = env_map.get("STAPLE_READ_TOKEN") or os.environ.get("STAPLE_READ_TOKEN", "")
+    card_url = card_url if card_url is not None else os.environ.get("JARVIS_CARD_URL") or env_map.get("JARVIS_CARD_URL", "")
     dials_path = home / "plugin-data" / "jarvis-guard" / "dials.json"
     upstream_ws_base = (ws_upstream_url or _http_to_ws_url(webapp_url)).rstrip("/")
     hub = _SharedScreenHub(upstream_ws_base, webapp_url)
@@ -1609,10 +1633,10 @@ def create_app(
     hub.is_empty = lambda chat_id: _chat_is_empty(home, chat_id)
     hub.on_shortened = lambda stored_id, at: _remember_shortened(home, stored_id, at)
 
-    def call_board(tool_name: str, args: dict[str, Any] | None = None) -> Any:
+    def call_board(tool_name: str, args: dict[str, Any] | None = None, read: Callable[[str], Any] | None = None) -> Any:
         if board_caller is not None:
             return board_caller(tool_name, args or {})
-        return mcp_board_call(board_url, board_token, tool_name, args)
+        return mcp_board_call(board_url, board_token, tool_name, args, read=read)
 
     def require_same_origin_http(req: Request) -> None:
         if req.method == "POST":
@@ -1860,6 +1884,17 @@ def create_app(
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
+    @app.get("/jarvis-api/questions")
+    async def questions_waiting(req: Request) -> JSONResponse:
+        """The questions waiting for Warwick. Reading only: Warwick answers in the Staple App."""
+        await require_api_auth(req)
+        asked, cards = await asyncio.gather(
+            asyncio.to_thread(call_board, "waiting_approvals", {}, waiting_questions.read_result),
+            asyncio.to_thread(call_board, "waiting_questions", {}, waiting_questions.read_result),
+            return_exceptions=True,
+        )
+        return JSONResponse({"read_only": True, **waiting_questions.for_screen(asked, cards)})
+
     @app.get("/jarvis-api/card/{card_id}")
     async def read_board_card(req: Request, card_id: str) -> JSONResponse:
         await require_api_auth(req)
@@ -1884,6 +1919,37 @@ def create_app(
             "read_only": True,
             "reason": "Reads directly from configured Brain MCP tools; no local copy or index kept.",
         })
+
+    waking: set[asyncio.Task] = set()
+
+    @app.post("/jarvis-api/voice/wake")
+    async def voice_wake(req: Request) -> JSONResponse:
+        """Load the voice and ears before they're needed, if the card has room. Answers at once: the load goes on by itself.
+        "again" is for a no that may soon be a yes: the card is loading or not known, or something didn't answer. Never for a game, a job or a full card."""
+        await require_api_auth(req)
+        if waking:
+            return JSONResponse({"woken": True})
+        voice, ears = voice_url.removesuffix("/v1"), ears_url.removesuffix("/v1")
+        again = bool(card_url)
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                card, v, e = [r.raise_for_status().json() for r in await asyncio.gather(*(client.get(u) for u in (card_url, f"{voice}/health", f"{ears}/health")))]
+            room = _card_has_room(card, (0 if v["loaded"] else VOICE_MIB) + (0 if e["loaded"] else EARS_MIB))
+            again = card["state"] in ("loading", "unknown")
+        except Exception:
+            room = False
+        if room and not waking:
+            async def load() -> None:   # asked even when loaded: it starts their idle time again
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    await asyncio.gather(
+                        client.post(f"{voice}/warm"),
+                        client.post(f"{ears_url}/audio/transcriptions", files={"file": ("wake.wav", SILENCE, "audio/wav")}, data={"model": "jarvis-ears", "language": "en"}),
+                        return_exceptions=True,
+                    )
+            task = asyncio.create_task(load())
+            waking.add(task)
+            task.add_done_callback(waking.discard)
+        return JSONResponse({"woken": room, "again": again and not room})
 
     @app.post("/jarvis-api/voice/stt")
     async def voice_stt(req: Request) -> JSONResponse:

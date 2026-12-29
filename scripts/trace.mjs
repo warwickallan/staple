@@ -34,10 +34,18 @@ export function issueOfPr(pr) {
   return t ? Number(t[1]) : null;
 }
 
-// First line starting with the key (case-insensitive), verbatim (trimmed), else MISSING.
+// A label at the start of a line, plain or bold: "Key:", "**Key:**" or "**Key**:", with or without a bullet. Bold is only how it looks,
+// so every label the scripts read goes through here. Gives [the label as written, the rest of its line, all the text below it], else null.
+export function labelled(body, key) {
+  const text = String(body ?? '').replace(/\r/g, '');
+  const m = new RegExp(`^[ \\t*-]*(${key})[ \\t]*(?:\\*+[ \\t]*:|:\\**)(.*)$`, 'im').exec(text);
+  return m ? [m[1], m[2].trim().replace(/^\*+$/, ''), text.slice(m.index + m[0].length)] : null;
+}
+
+// First line starting with the key (case-insensitive), without its bold or bullet, else MISSING.
 export function traceLine(body, key) {
-  const m = new RegExp(`^[ \\t]*(${key}[ \\t]*:.*)$`, 'im').exec(String(body ?? '').replace(/\r/g, ''));
-  return m ? m[1].trimEnd() : 'MISSING';
+  const l = labelled(body, key);
+  return l ? `${l[0]}: ${l[1]}`.trimEnd() : 'MISSING';
 }
 
 // First "Decision:" line (or a heading mentioning a decision) in a comment body.

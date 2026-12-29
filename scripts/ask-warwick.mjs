@@ -3,12 +3,14 @@
 //
 //   node scripts/ask-warwick.mjs ask --as <you> --card STA-12 --question "..." --choice "Yes, tonight | Down for two minutes" --choice "Wait"
 //        --pick 1 --because "..." [--needed-by 2026-12-28T09:00:00Z] [--seen <id>,<id>] [--ordinary yes]
+//        [--again <id>]                                         the one of yours Warwick passed back, asked in new words
 //        --ordinary yes lets Warwick answer it on a screen without a fingerprint, so only for something small that can be undone:
 //        never spending, deleting, a release, access, a key, or anything the Limits say to ask first.
-//   node scripts/ask-warwick.mjs waiting  --as <you>             every open question, and answers nobody has acted on yet
+//   node scripts/ask-warwick.mjs again    <approval-id> --title "..." --summary "..." --as <you>     the same for an approval
+//   node scripts/ask-warwick.mjs waiting  --as <you>             every open question, and answers and pass backs nobody has acted on yet
 //   node scripts/ask-warwick.mjs done     <id> "what you did" --as <you>
-//   node scripts/ask-warwick.mjs withdraw <id> "why" --as <you>
-//   node scripts/ask-warwick.mjs carry [--apply]                 tell each asker their answer in Buzz, again until they say it's done
+//   node scripts/ask-warwick.mjs withdraw <id> "why" --as <you>   a question or an approval of your own
+//   node scripts/ask-warwick.mjs carry [--apply]                 tell each asker their answer in Buzz, again until they say it's done; one passed back is told once (GH-504)
 //   node scripts/ask-warwick.mjs carry --check                   exit 1 if that has stopped, or an answer has waited an hour
 //
 // The question is Paperclip's own question card, and the board is the only record. The status file only remembers who was told and when.
@@ -22,8 +24,9 @@ import { takeLock, writeStatus } from './board-sync.mjs';
 import { parseBoardUrl, readToken } from './board-read.mjs';
 
 export const AGAIN_MINUTES = 15, LATE_MINUTES = 60, STALE_MINUTES = 10;
+const NO_REASON = 'Passed back, no reason given';
 const MIN = 60_000, HERE = 'C:/ClaudeStuff/ClaudeHP/logs/ask-warwick';
-const USAGE = 'usage: ask-warwick.mjs ask | waiting | done <id> "what you did" | withdraw <id> "why" | carry [--apply | --check]. The top of the file shows each one.';
+const USAGE = 'usage: ask-warwick.mjs ask | waiting | done <id> "what you did" | withdraw <id> "why" | again <approval-id> --title "..." --summary "..." | carry [--apply | --check]. The top of the file shows each one.';
 
 export function client({ base, token, fetchImpl = fetch }) {
   const call = async (method, path, body) => {
@@ -34,10 +37,36 @@ export function client({ base, token, fetchImpl = fetch }) {
     return reply;
   };
   const on = (q, what, body) => call('POST', `/issues/${q.issueId}/owner-questions/${q.id}/${what}`, body);
+  const me = async () => {
+    const { id, companyId } = await call('GET', '/agents/me') ?? {};
+    if (!companyId) throw new Error('the board did not say which company this key belongs to');
+    return { id, companyId };
+  };
+  const approval = id => `/approvals/${encodeURIComponent(id)}`;
   return {
+    /** GH-504: approvals Warwick passed back to whoever asked, in the same shape as a question. */
+    async passedBack({ mine = false } = {}) {
+      const { id, companyId } = await me(), co = `/companies/${encodeURIComponent(companyId)}`;
+      const list = await call('GET', `${co}/approvals?status=revision_requested`);
+      if (!Array.isArray(list)) throw new Error('the board gave no list of approvals');
+      const asked = list.filter(a => a.requestedByAgentId && (!mine || a.requestedByAgentId === id));
+      if (!asked.length) return [];
+      const agents = await call('GET', `${co}/agents`), names = new Map((Array.isArray(agents) ? agents : []).map(a => [a.id, a.name]));
+      return Promise.all(asked.map(async a => {
+        const cards = await call('GET', `${approval(a.id)}/issues`), on = (Array.isArray(cards) ? cards : []);
+        return { id: a.id, approval: true, card: on.map(c => c.identifier).filter(Boolean).join(', ') || 'no card', private: on.some(c => c.visibility === 'private'),
+          askedBy: { id: a.requestedByAgentId, name: names.get(a.requestedByAgentId) }, question: String(a.payload?.title ?? 'an approval'), askedAt: a.createdAt,
+          state: 'closed', passedBack: true, why: a.decisionNote || NO_REASON, closedAt: a.decidedAt ?? a.updatedAt, answer: null };
+      }));
+    },
+    async again(id, title, summary) {
+      const { type, payload } = await call('GET', approval(id));
+      if (type !== 'request_board_approval') throw new Error(`That is a ${type} request. Send its new details to ${approval(id)}/resubmit instead.`);
+      return call('POST', `${approval(id)}/resubmit`, { payload: { ...payload, title, summary } });
+    },
+    withdrawApproval: (id, reason) => call('POST', `${approval(id)}/cancel`, { reason }),
     async waiting() {
-      const { companyId } = await call('GET', '/agents/me') ?? {};
-      if (!companyId) throw new Error('the board did not say which company this key belongs to');
+      const { companyId } = await me();
       const { questions } = await call('GET', `/companies/${encodeURIComponent(companyId)}/owner-questions`) ?? {};
       if (!Array.isArray(questions)) throw new Error('the board gave no list of questions');
       return questions;
@@ -79,13 +108,15 @@ export function questionFrom(flags) {
   return { question: flags.question, choices, pick, because: flags.because,
     ...(flags['needed-by'] ? { neededBy: new Date(flags['needed-by']).toISOString() } : {}),
     ...(flags.ordinary ? { ordinary: true } : {}),
-    ...(flags.seen ? { seen: flags.seen.split(',').map(s => s.trim()).filter(Boolean) } : {}) };
+    ...(flags.seen ? { seen: flags.seen.split(',').map(s => s.trim()).filter(Boolean) } : {}),
+    ...(flags.again ? { again: flags.again } : {}) };
 }
 
 export function describe(q) {
   if (!q.question) return `${q.id}: asked by ${q.askedBy?.name ?? 'someone'} on a private card you can't open (${q.state})`;
   const lines = [`${q.id} on ${q.card}, asked by ${q.askedBy?.name ?? 'someone'}: ${q.question}`];
   if (q.answer) lines.push(`  Answered by ${q.answer.by ?? 'Warwick'}${q.answer.through ? `, through ${q.answer.through},` : ''} at ${q.answer.at}: ${q.answer.words}`);
+  else if (q.passedBack) lines.push(`  Passed back at ${q.closedAt}: ${q.why}`);
   else if (q.state === 'closed') lines.push(`  Closed without an answer. ${q.why ?? ''}`.trimEnd());
   else lines.push(`  Open since ${q.askedAt}${q.neededBy ? `, needed by ${q.neededBy}` : ''}`);
   return lines.join('\n');
@@ -93,10 +124,18 @@ export function describe(q) {
 
 const handle = q => (q.askedBy?.name ? `@${q.askedBy.name.replace(/[^A-Za-z0-9]/g, '')}` : '@Marley (the asker has no name on the board)');
 const since = q => Date.parse(q.answer?.at ?? q.closedAt ?? q.askedAt);
-const keyOf = q => `${q.id}:${q.state}`;
+// An approval can be passed back, asked again and passed back again, so the time is part of its key.
+const keyOf = q => (q.approval ? `approval:${q.id}:${q.closedAt}` : `${q.id}:${q.state}`);
 
 /** What the asker is told. A private card's words stay on the card. */
 export function messageFor(q) {
+  if (q.passedBack) {
+    const next = q.approval
+      ? `Ask it again in new words: node scripts/ask-warwick.mjs again ${q.id} --title "..." --summary "..." --as <you>\nOr withdraw it: node scripts/ask-warwick.mjs withdraw ${q.id} "why" --as <you>`
+      : `Ask it again in new words: node scripts/ask-warwick.mjs ask ... --again ${q.id}\nOr withdraw it: node scripts/ask-warwick.mjs withdraw ${q.id} "why" --as <you>`;
+    const told = `${handle(q)} Warwick passed your question on ${q.card} back to you. It isn't a yes or a no.`;
+    return q.private ? `${told} The card is private, so read it there.\n${next}` : `${told}\nYou asked: ${q.question}\n${q.why === NO_REASON ? NO_REASON : `The reason, word for word:\n${q.why}`}\n\n${next}`;
+  }
   const finish = `When you've acted on it: node scripts/ask-warwick.mjs done ${q.id} "what you did" --as <you>`;
   if (q.private) return `${handle(q)} your question on ${q.card} ${q.answer ? 'has been answered' : 'was closed without an answer'}. The card is private, so read it there.\n${finish}`;
   if (q.answer) return `${handle(q)} ${q.answer.by ?? 'Warwick'} answered your question on ${q.card}${q.answer.through ? `, through ${q.answer.through}` : ''}.\nYou asked: ${q.question}\nThe answer, word for word:\n${q.answer.words}\n\n${finish}`;
@@ -108,19 +147,22 @@ export async function carry({ board, before, say, save = () => {}, apply = false
   const status = { at: new Date(now).toISOString(), failures: 0, error: null, told: { ...(before?.told ?? {}) }, late: [], failing: before?.failing ?? false };
   const post = text => { if (apply) say(text); };
   const problems = [];
-  let questions = null;
-  try { questions = await board.waiting(); } catch (e) { problems.push(String(e.message).split('\n')[0].slice(0, 200)); status.late = before?.late ?? []; }
-  if (questions) {
-    const due = questions.filter(q => q.state !== 'open'), keys = new Set(due.map(keyOf));
-    for (const k of Object.keys(status.told)) if (!keys.has(k)) delete status.told[k]; // Acted on, so forgotten.
+  const read = async list => { try { return await list(); } catch (e) { problems.push(String(e.message).split('\n')[0].slice(0, 200)); return null; } };
+  const questions = await read(() => board.waiting()), approvals = await read(() => board.passedBack?.() ?? []);
+  if (!questions) status.late = before?.late ?? [];
+  if (questions || approvals) {
+    const due = [...(questions ?? []).filter(q => q.state !== 'open'), ...(approvals ?? [])], keys = new Set(due.map(keyOf));
+    // Acted on, so forgotten. A list that couldn't be read says nothing about what is on it.
+    for (const k of Object.keys(status.told)) if (!keys.has(k) && (k.startsWith('approval:') ? approvals : questions)) delete status.told[k];
     for (const q of due) {
       const note = status.told[keyOf(q)] ?? { times: 0, last: null, alarmed: false };
-      if (!note.last || now - Date.parse(note.last) >= AGAIN_MINUTES * MIN) {
+      // One that was passed back is said once here. Its card carries it after that.
+      if (!note.last || (!q.passedBack && now - Date.parse(note.last) >= AGAIN_MINUTES * MIN)) {
         log(`${apply ? 'telling' : 'would tell'} ${q.askedBy?.name ?? 'Marley'} about ${q.card}${note.times ? `, for time ${note.times + 1}` : ''}`);
         try { post(messageFor(q)); note.times++; note.last = status.at; } catch (e) { problems.push(`Buzz: ${String(e.message).split('\n')[0].slice(0, 160)}`); }
         status.told[keyOf(q)] = note; if (apply) save(status);
       }
-      if (now - since(q) >= LATE_MINUTES * MIN) {
+      if (!q.passedBack && now - since(q) >= LATE_MINUTES * MIN) {
         status.late.push(`${q.card}: ${q.askedBy?.name ?? 'the asker'} hasn't acted on the answer from ${new Date(since(q)).toISOString()}`);
         if (!note.alarmed) {
           try { post(`@Marley an answer has waited over an hour. ${status.late.at(-1)}.`); note.alarmed = true; } catch (e) { problems.push(`Buzz: ${String(e.message).split('\n')[0].slice(0, 160)}`); }
@@ -171,7 +213,7 @@ async function runCarry(argv) {
       const r = buzz(env).say(room, text); if (r?.ok === false) throw new Error(r.msg || 'the message was refused');
     };
     // A missing key is a failed pass like any other, so it's counted and told.
-    const board = { waiting: async () => boardAs(agent).waiting() };
+    const board = { waiting: async () => boardAs(agent).waiting(), passedBack: async () => boardAs(agent).passedBack() };
     const status = await carry({ board, before: readJson(file), say, save: s => writeStatus(file, s), apply });
     console.log(status.error ? `FAILED: ${status.error}` : `${Object.keys(status.told).length} answers not acted on yet.`);
     return status.error || status.late.length ? 1 : 0;
@@ -181,21 +223,33 @@ async function runCarry(argv) {
 export async function run(argv, { boardFor = boardAs, log = console.log } = {}) {
   const [what, ...rest] = argv;
   if (what === 'ask') {
-    const { flags, words } = parseArgs(rest, ['as', 'card', 'question', 'pick', 'because', 'needed-by', 'seen', 'ordinary'], ['choice']);
+    const { flags, words } = parseArgs(rest, ['as', 'card', 'question', 'pick', 'because', 'needed-by', 'seen', 'again', 'ordinary'], ['choice']);
     if (words.length) throw new Error(`I don't know what "${words[0]}" is for; put quotes round each answer. ${USAGE}`);
     const body = questionFrom(flags), reply = await boardFor(flags.as).ask(flags.card, body);
     if (!reply.alike) { log(`Asked. It's on ${reply.card} and in Warwick's list.\n${describe(reply)}`); return 0; }
     log(`Not asked: this looks like ${reply.alike.length === 1 ? 'a question' : 'questions'} already put to Warwick.\n${reply.alike.map(describe).join('\n')}\n\nIf yours really is different, ask again with --seen ${[...(body.seen ?? []), ...reply.alike.map(q => q.id)].join(',')}`);
     return 1;
   }
+  if (what === 'again') {
+    const { flags, words } = parseArgs(rest, ['as', 'title', 'summary']);
+    if (words.length !== 1 || !flags.title?.trim() || !flags.summary?.trim()) throw new Error(`It needs the approval's id, --title and --summary, in new words. ${USAGE}`);
+    await boardFor(flags.as).again(words[0], flags.title, flags.summary);
+    log("Asked again. It's back in Warwick's list, and shows it was passed back before.");
+    return 0;
+  }
   const { flags, words } = parseArgs(rest, ['as']);
   if (what === 'waiting' && !words.length) {
-    const all = await boardFor(flags.as).waiting();
+    const board = boardFor(flags.as), all = [...await board.waiting(), ...await board.passedBack({ mine: true })];
     log(all.length ? all.map(describe).join('\n') : 'Nothing is waiting.');
     return 0;
   }
   if ((what === 'done' || what === 'withdraw') && words.length === 2 && words[1].trim()) {
     const board = boardFor(flags.as), q = (await board.waiting()).find(x => x.id === words[0]);
+    if (!q && what === 'withdraw') {
+      await board.withdrawApproval(words[0], words[1]);
+      log(`Withdrawn. It has left Warwick's list.`);
+      return 0;
+    }
     if (!q) throw new Error(`No question ${words[0]} is open or waiting to be acted on.`);
     await board[what](q, words[1]);
     log(what === 'done' ? `Marked as acted on. You won't be told again.` : `Withdrawn. It has left Warwick's list.`);

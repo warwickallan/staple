@@ -347,7 +347,7 @@ describeEmbeddedPostgres("inbox dismissals", () => {
         id: resurfacedApprovalId,
         companyId,
         type: "hire_agent",
-        status: "revision_requested",
+        status: "pending",
         payload: {},
         updatedAt: new Date("2026-03-11T03:00:00.000Z"),
       },

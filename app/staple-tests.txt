@@ -173,3 +173,10 @@ ui/src/components/TaskChatThread.test.tsx
 ui/src/components/task-chat/status-relevance.test.ts
 ui/src/pages/IssueDetail.agentChatPanel.test.tsx
 ui/src/pages/IssueDetail.mobile.test.tsx
+
+# The owner passes a question back to the agent who asked (GH-504).
+server/src/__tests__/pass-back.test.ts
+ui/src/components/PassBack.test.tsx
+server/src/__tests__/inbox-dismissals.test.ts
+server/src/__tests__/sidebar-badges-route.test.ts
+server/src/__tests__/heartbeat-running-followup.test.ts
