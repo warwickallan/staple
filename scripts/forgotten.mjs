@@ -203,7 +203,7 @@ export function report({ chats, unread, board, boardError, orders = null, orders
       : ['', "## Warwick's words on a card, not in the decisions list", `NOT checked: ${ordersError}`]),
     ...(answers ? part('Answered, but in no decision note (whoever asked records it: decisions.mjs add <file> --approval <id>)', answers.map(a => `- ${time(a.at)}, ${a.yes ? 'yes' : 'no'}, ${a.cards.join(', ') || 'on no card'}${a.by ? `, asked by ${a.by}` : ''}, approval ${a.id}: ${a.title === null ? '(words left out: private, or its card could not be told)' : clip(a.title)}`), 'None.')
       : ['', '## Answered, but in no decision note', `NOT checked: ${answersError}`]),
-    ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on} until ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
+    ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on}, looked at again ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
       : ['', '## Waits set more than a day ahead', "NOT known: the board check's last pass has no list of waits."]),
     ...(board ? [
       ...part(`In progress, nothing for ${STILL_DAYS} days`, board.still.map(c => card(c, ` (last moved ${time(c.moved)})`)), 'None.'),

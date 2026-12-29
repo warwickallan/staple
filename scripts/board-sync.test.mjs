@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, wantsCard } from './board-sync.mjs';
+import { handClosed, CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, wantsCard } from './board-sync.mjs';
 
 const S = 'warwickallan/staple', M = 'FusionOSv2/mabel', C = 'FusionOSv2/cap', repos = [S, M, C];
 const link = (repo, n) => `https://github.com/${repo}/issues/${n}`;
@@ -39,7 +39,7 @@ function world(issues, cards, { failOn, branches = {}, activity = {}, agents = [
   const board = boardClient({ base: 'http://board', company: 'co', token: 'k', fetchImpl });
   // branches: { repo: { name: when its newest work that isn't on main was done, or null when main has it all } }
   const github = { branches: r => Object.keys(branches[r] ?? {}).map(name => ({ name, commit: { sha: name } })), ahead: (r, sha) => branches[r]?.[sha] ?? null,
-    prs: r => prs[r] ?? [], merged: () => [], asks: (r, pr) => { if (buzzDown) throw new Error('Buzz did not finish answering'); return asks.filter(m => m.includes(pr.head.sha)); }, checks: (r, pr) => ({ files: ['scripts/x.mjs'], comments: comments[pr.number] ?? [] }) };
+    prs: r => prs[r] ?? [], merged: () => [], said: () => [], asks: (r, pr) => { if (buzzDown) throw new Error('Buzz did not finish answering'); return asks.filter(m => m.includes(pr.head.sha)); }, checks: (r, pr) => ({ files: ['scripts/x.mjs'], comments: comments[pr.number] ?? [] }) };
   return { cards, writes, all, agents, branches, activity, prs, asks, comments, labels, run: (apply = true) => pass({ board, github, repos, apply, readIssues: r => all[r], log: () => {} }) };
 }
 
@@ -358,15 +358,15 @@ test('a card nobody owns is given only where it can wake nobody and the board wo
 });
 
 // A board that takes the two changes a pass may make, and refuses where it's told to.
-function office({ cards, projects = P, agents = [ASLEEP, MARLEY, MACK], issues = {}, refuse = () => null, taken = {}, comments = {}, merged = {}, open = {}, activity = {} }) {
+function office({ cards, projects = P, agents = [ASLEEP, MARLEY, MACK], issues = {}, refuse = () => null, taken = {}, comments = {}, merged = {}, open = {}, activity = {}, said = {} }) {
   const writes = [], all = { [S]: [issue(900, { state: 'closed' })], [M]: [issue(901, { state: 'closed' })], [C]: [issue(902, { state: 'closed' })] };
   for (const r of repos) all[r].push(...(issues[r] ?? []));
   const write = (what, id, change) => { writes.push([what, id]); const code = refuse(what, id); if (code) throw new Error(`board PATCH /x/${id}: HTTP ${code}`); change(); };
   const board = { cards: async () => cards.map(c => ({ ...c })), projects: async () => projects.map(p => ({ ...p })), agents: async () => agents, comments: async id => comments[id] ?? [], activity: async id => activity[id] ?? [], approvals: async () => [{ status: 'pending' }],
     card: async id => ({ ...cards.find(c => c.id === id), ...taken[id] }), create: async body => { const c = kept(`N${cards.length}`, body); cards.push(c); return c; },
     finish: async (id, status) => { cards.find(c => c.id === id).status = status; }, give: async (id, to) => write('give', id, () => { cards.find(c => c.id === id).assigneeAgentId = to; }), retitle: async (id, title) => write('retitle', id, () => { cards.find(c => c.id === id).title = title; }), startProject: async id => write('startProject', id, () => { projects.find(p => p.id === id).status = 'in_progress'; }) };
-  const github = { branches: () => [], ahead: () => null, prs: r => open[r] ?? [], asks: () => [], checks: () => ({ files: [], comments: [] }), merged: r => merged[r] ?? [] };
-  return { cards, projects, writes, run: (extra = {}) => pass({ board, github, repos, apply: true, now: NOW, readIssues: r => all[r], log: () => {}, ...extra }), report: () => report({ board, github, repos, now: NOW, readIssues: r => all[r] }) };
+  const github = { branches: () => [], ahead: () => null, prs: r => open[r] ?? [], asks: () => [], checks: () => ({ files: [], comments: [] }), merged: r => merged[r] ?? [], said: (r, n) => said[`${r}#${n}`] ?? [] };
+  return { cards, projects, writes, github, board, agents, issues: all, run: (extra = {}) => pass({ board, github, repos, apply: true, now: NOW, readIssues: r => all[r], log: () => {}, ...extra }), report: () => report({ board, github, repos, now: NOW, readIssues: r => all[r] }) };
 }
 
 test('a pass gives ownerless cards to the lead, the one it just made too, starts the planned project, and then has nothing left to do', async () => {
@@ -466,6 +466,31 @@ test("a tool's card isn't finished by its issue closing until a line says where 
   assert.match((await make(tool).report()).found[0].says, /Left open: it is a tool/);
   for (const free of [make([]), make(tool, [says('**In use:** ran it on card STA-4 and saw it bank')]), make(tool, [], { state_reason: 'not_planned' })]) assert.deepEqual((await free.run()).finished, ['A']);
   assert.deepEqual((await make(tool, [says('In use: yes')]).run()).finished, [], 'it has to point at something');
+});
+
+test('a merge does not close a card whose last note says something is still off, until a card or a reason is named', async () => {
+  const make = (comments, more = {}) => office({ cards: [kept('A', { description: link(S, 1) }), kept('STA-2')], issues: { [S]: [issue(1, { state: 'closed' })] }, comments: { A: comments }, ...more });
+  const off = "What's left is the go-live yes.", w = make([says(off)]), r = await w.run();
+  assert.deepEqual([r.finished, w.cards[0].status], [[], 'todo']); assert.match(r.found[0].says, /Left open: the last note on the card says something is still off, and names no card that switches it on\. Write on it "Switched on by:/); assert.equal(r.found[0].tell, 'Keel');
+  for (const ok of [[says(`${off} STA-2 does that.`)], [says(off, { createdAt: hoursAgo(3) }), says('Switched on by: nobody needed, it went with the last release')], [says(off, { createdAt: hoursAgo(3) }), says('Seen working on the page.', { createdAt: hoursAgo(1) })], []]) assert.deepEqual((await make(ok).run()).finished, ['A'], JSON.stringify(ok));
+  // Nothing on the card itself: its issue and its PRs say it instead.
+  const pr = body => ({ number: 5, title: 'GH-1: x', body, head: { ref: 'gh-1-x' }, merged_at: hoursAgo(2) });
+  assert.deepEqual((await make([], { merged: { [S]: [pr('It stays off until somebody turns it on.')] } }).run()).finished, []);
+  assert.deepEqual((await make([], { said: { [`${S}#1`]: [{ body: 'Not live yet.', created_at: hoursAgo(1) }] } }).run()).finished, []);
+  assert.deepEqual((await make([says('Seen working.')], { merged: { [S]: [pr('It stays off until somebody turns it on.')] } }).run()).finished, ['A'], 'what is on the card comes first');
+});
+test('a card closed by hand is looked at once it has settled, stays a finding until it is put right, and nothing from before the first pass is', async () => {
+  const done = (id, h, x = {}) => kept(id, { status: 'done', completedAt: hoursAgo(h), description: link(S, 1), ...x }), tool = issue(1, { labels: [{ name: 'type:tool' }] });
+  const w = office({ cards: [done('A', 1), done('B', 0.1), done('C', 9), done('D', 1, { visibility: 'private' }), done('E', 1, { description: '', title: 'Garden' }), done('F', 1, { description: '', title: 'Pond' })], issues: { [S]: [tool] }, comments: { A: [says('Closing: merged.', { createdAt: hoursAgo(1) })], D: [says('Not live yet.')], E: [says('Not live yet.', { createdAt: hoursAgo(1) })] } });
+  const look = (before, now = NOW) => handClosed({ board: w.board, github: w.github, cards: w.cards, agents: w.agents, issuesByRepo: w.issues, before, now });
+  const first = await look(null); assert.deepEqual([first.found, first.state], [[], { since: hoursAgo(0), seen: {}, open: [] }]);
+  const r = await look({ since: hoursAgo(5), seen: {}, open: [] });
+  assert.deepEqual(r.found.map(f => [f.key, f.tell]), [['off A', 'Keel'], ['off E', 'Keel'], ['off F', 'Keel']], 'B has only just closed, C is older, D is private');
+  assert.match(r.found[0].says, /A is closed, but it is a tool, skill or guard/); assert.match(r.found[1].says, /still off/); assert.match(r.found[2].says, /nothing is written on it, on its issue or on its PRs/);
+  assert.deepEqual((await look(r.state)).found.map(f => f.key), ['off A', 'off E', 'off F'], 'still there');
+  w.board.comments = async id => ({ A: [says('In use: ran it on card STA-4 and saw it bank')], E: [says('Not live yet.', { createdAt: hoursAgo(1) }), says('Switched on by: nobody needed, it is live now', { createdAt: hoursAgo(-3) })], F: { body: 'Seen on the page.', createdAt: hoursAgo(-1) } }[id]);
+  const after = await look(r.state); assert.deepEqual(after.found, [], 'one comment by itself reads the same as a list of one'); assert.deepEqual(after.state.open, []);
+  w.board.comments = async () => { throw new Error('read again'); }; assert.deepEqual((await look(after.state)).found, [], 'and it is not read again');
 });
 
 test('each person is told once, Marley once more a day later, and it never says agree while a finding stands', () => {

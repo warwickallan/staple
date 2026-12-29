@@ -10,7 +10,7 @@ import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, p
 import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
-import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
+import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, switchOnProblems, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { OVERNIGHT_MAX_AGE_HOURS, OVERNIGHT_TASKS, checkOvernight, evaluateOvernightTasks, formatOvernight, formatOvernightAlerts, latestMemoryFindingsCount, parseCsvLine, parseSchtasksCsv, parseSchtasksDate } from './programme.mjs';
 
@@ -2091,4 +2091,14 @@ test('GH-506: the builder is the first agent the "Built by" line names, never a 
   for (const [line, name] of [['Built by: Keel (Opus). Part of #443.', 'Keel'], ['**Built by:** Percy (Claude); pushed by Marley', 'Percy'], ['Built by: **Stark** (Claude Opus 5.6), starting from a draft by GPT', 'Stark'],
     ['Built by: Carbon / Antigravity / Gemini', 'Carbon'], ['Built by: Antigravity (Gemini)', 'Carbon'], ['Built by: Travers / Claude Opus 5.6 (pushed by Carbon)', 'Travers'], ['Built by: Honey Badger (Hermes), finished by Keel (Opus)', 'Honey Badger'], ['Built by: GPT', 'GPT'],
     ['Built by: Claude Opus 5.6', null], ['Built by: Gemini', null], ['Built by: nobody yet', null], ['Built by: None', null], ['Built by:', null], ['', null]]) assert.equal(of(line), name, line);
+});
+
+test('a PR for a skill, hook or guard, or a tool its own words leave off, is refused until it says who switches it on and after what (GH-443)', () => {
+  const tool = { labels: [{ name: 'type:tool' }] }, at = (body, files = ['skills/bank-v2/SKILL.md'], issue = { labels: [] }) => switchOnProblems({ pr: { body }, files, issue });
+  assert.match(at('Built.')[0], /changes a skill, hook or guard \(skills\/bank-v2\/SKILL\.md\), so say who switches it on and after what/);
+  for (const ok of ['Switched on by: Mack, after the trial passes', '**Switched on by:** the merge', 'Switched on by: STA-12', 'Switched on by: nobody needed, only its notes change']) assert.deepEqual(at(`Built.\n${ok}`), [], ok);
+  for (const no of ['Switched on by: Mack', 'Switched on by: later', '> Switched on by: Mack, after x', 'Switched on by: nobody needed']) assert.equal(at(`Built.\n${no}`).length, 1, no);
+  assert.match(at('Triggered by name only during the trial.', ['scripts/x.mjs'], tool)[0], /left off \("by name only"\)/); assert.match(at('It is switched off for now.', ['scripts/x.mjs'], tool)[0], /switched off for now/);
+  assert.deepEqual([at('It runs on each pass.', ['scripts/x.mjs'], tool), at('It is switched off for now.', ['app/x.ts']), at('Built.', ['docs/guard-notes.md', 'scripts/guard.test.mjs'])], [[], [], []]);
+  assert.match(readyPlan({ pr: { state: 'open', body: 'Built.' }, files: ['skills/a/SKILL.md'], issue: { labels: [] }, comments: [], ci: { status: 'PASS', runs: [] } }).refuse.join(), /who switches it on/);
 });

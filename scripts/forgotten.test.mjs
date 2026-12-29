@@ -124,7 +124,7 @@ test('an answered question no decision note names is listed, with its words only
 
 test('a wait set more than a day ahead is listed, a shorter one is not, and no list from the board check is said plainly', (t) => {
   const at = (waits) => /more than a day ahead\n([^#]*)\n\n##/.exec(report({ chats: [], unread: [], board: null, waits, now: NOW, hours: 24 }).text)[1], w = (card, set, until) => ({ card, on: 'Fern', set, until });
-  assert.equal(at([w('STA-2', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z'), w('STA-1', '2026-12-20T10:00:00Z', '2026-12-21T11:00:00Z'), w('STA-3', '2026-12-20T10:00:01Z', '2026-12-21T10:01:00Z')]), '- STA-1 waits on Fern until 2026-12-21 11:00Z, set 2026-12-20 10:00Z\n- STA-2 waits on Fern until 2026-12-25 10:00Z, set 2026-12-20 10:00Z');
+  assert.equal(at([w('STA-2', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z'), w('STA-1', '2026-12-20T10:00:00Z', '2026-12-21T11:00:00Z'), w('STA-3', '2026-12-20T10:00:01Z', '2026-12-21T10:01:00Z')]), '- STA-1 waits on Fern, looked at again 2026-12-21 11:00Z, set 2026-12-20 10:00Z\n- STA-2 waits on Fern, looked at again 2026-12-25 10:00Z, set 2026-12-20 10:00Z');
   assert.equal(at([]), 'None.'); assert.match(at(null), /NOT known/);
 });
 
@@ -193,6 +193,6 @@ test("the list shows unrecorded words, hides a private card's, and says so in Bu
   assert.equal(await go(['--tell', 'Fern']), 0); assert.equal(posts.length, 1); assert.match(posts[0], /0 answered questions in no decision note\./); assert.match(posts[0], /^@Marley the daily list .* ready\. 3 of 5 messages .* 2 of Warwick's words on cards not in/); assert.doesNotMatch(posts[0], /roses|shed|Zebra/);
   assert.equal(await go(['--tell', 'Fern'], { decisions: join(out, 'nowhere') }), 1); assert.match(posts[1], /THE DECISIONS LIST WAS NOT CHECKED/); assert.match(text(), /NOT checked: /);
   await assert.rejects(go(['--tell', '../Fern']), /usage/); await assert.rejects(go(['--tell', 'Fern'], { post: () => { throw new Error('Buzz: down'); } }), /Buzz: down/);
-  const last = join(out, 'sync.json'); writeFileSync(last, JSON.stringify({ waits: [{ card: 'STA-9', on: 'Moss', set: ago(DAY), until: ago(-DAY) }] })); await go([], { sync: last }); assert.match(text(), /- STA-9 waits on Moss until/);
+  const last = join(out, 'sync.json'); writeFileSync(last, JSON.stringify({ waits: [{ card: 'STA-9', on: 'Moss', set: ago(DAY), until: ago(-DAY) }] })); await go([], { sync: last }); assert.match(text(), /- STA-9 waits on Moss, looked at again/);
   mkdirSync(join(out, 'empty')); assert.throws(() => readDecisions(join(out, 'empty')), /is empty/);
 });

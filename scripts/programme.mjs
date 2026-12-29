@@ -32,6 +32,7 @@ import { DISK, diskCheck } from './disk-room.mjs';
 import { EXIT_FINDINGS, REPORT_DIR } from './memory-routine.mjs';
 import { firstIssueNumber, plan as cardSyncPlan } from './github-card-sync.mjs';
 import { DEFAULT_USAGE_DIR } from './usage-dir.mjs';
+import { saysOff } from './closing-rule.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -879,10 +880,22 @@ export function whoMayCheck(x, checkers = checkersFor(x.repo ?? REPO)) {
   return can.sort((a, b) => (b.toLowerCase() === before) - (a.toLowerCase() === before));
 }
 
+// GH-443: tool work goes into use when it merges. Two skills merged switched off, and for nine days nobody had the job of switching them on. So a PR for a skill, hook or
+// guard always says who does, and any other tool PR does when its own words say something is left off.
+const SWITCHES = /(^|\/)(?:skills|hooks)\/|guard/i, SWITCHED_ON = /^[\s*_-]*switched on by\s*[*_]*:[*_]*\s*(\S.*)$/im;
+const LEFT_OFF = /\bby name only\b|\bonly (?:if|when|runs? when|runs? if) (?:it's |they're )?(?:called|asked)|\bnothing live changes\b|\bduring the trial\b/i;
+export function switchOnProblems({ pr, files, issue }) {
+  const body = String(pr.body ?? ''), line = SWITCHED_ON.exec(body)?.[1], kind = files.find(f => SWITCHES.test(f) && !isTestFile(f) && !/\.md$/i.test(f.replace(/SKILL\.md$/, '')));
+  if (line && (/^(?:the )?merg(?:e|ing)\b/i.test(line) || /^nobody needed\W+\w.*\w{3}/i.test(line) || /\b[A-Z]{2,6}-\d+\b/.test(line) || /^[A-Z][\w ]{1,30}?,? (?:after|once|when|as soon as)\b\W*\w{3}/i.test(line))) return [];
+  const said = !kind && (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') && (LEFT_OFF.exec(body)?.[0] ?? saysOff(body).find(x => !/\bwait/i.test(x.says))?.says);
+  if (!kind && !said) return [];
+  return [`${kind ? `this changes a skill, hook or guard (${kind})` : `the description says something is left off ("${said}")`}, so say who switches it on and after what, on a line of its own: "Switched on by: Mack, after <what>". If the merge does it: "Switched on by: the merge". If nothing is left to switch on: "Switched on by: nobody needed, <why>"`];
+}
+
 // What to do about a PR its builder calls ready: { refuse: [why] }, { done: why nobody need be asked }, or { ask: [names], ... }.
 export function readyPlan({ problems = [], ci, to = null, checkers, full = () => null, ...x }) {
   const { pr, files, issue, comments, repo = REPO } = x, risk = riskOf({ files, issue, comments, repo });
-  const refuse = [...problems, ...ciProblems(repo, ci)];
+  const refuse = [...problems, ...switchOnProblems(x), ...ciProblems(repo, ci)];
   if (pr.state !== 'open' || pr.draft) refuse.push('not an open, finished PR');
   if (refuse.length) return { refuse };
   if (wordsOnly(files) || risk === 'low') return { done: `no checker needed: ${wordsOnly(files) ? 'only words change' : 'low risk, so automatic tests are enough'}. Marley can merge it.` };
