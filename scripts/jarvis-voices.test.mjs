@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const run = promisify(execFile);
+const PY = process.platform === 'win32' ? 'python' : 'python3';
 
 const HARNESS = String.raw`
 import io, json, os, queue, shutil, subprocess, sys, tempfile, threading, time, types, urllib.request
@@ -156,7 +157,7 @@ async function play(which, scenario) {
 const all = (things, fn) => Promise.all(things.map(fn));
 
 async function one(which, scenario) {
-  const { stdout } = await run('python3', ['-c', HARNESS, which, JSON.stringify(scenario)], {
+  const { stdout } = await run(PY, ['-c', HARNESS, which, JSON.stringify(scenario)], {
     cwd: REPO_ROOT, encoding: 'utf8', timeout: 60000,
     env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', VOICE_GATE_URL: 'http://gate.invalid/card', EARS_GATE_URL: 'http://gate.invalid/card', VOICE_OLLAMA_URL: 'http://ollama.invalid' },
   });
@@ -256,7 +257,7 @@ cards = [base] + [{**base, **c} for c in ({"state": "resting"}, {"state": "loadi
 cards += [{k: v for k, v in base.items() if k != gone} for gone in ("state", "turn", "waiting", "free_mib", "spare_mib")]
 print(json.dumps([[c, need] for c in cards for need in (800, 6800) for f in theirs if f(c, need) != screen(c, need)]))
 `;
-    const { stdout } = await run('python3', ['-c', code], { cwd: REPO_ROOT, encoding: 'utf8' });
+    const { stdout } = await run(PY, ['-c', code], { cwd: REPO_ROOT, encoding: 'utf8' });
     assert.deepEqual(JSON.parse(stdout), []);
   });
 });
