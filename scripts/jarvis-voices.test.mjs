@@ -123,7 +123,7 @@ with tempfile.TemporaryDirectory() as folder:
         threading.Thread(target=hear, daemon=True).start()
     if scenario.get("asked_while_reading"):   # something arrives just as the gate is being read, after the idle time is up
         def during():
-            if now() > 900:
+            if now() > 120:
                 gate["during"] = None
                 if which == "live":
                     server.jobs.put(("", {"clip": "ref.wav", "words": "x"}, queue.Queue(), threading.Event()))
@@ -179,8 +179,13 @@ describe('STA-391', { concurrency: true }, () => {
       });
     });
 
-    test(`STA-391 ${name}: a job, another state or no answer from the gate keeps the 15-minute rule`, async () => {
-      const cards = { 'a job': { state: 'job', turn: 'x' }, 'short of room': { state: 'jarvis' }, 'not known': { state: 'unknown' }, 'no room': { state: 'no-room' }, off: { state: 'off' }, 'no answer': null, nonsense: [1] };
+    test(`STA-391 ${name}: a job on the card gets them off after 2 quiet minutes, even one sent right after a use`, async () => {
+      const r = await play(which, { use: true, later: [[10, { card: { state: 'job', turn: 'x' } }]], until: 1500 });
+      assert.ok(r.at('left') >= 120 && r.at('left') < 900, JSON.stringify(r.events));
+    });
+
+    test(`STA-391 ${name}: another state or no answer from the gate keeps the 15-minute rule`, async () => {
+      const cards = { 'short of room': { state: 'jarvis' }, 'not known': { state: 'unknown' }, 'no room': { state: 'no-room' }, off: { state: 'off' }, 'no answer': null, nonsense: [1] };
       await all(Object.entries(cards), async ([what, card]) => {
         const r = await play(which, { use: true, card });
         assert.ok(r.at('left') >= 900 && r.at('left') < 2500, `${what}: left 15 minutes after it was last used, ${JSON.stringify(r.events)}`);
@@ -223,14 +228,14 @@ describe('STA-391', { concurrency: true }, () => {
 
     test(`STA-391 ${name}: something that arrives while the gate is being read is not thrown away`, async () => {
       const r = await play(which, { use: true, card: { state: 'job', turn: 'x' }, asked_while_reading: true, until: 1500 });
-      assert.ok(r.at('asked') > 900, `the gate is read once the idle time is up: ${JSON.stringify(r.events)}`);
-      assert.equal(r.at('left'), undefined, JSON.stringify(r.events));
+      assert.ok(r.at('asked') > 120, `the gate is read once the quiet time is up: ${JSON.stringify(r.events)}`);
+      assert.ok(r.at('left') >= r.at('asked') + 120, `it kept what arrived, then left after its quiet time: ${JSON.stringify(r.events)}`);
     });
   }
 
   test('STA-391 the voice: never leaves in the middle of a line', async () => {
     const r = await play('live', { line: true, card: { state: 'job', turn: 'x' }, until: 3500 });
-    assert.ok(r.at('said') >= 1200 && r.at('left') >= r.at('said') + 900, JSON.stringify(r.events));
+    assert.ok(r.at('said') >= 1200 && r.at('left') >= r.at('said') + 120, JSON.stringify(r.events));
   });
 
   test('STA-391 the ears: loaded on the processor, they keep the 15-minute rule so they can come back to the card', async () => {

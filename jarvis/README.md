@@ -60,7 +60,8 @@ If the gate says `loading` or `unknown`, or something doesn't answer, the page a
 ## The voice and ears stay loaded
 `voices/live/server.py` (`jarvis-voice`) and `voices/stt/server.py` (`jarvis-ears`) are the two programs. They're installed by copying each to `/srv/voices/live/` and `/srv/voices/stt/` on the Beast, then restarting its service.
 - While the gate's `/card` says `ready`, `resting` or `loading`, they stay on the card however long they're idle.
-- On a job, any other state or no answer, they leave 15 minutes after they were last asked for (`VOICE_IDLE_SECONDS`, `EARS_IDLE_SECONDS`), never in the middle of a line or a clip.
+- When the gate says a job has the card, they leave 2 quiet minutes after they were last asked for (`VOICE_JOB_IDLE_SECONDS`, `EARS_JOB_IDLE_SECONDS`), so a conversation carries on and a job waits 2 minutes at most.
+- In any other state, or with no answer, they leave after 15 (`VOICE_IDLE_SECONDS`, `EARS_IDLE_SECONDS`). Never in the middle of a line or a clip.
 - Once they've left, or after a restart, they load again by themselves when the screen's room check passes. The voice waits for room for both.
 - Ears that had to load on the processor keep the 15 minutes, so their next load can be on the card.
 
