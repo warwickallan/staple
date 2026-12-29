@@ -315,8 +315,8 @@ test('each thing an audit looks for is found once, on cards with no issue too, a
   const one = (extra, opts) => kinds(look([kept('A', extra)], opts));
   assert.deepEqual(one({ assigneeAgentId: null }), [['owner A', 'Mack']]);
   assert.deepEqual(one({ assigneeAgentId: null, assigneeUserId: 'w' }), [], 'a person can own a card');
-  assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(49) }), [['quiet A', 'Keel']]); assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(47) }), []);
-  assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(49), lastActivityAt: hoursAgo(1) }), [['quiet A', 'Keel']], "the board's own retries don't count");
+  assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(25) }), [['quiet A', 'Keel']]); assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(23) }), []);
+  assert.deepEqual(one({ status: 'in_progress', updatedAt: hoursAgo(25), lastActivityAt: hoursAgo(1) }), [['quiet A', 'Keel']], "the board's own retries don't count");
   assert.deepEqual(one({ status: 'blocked' }), [['blocked A', 'Keel']]); assert.deepEqual(one({ status: 'blocked', unblockDescriptor: { owner: { agentId: 'mack' }, action: ' ' } }), [['blocked A', 'Keel']]);
   assert.deepEqual(one({ status: 'blocked', unblockDescriptor: { owner: { agentId: 'mack' }, action: 'Waiting on the key' } }), []);
   assert.deepEqual(one({ status: 'blocked', blockedBy: [{ status: 'todo' }] }), []); assert.deepEqual(one({ status: 'blocked', blockedBy: [{ status: 'done' }] }), [['blocked A', 'Keel']]);
@@ -362,7 +362,7 @@ function office({ cards, projects = P, agents = [ASLEEP, MARLEY, MACK], issues =
   const writes = [], all = { [S]: [issue(900, { state: 'closed' })], [M]: [issue(901, { state: 'closed' })], [C]: [issue(902, { state: 'closed' })] };
   for (const r of repos) all[r].push(...(issues[r] ?? []));
   const write = (what, id, change) => { writes.push([what, id]); const code = refuse(what, id); if (code) throw new Error(`board PATCH /x/${id}: HTTP ${code}`); change(); };
-  const board = { cards: async () => cards.map(c => ({ ...c })), projects: async () => projects.map(p => ({ ...p })), agents: async () => agents, comments: async id => comments[id] ?? [], activity: async id => activity[id] ?? [],
+  const board = { cards: async () => cards.map(c => ({ ...c })), projects: async () => projects.map(p => ({ ...p })), agents: async () => agents, comments: async id => comments[id] ?? [], activity: async id => activity[id] ?? [], approvals: async () => [{ status: 'pending' }],
     card: async id => ({ ...cards.find(c => c.id === id), ...taken[id] }), create: async body => { const c = kept(`N${cards.length}`, body); cards.push(c); return c; },
     give: async (id, to) => write('give', id, () => { cards.find(c => c.id === id).assigneeAgentId = to; }), retitle: async (id, title) => write('retitle', id, () => { cards.find(c => c.id === id).title = title; }), startProject: async id => write('startProject', id, () => { projects.find(p => p.id === id).status = 'in_progress'; }) };
   const github = { branches: () => [], ahead: () => null, prs: r => open[r] ?? [], asks: () => [], checks: () => ({ files: [], comments: [] }), merged: r => merged[r] ?? [] };

@@ -13,6 +13,10 @@
 // starts a planned project whose work has started, and keeps the titles it wrote the same as their issues'. Anything else it tells once to the card's owner or the project's lead, and once to
 // Marley if it is still there a day later. It never closes a card on its own judgement.
 //
+// GH-524: it reads what each card waits for (waits.mjs), tells whoever is waited on, and tells the card's holder when the wait ends. A card
+// with nothing written on it for a day and no such line is put to its holder. Warwick is never chased. It also rings an agent whose
+// @name is in a new card comment, because a comment by itself reaches nobody.
+//
 // GH-506: it also tells a PR's builder in Buzz when the tests on it finish, so nobody has to ask or pass it on.
 //
 // It replaces the github-card-sync plugin on live, which had no GitHub key for the private repos, waited for a `card` label,
@@ -23,11 +27,12 @@ import { pathToFileURL } from 'node:url';
 import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, roomFor, standingFail } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { extractPointProofs, parseSections } from './brief.mjs';
+import { namedIn, sayWhen, waitsOf } from './waits.mjs';
 
 export const PROJECTS = Object.freeze({ [REPO]: 'Staple Platform', 'FusionOSv2/mabel': 'MABEL', 'FusionOSv2/cap': 'CAP' });
 export const MAX_NEW = 30; // More than this in one pass means something was misread, so nothing is made.
 export const STALE_MINUTES = 20;
-const finished = new Set(['done', 'cancelled']);
+const finished = new Set(['done', 'cancelled']), DAY = 86_400_000;
 const STAPLE_ROOM = 'bf84f33f-762c-46c3-a5e2-20716c6aaca1';
 
 const short = repo => (repo === REPO ? 'GH-' : `${repo.split('/')[1]}#`);
@@ -265,7 +270,7 @@ export function outOfStep(plan) {
     ...plan.actions.map(a => (a.type === 'create' ? { kind: 'missing', repo: a.repo, number: a.number } : { kind: 'unfinished', repo: a.repo, number: a.number, cards: [a.identifier ?? a.card] }))].map(lineFor).sort();
 }
 
-export const QUIET_HOURS = 48;
+export const QUIET_HOURS = 24;
 const statusWords = s => (s === 'todo' ? 'to do' : s.replace('_', ' '));
 /** What the card's own holder wrote on it, for one whose key can't fill the board's field in: "Unblock owner: Silas. Waiting on Warwick: which
  *  day?". Nobody else's comment counts, nor one from an earlier time it was blocked (an hour's grace, for saying so and then moving it). */
@@ -274,7 +279,7 @@ export const holderSays = (c, comments) => (comments ?? []).some(x => !x.deleted
   && !(Date.parse(x.createdAt) < Date.parse(c.blockedTransitionAt) - 3_600_000));
 /** A blocked card says on whom when it names who can unblock it and what they must do, in the board's field or its holder's comment, or waits on
  *  a card that isn't finished. */
-export const saysOnWhom = c => Boolean(c.holderSays || (c.unblockDescriptor?.owner && String(c.unblockDescriptor.action ?? '').trim()) || (c.blockedBy ?? []).some(b => !finished.has(b.status)));
+export const saysOnWhom = c => Boolean(c.holderSays || (c.unblockDescriptor?.owner && String(c.unblockDescriptor.action ?? '').trim()) || (c.blockedBy ?? []).some(b => !finished.has(b.status)) || c.live?.some(w => w.until !== null) || c.ended?.length);
 
 /** What a project's state should be, going by its cards: null when it is right, else why it is wrong. */
 export function projectState(project, cards) {
@@ -315,7 +320,7 @@ export function audit({ issuesByRepo, cards, projects, agents, refused = {}, rep
   const owner = c => name(c.assigneeAgentId), owned = c => Boolean(c.assigneeAgentId || c.assigneeUserId), lead = p => name(p?.leadAgentId);
   const live = cards.filter(c => !finished.has(c.status)), teller = c => (c && owner(c)) ?? lead(project.get(c?.projectId)) ?? LEAD;
   const add = (check, about, says, tell) => found.push({ key: `${check} ${about}`, check, says, tell });
-  const card = (check, c, says, tell = teller(c)) => add(check, c.identifier, `${c.identifier} (${statusWords(c.status)}${owned(c) ? `, ${owner(c) ?? 'a person'}` : ''}) ${says}`, tell);
+  const card = (check, c, says, tell = teller(c), about = c.identifier) => add(check, about, `${c.identifier} (${statusWords(c.status)}${owned(c) ? `, ${owner(c) ?? 'a person'}` : ''}) ${says}`, tell);
   // Issues against cards: what a pass already works out. An agent finishing its run is normal, so that alone is never a finding.
   const plan = planAll({ issuesByRepo, cards, repos }), told = new Set(plan.problems.filter(p => p.kind === 'agent-running').flatMap(p => p.cards));
   for (const p of [...plan.problems.filter(x => x.kind !== 'agent-running'), ...plan.actions.map(a => ({ kind: a.type === 'create' ? 'missing' : 'unfinished', repo: a.repo, number: a.number, ...(a.type === 'finish' ? { cards: [a.identifier] } : {}) }))]) {
@@ -335,11 +340,13 @@ export function audit({ issuesByRepo, cards, projects, agents, refused = {}, rep
     else if (h && h.repo !== REPO && its.name !== PROJECTS[h.repo]) card('project', c, `is in ${its.name}, but its issue is ${PROJECTS[h.repo]}'s`);
     if (c.proven) card('proven', c, 'has proof for every one of its points, but is still open');
     if (c.mergedAt) card('merged', c, `says ${statusWords(c.status)}, but work for it merged on ${c.mergedAt.slice(0, 10)}. Move it to where the work is, or back again if nothing more is planned yet`);
-    if (c.status === 'in_progress') {
-      // Not lastActivityAt: the board's own retries every few hours count towards it, so no card would ever look quiet.
-      const quiet = now - Date.parse(c.updatedAt);
-      if (quiet > QUIET_HOURS * 3_600_000) card('quiet', c, `has had no change or comment for ${Math.floor(quiet / 86_400_000)} days`);
-    }
+    for (const e of c.ended ?? []) card('ended', c, e.says, undefined, `${c.identifier} ${e.key}`);
+    if (c.notAsked) card('asked', c, 'waits on Warwick, but has no open question in the Staple App. Ask it there once, or, if Warwick only has to do something, say when to look again: "Waiting on Warwick until <date>: <what>"');
+    const lost = c.assigneeUserId ? [] : (c.live ?? []).flatMap(w => w.on.filter(o => o.kind === 'unknown').map(o => o.name));
+    if (lost.length) card('lost', c, `waits on "${lost.join('", "').replace(/[@\r\n]/g, ' ')}", which is no agent, card, issue or PR I know, so nobody was told`);
+    // Not lastActivityAt: the board's own retries every few hours count towards it, so no card would ever look quiet.
+    const quiet = now - Date.parse(c.updatedAt), waits = c.live?.length || c.ended?.length || (c.blockedBy ?? []).some(b => !finished.has(b.status));
+    if (['in_progress', 'blocked', 'todo'].includes(c.status) && quiet > QUIET_HOURS * 3_600_000 && !waits && c.assigneeAgentId && !(c.status === 'blocked' && !saysOnWhom(c))) card('quiet', c, `has had no change or comment for ${quiet < 2 * DAY ? 'a day' : `${Math.floor(quiet / DAY)} days`}, and doesn't say what it waits for and until when`);
     if (c.status === 'blocked' && !saysOnWhom(c)) card('blocked', c, `doesn't say what it waits for. Name yourself as its unblock owner (the board lets an agent name nobody else) and give the action, such as "Waiting on Warwick:" and the question. If your key can't, start a comment on the card with "Unblock owner: ${owner(c) ?? 'your name'}. Waiting on Warwick:" and the question`);
   }
   for (const p of projects.filter(x => !x.archivedAt)) {
@@ -354,9 +361,81 @@ export function audit({ issuesByRepo, cards, projects, agents, refused = {}, rep
     offBoard: repos.flatMap(r => (issuesByRepo[r] ?? []).filter(i => i.state !== 'closed' && !i.pull_request && !wantsCard(i)).map(i => refOf(r, i.number))).filter(x => !carded.has(x)) };
 }
 
+/** When the card, issue or PR a wait names was finished, as { at, how }, or null while it isn't. One that can't be read isn't finished: the wait's own
+ *  time still ends it. */
+export function endOf(on, { cards, issuesByRepo, github: gh, log = console.log }) {
+  if (on.kind === 'card') {
+    const c = cards.find(x => x.identifier === on.name);
+    return c && finished.has(c.status) ? { at: Date.parse(c.completedAt ?? c.cancelledAt ?? c.updatedAt), how: c.status } : null;
+  }
+  if (on.kind !== 'github') return null;
+  let i = issuesByRepo[on.repo]?.find(x => x.number === on.number);
+  try { i ??= gh?.item(on.repo, on.number); } catch (e) { log(`Couldn't read ${on.name}, which a card waits for: ${String(e.message).split('\n')[0].slice(0, 120)}`); }
+  return i?.state === 'closed' ? { at: Date.parse(i.closed_at) || 0, how: i.pull_request ? (i.pull_request.merged_at ? 'merged' : 'closed without merging') : 'closed' } : null;
+}
+
+/** GH-524: what a card waits for now (`live`), and which waits have ended with nobody having written on it since (`ended`). */
+export async function waitState({ card, comments, board, github, issuesByRepo, cards, agents, now }) {
+  const field = card.status === 'blocked' && Boolean(card.unblockDescriptor?.action);
+  const activity = field ? await board.activity(card.id) : [], waiting = waitsOf({ card, comments, activity, agents, now }), live = [], ended = [];
+  const waits = (waiting?.waits ?? []).map(w => ({ ...w, by: waiting.by, at: waiting.at }));
+  // The board's own "blocked by" is a wait too, and needs no time: it ends when the last of those cards is finished.
+  const blockers = card.status === 'blocked' ? (card.blockedBy ?? []).map(b => b.identifier).filter(Boolean).sort() : [];
+  if (blockers.length) waits.push({ on: blockers.map(name => ({ kind: 'card', name })), until: null, blockers: true, key: `blocked by ${blockers.join('+')}`, by: null, at: Date.parse(card.blockedTransitionAt) || 0 });
+  for (const w of waits) {
+    const done = w.on.map(on => ({ on, end: endOf(on, { cards, issuesByRepo, github }) })), all = done.every(d => d.end), late = w.until !== null && w.until <= now;
+    if (!all && !late) { live.push(w); continue; }
+    // Somebody who wrote on it, or moved it, after the wait ended has picked it up.
+    const at = Math.max(w.at, all ? Math.max(...done.map(d => d.end.at)) : w.until);
+    if (comments.some(c => !c.deletedAt && Date.parse(c.createdAt) > at) || movedAt(field ? activity : await board.activity(card.id)) > at) continue;
+    const names = w.on.map(o => o.name).join(' and ').replace(/[@\r\n]/g, ' ');
+    ended.push({ key: w.key, says: all ? `was waiting for ${done.map(d => `${d.on.name}, which is ${d.end.how}`).join(', and ')}. Carry on with it, or say what it waits for now` : `was waiting on ${names} until ${sayWhen(w.until)}, and that time has passed. Carry on with it, or say what it waits for now` });
+  }
+  // With a date on it, the holder looks again then, so it needs no question: Warwick may only have to do something.
+  const warwick = live.some(w => w.until === null && w.on.some(o => o.kind === 'warwick'));
+  // Approvals this key may not see say nothing, so nobody is told the question is missing.
+  const asked = warwick ? await board.approvals(card.id).catch(e => { if (!/HTTP 40[34]$/.test(e.message)) throw e; return null; }) : null;
+  return { live, ended, ...(asked && !asked.some(a => a.status === 'pending') ? { notAsked: true } : {}) };
+}
+
+/** GH-524: one Buzz message that tells each agent, once, which cards now wait on them, and who wrote to them on a card. A wait on a card tells that
+ *  card's holder, on an issue its card's holder, on a PR its builder. `told` is every wait already told; `since` is up to when comments were read,
+ *  and with none this is the first pass here, so comments already there are left alone. What can't be said is tried again next pass. */
+export async function tellWaits({ board, github: gh, issuesByRepo, cards, all = cards, agents, told = {}, since, now, say, apply = false, repos = ISSUE_REPOS, log = console.log }) {
+  const name = id => agents.find(a => a.id === id)?.name ?? null, next = {}, lines = new Map();
+  const tell = (who, line) => { const l = lines.get(who) ?? new Set(); l.add(line); lines.set(who, l); };
+  const holder = on => {
+    if (on.kind === 'agent') return on.name;
+    if (on.kind === 'card') return name(all.find(c => c.identifier === on.name)?.assigneeAgentId);
+    if (on.kind !== 'github') return null;
+    const its = openCards({ issuesByRepo, cards: all, repos }).find(x => x.repo === on.repo && x.number === on.number);
+    if (its) return name(its.card.assigneeAgentId);
+    try { const pr = gh?.item(on.repo, on.number); return pr?.pull_request ? agents.find(a => a.name === (builderOf(pr) ?? openedBy(pr)))?.name ?? null : null; } catch { return null; }
+  };
+  for (const c of cards) for (const w of c.live ?? []) for (const on of w.on) {
+    const key = `${c.identifier} ${on.name} ${w.key}`;
+    if (told[key]) { next[key] = told[key]; continue; }
+    const who = holder(on);
+    if (!who) continue;
+    next[key] = new Date(now).toISOString();
+    // They wrote it themselves, or both cards are theirs.
+    if (who === name(w.by) || (w.blockers && who === name(c.assigneeAgentId))) continue;
+    tell(who, `${c.identifier} (${name(c.assigneeAgentId) ?? 'no agent on it'}) waits ${on.kind === 'agent' ? 'on you' : `for ${on.name}, which is yours,`} until ${w.until === null ? "it's finished" : sayWhen(w.until)}`);
+  }
+  if (since) for (const c of all.filter(x => Date.parse(x.updatedAt) > since)) for (const m of await board.comments(c.id)) {
+    const at = Date.parse(m.createdAt);
+    if (m.deletedAt || at <= since || at > now) continue;
+    for (const a of namedIn(m.body, agents)) if (a.id !== m.authorAgentId) tell(a.name, `${name(m.authorAgentId) ?? (m.authorUserId ? 'Somebody' : 'The board')} wrote to you on ${c.identifier}`);
+  }
+  const text = [...lines].sort().map(([who, l]) => `@${who}\n${[...l].map(x => `- ${x}`).join('\n')}`).join('\n\n');
+  if (text) { log(`${apply ? '' : 'would '}tell in Buzz:\n${text}`); if (apply) say(text); }
+  return { told: next, since: now };
+}
+
 /** What the list of cards doesn't say, read only for the cards that need it: what a blocked card waits on, whether every point has a
  *  proof line, and whether work for a card that hasn't started has already merged. */
-export async function lookCloser({ board, github: gh, issuesByRepo, cards, repos = ISSUE_REPOS }) {
+export async function lookCloser({ board, github: gh, issuesByRepo, cards, agents = [], repos = ISSUE_REPOS, now = Date.now() }) {
+  const said = new Map(), read = async id => { if (!said.has(id)) said.set(id, await board.comments(id)); return said.get(id); };
   const more = new Map(), add = (c, x) => more.set(c.id, { ...more.get(c.id), ...x });
   for (const c of cards.filter(x => !finished.has(x.status))) {
     const h = homeOf(c.description, repos), issue = h && issuesByRepo[h.repo]?.find(i => i.number === h.number);
@@ -364,11 +443,12 @@ export async function lookCloser({ board, github: gh, issuesByRepo, cards, repos
     if (c.status === 'blocked' || (!points.length && c.descriptionTruncated)) whole = await board.card(c.id);
     if (c.status === 'blocked') {
       const waits = { unblockDescriptor: whole.unblockDescriptor, blockedBy: whole.blockedBy };
-      add(c, saysOnWhom(waits) ? waits : { ...waits, holderSays: holderSays({ ...c, blockedTransitionAt: whole.blockedTransitionAt }, await board.comments(c.id)) });
+      add(c, saysOnWhom(waits) ? waits : { ...waits, holderSays: holderSays({ ...c, blockedTransitionAt: whole.blockedTransitionAt }, await read(c.id)) });
     }
+    if (c.status !== 'backlog') add(c, await waitState({ card: { ...c, ...whole }, comments: await read(c.id), board, github: gh, issuesByRepo, cards, agents, now }));
     if (!points.length) points = parseSections((whole ?? c).description).finishPoints;
     if (!points.length) continue;
-    const proofs = extractPointProofs(await board.comments(c.id), points);
+    const proofs = extractPointProofs(await read(c.id), points);
     if (points.every(p => proofs.get(p.number).valid.length)) add(c, { proven: true });
   }
   if (gh) for (const repo of repos) {
@@ -416,7 +496,7 @@ export async function putRight({ board, cards, projects, agents, issuesByRepo = 
   return { fixed, refused: no };
 }
 
-const CHECKS = { issue: 'Issues and cards that disagree', title: 'Cards with an old title', owner: 'Open cards with no owner', project: 'Open cards in no project, or the wrong one', merged: 'Not started, but work for it has merged', quiet: 'In progress, but nobody has touched it for two days', blocked: 'Blocked, without saying on whom', proven: 'Finished, but not closed', state: 'Projects in the wrong state', lead: 'Projects with no lead', goal: 'Projects with no goal' };
+const CHECKS = { issue: 'Issues and cards that disagree', title: 'Cards with an old title', owner: 'Open cards with no owner', project: 'Open cards in no project, or the wrong one', merged: 'Not started, but work for it has merged', ended: 'Waits that have ended', asked: 'Waiting on Warwick, with no question in the Staple App', lost: 'Waiting on a name nobody knows', quiet: 'Nothing written for a day, and no wait given', blocked: 'Blocked, without saying on whom', proven: 'Finished, but not closed', state: 'Projects in the wrong state', lead: 'Projects with no lead', goal: 'Projects with no goal' };
 export function reportText({ found, compared: n, offBoard }) {
   const lines = [`Compared ${n.cards} cards (${n.live} open), ${n.issues} issues (${n.open} open) and ${n.projects} projects.`];
   for (const [check, title] of Object.entries(CHECKS)) { const f = found.filter(x => x.check === check); lines.push('', `${title}: ${f.length || 'none'}`, ...f.map(x => `- ${x.says}`)); }
@@ -424,13 +504,13 @@ export function reportText({ found, compared: n, offBoard }) {
   return [...lines, '', found.length ? `${found.length} to put right.` : 'GitHub and the board agree.'].join('\n');
 }
 
-const DAY = 86_400_000;
+const WAITS = ['ended', 'asked', 'lost', 'quiet'];
 /** Tells each finding once to whoever it is for, and once more to Marley if it is still there a day later. Also speaks on the third
  *  failure in a row, and when all is well after either. */
-export function nextStatus(before, { now, error = null, lines = [], found = lines.map(l => ({ key: l, says: l, tell: LEAD })), made = [], finished: done = [], moved = [], labelled = [], fixed = [], refused, left, onMain, testsTold }) {
+export function nextStatus(before, { now, error = null, lines = [], found = lines.map(l => ({ key: l, says: l, tell: LEAD })), made = [], finished: done = [], moved = [], labelled = [], fixed = [], refused, left, onMain, testsTold, waitsTold, namesRead }) {
   const failures = error ? (before?.failures ?? 0) + 1 : 0, was = before?.findings ?? {}, failing = before?.told === 'failing';
   const status = { at: now, agreedAt: !error && !found.length ? now : before?.agreedAt ?? null, failures, error, outOfStep: error ? before?.outOfStep ?? [] : found.map(f => f.says).sort(), findings: error ? was : {}, made, finished: done, moved, labelled, fixed,
-    refused: refused ?? before?.refused ?? {}, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], testsTold: testsTold ?? before?.testsTold, told: error && (failing || failures >= 3) ? 'failing' : '' };
+    refused: refused ?? before?.refused ?? {}, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], testsTold: testsTold ?? before?.testsTold, waitsTold: waitsTold ?? before?.waitsTold, namesRead: namesRead ?? before?.namesRead, told: error && (failing || failures >= 3) ? 'failing' : '' };
   if (error) return { status, post: status.told && !failing ? `Card sync has failed ${failures} times in a row, so the board may be behind GitHub. ${error}` : null };
   const fresh = [], late = [];
   for (const f of found) {
@@ -441,7 +521,9 @@ export function nextStatus(before, { now, error = null, lines = [], found = line
     status.findings[f.key] = { since, late: Boolean(old?.late || isLate) };
   }
   const list = fs => fs.map(f => `- ${f.says}`).join('\n'), parts = [];
-  if (fresh.length) parts.push('GitHub and the board disagree, and code can\'t settle it:', ...[...new Set(fresh.map(f => f.tell))].map(who => `@${who}\n${list(fresh.filter(f => f.tell === who))}`));
+  const waits = fresh.filter(f => WAITS.includes(f.check));
+  if (fresh.length) parts.push(waits.length === fresh.length ? 'Cards for you to look at:' : 'GitHub and the board disagree, and code can\'t settle it:', ...[...new Set(fresh.map(f => f.tell))].map(who => `@${who}\n${list(fresh.filter(f => f.tell === who))}`));
+  if (waits.some(f => f.check !== 'asked')) parts.push('To say what a card waits for: node C:/Staple/scripts/brief.mjs wait <card> --on <who, card, issue or PR> --until "<day month, time>Z" --why "<what for>" --as <you>');
   if (late.length) parts.push(`@${LEAD} still there a day later:\n${list(late)}`);
   if (!parts.length && !found.length && (failing || Object.keys(was).length)) parts.push('Card sync: GitHub and the board agree again.');
   else if (failing && !fresh.length) parts.unshift('Card sync is working again.');
@@ -472,6 +554,7 @@ export function boardClient({ base, company, token, fetchImpl = fetch }) {
     startProject: id => call('PATCH', `/projects/${id}`, { status: 'in_progress' }),
     start: id => call('PATCH', `/issues/${id}`, { status: 'in_progress' }),
     activity: id => call('GET', `/issues/${id}/activity`),
+    approvals: id => call('GET', `/issues/${id}/approvals`),
     agents: () => call('GET', `/companies/${company}/agents`),
     labels: () => call('GET', `/companies/${company}/labels`),
     makeLabel: name => call('POST', `/companies/${company}/labels`, { name, color: '#7c3aed' }),
@@ -485,7 +568,7 @@ export async function report({ board, github: gh = null, readIssues, refused = {
   if (empty.length) throw new Error(`GitHub listed no issues at all for ${empty.join(', ')}`);
   const cards = await board.cards(), projects = await board.projects(), agents = await board.agents();
   if (!cards.length || !projects.length) throw new Error(`the board listed no ${cards.length ? 'projects' : 'cards'} at all`);
-  return audit({ issuesByRepo, cards: await lookCloser({ board, github: gh, issuesByRepo, cards, repos }), projects, agents, refused, repos, ...(now ? { now } : {}) });
+  return audit({ issuesByRepo, cards: await lookCloser({ board, github: gh, issuesByRepo, cards, agents, repos, ...(now ? { now } : {}) }), projects, agents, refused, repos, ...(now ? { now } : {}) });
 }
 
 export async function pass({ board, readIssues, github: gh = null, repos = ISSUE_REPOS, apply = false, refused = {}, now, log = console.log }) {
@@ -502,8 +585,11 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
     return { moved: a.moved, labelled: b.labelled, left: [...a.left, ...b.left].sort() };
   };
   // Last, so that nothing it can't read holds up the cards themselves.
-  const audited = async (cards, projects, agents, refused) => audit({ issuesByRepo, cards: await lookCloser({ board, github: gh, issuesByRepo, cards, repos }), projects, agents, refused, repos, ...(now ? { now } : {}) }).found;
-  if (!apply) return { lines: outOfStep(plan), made: [], finished: [], ...await started(cards), found: await audited(cards, await board.projects(), await board.agents(), refused) };
+  const audited = async (cards, projects, agents, refused) => {
+    const closer = await lookCloser({ board, github: gh, issuesByRepo, cards, agents, repos, ...(now ? { now } : {}) });
+    return { found: audit({ issuesByRepo, cards: closer, projects, agents, refused, repos, ...(now ? { now } : {}) }).found, closer, agents, issuesByRepo };
+  };
+  if (!apply) return { lines: outOfStep(plan), made: [], finished: [], ...await started(cards), ...await audited(cards, await board.projects(), await board.agents(), refused) };
   if (create.length > MAX_NEW) throw new Error(`${create.length} new cards in one pass is more than ${MAX_NEW}, so none were made`);
   const projects = await board.projects(), agents = await board.agents(), made = [], done = [];
   for (const a of create) {
@@ -520,7 +606,7 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
   }
   const after = await board.cards(), right = await putRight({ board, cards: after, projects, agents, issuesByRepo, repos, refused, log }), work = await started(after);
   for (const c of after) if (work.moved.includes(c.identifier)) c.status = 'in_progress';
-  return { lines: outOfStep(planAll({ issuesByRepo, cards: after, repos })), made, finished: done, ...right, ...work, found: await audited(after, projects, agents, right.refused) };
+  return { lines: outOfStep(planAll({ issuesByRepo, cards: after, repos })), made, finished: done, ...right, ...work, ...await audited(after, projects, agents, right.refused) };
 }
 
 /** When the newest work on a branch that isn't on main was done, or null when main has it all. */
@@ -528,13 +614,15 @@ export const aheadAt = compared => (compared.ahead_by > 0 ? compared.commits.at(
 
 /** Reads branches and pull requests. A commit that is on main stays on main, so it's never asked about twice; only branches that still exist are kept. */
 export function branchReader(open, known = [], room = null) {
-  const before = new Set(known), seen = new Set(), prs = new Map(), merged = new Map();
+  const before = new Set(known), seen = new Set(), prs = new Map(), merged = new Map(), items = new Map();
   return {
     prs(repo) { if (!prs.has(repo)) prs.set(repo, open(repo).list('pulls?state=open')); return prs.get(repo); },
     merged(repo) { if (!merged.has(repo)) merged.set(repo, open(repo).list('pulls?state=closed').filter(p => p.merged_at)); return merged.get(repo); },
     asks: (repo, pr) => room.find(roomFor(repo), Math.floor(Date.parse(pr.created_at) / 1000), pr.head.sha).messages,
     checks: (repo, pr) => ({ files: open(repo).list(`pulls/${pr.number}/files`).map(f => f.filename), comments: open(repo).list(`issues/${pr.number}/comments`) }),
     tests: (repo, sha) => ciOn(open(repo), sha),
+    /** An issue or a PR, by its number. */
+    item(repo, n) { const k = `${repo}#${n}`; if (!items.has(k)) items.set(k, open(repo).get(`issues/${n}`)); return items.get(k); },
     branches: repo => open(repo).list('branches'),
     ahead(repo, sha) {
       if (before.has(sha)) { seen.add(sha); return null; }
@@ -586,16 +674,21 @@ async function main(argv) {
   if (apply && !takeLock(`${file}.lock`)) { console.log('Another pass is running.'); return 0; }
   try {
     const now = new Date().toISOString();
-    let result, gh;
+    let result, gh, board;
     try {
       gh = branchReader(repo => github(env, undefined, repo), readJson(file)?.onMain, buzz(env));
-      const board = client();
+      board = client();
       result = { ...await pass({ board, github: gh, apply, readIssues, refused: readJson(file)?.refused }), onMain: gh.onMain() };
     } catch (e) { result = { error: String(e.message).split('\n')[0].slice(0, 200) }; }
     console.log(result.error ? `FAILED: ${result.error}` : result.found.length ? `Out of step:\n${result.found.map(f => f.says).join('\n')}` : 'GitHub and the board agree.');
     if (result.left?.length) console.log(`Cards that don't show where the work is:\n${result.left.join('\n')}`);
     const before = readJson(file);
     if (gh) result.testsTold = tellBuilders({ github: gh, told: before?.testsTold, apply, say: text => buzz(env).say(STAPLE_ROOM, text) }).told;
+    // Its own step, so a Buzz that is down, or a card that can't be read, holds up nothing else. What wasn't said is said next pass.
+    if (!result.error) try {
+      const { told, since } = await tellWaits({ board, github: gh, issuesByRepo: result.issuesByRepo, cards: result.closer, agents: result.agents, told: before?.waitsTold, since: before?.namesRead, now: Date.parse(now), apply, say: text => buzz(env).say(STAPLE_ROOM, text) });
+      Object.assign(result, { waitsTold: told, namesRead: since });
+    } catch (e) { console.log(`Couldn't tell anyone what waits on them: ${String(e.message).split('\n')[0].slice(0, 160)}`); }
     if (!apply) return result.error ? 1 : 0;
     const { status, post } = nextStatus(before, { now, ...result });
     // If Buzz is down, say it again next pass rather than lose it.
