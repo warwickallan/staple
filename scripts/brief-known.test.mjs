@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, alreadyKnownAbout, askBrain, decisionsByWords, knownLines, mayAsk, questionFor, shortKnown } from './brief-known.mjs';
+import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, allOpenAbove, alreadyKnownAbout, askBrain, decisionsByWords, knownLines, mayAsk, questionFor, shortKnown } from './brief-known.mjs';
 
 const me = { name: 'Fern', companyId: 'c1' }, card = (over = {}) => ({ identifier: 'STA-7', companyId: 'c1', visibility: 'open', projectId: 'p1', title: 'GH-7: Water the ferns', description: '', ...over });
 const about = (over = {}) => ({ card: card(over), project: { name: 'Garden' }, me, words: async () => [] });
@@ -24,6 +24,17 @@ test("only Staple's own open cards are asked about; for any other nothing is ask
     assert.equal(await alreadyKnownAbout({ ...a, ask: async () => { asked++; return nothing; } }), null, what); assert.equal(asked, 0, what);
   }
   assert.equal(mayAsk(about({ title: 'A cap for the water butt' })), true, 'the word in a project of its own is only a word');
+});
+
+test('a card under other cards is asked about only when every one of them was read and may be asked about too', async () => {
+  const up = (id, over = {}) => ({ ...card({ identifier: `STA-${id.slice(1)}`, project: { name: 'Garden' }, ...over }), id }), mine = card({ privacyParentIssueId: 'u1' });
+  const go = async (...cards) => { const read = []; return [await allOpenAbove({ card: mine, me, repoOf: c => c.repo ?? null, read: async id => { read.push(id); const c = cards.find(x => x.id === id); if (!c) throw new Error('403'); return c; } }), read]; };
+  assert.deepEqual(await go(up('u1')), [true, ['u1']]); assert.deepEqual(await go(up('u1', { privacyParentIssueId: 'u2' }), up('u2')), [true, ['u1', 'u2']]);
+  assert.equal(await allOpenAbove({ card: card(), me, read: () => assert.fail('nothing to read') }), true);
+  const no = { private: { visibility: 'private' }, 'under a private one': { privacyRootIssueId: 'x' }, "another company's": { companyId: 'c2' }, "CAP's": { project: { name: 'CAP' } }, "in CAP's repo": { repo: 'someone/cap' }, 'in a project that was not read': { project: undefined }, 'under itself': { privacyParentIssueId: 'u1' } };
+  for (const [what, over] of Object.entries(no)) { assert.equal((await go(up('u1', over)))[0], false, what); assert.equal((await go(up('u1', { privacyParentIssueId: 'u2' }), up('u2', { ...over, ...(over.privacyParentIssueId ? { privacyParentIssueId: 'u2' } : {}) })))[0], false, `${what}, two up`); }
+  assert.equal((await go())[0], false, 'refused by the board'); assert.equal((await go({ ...up('u1'), id: 'other' }))[0], false, 'a different card came back');
+  assert.equal(mayAsk({ ...about({ privacyParentIssueId: 'u1' }), openAbove: true }), true); assert.equal(mayAsk({ ...about({ privacyParentIssueId: 'u1', visibility: 'private' }), openAbove: true }), false, 'open cards above never open a private one');
 });
 
 test("the question is the card's title and outcome, cut to a length, and asked in the reader's own name", async () => {

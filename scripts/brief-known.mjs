@@ -16,12 +16,26 @@ export const KNOWN_LIMITS = Object.freeze({ inAll: 6_500, ask: 4_500, askByHand:
 export const ALREADY_KNOWN_LINES = Object.freeze({ all: Infinity, none: -1 });
 const flat = v => String(v ?? '').replace(/\s+/g, ' ').trim();
 
-/** Whether Staple's Brain may be asked about this card. Anything that can't be told counts as no. */
-export function mayAsk({ card, project, projectUnread = false, linkedRepo = null, me }) {
+/** Whether Staple's Brain may be asked about this card. Anything that can't be told counts as no.
+ * `openAbove`: every card this one sits under was read, and may be asked about too. Most cards made from another are open, and so is what they came from. */
+export function mayAsk({ card, project, projectUnread = false, linkedRepo = null, openAbove = false, me }) {
   if (!/^STA-\d+$/.test(card?.identifier ?? '') || !card.companyId || card.companyId !== me?.companyId) return false;
-  if (card.visibility !== 'open' || card.privacyRootIssueId || card.privacyParentIssueId || projectUnread) return false;
+  if (card.visibility !== 'open' || card.privacyRootIssueId || (card.privacyParentIssueId && openAbove !== true) || projectUnread) return false;
   // CAP keeps to its own rules: its project, its repo, a title like "cap#6", or the word on a card in no project (as in sitrep.mjs).
   return !(/^cap$/i.test(flat(project?.name)) || /\/cap$/i.test(linkedRepo ?? '') || /^\s*cap#\d/i.test(card.title ?? '') || (!card.projectId && /\bcap\b/i.test(`${card.title} ${card.description ?? ''}`)));
+}
+
+/** Whether every card above this one may be asked about, read one at a time with `read(id)`. One that is private, CAP's, another company's or can't be read makes it no. */
+export async function allOpenAbove({ card, me, read, repoOf = () => null, most = 5 }) {
+  try {
+    for (let id = card?.privacyParentIssueId, n = 0; id; n++) {
+      if (n >= most) return false;
+      const up = await read(id);
+      if (up?.id !== id || !mayAsk({ card: up, project: up.project, projectUnread: Boolean(up.projectId && !up.project), linkedRepo: repoOf(up), openAbove: true, me })) return false;
+      id = up.privacyParentIssueId;
+    }
+    return true;
+  } catch { return false; }
 }
 
 /** The question: the card's title without its issue number, then the outcome. */
