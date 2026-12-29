@@ -167,3 +167,9 @@ test('it shows when every closed card was last in its log, and the check rings w
   assert.equal(checkStatus(status(good), NOW), null);
   for (const at of [new Date(NOW - 21 * 60_000).toISOString(), null]) assert.match(checkStatus(status(at), NOW), /Closed cards were last all in their projects' logs at/);
 });
+
+test('closings written in one pass go in with the newest at the top', async t => {
+  const w = world(t), at = (n, h) => ({ ...w.card, id: `c-${n}`, identifier: `ABC-${n}`, completedAt: `2026-12-20T0${h}:00:00.000Z` });
+  assert.deepEqual((await w.go({ cards: [at(11, 9), at(12, 3), at(13, 6)] })).wrote, ['ABC-12', 'ABC-13', 'ABC-11']);
+  assert.deepEqual(w.text().match(/ABC-1\d/g), ['ABC-11', 'ABC-13', 'ABC-12']);
+});
