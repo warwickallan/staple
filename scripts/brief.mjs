@@ -263,6 +263,14 @@ export function extractPointProofs(comments, finishPoints, agentsById = new Map(
 
 /** The finish points as one short mark, so two readings of them can be compared. */
 const pointsMark = points => createHash('sha256').update(points.map(p => `${p.number}. ${String(p.text).replace(/\s+/g, ' ').trim()}`).join('\n')).digest('hex').slice(0, 12);
+/** GH-526: the points a card is held to: its own where it has any, else its issue's. Proofs are matched by number, so its own must never be read as the issue's.
+ *  `closes`: proving them proves the issue too, because they are the issue's or say the same. Null when the issue could not be read.
+ *  `differ`: both have points, and they aren't the same. */
+export function pointsFor(description, issueBody, { unread = false } = {}) {
+  const own = parseSections(description).finishPoints, its = parseSections(issueBody).finishPoints;
+  const differ = own.length > 0 && its.length > 0 && pointsMark(own) !== pointsMark(its);
+  return { points: own.length ? own : its, own: own.length > 0, differ, closes: unread ? null : its.length > 0 && !differ };
+}
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
 /** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by its title when it has no issue. */
 export const isToolWork = ({ issue, title }) => (issue ? (issue.labels ?? []).some(l => (l.name ?? l) === 'type:tool') : /\b(?:tool|skill|guard|hook|script)s?\b/i.test(title ?? ''));
@@ -507,6 +515,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
     taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, toolWork: isToolWork({ issue: ghIssue, title: card.title }), issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
     finishedWhen: !fwSec ? { status: ghResult.kind, message: ghResult.message, points: [], openingLine: null, rawText: null, changedSince: false, closed: false }
       : { status: fwSec.finishPoints.length || fwSec.doneWhen ? 'ok' : 'no_finish_line', source: fwSource, ...(ghFail ? { fromCardFallback: true } : {}), message: fwSec.finishPoints.length || fwSec.doneWhen ? null : 'This card has no finish line yet', openingLine: fwSec.openingLine, points: fwSec.finishPoints, rawText: fwSec.finishPoints.length ? null : fwSec.doneWhen, ...(finishMismatch ? { cardDiff: { openingLine: cardSec.openingLine, points: cardSec.finishPoints, rawText: cardSec.finishPoints.length ? null : cardSec.doneWhen } } : {}), changedSince, issueVersionStatus, closed: ghClosed, ...(ghIssue ? { stateReason: ghIssue.state_reason ?? null } : {}) },
+    heldTo: pointsFor(card.description, ghIssue?.body, { unread: ghFail }),
     limits: limitsPrimary ? { status: 'ok', source: limitsSource, ...(ghFail ? { fromCardFallback: true } : {}), text: limitsPrimary, ...(limitsMismatch ? { cardDiff: cardSec.limits } : {}) }
       : ghFail ? { status: ghResult.kind, text: null, message: `Unknown (${ghResult.message})` }
       : { status: 'none', source: limitsSource, message: ghIssue ? 'None stated in linked GitHub issue or on card' : 'None stated on card' },
@@ -1114,15 +1123,17 @@ async function closeOnProof(brief, proof, deps, ctx) {
 /** Verify every finish point has concrete proof on the card; optionally check or write the project Log.md. With no points, `proof` closes it. */
 export async function runFinish(cardRef, depsOverrides = {}) {
   const loaded = await loadSingleCard(cardRef, depsOverrides), res = await finishCard(loaded, depsOverrides);
-  return res.ok && loaded.brief.finishedWhen.points.length && loaded.brief.taskFor.linkedRef ? noteFinished(loaded, res) : res;
+  const { heldTo: { points, closes }, taskFor: { linkedRef } } = loaded.brief;
+  if (!res.ok || !points.length || !linkedRef) return res;
+  return closes === false ? { ...res, text: `${res.text}\nThese are the card's own points, not those of its issue ${linkedRef}, so they prove nothing there and it won't close by itself.` } : noteFinished(loaded, res);
 }
 /** GH-526: says on the card that this check passed, and on which points. The board check closes the card's issue by it once the card is done. */
 async function noteFinished({ deps, brief }, res) {
-  const url = `${deps.baseUrl}/api/issues/${encodeURIComponent(brief.card.id)}`, points = brief.finishedWhen.points, say = line => ({ ...res, text: `${res.text}\n${line}` });
+  const url = `${deps.baseUrl}/api/issues/${encodeURIComponent(brief.card.id)}`, { points, closes } = brief.heldTo, when = closes ? '' : ', if its points are the same as these', say = line => ({ ...res, text: `${res.text}\n${line}` });
   try {
     const { body: activity } = await boardRequest(deps.fetchImpl, `${url}/activity`, deps.token);
-    if (!acceptedFinish({ comments: brief.comments, activity, points })?.same) await boardRequest(deps.fetchImpl, `${url}/comments`, deps.token, { method: 'POST', body: { body: `Finish check passed: ${points.length === 1 ? 'its one finish point has' : `all ${points.length} finish points have`} a proof line (points ${pointsMark(points)}). Once this card is done, the board check closes ${brief.taskFor.linkedRef}.` } });
-    return say(`Its issue ${brief.taskFor.linkedRef} closes by itself once this card is done.`);
+    if (!acceptedFinish({ comments: brief.comments, activity, points })?.same) await boardRequest(deps.fetchImpl, `${url}/comments`, deps.token, { method: 'POST', body: { body: `Finish check passed: ${points.length === 1 ? 'its one finish point has' : `all ${points.length} finish points have`} a proof line (points ${pointsMark(points)}). Once this card is done, the board check closes ${brief.taskFor.linkedRef}${when}.` } });
+    return say(`Its issue ${brief.taskFor.linkedRef} closes by itself once this card is done${when}.`);
   } catch (e) { return say(`I couldn't write on the card that this check passed (${e.message}), so ${brief.taskFor.linkedRef} won't close by itself. Run this again.`); }
 }
 /** What this close says is still off with no open card named for it: in the log line, the proof given, or the last thing written on the card. */
@@ -1136,7 +1147,7 @@ async function stillOff({ deps, brief }, given) {
   return leftOff({ id, texts, answers, counts: live(known) });
 }
 async function finishCard({ deps, ctx, brief }, depsOverrides) {
-  const points = brief.finishedWhen.points;
+  const { points, own, closes } = brief.heldTo;
   const blockerErr = brief.readErrors?.comments ?? brief.readErrors?.goal ?? brief.readErrors?.project;
   if (blockerErr) return { ok: false, card: brief.card.identifier, reason: blockerErr, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${blockerErr}.` };
   const hasProof = depsOverrides.proof !== undefined && depsOverrides.proof !== null, proof = String(depsOverrides.proof ?? '').trim();
@@ -1145,6 +1156,7 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
   if (!points.length && !hasProof) return refuse(`${brief.finishedWhen.message || (brief.finishedWhen.rawText ? 'Finish line has no numbered or bulleted points to verify individually' : 'This card has no finish line yet')}. If the work is done, say what proves it: --proof "<what was seen, and where>" --log "<wanted> | <done> | <still open>"`);
   if (hasProof) { const why = closeProblem(brief, proof); if (why) return refuse(why); }
   const proofMap = extractPointProofs(brief.comments, points, ctx.agentsById), report = [], missingPoints = [], lines = [`=== Finish check: ${brief.card.identifier} ===`];
+  if (points.length) lines.push(`Checked against ${!own ? `the points of its issue ${brief.taskFor.linkedRef}` : closes ? `the card's own points, which are the same as those of its issue ${brief.taskFor.linkedRef}` : "the card's own points"}:`);
   for (const pt of points) {
     const bucket = proofMap.get(pt.number) ?? { valid: [], rejected: [] }, proved = bucket.valid.length > 0;
     if (!proved) missingPoints.push(pt.number);
