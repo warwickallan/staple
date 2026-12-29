@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { main, readChat, report, stoppedCards, typed } from './forgotten.mjs';
+import { asksIn, main, quotesOf, readChat, readDecisions, recorded, report, stoppedCards, typed, unrecorded } from './forgotten.mjs';
 
 const NOW = Date.now(), HOUR = 3_600_000, DAY = 24 * HOUR;
 const ago = (ms) => new Date(NOW - ms).toISOString();
@@ -71,6 +71,48 @@ test("a blocked card says who it waits on in its holder's comment too, by board-
   for (const m of [[], [said({ authorAgentId: 'x' })], [said({ deletedAt: ago(0) })], [said({ createdAt: ago(9 * HOUR) })]]) assert.match(await list(m), /STA-8 Pond \| who it waits on is not filled in/);
 });
 
+// GH-524, point 5.
+test('a message that asks for more than one thing is counted by its questions and orders, not by what it quotes or tells', () => {
+  for (const [n, text] of [[2, 'please paint the shed and then fix the gate'], [2, 'Paint is dry. Why is the gate open?! Fern, check the hinges'], [2, '- find the key\n- open the shed'], [2, 'Can you look at the pond and can you ask Moss about the liner?'], [3, 'I want a new fence. We need nails. Make sure it is level'],
+    [1, '> can you do this?\n> check that\nyes, build it'], [1, 'fix the gate and the hinge'], [0, 'the shed is green. I like it'], [0, ''], [0, null]]) assert.equal(asksIn(text), n, String(text));
+});
+
+test('it is listed when the replies before the next message name one card, however often and however written', async () => {
+  const TWO = 'please paint the shed. Then fix the gate', at = async (...said) => (/more than one ask, but[^#]*?\n(- [^\n]*|None\.)/.exec(report({ chats: [{ name: 'Fern', asks: (await readChat(lines(...said), NOW - DAY)).asks }], unread: [], board: null, boardError: 'off', now: NOW, hours: 24 }).text))[1];
+  assert.match(await at(says(TWO), reply('That is STA-12.'), reply('STA-12 again')), /Fern, STA-12: please paint/); assert.match(await at(says(TWO), reply('GH-4, staple#4, https://github.com/warwickallan/staple/issues/4 and #4')), /Fern, GH-4: /);
+  for (const said of [[says(TWO), reply('STA-12.'), reply('and STA-13')], [says(TWO), reply('GH-4 and STA-4')], [says(TWO), reply('mabel#4 and staple#4')], [says(TWO), reply('Yes.')], [says(ASK), reply('STA-12')]]) assert.equal(await at(...said), 'None.');
+  const hidden = report({ chats: [{ name: 'Alfie', hidden: true, asks: (await readChat(lines(says(TWO), reply('STA-12')), NOW - DAY)).asks }], unread: [], board: null, now: NOW, hours: 24 }).text; assert.match(hidden, /Alfie, STA-12: \(private chat, words left out\)/); assert.doesNotMatch(hidden, /shed/);
+  assert.match(await at(says(TWO), reply('STA-12'), says('thanks a lot'), reply('STA-13')), /STA-12: /, "the next message's card is its own");
+});
+
+test("Warwick's words on a card are what stands in quotes close behind the name, or in the lines quoted just below", () => {
+  const Q = 'paint the shed door green', R = 'and leave the gate';
+  assert.deepEqual(quotesOf(`Warwick, Fern's chat, 29 Dec 2026, 12:23Z: "${Q}". And on 28 Dec, in Moss's chat: “${R}”`), [Q, R]);
+  assert.deepEqual(quotesOf(`**Warwick said:**\n\n> ${Q}\n> ${R}\n\n> somebody else entirely now`), [`${Q} ${R}`]); assert.deepEqual(quotesOf(`Warwick, 29 Dec:\n> "${Q}"`), [Q]);
+  assert.deepEqual(quotesOf(`Warwick: "${Q}". Tell Warwick. Fern wrote: "${R}"`), [Q]);
+  for (const no of [`"${Q}" is what Fern wrote`, `Fern said to me: "${Q}"`, `It goes to Warwick. Fern wrote: "${Q}"`, `Warwick ${'x '.repeat(70)}"${Q}"`, 'Warwick: "Yes, test it"', `Fern:\n> ${Q}`, null]) assert.deepEqual(quotesOf(no), [], String(no));
+});
+
+test('a quote is in the list when its words are, though a typo was put right or the middle left out', () => {
+  const list = ['## Words\n> I do not want children carrying buckts up and down the hill for other children, it gets muddy'].map(s => s.toLowerCase().replace(/[^a-z]+/g, ' '));
+  for (const q of ['I do not want children carrying buckets up and down the hill for other children', 'I do not want children [...] it gets muddy', "I don't want children carrying buckts up and down the hill for other children", 'up and down']) assert.equal(recorded(q, list), true, q);
+  assert.equal(recorded("don't lock it", ['dont lock it now']), true);
+  for (const q of ['I do not want a green shed door', 'I do not want children ... and paint the shed green', 'paint the shed']) assert.equal(recorded(q, list), false, q);
+});
+
+test('only new words on a card touched since then are looked at, once each, and those in the house rules are counted', async () => {
+  const w = (words, o = {}) => ({ createdAt: ago(HOUR), body: `Warwick: "${words}"`, ...o }), said = { a: [w('paint the shed door green'), w('Paint the shed door GREEN!'), w('move the bins to the back'), w('never lock the garden gate'), w('an old one from last week', { createdAt: ago(3 * DAY) }), w('one that was taken away', { deletedAt: ago(0) })] };
+  const card = (id, o) => ({ id, identifier: id, title: id, createdAt: ago(9 * DAY), updatedAt: ago(HOUR), description: 'Warwick: "an old description on a card"', ...o }), read = [];
+  const r = await unrecorded([card('a'), card('b', { createdAt: ago(HOUR), description: 'Warwick: "a new card for the pond"' }), card('c', { updatedAt: ago(3 * DAY) })], { since: NOW - DAY, comments: async c => { read.push(c.id); return said[c.id] ?? []; }, decisions: ['> move the bins to the back'], rules: 'We never lock the garden gate.' });
+  assert.deepEqual([r.lost.map(o => [o.card.id, o.words]), r.inRules, read], [[['a', 'paint the shed door green'], ['b', 'a new card for the pond']], 1, ['a', 'b']]);
+});
+
+test('a wait set more than a day ahead is listed, a shorter one is not, and no list from the board check is said plainly', (t) => {
+  const at = (waits) => /more than a day ahead\n([^#]*)\n\n##/.exec(report({ chats: [], unread: [], board: null, waits, now: NOW, hours: 24 }).text)[1], w = (card, set, until) => ({ card, on: 'Fern', set, until });
+  assert.equal(at([w('STA-2', '2026-12-20T10:00:00Z', '2026-12-25T10:00:00Z'), w('STA-1', '2026-12-20T10:00:00Z', '2026-12-21T11:00:00Z'), w('STA-3', '2026-12-20T10:00:00Z', '2026-12-21T10:00:00Z')]), '- STA-1 waits on Fern until 2026-12-21 11:00Z, set 2026-12-20 10:00Z\n- STA-2 waits on Fern until 2026-12-25 10:00Z, set 2026-12-20 10:00Z');
+  assert.equal(at([]), 'None.'); assert.match(at(null), /NOT known/);
+});
+
 function world(t) {
   const dir = mkdtempSync(join(tmpdir(), 'forgotten-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -84,7 +126,8 @@ function world(t) {
   writeFileSync(key, 'made-up-key');
   mkdirSync(out);
   writeFileSync(join(out, 'settings.json'), '{"url":"http://board.test","names":{"C--Moss":"Moss"}}');
-  return { root, out, key };
+  const decisions = join(dir, 'decisions'); mkdirSync(decisions); writeFileSync(join(decisions, '2026-01-01-bins.md'), '> move the bins to the back');
+  return { root, out, key, decisions, rules: join(dir, 'none'), sync: join(dir, 'none') };
 }
 const cards = [
   { id: 'p', identifier: 'STA-1', title: 'Shed', status: 'blocked', updatedAt: ago(HOUR), unblockDescriptor: { owner: { agentId: 'x' }, action: 'More nails' } },
@@ -96,8 +139,8 @@ const cards = [
 const board = async (url) => ({ ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify(/agents\/me/.test(url) ? { companyId: 'c' } : cards), json: async () => [] });
 
 test('the list goes to the one folder, the screen shows counts, and private words stay out of both', async (t) => {
-  const { root, out, key } = world(t), said = [];
-  assert.equal(await main(['--key', key], { root, out, now: NOW, env: {}, fetchImpl: board, say: (s) => said.push(s) }), 0);
+  const { root, out, key, decisions, rules, sync } = world(t), said = [];
+  assert.equal(await main(['--key', key], { root, out, decisions, rules, sync, now: NOW, env: {}, fetchImpl: board, say: (s) => said.push(s) }), 0);
   const [file] = readdirSync(out).filter(f => f.endsWith('.md')), text = readFileSync(join(out, file), 'utf8');
   assert.match(text, /Fern the gardener: please paint the shed door green/);
   assert.match(text, /Alfie: \(private chat, words left out\)/);
@@ -113,8 +156,8 @@ test('the list goes to the one folder, the screen shows counts, and private word
 });
 
 test('a board that cannot be read is said plainly, and the messages are still listed', async (t) => {
-  const { root, out, key } = world(t), said = [];
-  assert.equal(await main(['--key', key], { root, out, now: NOW, env: {}, fetchImpl: async () => { throw new Error('off'); }, say: (s) => said.push(s) }), 1);
+  const { root, out, key, decisions, rules, sync } = world(t), said = [];
+  assert.equal(await main(['--key', key], { root, out, decisions, rules, sync, now: NOW, env: {}, fetchImpl: async () => { throw new Error('off'); }, say: (s) => said.push(s) }), 1);
   assert.match(said[0], /THE BOARD WAS NOT READ/);
   const text = readFileSync(join(out, readdirSync(out).find(f => f.endsWith('.md'))), 'utf8');
   assert.match(text, /NOT in this list: off/);
@@ -125,4 +168,16 @@ test('nobody can send the list somewhere else, and a chat that fails is named', 
   await assert.rejects(main(['--key', 'k', '--out', 'x']), /don't know --out/);
   await assert.rejects(main(['--key', 'k', '--hours', 'soon']), /usage/);
   assert.match(report({ chats: [], unread: [{ name: 'Fern', why: 'EBUSY' }], board: null, boardError: 'off', now: NOW, hours: 24 }).text, /could not be read\n- Fern: EBUSY/);
+});
+
+test("the list shows unrecorded words, hides a private card's, and says so in Buzz with counts only when asked to", async (t) => {
+  const { root, out, key, decisions, rules, sync } = world(t), posts = [], words = 'Warwick: "plant the roses by the wall"';
+  const fetchImpl = async (url) => (/comments$/.test(url) ? { ok: true, status: 200, json: async () => (/\/(p|r)\//.test(url) ? [{ authorAgentId: 'x', createdAt: ago(HOUR), body: words }] : []) } : { ...await board(url), text: async () => JSON.stringify(/agents\/me/.test(url) ? { companyId: 'c' } : cards.map(c => ({ ...c, updatedAt: ago(HOUR) }))) });
+  const go = (args, extra = {}) => main(['--key', key, ...args], { root, out, decisions, rules, sync, now: NOW, env: {}, fetchImpl, say: () => {}, post: (s) => posts.push(s), ...extra }), text = () => readFileSync(join(out, readdirSync(out).find(f => f.endsWith('.md'))), 'utf8');
+  assert.equal(await go([]), 0); assert.deepEqual(posts, []); assert.match(text(), /- STA-1: "plant the roses by the wall"\n- STA-7: \(private, words left out\)/);
+  assert.equal(await go(['--tell', 'Fern']), 0); assert.equal(posts.length, 1); assert.match(posts[0], /^@Marley the daily list .* ready\. 3 of 5 messages .* 2 of Warwick's words on cards not in/); assert.doesNotMatch(posts[0], /roses|shed|Zebra/);
+  assert.equal(await go(['--tell', 'Fern'], { decisions: join(out, 'nowhere') }), 1); assert.match(posts[1], /THE DECISIONS LIST WAS NOT CHECKED/); assert.match(text(), /NOT checked: /);
+  await assert.rejects(go(['--tell', '../Fern']), /usage/); await assert.rejects(go(['--tell', 'Fern'], { post: () => { throw new Error('Buzz: down'); } }), /Buzz: down/);
+  const last = join(out, 'sync.json'); writeFileSync(last, JSON.stringify({ waits: [{ card: 'STA-9', on: 'Moss', set: ago(DAY), until: ago(-DAY) }] })); await go([], { sync: last }); assert.match(text(), /- STA-9 waits on Moss until/);
+  mkdirSync(join(out, 'empty')); assert.throws(() => readDecisions(join(out, 'empty')), /is empty/);
 });

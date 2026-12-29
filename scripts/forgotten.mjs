@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // GH-420: what Warwick asked for in the last day that no reply put on a card, and cards that have stopped. Code only, no AI.
 //
-//   node scripts/forgotten.mjs --key <your board key file> [--hours 24]
+//   node scripts/forgotten.mjs --key <your board key file> [--hours 24] [--tell <your own name>]
+//
+// GH-524: it also lists Warwick's words that are quoted on a card but aren't in the decisions list, and messages that look like more than one
+// ask when the replies name only one card, and waits set more than a day ahead. With --tell it says in Buzz, as you, that the list is ready, so a timer can run it: counts only.
 //
 // It reads the chat files on this PC and the board, and changes neither. The list has Warwick's own words in it, so it is
 // written to Marley's folder and nowhere else; the screen shows counts only. Private chats are listed by time and name.
@@ -16,28 +19,42 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
-import { holderSays } from './board-sync.mjs';
+import { STAPLE_ROOM, holderSays } from './board-sync.mjs';
+import { buzz } from './programme.mjs';
 
-const OUT = 'C:/Paperclip/Agents/Marley/forgotten';
-export const FEW_WORDS = 4, STILL_DAYS = 2, SHOWN = 700;
+const OUT = 'C:/Paperclip/Agents/Marley/forgotten', DECISIONS = 'C:/Vault/Decisions', RULES = 'C:/Staple/AGENTS.md', SYNC = 'C:/ClaudeStuff/ClaudeHP/logs/board-sync/status.json';
+export const FEW_WORDS = 4, STILL_DAYS = 2, SHOWN = 700, NEAR = 120;
 const DAY = 86_400_000;
 /** Chats whose words are never shown: MABEL's, for its customers, and Travers's, for CAP. */
 const PRIVATE = /alfie|mabel|travers|(?:^|[^a-z])cap(?:$|[^a-z])/i;
 /** A card, or an issue in our own repos. A pull request isn't one, and "GPT-5" isn't a card, so the letters are named. */
 const CARD = /\b(?:STA|FUS|DI|GH)-\d+\b|(?:^|[\s(["'*])[\w./-]*#\d+\b|github\.com\/(?:warwickallan|FusionOSv2)\/[\w.-]+\/issues\/\d+|\/issues\/[A-Z]+-\d+/;
 
+const ALL_CARDS = new RegExp(CARD.source, 'g');
+/** One name for a card or issue, however a reply writes it. */
+const oneName = (s) => { const id = /[A-Z]+-\d+$/.exec(s)?.[0]; return id && !id.startsWith('GH-') ? id : s.replace(/^.*\/issues\/|^GH-|^(?:[\w./-]*\/)?staple#|^#/, '#'); };
+
 const textIn = (content) => typeof content === 'string' ? content : Array.isArray(content) ? content.filter(c => c?.type === 'text').map(c => c.text).join('\n') : '';
 const PASTE = /<pasted_content\b[\s\S]*?<\/pasted_content[^>]*>/g;
 
 /** What Warwick typed in this row, or null. Only a row marked as a person's counts: not a notice, a plugin, another agent or a summary. */
-export function typed(row) {
+const typedAs = (row) => {
   const queued = row.type === 'attachment' && row.attachment?.type === 'queued_command' ? row.attachment : null;
   if ((row.type !== 'user' && !queued) || row.isSidechain || row.isMeta || row.isCompactSummary) return null;
   if ((queued ? queued.origin : row.origin)?.kind !== 'human') return null;
   const all = textIn(queued ? queued.prompt : row.message?.content).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ').replace(/<!--[\s\S]*?-->/g, ' ');
   if (/^\s*<(?:command-|local-command)/.test(all)) return null;   // a slash command
-  const own = all.replace(PASTE, ' [pasted text] ').replace(/\s+/g, ' ').trim();
-  return own || null;
+  return all.replace(PASTE, ' [pasted text] ');
+};
+export const typed = (row) => typedAs(row)?.replace(/\s+/g, ' ').trim() || null;
+
+const DO = 'add|ask|build|bring|change|check|close|commission|compare|confirm|consider|create|delete|do|draft|drop|ensure|explain|extend|find|fix|get|give|have|help|include|install|investigate|keep|let|list|look|make|merge|move|open|put|read|record|remove|rename|retain|review|run|send|set|show|start|stop|sort|switch|take|tell|test|try|turn|update|use|write';
+const ASKS = new RegExp(`^(?:(?:and|also|then|so|please|pls|ok|okay|yes|now|next|first|second|finally|\\w+,)[ ,]+)*(?:(?:can|could|will|would) (?:you|we|i)\\b|i (?:\\w+ )?(?:want|need)\\b|we (?:\\w+ )?need\\b|make sure\\b|(?:please|pls) \\w+|(?:${DO})\\b)`, 'i');
+/** How many things a message looks like it asks for: its questions, and its sentences or lines that begin as an order. It can't judge: a person does. */
+export function asksIn(text) {
+  // What Warwick quotes back (">") was somebody else's.
+  return String(text ?? '').replace(/^\s*>.*$/gm, ' ').split(/[\r\n]+|(?<=[.!?])\s+|[;,]?\s+(?:and )?(?:then|also)\s+|,?\s+and\s+(?=(?:can|could|make sure|please|get|tell|ask)\b)/i)
+    .map(x => x.replace(/^[\s\-*•\d.)(]+/, '').trim()).filter(x => /\p{L}/u.test(x) && (/\?[!?]*$/.test(x) || ASKS.test(x))).length;
 }
 const wordCount = (text) => text.split(' ').filter(w => /[\p{L}\p{N}]/u.test(w)).length;
 const enough = (text) => text.includes('[pasted text]') || wordCount(text) > FEW_WORDS;
@@ -56,10 +73,10 @@ export async function readChat(lines, since) {
       const at = Date.parse(row.timestamp), last = asks.at(-1);
       // One sent while the agent was busy can be kept twice, once as it waited and once as it was read.
       if (last && last.words === words && at - last.at < 600_000) continue;
-      open = { id: row.uuid, at, words, card: null };
+      open = { id: row.uuid, at, words, card: null, cards: new Set(), wants: asksIn(typedAs(row)) };
       asks.push(open);
-    } else if (open && !open.card && row.type === 'assistant' && !row.isSidechain) {
-      open.card = CARD.exec(textIn(row.message?.content))?.[0].replace(/^[\s(["'*]/, '') ?? null;
+    } else if (open && row.type === 'assistant' && !row.isSidechain) {
+      for (const m of textIn(row.message?.content).matchAll(ALL_CARDS)) { const named = m[0].replace(/^[\s(["'*]/, ''); open.card ??= named; open.cards.add(oneName(named)); }
     }
   }
   return { title, asks: asks.filter(a => a.at >= since) };
@@ -104,12 +121,60 @@ export async function stoppedCards(cards, { now, comments }) {
   return { still, blocked, theirs };
 }
 
+const plain = (s) => String(s).toLowerCase().replace(/['’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const runs = (s) => { const w = plain(s).split(' '); return w.length < 3 ? [w.join(' ')] : w.slice(2).map((_, i) => w.slice(i, i + 3).join(' ')); };
+/** Is this quote in one of these texts? What an agent left out ("...", "[...]") is passed over, and a typo put right doesn't hide a match. */
+export function recorded(quote, texts) {
+  const parts = quote.split(/\[?(?:\.{3}|…)\]?|\[[^\]]*\]/).filter(p => plain(p).split(' ').length >= 3), list = (parts.length ? parts : [quote]).map(runs);
+  return texts.some(t => list.every(l => l.filter(r => ` ${t} `.includes(` ${r} `)).length >= l.length * 0.6));
+}
+/** Warwick's words as a card quotes them: what stands in quotation marks after Warwick's name on a line, or in the quoted lines just below one. */
+export function quotesOf(text) {
+  const found = [], lines = String(text ?? '').split(/\r?\n/);
+  lines.forEach((line, i) => {
+    // Close behind the name, in the same sentence, or following on from another quote of Warwick's: anything further off is usually somebody else's.
+    let from = null, quoted = false;
+    for (const m of line.matchAll(/\bWarwick\b|"([^"\n]+)"|“([^”\n]+)”/g)) {
+      const words = m[1] ?? m[2];
+      if (!words) { from = m.index + 7; quoted = false; continue; }
+      const between = from === null ? null : line.slice(from, m.index).replace(quoted ? /^[\s.,;)]+/ : '', '');
+      from = between !== null && between.length <= NEAR && !/[.!?]\s/.test(between) ? m.index + m[0].length : null;
+      quoted = from !== null;
+      if (quoted) found.push(words);
+    }
+    if (!/\bWarwick\b/.test(line)) return;
+    let below = i + 1;
+    if (/:[\s*_]*$/.test(line)) { while (lines[below] !== undefined && !lines[below].trim()) below++; const said = []; while (/^\s*>/.test(lines[below] ?? '')) said.push(lines[below++].replace(/^[\s>]+/, '')); if (said.length) found.push(said.join(' ').replace(/^["“]|["”]$/g, '')); }
+  });
+  return found.map(q => q.replace(/\s+/g, ' ').trim()).filter(q => wordCount(q) >= FEW_WORDS);
+}
+/** Warwick's words on the cards since then that aren't in the decisions list. Those that stand in the house rules are only counted. */
+export async function unrecorded(cards, { since, comments, decisions, rules = '' }) {
+  const lost = [], house = [plain(rules)], list = decisions.map(plain); let inRules = 0;
+  for (const c of cards.filter(x => Date.parse(x.updatedAt) >= since)) {
+    const said = (await comments(c)).filter(m => !m.deletedAt && Date.parse(m.createdAt) >= since).map(m => m.body), seen = new Set();
+    for (const q of [...(Date.parse(c.createdAt) >= since ? [c.description] : []), ...said].flatMap(quotesOf)) {
+      if (seen.has(plain(q)) || recorded(q, list)) continue;
+      seen.add(plain(q));
+      if (recorded(q, house)) inRules++; else lost.push({ card: c, words: q });
+    }
+  }
+  return { lost, inRules };
+}
+/** Every note in the decisions list, whole. An empty list is a fault, never "nothing recorded". */
+export function readDecisions(dir) {
+  const files = readdirSync(dir).filter(f => /^\d{4}-\d{2}-\d{2}.*\.md$/.test(f));
+  if (!files.length) throw new Error('the decisions list is empty');
+  return files.map(f => readFileSync(join(dir, f), 'utf8'));
+}
+
 const time = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')}Z`;
 const clip = (s) => s.length > SHOWN ? `${s.slice(0, SHOWN)}… (${s.length} characters in all)` : s;
 
-export function report({ chats, unread, board, boardError, now, hours }) {
+export function report({ chats, unread, board, boardError, orders = null, ordersError = 'it was not asked for', waits = null, now, hours }) {
   const missed = chats.flatMap(c => c.asks.filter(a => !a.card && enough(a.words)).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
   const all = chats.flatMap(c => c.asks), short = all.filter(a => !a.card && !enough(a.words)).length, named = all.filter(a => a.card).length;
+  const several = chats.flatMap(c => c.asks.filter(a => a.cards?.size === 1 && a.wants > 1).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
   // A card waiting on Warwick says so at the start of its action, though its owner is the agent who will ask.
   const onPerson = (c) => /^\s*waiting on warwick\b/i.test(c.unblockDescriptor?.action ?? '') || c.unblockDescriptor?.owner === 'board' || Boolean(c.unblockDescriptor?.owner?.userId);
   const on = (c) => c.unblockDescriptor?.action ? ` | waits on ${onPerson(c) ? 'WARWICK' : 'an agent'}: ${hides(c) ? '(private)' : c.unblockDescriptor.action.replace(/\s+/g, ' ').replace(/^ ?waiting on warwick: ?/i, '')}` : ' | who it waits on is not filled in: read the card';
@@ -119,6 +184,11 @@ export function report({ chats, unread, board, boardError, now, hours }) {
   const text = [
     `# Possibly forgotten, ${time(now)}`, '', `Messages Warwick typed in the last ${hours} hours: ${all.length}. A card was named after ${named}, ${short} were only a few words, and ${missed.length} are listed.`, '', 'This sees only the Claude chats kept on this PC. Anything Warwick asked elsewhere is NOT here: the Hermes agents, GPT, or a chat on another machine.',
     ...part('No card named before Warwick wrote again', missed.map(a => `- ${time(a.at)}, ${a.chat.name}: ${a.chat.hidden ? '(private chat, words left out)' : clip(a.words)}`), 'None.'),
+    ...part('Looks like more than one ask, but the replies name one card', several.map(a => `- ${time(a.at)}, ${a.chat.name}, ${a.card}: ${a.chat.hidden ? '(private chat, words left out)' : clip(a.words)}`), 'None.'),
+    ...(orders ? part("Warwick's words on a card, not in the decisions list", [...orders.lost.map(o => `- ${o.card.identifier}: ${hides(o.card) ? '(private, words left out)' : `"${clip(o.words)}"`}`), ...(orders.inRules ? [`(${orders.inRules} more are in the house rules.)`] : [])], 'None.')
+      : ['', "## Warwick's words on a card, not in the decisions list", `NOT checked: ${ordersError}`]),
+    ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on} until ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
+      : ['', '## Waits set more than a day ahead', "NOT known: the board check's last pass has no list of waits."]),
     ...(board ? [
       ...part(`In progress, nothing for ${STILL_DAYS} days`, board.still.map(c => card(c, ` (last moved ${time(c.moved)})`)), 'None.'),
       ...part('Blocked', [...board.blocked].sort((a, b) => onPerson(b) - onPerson(a)).map(c => card(c, on(c))), 'None.'),
@@ -127,16 +197,16 @@ export function report({ chats, unread, board, boardError, now, hours }) {
     ...(unread.length ? part('Chats that could not be read', unread.map(u => `- ${u.name}: ${u.why}`)) : []),
     ...part('Replies that named a card (not checked that it was the right one)', chats.filter(c => c.asks.some(a => a.card)).map(c => `- ${c.name}: ${c.asks.filter(a => a.card).map(a => `${time(a.at).slice(11)} ${a.card}`).join('; ')}`), 'None.'), '',
   ].join('\n');
-  return { text, asked: all.length, missed: missed.length };
+  return { text, asked: all.length, missed: missed.length, several: several.length };
 }
 
-export async function main(argv, { root = join(homedir(), '.claude', 'projects'), out = OUT, now = Date.now(), fetchImpl = fetch, env = process.env, say = console.log } = {}) {
-  const { flags, words } = parseArgs(argv, ['key', 'hours']);
+export async function main(argv, { root = join(homedir(), '.claude', 'projects'), out = OUT, now = Date.now(), fetchImpl = fetch, env = process.env, say = console.log, decisions = DECISIONS, rules = RULES, sync = SYNC, post = null } = {}) {
+  const { flags, words } = parseArgs(argv, ['key', 'hours', 'tell']);
   const hours = Number(flags.hours ?? 24);
-  if (words.length || !(hours > 0 && hours <= 24 * 14)) throw new Error('usage: forgotten.mjs --key <your board key file> [--hours 24]');
+  if (words.length || !(hours > 0 && hours <= 24 * 14) || (flags.tell !== undefined && !/^[A-Za-z][A-Za-z0-9-]*$/.test(flags.tell))) throw new Error('usage: forgotten.mjs --key <your board key file> [--hours 24] [--tell <your own name>]');
   const file = join(out, 'settings.json'), settings = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
   const { chats, unread } = await readChats({ root, since: now - hours * 3_600_000, names: settings.names });
-  let board = null, boardError = null;
+  let board = null, boardError = null, orders = null, ordersError = null;
   try {
     const url = parseBoardUrl(env.STAPLE_URL || settings.url || ''), token = readToken({ keyFile: flags.key, env });
     const comments = async (c) => {
@@ -145,14 +215,23 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
       if (!Array.isArray(list)) throw new Error(`the comments of ${c.identifier} gave HTTP ${r.status}`);
       return list;
     };
-    board = await stoppedCards(await listCards({ board: url, keyFile: flags.key, env, fetchImpl }), { now, comments });
-  } catch (e) { boardError = e.message; }
-  const r = report({ chats, unread, board, boardError, now, hours });
+    const cards = await listCards({ board: url, keyFile: flags.key, env, fetchImpl });
+    board = await stoppedCards(cards, { now, comments });
+    try { orders = await unrecorded(cards, { since: now - hours * 3_600_000, comments, decisions: readDecisions(decisions), rules: existsSync(rules) ? readFileSync(rules, 'utf8') : '' }); } catch (e) { ordersError = e.message; }
+  } catch (e) { boardError = e.message; ordersError = e.message; }
+  let waits = null;
+  try { waits = JSON.parse(readFileSync(sync, 'utf8')).waits ?? null; } catch { /* the list says it isn't known */ }
+  const r = report({ chats, unread, board, boardError, orders, waits, ordersError, now, hours });
   mkdirSync(out, { recursive: true });
   const to = join(out, `${new Date(now).toISOString().slice(0, 16).replace(':', '')}.md`);
   writeFileSync(to, r.text);
-  say(`${r.missed} of ${r.asked} messages with no card named. ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`);
-  return board && !unread.length ? 0 : 1;
+  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} of Warwick's words on cards not in the decisions list.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
+  say(counts);
+  if (flags.tell) {
+    const home = `C:/Paperclip/Agents/${flags.tell}`, send = post ?? (text => buzz({ ...env, STAPLE_BUZZ_IDENTITY: `${home}/buzz-identity.txt`, STAPLE_BUZZ_DIR: 'C:/ClaudeStuff/ClaudeHP/buzz-bell' }).say(STAPLE_ROOM, text));
+    send(`@Marley the daily list of what may have been forgotten is ready. ${counts}`);
+  }
+  return board && orders && !unread.length ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

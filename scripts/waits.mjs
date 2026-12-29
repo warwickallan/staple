@@ -2,6 +2,9 @@
 //
 //   Waiting on <who, card, issue or PR> until <30 December 2026, 18:00Z>: <why>
 //
+// The time is when to look again. It never says how long the work takes, so it is hours away, unless what is waited for has a real clock.
+// If it happens sooner, the wait ends then.
+//
 // `brief.mjs wait` writes that line, a person can type it, and board-sync.mjs reads it every pass. It stands in a comment, or in the
 // board's own field on a blocked card; the newest one counts. A question to Warwick that is open in the Staple App needs no time. Nobody chases Warwick.
 import { REPO, parseTarget } from './programme.mjs';
