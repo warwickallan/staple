@@ -11,6 +11,7 @@ import {
   insertLogEntry,
   issueFingerprint,
   isTestOnlyProof,
+  isToolWork,
   main,
   parseFinishPoints,
   parseSections,
@@ -1943,6 +1944,18 @@ test('a finish line with no separate points is closed the same way, and the card
   const w = await noPoints(t, { description: '## Done when\nThe page looks right.' });
   assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
   assert.match(w.posts[0].body, /The finish line on this card has no separate points to prove one by one/);
+});
+
+// GH-443: merged isn't in use. A skill was merged, parked and unused for nine days.
+test('a tool, skill or guard is not finished until a line on its card says where it was seen in use', async (t) => {
+  const w = await noPoints(t, { title: 'A bank skill' }), no = await w.finish({ proof: SEEN, log: LOG });
+  assert.deepEqual([no.ok, no.reason, w.card().status, w.posts.length, w.read()], [false, 'not_in_use', 'in_progress', 0, w.old]);
+  assert.match(no.text, /CANNOT FINISH: this is a tool, skill or guard, and no line on the card says where it was seen in use.*"In use: <where, and what you saw>"/);
+  for (const body of ['In use: yes', `> In use: ${SEEN}`, 'It is in use now.']) { w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body }]; assert.equal((await w.finish({ proof: SEEN, log: LOG })).reason, 'not_in_use', body); }
+  w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Installed.\n- **In use:** ${SEEN}` }];
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  const own = await noPoints(t, { title: 'A bank skill' }); assert.equal((await own.finish({ proof: `In use: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
+  assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [] }, title: 'A skill' }), isToolWork({ title: 'Garden page' })], [true, false, false], "the issue's own label decides where there is an issue");
 });
 
 test('a card with finish points still needs a proof for each one, whatever --proof says', async (t) => {
