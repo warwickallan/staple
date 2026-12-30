@@ -7,6 +7,7 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 ## 30 December 2026
 
 - **A card owned by a process agent must keep the status that was set.** Paperclip's display rule shows In progress only while it has a run; our chat agents are `adapter_type = process`, even when their record holds a command that does nothing. *(GH-555.)*
+- **On Windows, `git worktree remove` can unregister a folder and still leave junctions behind.** Unlink those leftovers without following them, and treat only a link that points outside the folder as a reason to leave it. *(GH-560.)*
 
 ## 25 December 2026: from the week's builds
 

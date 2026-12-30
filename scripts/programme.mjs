@@ -3,7 +3,7 @@
 // checks use, so there is no separate document to drift. AGENTS.md only points here.
 //
 //   node scripts/programme.mjs rules                print the procedure
-//   node scripts/programme.mjs status               every open release, its items, and anything out of place
+//   node scripts/programme.mjs status               every open release, its items, leftover merged worktrees, and anything out of place
 //   node scripts/programme.mjs mismatches            where GitHub and the board disagree, from the card sync's last pass; no key needed
 //   node scripts/programme.mjs mismatches --key <file> [--repo <owner/name>] [--board <url>] [--company <id>]  the same, read from the board now
 //   node scripts/programme.mjs overnight            overnight scheduled checks on the HP and their last run
@@ -12,7 +12,7 @@
 //   node scripts/programme.mjs dispatch <n|repo#n> [--gap "..."]  show merged PRs and Done-when before handing out work
 //   node scripts/programme.mjs brief <n>            the checker's brief for this PR, or the re-check brief after a FAIL
 //   node scripts/programme.mjs ready <n> --as <you> [--to <checker>] [--dry]   ask a checker whose verdict will count, in Buzz, once a commit
-//   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge
+//   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge, then tidy this repo's finished worktree
 //   node scripts/programme.mjs pr|brief|ready|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
 //   node scripts/programme.mjs release <n> <sha>    is it ready, and what is in it? Prints the go-live request
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
@@ -33,6 +33,7 @@ import { EXIT_FINDINGS, REPORT_DIR } from './memory-routine.mjs';
 import { firstIssueNumber, plan as cardSyncPlan } from './github-card-sync.mjs';
 import { DEFAULT_USAGE_DIR } from './usage-dir.mjs';
 import { saysOff } from './closing-rule.mjs';
+import { formatLeftovers, leftoverMergedWorktrees, tidyMergedWorktree } from './finished-worktree.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -1354,6 +1355,14 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
       if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map', 'type:tool'].includes(l))) problems.push(`#${i.number} is app work in no release, and not parked or a decision: ${i.title}`);
     }
     if (new Date().toISOString() >= RULES.sameProviderReview) problems.push(`due since ${RULES.sameProviderReview}: compare same-provider and other-provider checks (STA-111), then change or keep the rule by PR`);
+    try {
+      const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+      const merged = gh.list('pulls?state=closed&sort=updated&direction=desc').filter(p => p.merged_at);
+      const left = formatLeftovers(leftoverMergedWorktrees({ repoRoot, mergedPrs: merged }));
+      if (left) console.log(left);
+    } catch (e) {
+      console.log(`Worktrees whose PRs have merged could not be listed: ${String(e.stderr || e.message || e).trim().split('\n')[0].slice(0, 160)}`);
+    }
     return say(problems, 'Everything is in place.');
   }
   const onPr = ['brief', 'pr', 'ready', 'merge'].includes(command), target = onPr ? parseTarget(a) : null;
@@ -1409,6 +1418,17 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     if (problems.length) return say(problems);
     g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha, ...mergeSubject(n, x.pr.head.ref)]);
     console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? ' until this is released' : ''}.`);
+    if (x.repo === REPO) {
+      try {
+        tidyMergedWorktree({
+          repoRoot: join(dirname(fileURLToPath(import.meta.url)), '..'),
+          branch: x.pr.head.ref,
+          headSha: x.pr.head.sha,
+        });
+      } catch (e) {
+        console.log(`Left the work folder: ${String(e.stderr || e.message || e).trim().split('\n')[0].slice(0, 160)}.`);
+      }
+    }
     return 0;
   }
   if ((command === 'release' && a && b) || (command === 'may-release' && a)) {
