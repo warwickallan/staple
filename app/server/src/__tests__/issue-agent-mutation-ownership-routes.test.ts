@@ -1312,6 +1312,107 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockStorageService.putFile).not.toHaveBeenCalled();
   });
 
+  // GH-585: a `process` seat works in its own chat and never has a run to show, so
+  // it attaches proof wherever it may comment. Every other seat keeps the run lock.
+  describe("attaching a file without a run", () => {
+    function seat(agentId: string, options: { adapterType?: string; granted?: boolean } = {}) {
+      const { adapterType = "process", granted = true } = options;
+      mockAgentService.getById.mockImplementation(async (id: string) =>
+        makeAgent(id, { adapterType: id === agentId ? adapterType : "claude_local" }));
+      const decide = mockAccessService.decide.getMockImplementation()!;
+      mockAccessService.decide.mockImplementation(async (input: { action: string }) =>
+        input.action === "tasks:write_without_run" && granted
+          ? { allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Granted.",
+              grant: { permissionKey: "tasks:write_without_run" } }
+          : decide(input));
+      mockIssueService.createAttachment.mockResolvedValue({ id: "attachment-2", issueId, companyId });
+      return { type: "agent", agentId, companyId, source: "agent_key" };
+    }
+    const attach = async (actor: Record<string, unknown>, company = companyId) =>
+      request(await createApp(actor))
+        .post(`/api/companies/${company}/issues/${issueId}/attachments`)
+        .attach("file", Buffer.from("proof"), { filename: "proof.txt", contentType: "text/plain" });
+    const statuses = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"];
+
+    it.each(statuses)("lets a process seat attach to its own %s card", async (status) => {
+      const actor = seat(ownerAgentId);
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status }));
+
+      const res = await attach(actor);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(mockIssueService.createAttachment).toHaveBeenCalledWith(
+        expect.objectContaining({ issueId, createdByAgentId: ownerAgentId, createdByRunId: null }),
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it.each(statuses)("lets a process seat attach to a peer's %s card", async (status) => {
+      const actor = seat(peerAgentId);
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status, checkoutRunId: ownerRunId, executionRunId: ownerRunId }));
+
+      const res = await attach(actor);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(mockIssueService.createAttachment).toHaveBeenCalledWith(
+        expect.objectContaining({ issueId, createdByAgentId: peerAgentId, createdByRunId: null }),
+      );
+      expect(mockIssueService.assertCheckoutOwner).not.toHaveBeenCalled();
+    });
+
+    it("keeps the run lock for a seat that Paperclip runs, even with the grant", async () => {
+      const peer = await attach(seat(peerAgentId, { adapterType: "claude_local" }));
+      expect(peer.status, JSON.stringify(peer.body)).toBe(409);
+      expect(peer.body.details.code).toBe("issue_write_assignee_run_lock");
+
+      const owner = await attach(seat(ownerAgentId, { adapterType: "claude_local" }));
+      expect(owner.status, JSON.stringify(owner.body)).toBe(401);
+      expect(mockStorageService.putFile).not.toHaveBeenCalled();
+    });
+
+    it("keeps the run lock for a process seat that may not comment without a run, or that names a run", async () => {
+      const ungranted = await attach(seat(peerAgentId, { granted: false }));
+      expect(ungranted.status, JSON.stringify(ungranted.body)).toBe(409);
+
+      const withRun = await attach({ ...seat(peerAgentId), runId: "66666666-6666-4666-8666-666666666666" });
+      expect(withRun.status, JSON.stringify(withRun.body)).toBe(409);
+      expect(mockStorageService.putFile).not.toHaveBeenCalled();
+    });
+
+    it.each(["issue:read", "issue:comment"])("refuses a process seat when %s is denied", async (denied) => {
+      const actor = seat(peerAgentId);
+      const decide = mockAccessService.decide.getMockImplementation()!;
+      mockAccessService.decide.mockImplementation(async (input: { action: string }) =>
+        input.action === denied
+          ? { allowed: false, action: denied, reason: "deny_issue_private", explanation: "Private." }
+          : decide(input));
+
+      const res = await attach(actor);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(denied === "issue:read" ? 404 : 403);
+      expect(mockStorageService.putFile).not.toHaveBeenCalled();
+    });
+
+    it("refuses a process seat in another company", async () => {
+      const actor = { ...seat(peerAgentId), companyId: "99999999-9999-4999-8999-999999999999" };
+
+      const res = await attach(actor);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockStorageService.putFile).not.toHaveBeenCalled();
+    });
+
+    it("still refuses to let a process seat delete a file on a peer's card", async () => {
+      const actor = seat(peerAgentId);
+      for (const [status, expected] of [["todo", 403], ["in_progress", 409]] as const) {
+        mockIssueService.getById.mockResolvedValue(makeIssue({ status }));
+        const res = await request(await createApp(actor)).delete("/api/attachments/attachment-1");
+        expect(res.status, JSON.stringify(res.body)).toBe(expected);
+      }
+      expect(mockIssueService.removeAttachment).not.toHaveBeenCalled();
+    });
+  });
+
   it("allows the checked-out owner with the matching run id to patch and update documents", async () => {
     const app = await createApp(ownerActor());
 

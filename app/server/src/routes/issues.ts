@@ -4310,6 +4310,21 @@ export function issueRoutes(
     );
   }
 
+  /**
+   * A `process` seat works in its own chat, so it never has a run to show. If it
+   * may comment without one, it may attach proof wherever it may comment. Seats
+   * that Paperclip runs keep the run lock.
+   */
+  async function attachesLikeAComment(
+    req: Request,
+    issue: Parameters<typeof canAgentWriteWithoutRun>[1],
+  ) {
+    if (req.actor.type !== "agent" || !req.actor.agentId) return false;
+    if (!(await canAgentWriteWithoutRun(req, issue))) return false;
+    const agent = await agentsSvc.getById(req.actor.agentId);
+    return agent?.adapterType === "process";
+  }
+
   async function assertCrossIssueInfluenceWithinRunCap(
     req: Request,
     res: Response,
@@ -22120,7 +22135,9 @@ export function issueRoutes(
       if (issue.conversationAgentId && req.actor.type === "board" && req.actor.userId !== issue.conversationUserId) {
         throw forbidden("Only the conversation owner can upload attachments");
       }
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      if (await attachesLikeAComment(req, issue)) {
+        if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
+      } else if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
