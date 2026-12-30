@@ -74,6 +74,7 @@ test("a blocked card says who it waits on in its holder's comment too, by board-
 // GH-524, point 5.
 test('a message that asks for more than one thing is counted by its questions and orders, not by what it quotes or tells', () => {
   for (const [n, text] of [[2, 'please paint the shed and then fix the gate'], [2, 'Paint is dry. Why is the gate open?! Fern, check the hinges'], [2, '- find the key\n- open the shed'], [2, 'Can you look at the pond and can you ask Moss about the liner?'], [3, 'I want a new fence. We need nails. Make sure it is level'],
+    [3, 'Paint the shed. Fix the gate. Oil the hinge.'], [3, 'please paint the shed, fix the gate and oil the hinge'], [3, 'Can you paint the shed, fix the gate, and oil the hinge?'], [2, 'Paint the shed and fix the gate please'], [0, 'What the hinge needs, and what the gate needs. It was the shed. Painted the shed'],
     [1, '> can you do this?\n> check that\nyes, build it'], [1, 'fix the gate and the hinge'], [0, 'the shed is green. I like it'], [0, ''], [0, null]]) assert.equal(asksIn(text), n, String(text));
 });
 
