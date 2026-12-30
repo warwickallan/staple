@@ -12,8 +12,8 @@ import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_BOARD = 'http://127.0.0.1:3100';
 export const DEFAULT_AGENT_ROOT = 'C:/Paperclip/Agents';
-/** The key files an agent's own folder may hold, in the order _kit/questions.mjs tries them. */
-const KEY_FILES = ['staple-key.json', 'claim-response.json', 'staple/claim-response.json'];
+/** The key files an agent's own folder may hold, in the order they are tried. The last is the name the Codex runner gives its agent's key. */
+const KEY_FILES = ['staple-key.json', 'claim-response.json', 'staple/claim-response.json', 'paperclip-key.json'];
 
 export function parseBoardUrl(raw) {
   let u;
