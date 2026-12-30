@@ -6,6 +6,7 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## 30 December 2026
 
+- **Two checks of the same handover must use the same rules.** Loose phrases anywhere in the text let a wrong page pass and a right one fail. Look for the exact headings, in order, each at the start of its own line. *(#564.)*
 - **A test that reads the gate log, or a 503 reason, must wait for that thing to be there.** The log is written behind the gate, and the reason is set on the next tick; a short wait or an immediate read fails by chance. *(#561.)*
 - **A board list read 100 cards at a time can repeat one card and miss another if the board moves between pages.** Keep each card once, read the whole list again when any id came back twice, and look again before making a card. *(#556.)*
 - **A card owned by a process agent must keep the status that was set.** Paperclip's display rule shows In progress only while it has a run; our chat agents are `adapter_type = process`, even when their record holds a command that does nothing. *(GH-555.)*

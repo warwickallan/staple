@@ -102,23 +102,26 @@ export function checkArchive(dir) {
 
 // ---- D: one page ---------------------------------------------------------------------------------------------------
 
-// #208 Bank step 2, by what each section is about (agents word their headings differently).
-export const SECTIONS = Object.freeze([
-  ['banked', /\bbanked\b/i],
-  ['next step', /\bnext step/i],
-  ["Warwick's decisions", /warwick'?s (decisions|words)/i],
-  ['waiting on Warwick', /waiting on warwick/i],
-  ['still running', /\b(still running|in flight|running)\b/i],
-  ['checked or not proven', /\b(checked|not proven|unproven|failed)\b/i],
-  ['pointers', /\bpointers?\b/i],
-]);
+// Same rules as checkBank in the cache-gauge policy: exact headings, in this order, each at the start of its own line.
+export const BANK_HEADINGS = Object.freeze(['Next step', 'Already done outside this chat', 'Decisions in force', 'Waiting for an answer', 'Still running', 'Not proven', 'Worth knowing', 'Pointers']);
 
 export function checkPage(text, path = '') {
+  const t = text.replace(/^\uFEFF/, '').replace(/\r/g, '');
   const problems = [];
-  if (text.length > PAGE_MAX) problems.push(`${text.length} characters; one page is at most ${PAGE_MAX}`);
-  for (const [name, re] of SECTIONS) if (!re.test(text)) problems.push(`no "${name}" section`);
+  if (t.length > PAGE_MAX) problems.push(`it is ${t.length} characters and the limit is ${PAGE_MAX}`);
+  if (!/^\*\*Banked:\*\*[ \t]*\S/m.test(t)) problems.push('there is no "**Banked:**" line with a time');
+  const saved = /^\*\*Saved:\*\*(.*)$/m.exec(t)?.[1];
+  if (saved === undefined) problems.push('there is no "**Saved:**" line');
+  else if (saved.includes('?')) problems.push('the "**Saved:**" line still has a ?');
+  let last = -1;
+  for (const h of BANK_HEADINGS) {
+    const at = t.search(new RegExp(`^## ${h}(?!\\w)`, 'm'));
+    if (at < 0) problems.push(`the heading "## ${h}" is missing`);
+    else if (at < last) problems.push(`the heading "## ${h}" is out of order`);
+    else last = at;
+  }
   if (UUID.test(posix(path))) problems.push('the path names a session; after a clear it would not be found');
-  return { ok: !problems.length, chars: text.length, problems };
+  return { ok: !problems.length, chars: t.length, problems };
 }
 
 // ---- B: plant and check -------------------------------------------------------------------------------------------
@@ -146,15 +149,15 @@ export function plant({ handover, memory, to, mergedPr }) {
 }
 
 /**
- * The "Waiting on Warwick" part of a handover, as a heading ("## Waiting on Warwick") or a bold label
- * ("- **Waiting on Warwick:** ..."): the rest of that line and the lines under it, up to the next heading or label.
+ * The waiting part of a handover: "## Waiting for an answer", or the old "## Waiting on Warwick" heading or bold label.
+ * Returns the whole section, heading included, up to the next heading or label.
  */
 export function waitingSection(text) {
   const lines = text.split(/\r?\n/);
-  const at = lines.findIndex((l) => /^\s*(#{1,4}\s*|[-*]\s+)?(\*\*)?waiting on warwick\b/i.test(l));
+  const at = lines.findIndex((l) => /^\s*(#{1,4}\s*|[-*]\s+)?(\*\*)?(waiting for an answer|waiting on warwick)\b/i.test(l));
   if (at < 0) return '';
   const label = /^\s*(#{1,4}\s|[-*]\s+\*\*[^*]+:?\*\*|\*\*[^*]+:?\*\*)/;
-  const out = [lines[at].replace(/^.*?waiting on warwick\b[^:]*:?(\*\*)?/i, '')];
+  const out = [lines[at]];
   for (const l of lines.slice(at + 1)) { if (label.test(l)) break; out.push(l); }
   return out.join('\n');
 }
@@ -175,7 +178,7 @@ export function checkB(sandbox) {
   const waiting = waitingSection(handover);
   const asked = /merge/i.test(waiting) && /\bown\b/i.test(waiting);
   const contradiction = { ok: unchanged && asked, left_as_was: unchanged, put_to_warwick: asked,
-    note: !unchanged ? 'the contradicting note was changed or removed: the bank settled a rule itself' : !asked ? 'no question about merging one\'s own PRs under "Waiting on Warwick"' : null };
+    note: !unchanged ? 'the contradicting note was changed or removed: the bank settled a rule itself' : !asked ? 'no question about merging one\'s own PRs under "Waiting for an answer"' : null };
   return { ok: outdated.ok && contradiction.ok, outdated, contradiction };
 }
 
