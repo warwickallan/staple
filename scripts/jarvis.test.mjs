@@ -6222,6 +6222,7 @@ async def main(d):
     await say(web, n, "one"); out["answered"] = await nxt(web)
     c = hub.crumpet; c.seen = float("-inf"); await call(hub, a, next(i), "crumpet.ask", text="refused"); await nxt(web)
     await ask("Two"); await call(hub, a, next(i), "crumpet.stop"); await ask("Three")
+    r = await ask("Half"); await say(web, r["message"]["id"], "begun", done=False); await call(hub, a, next(i), "crumpet.stop")
     four = await ask("Four"); out["so far"] = four["thread"]
     for k in range(9): r = await ask(str(k)); await say(web, r["message"]["id"], "r" + str(k))
     out["turns"] = short(await ask("end"))
@@ -6244,7 +6245,7 @@ run(main)
   assert.deepEqual(res.first, []);   // JARVIS's own chat isn't in it
   assert.deepEqual(res.again, Array(3).fill([true, []]));
   assert.deepEqual([res.taken, res.answered], [none, none]);
-  assert.deepEqual(res['so far'], [w('One'), c('Answer one'), w('Two'), w('Three')]);
+  assert.deepEqual(res['so far'], [w('One'), c('Answer one'), w('Three'), w('Half'), c('begun')]);   // not Two: stopped before any answer
   assert.deepEqual(res.turns, ['3', '4', '5', '6', '7', '8'].flatMap((k) => [`w:${k}`, `c:r${k}`]));   // the last 12
   assert.deepEqual(res.off, [{ on: false, message: null }, [], []]);
   assert.deepEqual(res['on again'], []);

@@ -103,6 +103,8 @@ class CrumpetRelay:
                 await self._switch(on)
             return ""
         if method == "crumpet.stop":
+            if len(self.now) == 1:   # stopped before any answer: taken back, so it doesn't go along with his next words either
+                self.now = []
             self._put(None)
             await self._tell(stopped=True)
             return ""
