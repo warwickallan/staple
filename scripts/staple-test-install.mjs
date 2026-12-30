@@ -293,7 +293,7 @@ export async function smoke(loginPath, fetchImpl = fetch, mode = process.env.STA
   await checkHealthUp(fetchImpl);
   const headers = await boardAuthHeaders(loginPath, fetchImpl, readLoginPassword, mode);
   const board = await fetchImpl(`${BASE}/api/companies`, { headers, signal: AbortSignal.timeout(10000) });
-  // STA-521 (Warwick's yes, 30 Dec 2026): a release needs no tap. An agent seat key can't list companies,
+  // STA-521 (the owner's yes, 30 Dec 2026): a release needs no tap. An agent seat key can't list companies,
   // so it proves the signed-in API by reading itself. The signed-out refusal check above is unchanged.
   if (mode === 'key' && board.status === 403) {
     const me = await fetchImpl(`${BASE}/api/agents/me`, { headers, signal: AbortSignal.timeout(10000) });
