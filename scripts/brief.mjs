@@ -5,7 +5,7 @@
 //   node scripts/brief.mjs serves <card> <point> "<what I'm about to do>" [--json]
 //   node scripts/brief.mjs finish <card> [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]
 //   node scripts/brief.mjs finish <card> --proof "<what was seen, and where>" --log "..."   closes a card that has no finish points
-//   node scripts/brief.mjs wait <card> --on <who, card, issue or PR> --why "<what for>" [--until <2h, or "30 December, 18:00Z">]   says what a card waits for (GH-524)
+//   node scripts/brief.mjs wait <card> --on <who, card, issue or PR> --why "<what for>" [--until <2h, or "30 December, 18:00Z">] [--instead]   says what a card waits for (GH-524), and keeps any wait on it that still stands, unless told --instead
 //   node scripts/brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]
 // Options: [--as <you>] [--board <url>] [--company <id>] [--key <file>] [--projects-dir <dir>]
 // Auth: --as <you> finds your own board key in your own folder (only ever use your own name). Otherwise: --key <file>, STAPLE_BOARD_KEY_FILE, PAPERCLIP_API_KEY_FILE, PAPERCLIP_KEY_FILE,
@@ -20,7 +20,7 @@ import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, allOpenAbove, alreadyKnownAbout, kno
 import { DEFAULT_AGENT_ROOT, DEFAULT_BOARD, ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 import { closingTexts, leftOff, live, saysOff, SAY_WHO, switchedOnBy } from './closing-rule.mjs';
-import { readOn, readWaits, readWhen, sayWhen } from './waits.mjs';
+import { endOf, movedAt, readOn, readWaits, readWhen, sayWhen, waitsOf } from './waits.mjs';
 
 export { DEFAULT_AGENT_ROOT, DEFAULT_BOARD, parseBoardUrl };
 export const DEFAULT_GITHUB_API = 'https://api.github.com';
@@ -272,8 +272,8 @@ export function pointsFor(description, issueBody, { unread = false } = {}) {
   return { points: own.length ? own : its, own: own.length > 0, differ, closes: unread ? null : its.length > 0 && !differ };
 }
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
-/** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by its title when it has no issue. */
-export const isToolWork = ({ issue, title }) => (issue ? (issue.labels ?? []).some(l => (l.name ?? l) === 'type:tool') : /\b(?:tool|skill|guard|hook|script)s?\b/i.test(title ?? ''));
+/** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by a title that names a skill, hook or guard, because a label gets forgotten. With no issue, "tool" and "script" in the title count too. */
+export const isToolWork = ({ issue, title }) => (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
 /** GH-443: does a line say where it was seen in use? "In use: <where, and what was seen>", held to the same rules as any proof. A quoted line never counts. */
 export const seenInUse = comments => comments.some(c => !c.deletedAt && String(c.body ?? '').split(/\r?\n/).some(l => { const m = /^[\s*_-]*in use\s*[*_]*:[*_]*\s*(\S.*)$/i.exec(l); return m && !validateProof(m[1]); }));
 /** GH-526: the note `finish` left on a card, as { by, at, same }: who ran it, and whether these are the points it proved. Null when it was never
@@ -791,8 +791,30 @@ export async function runServes(cardRef, pointArg, workText, depsOverrides = {})
   return { ok: true, card: brief.card.identifier, point: matched.number, pointText: matched.text, work: cleanWork, issueFingerprint: brief.taskFor.issueFingerprint, agent: ctx.agentName, timestamp, commentId: posted.body?.id ?? null, text: `Recorded on ${brief.card.identifier}: work serves finish point #${matched.number} (${timestamp}).${off.length ? `\n${off.join('\n')}` : ''}` };
 }
 
-/** GH-524: writes the one line that says what a card waits for and until when. The board check tells whoever is waited on, and the card's holder when it ends. */
-export async function runWait(cardRef, { on, until, why, ...depsOverrides } = {}) {
+/** The waits on a card that a new one must not lose, as { keep, over }: the lines that still stand, and what became of the rest. One that has ended is only over for the
+ *  card's own holder, who is reading this: written by anybody else, it is kept, so that the board check still tells the holder. */
+async function standingWaits({ card, names, ctx, deps, now }) {
+  const at = `${deps.baseUrl}/api/issues/`, get = async path => (await boardRequest(deps.fetchImpl, at + path, deps.token)).body;
+  const comments = await get(`${encodeURIComponent(card.id)}/comments`), activity = await get(`${encodeURIComponent(card.id)}/activity`), was = waitsOf({ card, comments, activity, agents: ctx.agents, now });
+  const same = w => w.on.map(o => o.name).sort().join() === names.map(n => n.name).sort().join(), keep = [], over = [];
+  for (const w of was?.waits ?? []) {
+    const who = w.on.map(o => o.name).join(' and ');
+    if (same(w)) { over.push(`This takes the place of its earlier wait on ${who}.`); continue; }
+    const cards = [], items = {};
+    for (const o of w.on) {
+      if (o.kind === 'card') cards.push(await get(encodeURIComponent(o.name)).catch(e => { if (e.status !== 404) throw e; return {}; }));
+      if (o.kind === 'github') { const [owner, repo] = o.repo.split('/'), got = await ctx.ghReader({ owner, repo, number: o.number, fullRepo: o.repo }); if (got.ok) items[o.name] = got.issue; }
+    }
+    const ends = w.on.map(o => endOf(o, { cards, issuesByRepo: {}, github: { item: () => items[o.name] }, card, comments, since: was.at })), all = ends.every(Boolean), late = w.until !== null && w.until <= now;
+    const back = w.until === null && !['blocked', 'backlog'].includes(card.status) && movedAt(activity) > was.at;
+    if (back || ((all || late) && card.assigneeAgentId === ctx.me.id)) over.push(back ? `Its wait on ${who} was over: the card has been moved since.` : `Its wait on ${who} has ended: ${all ? w.on.map((o, i) => `${o.name}, ${o.kind === 'agent' ? ends[i].how : `which is ${ends[i].how}`}`).join(', and ') : `it was to be looked at again on ${sayWhen(w.until)}`}.`);
+    else keep.push({ who, line: w.line.replace(/^[-*]\s+/, '') });
+  }
+  return { keep, over };
+}
+
+/** GH-524: writes the one line that says what a card waits for and until when. A wait already there that still stands is written again beside it, unless `instead`. The board check tells whoever is waited on, and the card's holder when it ends. */
+export async function runWait(cardRef, { on, until, why, instead = false, ...depsOverrides } = {}) {
   const deps = createDeps(depsOverrides), ctx = await loadBriefContext(deps), at = `${deps.baseUrl}/api/issues/`, now = deps.clock.now();
   const card = (await boardRequest(deps.fetchImpl, at + encodeURIComponent(cardRef), deps.token)).body, id = card.identifier ?? card.id;
   const refuse = why => ({ ok: false, card: id, reason: why, text: `Nothing written on ${id}: ${why}.` });
@@ -834,14 +856,17 @@ export async function runWait(cardRef, { on, until, why, ...depsOverrides } = {}
   if (readWaits(line, ctx.agents, now).length !== 1) return refuse('the board check couldn\'t read that line back');
   if (warwick) notes.push('Nobody chases Warwick: when the time comes, whoever holds this card looks again.');
   if (when - now > 86_460_000) notes.push('That is more than a day away. The time is when to look again, not how long the work takes: make it hours, unless it waits for something with a real clock.');
+  // The newest comment with a wait is the one that counts, so another wait that still stands goes in this one too, or nobody would hear when it ends.
+  const { keep, over } = await standingWaits({ card, names, ctx, deps, now }), text = [line, ...(instead ? [] : keep.map(k => k.line))].join('\n');
+  notes.push(...over, ...keep.map(k => (instead ? `Dropped, as you asked: its wait on ${k.who}.` : `Kept beside it: its wait on ${k.who}. To drop that one, write this again with --instead.`)));
   // On a blocked card the board keeps its own field for this. A key that may not fill it in still leaves the comment.
   let posted = false;
   if (card.status === 'blocked') try {
-    await boardRequest(deps.fetchImpl, at + encodeURIComponent(card.id), deps.token, { method: 'PATCH', body: { unblockDescriptor: { owner: { agentId: ctx.me.id }, action: line }, comment: line } });
+    await boardRequest(deps.fetchImpl, at + encodeURIComponent(card.id), deps.token, { method: 'PATCH', body: { unblockDescriptor: { owner: { agentId: ctx.me.id }, action: text }, comment: text } });
     posted = true;
   } catch (e) { if (![403, 409, 422].includes(e.status)) throw e; }
-  if (!posted) await boardRequest(deps.fetchImpl, `${at}${encodeURIComponent(card.id)}/comments`, deps.token, { method: 'POST', body: { body: line } });
-  return { ok: true, card: id, line, notes, text: [`Written on ${id}: ${line}`, ...notes].join('\n') };
+  if (!posted) await boardRequest(deps.fetchImpl, `${at}${encodeURIComponent(card.id)}/comments`, deps.token, { method: 'POST', body: { body: text } });
+  return { ok: true, card: id, line, kept: instead ? [] : keep.map(k => k.line), notes, text: [`Written on ${id}: ${line}`, ...notes].join('\n') };
 }
 
 const escapeRegExp = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1401,6 +1426,7 @@ export function parseCli(argv) {
     const w = argv[i];
     if (w === '--json') opts.json = true;
     else if (w === '--full') opts.full = true;
+    else if (w === '--instead') opts.instead = true;
     else if (flagMap[w] && i + 1 < argv.length) opts[flagMap[w]] = argv[++i];
     else if (w.startsWith('--')) throw new Error(`unknown or incomplete option: ${w}`);
     else pos.push(w);
@@ -1424,10 +1450,10 @@ export async function main(argv, depsOverrides = {}, out = process.stdout, err =
   if (opts.agent) { if (pos.length) throw new Error('usage: brief.mjs --agent <name> [--card <card>] [--json]'); res = await runAgentBriefs(opts.agent, { ...deps, card: opts.card ?? deps.card }); }
   else if (pos[0] === 'serves') { if (pos.length < 4) throw new Error('usage: brief.mjs serves <card> <point> "<what I\'m about to do>" [--json]'); res = await runServes(pos[1], pos[2], pos.slice(3).join(' '), deps); }
   else if (pos[0] === 'finish') { if (pos.length !== 2) throw new Error('usage: brief.mjs finish <card> [--proof "<what was seen, and where>"] [--log "<wanted> | <done> | <still open>"] [--projects-dir <dir>] [--json]'); res = await runFinish(pos[1], { ...deps, ...(opts.log !== undefined ? { log: opts.log } : {}), ...(opts.proof !== undefined ? { proof: opts.proof } : {}) }); }
-  else if (pos[0] === 'wait') { if (pos.length !== 2 || opts.on === undefined || opts.why === undefined) throw new Error('usage: brief.mjs wait <card> --on <who, card, issue or PR> --why "<what for>" [--until <when to look again: 2h, or "30 December, 18:00Z"; a day from now if you leave it out>] [--json]'); res = await runWait(pos[1], { ...deps, on: opts.on, why: opts.why, ...(opts.until !== undefined ? { until: opts.until } : {}) }); }
+  else if (pos[0] === 'wait') { if (pos.length !== 2 || opts.on === undefined || opts.why === undefined) throw new Error('usage: brief.mjs wait <card> --on <who, card, issue or PR> --why "<what for>" [--until <when to look again: 2h, or "30 December, 18:00Z"; a day from now if you leave it out>] [--instead] [--json]'); res = await runWait(pos[1], { ...deps, on: opts.on, why: opts.why, instead: opts.instead, ...(opts.until !== undefined ? { until: opts.until } : {}) }); }
   else if (pos[0] === 'unlogged') { if (pos.length !== 1) throw new Error('usage: brief.mjs unlogged [--days <N>] [--projects-dir <dir>] [--json]'); res = await runUnlogged({ ...deps, ...(opts.days !== undefined ? { days: opts.days } : {}) }); }
   else if (pos.length === 1) res = await runBrief(pos[0], { patient: true, ...deps, comments: opts.full ? 'all' : 'newest' });
-  else throw new Error('usage: brief.mjs <card> [--full] | --agent <name> | serves <card> <point> "<work>" | finish <card> [--proof "..."] [--log "..."] | wait <card> --on <who> --why "..." [--until <when>] | unlogged [--days N] [--json]');
+  else throw new Error('usage: brief.mjs <card> [--full] | --agent <name> | serves <card> <point> "<work>" | finish <card> [--proof "..."] [--log "..."] | wait <card> --on <who> --why "..." [--until <when>] [--instead] | unlogged [--days N] [--json]');
   if (opts.json) out.write(`${JSON.stringify(as ? { as, ...res } : res, null, 2)}\n`);
   else (res.ok ? out : err).write(`${res.text ?? res.error}\n`);
   return res.ok ? 0 : 1;

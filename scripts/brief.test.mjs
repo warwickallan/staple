@@ -1955,7 +1955,7 @@ test('a tool, skill or guard is not finished until a line on its card says where
   w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Installed.\n- **In use:** ${SEEN}` }];
   assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
   const own = await noPoints(t, { title: 'A bank skill' }); assert.equal((await own.finish({ proof: `In use: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
-  assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [] }, title: 'A skill' }), isToolWork({ title: 'Garden page' })], [true, false, false], "the issue's own label decides where there is an issue");
+  assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [{ name: 'type:skill' }] }, title: 'Resume skill' }), isToolWork({ issue: { labels: [] }, title: 'A page for tools' }), isToolWork({ title: 'Garden page' })], [true, true, false, false], 'by its label, or by a title that names a skill, hook or guard');
 });
 
 test('a finish that says something is still off is refused until an open card, or a reason, is named for it', async (t) => {
