@@ -38,6 +38,7 @@ test('a wait is one line with who, until when and why; a quoted line, one with n
   assert.deepEqual(keys('Waiting on Warwick: one press. Looked at again on 30 December, 18:00Z if nothing has happened.'), ['Warwick 2026-12-30T18:00:00.000Z']); assert.deepEqual(keys('> Waiting on Pax: x. Looked at again on 30 December, 18:00Z'), []);
   assert.deepEqual(keys('- **Waiting on Warwick, with no question in the app:** STA-7 (Fern), STA-8 (Moss).'), [], "a list of other cards' waits"); assert.deepEqual(keys('Waiting on Warwick: STA-7 needs a day'), ['Warwick']);
   assert.deepEqual(keys('Waiting on Warwick: which day?'), ['Warwick']); assert.deepEqual(keys('Unblock owner: Pax. Waiting on Warwick: which day?'), ['Warwick']);
+  assert.deepEqual(keys('Waiting for Pax until 30 December, 18:00Z: which day?'), ['Pax 2026-12-30T18:00:00.000Z']); assert.deepEqual(keys('Waiting for Warwick: which day?'), ['Warwick']);
   for (const no of ['> Waiting on Pax until 30 December, 18:00Z: x', 'Waiting on Pax: which day?', 'I am waiting on Pax until 30 December, 18:00Z: x', 'Waiting on Pax until Friday: x', 'Waiting on Pax until 30 December, 18:00Z:', 'Still open and waiting on Warwick', '', null]) assert.deepEqual(keys(no), [], String(no));
 });
 
@@ -62,14 +63,14 @@ function office({ cards, comments = {}, activity = {}, approvals = {}, issues = 
     card: async id => ({ ...cards.find(c => c.id === id) }), approvals: async id => { const a = approvals[id] ?? []; if (typeof a === 'number') throw new Error(`board GET /issues/${id}/approvals: HTTP ${a}`); return a; } };
   const github = { branches: () => [], ahead: () => null, prs: r => prs[r] ?? [], asks: () => [], checks: () => ({ files: [], comments: [] }), merged: () => [], item: (r, n) => { const i = items[`${r}#${n}`]; if (!i) throw new Error('HTTP 502'); return i; } };
   let status = null;
-  w.look = async (now = NOW) => { const r = await pass({ board, github, repos, apply: true, now, readIssues: r => all[r], log: () => {} }); return { ...r, waits: r.found.filter(f => ['ended', 'asked', 'lost', 'quiet', 'blocked'].includes(f.check)) }; };
+  w.look = async (now = NOW, told) => { const r = await pass({ board, github, repos, apply: true, now, told, readIssues: r => all[r], log: () => {} }); return { ...r, waits: r.found.filter(f => ['ended', 'asked', 'lost', 'quiet', 'blocked'].includes(f.check)) }; };
   w.keys = async now => (await w.look(now)).waits.map(f => [f.key, f.tell]);
   // One whole pass as main() runs it: what is found, then what is told to whoever is waited on.
   w.pass = async (now = NOW, apply = true) => {
-    const r = await w.look(now), posts = []; w.said = posts;
+    const r = await w.look(now, status?.endedTold), posts = []; w.said = posts;
     let told = {};
     try { const t = await tellWaits({ board, github, issuesByRepo: r.issuesByRepo, cards: r.closer, agents: r.agents, told: status?.waitsTold, since: status?.namesRead, now, apply, repos, log: l => w.log.push(l), say: text => { if (w.down) throw new Error('Buzz: down'); posts.push(text); } }); told = { waitsTold: t.told, namesRead: t.since }; } catch (e) { if (!/Buzz/.test(e.message)) throw e; }
-    if (apply) { const n = nextStatus(status, { now: new Date(now).toISOString(), found: r.found, ...told }); status = JSON.parse(JSON.stringify(n.status)); if (n.post) posts.push(n.post); }
+    if (apply) { const n = nextStatus(status, { now: new Date(now).toISOString(), found: r.found, endedTold: r.endedTold, ...told }); status = JSON.parse(JSON.stringify(n.status)); if (n.post) posts.push(n.post); }
     return posts;
   };
   return w;
@@ -90,6 +91,22 @@ test('when the time passes the holder is told once and Marley a day later; writi
 test('a comment written after the wait but before it ended has not picked it up', async () => {
   const w = office({ cards: [kept('A')], comments: { A: [said(PAX), on(2, 'still working on the rest')] } });
   assert.deepEqual((await w.keys(at(30)))[0], ['ended A Pax 2026-12-30T18:00:00.000Z', 'Keel']);
+});
+
+test("only the holder's own word, a new wait or a move picks an ended wait up; a remark by anybody else does not, and a holder who wrote before being told is told once", async () => {
+  // Written while the check was off, after the time had passed.
+  const one = (by, extra) => office({ cards: [kept('A', { updatedAt: new Date(at(29.1)).toISOString() }), kept('STA-9', { status: 'done', completedAt: new Date(at(1)).toISOString() })], comments: { A: [said(PAX), on(29.1, 'still working on the rest', by)] }, ...extra });
+  for (const by of ['mack', null]) assert.deepEqual(await one(by).keys(at(30)), [['ended A Pax 2026-12-30T18:00:00.000Z', 'Keel']], String(by));
+  const lunch = one('mack'); lunch.comments.A = [said('Waiting on STA-9 until 31 December, 18:00Z: x'), on(2, 'lunch', 'mack')]; assert.match((await lunch.look(at(3))).waits[0].says, /was waiting for STA-9, which is done/);
+  const w = one('keel'); w.comments.A.pop(); assert.equal((await w.pass()).length, 1); w.comments.A.push(on(29.1, 'still working on the rest'));
+  assert.match((await w.pass(at(30))).join(), /@Keel\n- A \(in progress, Keel\) was waiting on Pax/); assert.deepEqual(await w.pass(at(30.1)), ['Card sync: GitHub and the board agree again.']); assert.deepEqual([await w.pass(at(30.2)), await w.pass(at(31))], [[], []], 'once');
+  const moved = one('mack', { activity: { A: [{ createdAt: new Date(at(29.5)).toISOString(), details: { status: 'in_progress', _previous: { status: 'blocked' } } }] } }); assert.deepEqual(await moved.keys(at(30)), []);
+});
+
+test('a first pass that has kept no list of who was told leaves what the holder already answered alone, and a failed pass keeps the list', async () => {
+  const w = office({ cards: [kept('A', { updatedAt: new Date(at(29.1)).toISOString() })], comments: { A: [said(PAX), on(29.1, 'Built it.')] } }), key = 'A Pax 2026-12-30T18:00:00.000Z';
+  assert.deepEqual([(await w.look(at(30))).endedTold, await w.pass(at(30)), await w.pass(at(31))], [[key], [], []]);
+  const { status } = nextStatus(null, { now: ago(0), endedTold: [key] }); assert.deepEqual(nextStatus(status, { now: ago(0), error: 'x' }).status.endedTold, [key]);
 });
 
 test('an agent who writes on the card has answered, so the wait ends then, whatever its date says; the holder of the card does not end it', async () => {
@@ -198,12 +215,13 @@ test('the report names each kind, and GitHub is asked for an issue or PR once a 
 });
 
 // brief.mjs wait
-function desk({ status = 'in_progress', refuse = 0, github = {}, approvals = [], now = NOW } = {}) {
-  const writes = [], cards = { 'STA-1': { id: 'c1', identifier: 'STA-1', status }, 'STA-2': { id: 'c2', identifier: 'STA-2', status: 'todo' }, 'STA-3': { id: 'c3', identifier: 'STA-3', status: 'done' } };
+function desk({ comments = [], activity = [], me = 'keel', status = 'in_progress', refuse = 0, github = {}, approvals = [], now = NOW } = {}) {
+  const writes = [], cards = { 'STA-1': { id: 'c1', identifier: 'STA-1', status, assigneeAgentId: 'keel' }, 'STA-2': { id: 'c2', identifier: 'STA-2', status: 'todo' }, 'STA-3': { id: 'c3', identifier: 'STA-3', status: 'done' } };
   const fetchImpl = async (url, init = {}) => {
     const path = new URL(url).pathname.replace('/api', ''), reply = (s, b) => new Response(JSON.stringify(b), { status: s });
     if (init.method && init.method !== 'GET') { writes.push([init.method, path, JSON.parse(init.body)]); return init.method === 'PATCH' && refuse ? reply(refuse, { error: 'no' }) : reply(200, { id: 'x1' }); }
-    if (path === '/agents/me') return reply(200, { id: 'keel', name: 'Keel', companyId: 'co' });
+    if (path === '/agents/me') return reply(200, { id: me, name: AGENTS.find(a => a.id === me).name, companyId: 'co' });
+    if (path === '/issues/c1/comments') return reply(200, comments); if (path === '/issues/c1/activity') return reply(200, activity);
     if (path === '/companies/co/agents') return reply(200, AGENTS); if (path === '/companies/co/goals') return reply(200, []);
     if (path === '/issues/c1/approvals') return reply(200, approvals);
     const c = cards[path.split('/')[2]]; return c ? reply(200, c) : reply(404, {});
@@ -223,6 +241,18 @@ test("one command writes the line, with its year, and on a blocked card in the b
   await assert.rejects(desk({ status: 'blocked', refuse: 500 }).wait('STA-1'), /HTTP 500/);
   const out = []; const c = desk(); assert.equal(await brief(['wait', 'STA-1', '--on', 'pax', '--until', '30 December, 18:00Z', '--why', 'which day?'], c.deps, { write: t => out.push(t) }), 0); assert.match(out.join(''), /^Written on STA-1: Waiting on Pax: which day\? Looked at again on 30 December/);
   await assert.rejects(brief(['wait', 'STA-1', '--on', 'Pax'], c.deps), /usage: brief\.mjs wait/);
+});
+
+test('a second wait does not drop the first: one that still stands is written again beside it, unless told --instead, and the command says which', async () => {
+  const NINE = 'Waiting on STA-2 until 31 December, 18:00Z: the key', on = 'Mack', both = `Waiting on Mack: which day? Looked at again on 30 December 2026, 18:00Z if nothing has happened.\n${NINE}`;
+  const d = desk({ comments: [said(`- ${NINE}`)] }), r = await d.wait('STA-1', { on }); assert.deepEqual(d.writes, [['POST', '/issues/c1/comments', { body: both }]]); assert.match(r.text, /Kept beside it: its wait on STA-2\. To drop that one, write this again with --instead\./); assert.equal(readWaits(d.writes[0][2].body, AGENTS, NOW).length, 2);
+  const no = desk({ comments: [said(NINE)] }), n = await no.wait('STA-1', { on, instead: true }); assert.equal(no.writes[0][2].body, both.split('\n')[0]); assert.match(n.text, /Dropped, as you asked: its wait on STA-2\./);
+  const b = desk({ status: 'blocked', comments: [said(NINE)] }); await b.wait('STA-1', { on }); assert.deepEqual([b.writes[0][2].comment, b.writes[0][2].unblockDescriptor.action], [both, both], "in the board's own field too");
+  const same = desk({ comments: [said('Waiting on Mack until 29 December, 18:00Z: x')] }), s = await same.wait('STA-1', { on }); assert.equal(same.writes[0][2].body.split('\n').length, 1); assert.match(s.text, /takes the place of its earlier wait on Mack/);
+  // STA-3 is already done: its holder hears so from the command, and if somebody else wrote this, from the board check.
+  const DONE = 'Waiting on STA-3 until 31 December, 18:00Z: the key', mine = desk({ comments: [said(DONE)] }), m = await mine.wait('STA-1', { on }); assert.equal(mine.writes[0][2].body.split('\n').length, 1); assert.match(m.text, /Its wait on STA-3 has ended: STA-3, which is done\./);
+  const theirs = desk({ me: 'marley', comments: [said(DONE)] }); await theirs.wait('STA-1', { on }); assert.ok(theirs.writes[0][2].body.endsWith(DONE));
+  const c = desk({ comments: [said(NINE)] }), out = []; await brief(['wait', 'STA-1', '--on', 'Mack', '--until', '30 December, 18:00Z', '--why', 'which day?', '--instead'], c.deps, { write: t => out.push(t) }); assert.equal(c.writes[0][2].body, both.split('\n')[0]);
 });
 
 test('the command writes nothing it could not read back, or that would never end', async () => {

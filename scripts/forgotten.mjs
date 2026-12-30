@@ -61,11 +61,19 @@ export const typed = (row) => typedAs(row)?.replace(/\s+/g, ' ').trim() || null;
 
 const DO = 'add|ask|build|bring|change|check|close|commission|compare|confirm|consider|create|delete|do|draft|drop|ensure|explain|extend|find|fix|get|give|have|help|include|install|investigate|keep|let|list|look|make|merge|move|open|put|read|record|remove|rename|retain|review|run|send|set|show|start|stop|sort|switch|take|tell|test|try|turn|update|use|write';
 const ASKS = new RegExp(`^(?:(?:and|also|then|so|please|pls|ok|okay|yes|now|next|first|second|finally|\\w+,)[ ,]+)*(?:(?:can|could|will|would) (?:you|we|i)\\b|i (?:\\w+ )?(?:want|need)\\b|we (?:\\w+ )?need\\b|make sure\\b|(?:please|pls) \\w+|(?:${DO})\\b)`, 'i');
+// An order whose verb isn't in that list still has its shape: one plain word, then the thing it is done to ("Oil the hinge"). What can't be an order is left out by its first word.
+const NOT_ORDER = "a|about|after|all|also|and|any|are|as|at|because|been|before|both|but|by|can|cos|could|despite|did|do|does|during|each|either|every|everything|for|from|had|has|have|he|her|here|his|how|if|in|into|is|isnt|it|its|just|like|maybe|me|might|more|most|my|neither|no|not|nothing|of|off|on|once|only|or|our|out|over|per|same|see|she|should|since|so|some|still|than|thanks|that|thats|the|their|them|then|there|these|they|this|those|though|through|to|under|unless|until|up|upon|via|was|we|were|what|whats|when|where|whether|which|while|who|why|will|with|within|without|would|yes|you|your";
+const ORDER = new RegExp(`^(?:(?:and|also|then|so|please|pls|ok|okay|yes|now|next|first|finally)[ ,]+)*(?!(?:${NOT_ORDER})\\b)(?![a-z]+(?:ing|ed|s|ly)\\b)[a-z]{2,} (?:the|a|an|my|our|your|them|every|each|all|both)\\b`, 'i');
+const isAsk = x => ASKS.test(x) || ORDER.test(x);
 /** How many things a message looks like it asks for: its questions, and its sentences or lines that begin as an order. It can't judge: a person does. */
 export function asksIn(text) {
   // What Warwick quotes back (">") was somebody else's.
   return String(text ?? '').replace(/^\s*>.*$/gm, ' ').split(/[\r\n]+|(?<=[.!?])\s+|[;,]?\s+(?:and )?(?:then|also)\s+|,?\s+and\s+(?=(?:can|could|make sure|please|get|tell|ask)\b)/i)
-    .map(x => x.replace(/^[\s\-*•\d.)(]+/, '').trim()).filter(x => /\p{L}/u.test(x) && (/\?[!?]*$/.test(x) || ASKS.test(x))).length;
+    .map(x => x.replace(/^[\s\-*•\d.)(]+/, '').trim()).filter(x => /\p{L}/u.test(x)).reduce((n, x) => {
+      // A sentence that asks counts once, or once for each part of it that is an order by itself: "paint the shed, fix the gate and oil the hinge".
+      const asks = /\?[!?]*$/.test(x) || isAsk(x);
+      return n + (asks ? Math.max(1, x.split(/,\s*(?:and\s+)?|\s+and\s+/i).filter(y => isAsk(y.trim())).length) : 0);
+    }, 0);
 }
 const wordCount = (text) => text.split(' ').filter(w => /[\p{L}\p{N}]/u.test(w)).length;
 const enough = (text) => text.includes('[pasted text]') || wordCount(text) > FEW_WORDS;

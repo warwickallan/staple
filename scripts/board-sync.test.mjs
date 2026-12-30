@@ -453,19 +453,41 @@ test('a parked card must say what brings it back: one that does not, or whose wa
   assert.deepEqual(await at([], {}, [moved('todo', 'backlog', hoursAgo(5))]), [], 'a day from when it was parked');
   assert.deepEqual(await at([], {}, [moved('todo', 'backlog', hoursAgo(30))]), [['parked A', 'Keel']]);
 });
-test('a card parked after its work merged is a finding until it says where that is in use, or what it waits for', async () => {
-  const pr = { number: 5, title: 'GH-1: x', body: '', head: { ref: 'gh-1-x' }, merged_at: hoursAgo(90) };
-  const at = async (comments = []) => (await office({ cards: [kept('A', { ...parkedAt, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [pr] }, comments: { A: comments }, activity: { A: [moved('in_progress', 'backlog', hoursAgo(60))] } }).report()).found;
+test('a card parked after its work merged is a finding until it says where that is in use; what it waits for keeps it quiet for three days, and no longer', async () => {
+  const pr90 = { number: 5, title: 'GH-1: x', body: '', head: { ref: 'gh-1-x' }, merged_at: hoursAgo(90) };
+  const at = async (comments = [], pr = pr90) => (await office({ cards: [kept('A', { ...parkedAt, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [pr] }, comments: { A: comments }, activity: { A: [moved('in_progress', 'backlog', hoursAgo(60))] } }).report()).found;
   const [f, ...rest] = await at(); assert.deepEqual([f.key, f.tell, rest], ['merged A', 'Keel', []]); assert.match(f.says, /is parked, but work for it merged on 2026-12-22, and nothing on it says where that is in use/);
-  assert.deepEqual((await at([says('Waiting on Mack until 27 December 2026, 12:00Z: switching it on')])).map(x => x.key), []);
+  // The nine days: built, merged and named in a wait, so nobody heard.
+  const wait = says('Waiting on Mack until 31 December 2026, 12:00Z: a review'), [w, ...more] = await at([wait]); assert.deepEqual([w.key, w.tell, more], ['merged A', 'Keel', []]); assert.match(w.says, /^A \(backlog, Keel\) is merged but not in use: .* merged on 2026-12-22/);
+  assert.deepEqual((await at([wait], { ...pr90, merged_at: hoursAgo(71) })).map(x => x.key), [], 'three days to put it in use');
+  assert.deepEqual((await at([wait, says('In use: ran it on card STA-4 and saw it bank')])).map(x => x.key), []);
   assert.deepEqual((await at([says('In use: ran it on card STA-4 and saw it bank')])).map(x => x.key), ['parked A'], 'in use, so why is it still parked?');
   assert.deepEqual((await at([says('> In use: ran it on card STA-4 and saw it bank')])).map(x => x.key), ['merged A'], 'a quoted line is not a claim');
+});
+test('a parked card that waits on a card or issue that is not there is told the name is lost; one that could not be looked at is not', async () => {
+  const at = async (on, gone = 'HTTP 404') => { const w = office({ cards: [kept('A', { ...parkedAt, createdAt: hoursAgo(50) }), kept('B')], comments: { A: [says(`Waiting on ${on} until 31 December 2026, 12:00Z: the other one`)] } }); w.github.item = () => { throw new Error(gone); }; w.board.card = async id => { const c = w.cards.find(x => x.id === id); if (!c) throw new Error(`board GET /issues/${id}: ${gone}`); return { ...c }; }; return (await w.report()).found; };
+  for (const on of ['STA-404', 'staple#404']) { const [f, ...rest] = await at(on); assert.deepEqual([f?.key, f?.tell, rest], ['lost A', 'Keel', []], on); assert.match(f.says, new RegExp(`waits on "${on}", which is no agent, card, issue or PR I know`)); assert.deepEqual(await at(on, 'HTTP 502'), [], on); }
+});
+test('merged work is looked for on every open card of an issue, not only when there is one', async () => {
+  const w = office({ cards: [...['A', 'B'].map(id => kept(id, { ...parkedAt, description: link(S, 1) })), kept('D')], issues: { [S]: [issue(1)] }, merged: { [S]: [{ number: 5, title: 'GH-1: x', body: '', head: { ref: 'gh-1-x' }, merged_at: hoursAgo(90) }] },
+    comments: Object.fromEntries(['A', 'B'].map(id => [id, [says('Waiting on Mack until 31 December 2026, 12:00Z: a review')]])), activity: Object.fromEntries(['A', 'B'].map(id => [id, [moved('in_progress', 'backlog', hoursAgo(60))]])) });
+  assert.deepEqual((await w.report()).found.map(f => f.key), ['issue staple#1', 'merged A', 'merged B']);
+});
+test('the report lists every closed tool card that never says where it was seen in use, however old, and a pass tells nobody about them', async () => {
+  const done = (id, x = {}) => kept(id, { status: 'done', title: 'Board page', completedAt: hoursAgo(48), description: link(S, 1), ...x });
+  const w = office({ cards: [done('A'), done('B'), done('C', { visibility: 'private' }), done('D', { description: '', title: 'Garden page' }), done('E', { status: 'cancelled' }), kept('F')], issues: { [S]: [issue(1, { state: 'closed', labels: [{ name: 'type:tool' }] })] }, comments: { A: [says('Closing: merged.')], B: [says('In use: ran it on card STA-4 and saw it bank')] } });
+  const r = await w.report(); assert.deepEqual(r.found.map(f => [f.key, f.tell]), [['unseen A', 'Keel']]); assert.match(reportText(r), /Closed tools, skills and guards with no line that says where they were seen in use: 1\n- A closed on 2026-12-24, and nothing on it says where it was seen in use/);
+  assert.deepEqual((await w.run()).found, []);
+});
+test('a card in review that nobody has touched for a day is quiet too', () => {
+  assert.deepEqual(kinds(look([kept('A', { status: 'in_review', updatedAt: hoursAgo(72) })])), [['quiet A', 'Keel']]);
 });
 test("a tool's card isn't finished by its issue closing until a line says where it was seen in use", async () => {
   const make = (labels, comments = [], extra = {}) => office({ cards: [kept('A', { description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1, { state: 'closed', labels, ...extra })] }, comments: { A: comments } }), tool = [{ name: 'type:tool' }];
   const w = make(tool), r = await w.run();
   assert.deepEqual([r.finished, w.cards[0].status, r.found.map(f => f.key)], [[], 'todo', ['issue staple#1']]); assert.match(r.found[0].says, /its card is open \(A\)\. Left open: it is a tool, skill or guard, and nothing on the card says where it was seen in use/);
   assert.match((await make(tool).report()).found[0].says, /Left open: it is a tool/);
+  const skill = make([{ name: 'type:skill' }]); skill.cards[0].title = 'Resume skill'; assert.deepEqual((await skill.run()).finished, [], 'its title says so where the label was forgotten');
   for (const free of [make([]), make(tool, [says('**In use:** ran it on card STA-4 and saw it bank')]), make(tool, [], { state_reason: 'not_planned' })]) assert.deepEqual((await free.run()).finished, ['A']);
   assert.deepEqual((await make(tool, [says('In use: yes')]).run()).finished, [], 'it has to point at something');
 });
