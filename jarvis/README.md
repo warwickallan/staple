@@ -48,6 +48,8 @@ curl -X POST -H "Authorization: Bearer $JARVIS_RELAY_KEY" -H "Content-Type: appl
 - `thread` is what was said before the message since the switch went on, oldest first, for an answerer that remembers nothing: `{"who": "warwick" or "crumpet", "text"}`, the last 12 turns and 8,000 characters at most. Several lines of one answer are one turn. It never holds anything from JARVIS's chat, or a message stopped before it was answered, and is cleared when the switch goes off.
 - `say` takes 1 to 2,000 characters of plain text. For several lines, send `"done": false` on all but the last. It gets 409 when the switch is off, or the message was answered, stopped, replaced by a newer one, or left 180 seconds without a line.
 - The switch is off after a restart, and goes off by itself after 30 minutes without a message. It can't be turned on while JARVIS is answering.
+- If the page that asked loses its connection, as a phone's does when it sleeps, the answer's last 20 lines are kept for it and said when it comes back. They go when he asks something else, presses Stop or turns the switch off. `say` answers 200 once a line is accepted: that doesn't mean he has heard it.
+- If words said with Talk are refused, he hears "That didn't go to Crumpet. Your words are in the box."
 - The words are kept in memory only. They never reach Hermes, JARVIS's saved chat or a log, so reloading the page can lose them, and JARVIS doesn't know what was said. The voice and ears on the Beast do handle the sound, as they do for JARVIS.
 
 ## A private look for the screen

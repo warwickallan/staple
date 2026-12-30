@@ -20,6 +20,7 @@ BODY_MAX = 16 * 1024
 TEXT_MAX = 2000
 WAIT_MAX = 25   # seconds one call may be held open
 THREAD_TURNS, THREAD_CHARS = 12, 8000   # how much of the talk so far goes with a message
+LINES_KEPT = 20   # of the last answer, for a page that was away when they came
 # What must not reach the page or Crumpet: control characters, the ones that turn text round, and halves of characters.
 _CONTROL = re.compile("[\\x00-\\x1f\\x7f-\\x9f\\u2028-\\u202e\\u2066-\\u2069\\ud800-\\udfff]")
 
@@ -39,6 +40,9 @@ class CrumpetRelay:
         self.on = False
         self.message: dict[str, Any] | None = None   # the one waiting for an answer
         self.asker: Any = None   # the device it was said on: only that one speaks the answer
+        self.page = ""   # the page it was said on, by the name that page gave itself: its connection can drop and come back during the wait
+        self.lines: list[dict[str, Any]] = []   # the answer to its last message, numbered, so that page can ask for what it missed
+        self.last_line = 0
         self.turns: list[dict[str, str]] = []   # the talk since the switch went on, without the waiting message and its answer so far
         self.now: list[dict[str, str]] = []   # those
         self.seen = float("-inf")
@@ -85,7 +89,7 @@ class CrumpetRelay:
     async def _switch(self, on: bool, **extra: Any) -> None:
         self.on = on
         self._put(None)
-        self.turns = []
+        self.turns, self.lines = [], []
         self._idle = self._later(self._idle, self.idle_s if on else None, self._left_on)
         await self._tell(**extra)
 
@@ -106,7 +110,16 @@ class CrumpetRelay:
             if len(self.now) == 1:   # stopped before any answer: taken back, so it doesn't go along with his next words either
                 self.now = []
             self._put(None)
+            self.lines = []
             await self._tell(stopped=True)
+            return ""
+        if method == "crumpet.here":
+            have = params.get("have")
+            if self.page and params.get("page") == self.page and type(have) is int:
+                if self.message is not None:
+                    self.asker = ws   # the rest of the answer comes here
+                for line in [x for x in self.lines if x["n"] > have]:
+                    await self.hub.send_event(ws, "crumpet.reply", {**line, "speak": True, "late": True})
             return ""
         if method != "crumpet.ask":
             return "The screen's server doesn't know that request."
@@ -116,6 +129,7 @@ class CrumpetRelay:
         if not text:
             return "There were no words in it."
         self._idle = self._later(self._idle, self.idle_s, self._left_on)
+        self.page, self.lines = str(params.get("page") or "")[:64], []
         if time.monotonic() - self.seen > self.gone_s:
             self._put(None)
             await self._tell()
@@ -166,7 +180,9 @@ class CrumpetRelay:
             self._put(None)
         else:
             self._answer = self._later(self._answer, self.answer_s, lambda: self._unanswered("Crumpet didn't finish its answer."))
-        await self.hub.send_event(asker, "crumpet.reply", {"text": text, "speak": True})
+        self.last_line = max(self.last_line + 1, int(time.time() * 1000))   # like the message ids
+        self.lines = [*self.lines, {"text": text, "n": self.last_line}][-LINES_KEPT:]
+        await self.hub.send_event(asker, "crumpet.reply", {**self.lines[-1], "speak": True})
         await self.hub.broadcast_event("crumpet.reply", {"text": text, "speak": False}, skip=asker)
         await self._tell()
         return ""
