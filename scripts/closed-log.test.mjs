@@ -157,6 +157,9 @@ test('what the record does not say is not made up; words that came with the clos
   const tool = { card: { title: 'A pruning skill' } }, use = { authorAgentId: 'agent-1', createdAt: '2026-12-20T10:50:00.000Z', body: 'In use: opened https://github.com/acme/garden/pull/4 and saw it prune the roses' };
   assert.match(at([], tool), /Still open: the card does not say where it was seen in use \|/);
   assert.match(at([use], tool), /Still open: not said on the card \|/);
+  // STA-515: looking only, or marked as research, and no GitHub issue: not asked where it was seen in use.
+  assert.match(at([], { card: { title: 'Are our finished tools really in use?', description: '## Limits\n- **Looking only.** Change nothing.\n' } }), /Still open: not said on the card \|/);
+  assert.match(at([], { card: { title: 'A pruning skill', labels: [{ name: 'research' }] } }), /Still open: not said on the card \|/);
   assert.equal(field('one\ntwo | **three** `four`', 80), 'one two / three four');
 });
 

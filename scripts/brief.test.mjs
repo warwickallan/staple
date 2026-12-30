@@ -8,6 +8,8 @@ import {
   extractGitHubIssueRef,
   extractProofRefs,
   findCardLogEntry,
+  isBoardCheckLogLine,
+  replaceLogEntry,
   insertLogEntry,
   issueFingerprint,
   isTestOnlyProof,
@@ -1956,6 +1958,69 @@ test('a tool, skill or guard is not finished until a line on its card says where
   assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
   const own = await noPoints(t, { title: 'A bank skill' }); assert.equal((await own.finish({ proof: `In use: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
   assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [{ name: 'type:skill' }] }, title: 'Resume skill' }), isToolWork({ issue: { labels: [] }, title: 'A page for tools' }), isToolWork({ title: 'Garden page' })], [true, true, false, false], 'by its label, or by a title that names a skill, hook or guard');
+});
+
+// STA-515: a looking-only or research card with no GitHub issue is not a tool, even if the title says tools.
+test('STA-515: a looking-only or research card with no GitHub issue is not asked for an In use line', async (t) => {
+  const looking = '## Limits\n- **Looking only.** Change nothing.\n';
+  assert.equal(isToolWork({ title: 'Are our finished tools really in use?', description: looking }), false);
+  assert.equal(isToolWork({ title: 'A pruning skill', labels: [{ name: 'research' }] }), false);
+  assert.equal(isToolWork({ title: 'One vault for skills (research)' }), false);
+  assert.equal(isToolWork({ title: 'A bank skill' }), true, 'a skill it built is still asked');
+  assert.equal(isToolWork({ issue: { labels: [] }, title: 'Resume skill', description: looking }), true, 'a linked issue still counts');
+  const w = await noPoints(t, { title: 'Are our finished tools really in use?', description: looking });
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  assert.equal(w.card().status, 'done');
+});
+
+test('STA-515: finish replaces the board check line, and never replaces a line an agent wrote', async (t) => {
+  const auto = '- 2026-12-27 | Job | Closed, with no finish note on the card | Proof: WRK-1 | Still open: not said on the card | Written by the board check from the board\'s record, 27 December 2026, 18:00Z (closing 4, 2026-12-27T17:00:00.000Z)\n';
+  const w = await noPoints(t);
+  writeFileSync(w.log, `${auto}${auto}${w.old}`);
+  const replaced = await w.finish({ proof: SEEN, log: LOG });
+  assert.equal(replaced.ok, true, replaced.text);
+  assert.equal(replaced.logStatus, 'replaced');
+  const lines = w.read().split('\n').filter(l => /WRK-1\b/.test(l));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /Tidy page \| Tidied \| Proof: WRK-1/);
+  assert.doesNotMatch(w.read(), /Written by the board check/);
+  assert.match(w.read(), /- 2026-12-20 \| old/);
+
+  const done = await noPoints(t, { status: 'done', description: '## Done when\n1. The page looks right.' });
+  done.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Proof #1: ${SEEN}` }];
+  writeFileSync(done.log, `${auto}${done.old}`);
+  const logged = await done.finish({ log: LOG });
+  assert.equal(logged.ok, true, logged.text);
+  assert.equal(logged.logStatus, 'replaced');
+  assert.equal(done.read().split('\n').filter(l => /WRK-1\b/.test(l)).length, 1);
+  assert.doesNotMatch(done.read(), /Written by the board check/);
+
+  const own = await noPoints(t, { status: 'done', description: '## Done when\n1. The page looks right.' });
+  own.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Proof #1: ${SEEN}` }];
+  const agent = '- 2026-12-27 | Job | Did it | Proof: WRK-1 | Still open: none\n';
+  writeFileSync(own.log, `${agent}${own.old}`);
+  const refused = await own.finish({ log: LOG });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.logStatus, 'duplicate');
+  assert.match(refused.text, /an agent wrote, and a line an agent wrote is never replaced/);
+  assert.equal(own.read(), `${agent}${own.old}`);
+});
+
+test('STA-515: if the log changes while it is being written, nothing already in it is lost', async (t) => {
+  const w = await noPoints(t);
+  let once = false;
+  const extra = '- 2026-12-21 | Other job | Done | Proof: WRK-9 | Still open: none\n';
+  const finish = await w.finish({
+    proof: SEEN, log: LOG,
+    writeFile: (p, s, o) => {
+      if (!once && String(p).endsWith('.new') && s) { once = true; writeFileSync(w.log, w.read() + extra); }
+      writeFileSync(p, s, o);
+    },
+  });
+  assert.equal(finish.ok, true, finish.text);
+  assert.match(w.read(), /Proof: WRK-1/);
+  assert.match(w.read(), /Proof: WRK-9/);
+  assert.match(w.read(), /- 2026-12-20 \| old/);
 });
 
 test('a finish that says something is still off is refused until an open card, or a reason, is named for it', async (t) => {
