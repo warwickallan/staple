@@ -51,23 +51,28 @@ function porcelainPaths(text) {
   });
 }
 
-function resolvedTarget(linkPath) {
-  const raw = readlinkSync(linkPath);
+const fsRead = { readdirSync, lstatSync, readlinkSync, realpathSync };
+
+function resolvedTarget(linkPath, read) {
+  const raw = read.readlinkSync(linkPath);
   const abs = isAbsolute(raw) ? raw : resolve(dirname(linkPath), raw);
-  try { return realpathSync(abs); } catch { return resolve(abs); }
+  return read.realpathSync(abs);
 }
 
-export function outsideLink(folder) {
-  const root = (() => { try { return realpathSync(folder); } catch { return resolve(folder); } })();
+export function scanFolder(folder, read = fsRead) {
+  let root;
+  try { root = read.realpathSync(folder); } catch { return { unread: folder }; }
   const walk = dir => {
     let names;
-    try { names = readdirSync(dir); } catch { return null; }
+    try { names = read.readdirSync(dir); } catch { return { unread: dir }; }
     for (const name of names) {
       const p = join(dir, name);
       let st;
-      try { st = lstatSync(p); } catch { continue; }
+      try { st = read.lstatSync(p); } catch { return { unread: p }; }
       if (st.isSymbolicLink()) {
-        if (!isInside(resolvedTarget(p), root) && !samePath(resolvedTarget(p), root)) return p;
+        let target;
+        try { target = resolvedTarget(p, read); } catch { return { unread: p }; }
+        if (!isInside(target, root) && !samePath(target, root)) return { outside: p };
         continue;
       }
       if (st.isDirectory()) {
@@ -78,14 +83,21 @@ export function outsideLink(folder) {
     return null;
   };
   try {
-    if (lstatSync(folder).isSymbolicLink() && !samePath(resolvedTarget(folder), folder)) {
-      if (!isInside(resolvedTarget(folder), root)) return folder;
+    const st = read.lstatSync(folder);
+    if (st.isSymbolicLink()) {
+      let target;
+      try { target = resolvedTarget(folder, read); } catch { return { unread: folder }; }
+      if (!samePath(target, folder) && !isInside(target, root)) return { outside: folder };
     }
-  } catch { /* unreadable: later checks leave it */ }
+  } catch { return { unread: folder }; }
   return walk(folder);
 }
 
-export function leaveReason({ folder, headSha, cwd, mainPath, run = git }) {
+export function outsideLink(folder, read = fsRead) {
+  return scanFolder(folder, read)?.outside ?? null;
+}
+
+export function leaveReason({ folder, headSha, cwd, mainPath, run = git, read = fsRead }) {
   if (!folder) return 'no worktree on that branch';
   if (mainPath && samePath(folder, mainPath)) return 'it is the main checkout';
   if (cwd && (samePath(cwd, folder) || isInside(cwd, folder))) return 'the command is running from it';
@@ -100,8 +112,9 @@ export function leaveReason({ folder, headSha, cwd, mainPath, run = git }) {
   if (dirty.length) return 'something in it is changed or untracked';
   const extra = ignored.find(path => !allowedIgnored(path));
   if (extra) return `it has ignored files other than node_modules (${extra})`;
-  const link = outsideLink(folder);
-  if (link) return `a link or junction in it points outside the folder (${link})`;
+  const scan = scanFolder(folder, read);
+  if (scan?.unread) return `part of it could not be read (${scan.unread})`;
+  if (scan?.outside) return `a link or junction in it points outside the folder (${scan.outside})`;
   return null;
 }
 
@@ -129,7 +142,7 @@ function wipeLeftover(folder) {
   rmdirSync(folder);
 }
 
-export function tidyMergedWorktree({ repoRoot, branch, headSha, cwd = process.cwd(), run = git, log = console.log }) {
+export function tidyMergedWorktree({ repoRoot, branch, headSha, cwd = process.cwd(), run = git, read = fsRead, log = console.log }) {
   const say = line => { log(line); return line; };
   try {
     const trees = listWorktrees(repoRoot, run);
@@ -137,7 +150,7 @@ export function tidyMergedWorktree({ repoRoot, branch, headSha, cwd = process.cw
     const found = trees.filter(t => t.branch === branch);
     if (!found.length) return { removed: false, line: say(`No worktree on branch ${branch}.`) };
     const tree = found[0];
-    const why = leaveReason({ folder: tree.path, headSha, cwd, mainPath, run });
+    const why = leaveReason({ folder: tree.path, headSha, cwd, mainPath, run, read });
     if (why) return { removed: false, line: say(`Left ${tree.path}: ${why}.`) };
     try {
       run(repoRoot, ['worktree', 'remove', tree.path]);
@@ -158,7 +171,7 @@ export function tidyMergedWorktree({ repoRoot, branch, headSha, cwd = process.cw
   }
 }
 
-export function leftoverMergedWorktrees({ repoRoot, mergedPrs = [], cwd = process.cwd(), run = git }) {
+export function leftoverMergedWorktrees({ repoRoot, mergedPrs = [], cwd = process.cwd(), run = git, read = fsRead }) {
   const trees = listWorktrees(repoRoot, run);
   const mainPath = trees[0]?.path ?? repoRoot;
   const byBranch = new Map();
@@ -175,7 +188,7 @@ export function leftoverMergedWorktrees({ repoRoot, mergedPrs = [], cwd = proces
     const pr = byBranch.get(tree.branch);
     if (!pr) continue;
     const headSha = pr.head?.sha ?? pr.headSha;
-    const why = leaveReason({ folder: tree.path, headSha, cwd, mainPath, run });
+    const why = leaveReason({ folder: tree.path, headSha, cwd, mainPath, run, read });
     out.push({
       path: tree.path,
       branch: tree.branch,

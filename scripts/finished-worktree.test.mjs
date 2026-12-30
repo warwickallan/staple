@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatLeftovers, leaveReason, leftoverMergedWorktrees, listWorktrees, tidyMergedWorktree } from './finished-worktree.mjs';
@@ -161,5 +161,31 @@ test('GH-560: a failed remove never throws, and leftovers are listed with the re
     assert.match(formatLeftovers(rows), /PR 12/);
     assert.equal(listWorktrees(root).some(t => t.branch === 'left-behind'), true);
     assert.equal(leaveReason({ folder, headSha: headOf(folder), cwd: root, mainPath: root }), 'something in it is changed or untracked');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('GH-560: what cannot be read leaves the folder', () => {
+  const root = repo();
+  try {
+    const folder = addWorktree(root, 'unreadable');
+    const read = {
+      readdirSync: () => { throw new Error('cannot read'); },
+      lstatSync,
+      readlinkSync,
+      realpathSync,
+    };
+    const why = leaveReason({ folder, headSha: headOf(folder), cwd: root, mainPath: root, read });
+    assert.match(why, /part of it could not be read/);
+    const r = tidyMergedWorktree({
+      repoRoot: root,
+      branch: 'unreadable',
+      headSha: headOf(folder),
+      cwd: root,
+      read,
+      log: () => {},
+    });
+    assert.equal(r.removed, false, r.line);
+    assert.match(r.line, /part of it could not be read/);
+    assert.equal(existsSync(folder), true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
