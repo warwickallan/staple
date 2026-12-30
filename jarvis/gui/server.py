@@ -41,7 +41,7 @@ for _p in (str(JARVIS_DIR), str(PLUGIN_DIR)):
 from brain_control import ALLOWED_BRAINS, parse_switch_intent, resolve_brain, unknown_brain_refusal  # noqa: E402
 from character import load_character_state, set_dial  # noqa: E402
 from usage_report import build_daily_report  # noqa: E402
-from voice_client import summarize_for_speech  # noqa: E402
+from voice_client import first_sentence, next_sentences, speech_after, summarize_for_speech  # noqa: E402
 import waiting_questions  # noqa: E402
 
 # The only two links the screen takes (#404), matched whole: nothing else in an address is ever passed on.
@@ -1030,6 +1030,9 @@ class _SharedScreenHub:
         self.next_uid: int = 1
         self.last_prompt_ws: WebSocket | None = None
         self.turn_aside: bool = False   # JARVIS has said it is looking something up, once for each answer
+        self.turn_words: str = ""   # the answer so far, since the last look-up
+        self.turn_said: str = ""   # how much of that has gone to be spoken
+        self.turn_settled: bool = False   # nothing more to say until the answer is finished
         self.turn_in_flight: bool = False
         self.inflight_user_text: str = ""
         self.turn_brain_sources: list[dict[str, str]] = []
@@ -1084,6 +1087,17 @@ class _SharedScreenHub:
         if len(self.recent_events) > 100:
             self.recent_events = self.recent_events[-100:]
         return seq
+
+    async def _say_early(self, payload: dict[str, Any]) -> bool:
+        """Something to say before the answer is finished. Only for the device that asked, as with the answer."""
+        if self.last_prompt_ws not in self.clients:
+            return False
+        try:
+            await self.last_prompt_ws.send_text(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "jarvis.aside", "session_id": self.live_session_id, "payload": payload}}))
+        except Exception:
+            pass
+        return True
 
     async def ensure_upstream(self, target: str, fwd_headers: dict[str, str], offered: list[str]) -> str | None:
         async with self.connect_lock:
@@ -1204,15 +1218,20 @@ class _SharedScreenHub:
                     self._adopt_meta(params)
                     self._adopt_meta(payload)
                     sid = str(params.get("session_id") or self.live_session_id)
+                    if evt_type in ("tool.generating", "tool.start", "message.start"):
+                        self.turn_words, self.turn_said, self.turn_settled = "", "", False
+                    if evt_type == "message.delta" and not self.turn_settled and not self.turn_stopped:
+                        self.turn_words += str(payload.get("text") or payload.get("delta") or "")
+                        say = next_sentences(self.turn_words, self.turn_said) if self.turn_said else first_sentence(self.turn_words)
+                        if say:
+                            self.turn_settled = bool(self.turn_said)
+                            self.turn_said = f"{self.turn_said} {say}".strip()
+                            self.turn_aside = True   # words of its own before a look-up do instead of the fixed line
+                            await self._say_early({"text": say, "said": self.turn_said, "start": True})
                     if evt_type in ("tool.generating", "tool.start") and not self.turn_aside and not self.turn_stopped:   # whichever comes first
                         aside = aside_line(payload.get("name") or payload.get("tool_name") or "")
-                        if aside and self.last_prompt_ws in self.clients:   # only the device that asked, as with the answer
+                        if aside and await self._say_early({"text": aside}):
                             self.turn_aside = True
-                            try:
-                                await self.last_prompt_ws.send_text(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
-                                    "type": "jarvis.aside", "session_id": self.live_session_id, "payload": {"text": aside}}}))
-                            except Exception:
-                                pass
                     if evt_type in ("tool.start", "tool.complete"):
                         t_name = str(payload.get("name") or payload.get("tool_name") or "")
                         t_result = payload.get("result") if payload.get("result") is not None else payload.get("result_text")
@@ -1235,7 +1254,8 @@ class _SharedScreenHub:
                     elif evt_type in ("message.complete", "turn.error", "session.reset"):
                         self.turn_in_flight = False
                         self.turn_stopped = False
-                        self.turn_aside = False
+                        self.turn_aside = self.turn_settled = False
+                        self.turn_words = self.turn_said = ""
                         self.inflight_user_text = ""
                     if evt_type == "message.complete":
                         attached_srcs = _dedupe_brain_sources(self.turn_brain_sources)
@@ -1503,7 +1523,8 @@ class _SharedScreenHub:
                 self.turn_brain_sources = []
                 self.turn_brain_names = []
                 self.turn_stopped = False
-                self.turn_aside = False
+                self.turn_aside = self.turn_settled = False
+                self.turn_words = self.turn_said = ""
             self.last_prompt_ws = client_ws
             await self.broadcast_event(
                 "user.message",
@@ -2006,7 +2027,7 @@ def create_app(
         return JSONResponse({"spoken": spoken, "remaining": remaining, "has_more": bool(remaining)})
 
     @app.post("/jarvis-api/voice/tts")
-    async def voice_tts(req: Request) -> StreamingResponse:
+    async def voice_tts(req: Request) -> Response:
         asked, began = time.time(), time.monotonic()
         await require_api_auth(req)
         try:
@@ -2020,7 +2041,10 @@ def create_app(
         if body.get("full"):
             spoken, remaining = text, ""
         else:
-            spoken, remaining = summarize_for_speech(text, max_sentences=3, max_chars=240)
+            spoken, remaining = speech_after(text, str(body.get("said") or ""))
+        if not spoken:   # its first sentence was all there was to say
+            return Response(b"", media_type="application/octet-stream", headers={
+                "X-Jarvis-Has-More": "true" if remaining else "false", "X-Jarvis-Spoken-Chars": "0"})
 
         first_s: float | None = None
         result = "stopped"   # unless the sound gets to its own end
