@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ownKey } from './board-read.mjs';
 import { main as brief } from './brief.mjs';
-import { boardGet, ghFor, main, print, settledBy, sitrep, waitsOn } from './sitrep.mjs';
+import { boardGet, commercialQuestions, ghFor, main, print, settledBy, sitrep, waitsOn } from './sitrep.mjs';
 
 const NOW = Date.parse('2030-01-10T12:00:00Z'), LIVE = 'a'.repeat(40), URL_ = 'https://board.example';
 const ann = 'ag-ann', bob = 'ag-bob';
@@ -16,7 +16,7 @@ const card = (n, more) => ({ id: `c${n}`, identifier: `TST-${n}`, title: `Shed j
 const ask = (id, more) => ({ id, kind: 'approval', title: `May we ${id}?`, about: null, why: null, who: 'Ann', since: '2030-01-09T10:00:00Z', card: 'TST-1', link: `${URL_}/TST/approvals/${id}`, ...more });
 
 /** A made-up board, GitHub and cockpit. `over` replaces any answer; an Error is thrown. */
-function world({ needs = [], blocked = [], done = [], going = [], review = [], others = [], agents = [], merged = [], prs = {}, status = 'ahead', map = '- **First in the order: the shed (10 Jan).** Paint it.\n- **Beside the order:** the gate.', over = {}, now = () => NOW } = {}) {
+function world({ needs = [], blocked = [], done = [], going = [], review = [], others = [], agents = [], merged = [], prs = {}, status = 'ahead', unread = [], map = '- **First in the order: the shed (10 Jan).** Paint it.\n- **Beside the order:** the gate.', over = {}, now = () => NOW } = {}) {
   const asked = [], answers = {
     '/agents/me': { companyId: 'co', name: 'Ann' }, '/companies/co/agents': [{ id: ann, name: 'Ann' }, { id: bob, name: 'Bob' }],
     '/companies/co/projects?includeArchived=true': [{ id: 'p-cap', name: 'CAP' }, { id: 'p-shed', name: 'Shed' }], '/health': { version: '9.9', commit: LIVE }, ...over,
@@ -38,7 +38,7 @@ function world({ needs = [], blocked = [], done = [], going = [], review = [], o
   };
   const reader = (v) => async () => { if (v instanceof Error) throw v; return v; };
   const cockpit = {
-    boardReader: () => ({ needsYou: reader(needs instanceof Error ? needs : { items: needs, notRead: [] }), happening: reader({ agents }) }),
+    boardReader: () => ({ needsYou: reader(needs instanceof Error ? needs : { items: needs, notRead: unread }), happening: reader({ agents }) }),
     githubReader: ({ repos }, { now: day }) => { asked.push(`repos ${repos.join(' ')}`, `day ${day()}`); return reader(merged instanceof Error ? merged : { open: [], merged, notRead: [] }); },
     panel: ({ read }) => ({ get: async () => { try { return { state: 'ok', data: await read() }; } catch (e) { return { state: 'down', why: e.message, data: null }; } } }),
     londonMidnight: (t) => new Date(Math.floor(t / 86_400_000) * 86_400_000),
@@ -90,7 +90,7 @@ test('a finished card is proven only with an accepted proof line for every point
   assert.equal(said(6), undefined);
 });
 
-test('a question is settled only by whoever asked it, only with the two openings, and only while nothing is said after', () => {
+test('a question is settled only by whoever asked it, only with the agreed openings, and only while nothing is said after', () => {
   const ok = (...notes) => settledBy(ann, notes).settled;
   assert.ok(ok(note(ann, 'Already answered: yes, in Bob\'s chat'))); assert.ok(ok(note(ann, '**No longer needed:** it rained')));
   for (const bad of ['This was already answered: yes', 'Already answered yes', 'Done, nothing left to do', 'Not already answered: still waiting']) assert.ok(!ok(note(ann, bad)), bad);
@@ -98,6 +98,12 @@ test('a question is settled only by whoever asked it, only with the two openings
   assert.ok(!settledBy(undefined, [{ body: 'Already answered: yes', createdAt: '2030-01-10T09:00:00Z' }]).settled, 'nobody knows who asked');
   assert.ok(!ok(note(ann, 'Already answered: yes'), note(bob, 'It is not', '2030-01-10T10:00:00Z')), 'something was said after');
   assert.ok(!ok({ ...note(ann, 'Already answered: yes'), deletedAt: '2030-01-10T09:30:00Z' }), 'deleted');
+  // STA-436: "overtaken" settles it too, and somebody else saying the same afterwards doesn't put it back.
+  for (const over of ['Overtaken, no answer needed: please press Reject.', '**Overtaken:** it rained', 'Overtaken. It rained']) assert.ok(ok(note(ann, over)), over);
+  for (const bad of ['Overtaken by the rain? No, still needed', 'Not overtaken: still waiting']) assert.ok(!ok(note(ann, bad)), bad);
+  assert.ok(!ok(note(bob, 'Overtaken, do not act on this')), 'somebody else'); assert.ok(ok(note(ann, 'No longer needed: it rained'), note(bob, 'Overtaken, do not act on this', '2030-01-10T10:00:00Z')));
+  assert.equal(settledBy(ann, [note(ann, 'No longer needed: it rained'), note(bob, 'Overtaken, do not act', '2030-01-10T10:00:00Z')]).note.authorAgentId, ann, 'the asker\'s own words are the ones shown');
+  assert.ok(!ok(note(ann, 'Overtaken: it rained'), note(ann, 'It is needed after all', '2030-01-10T10:00:00Z')), 'taken back by the asker');
 });
 
 test('an answered question moves to its own list with where; any other note leaves it owed; an unread one says so', async () => {
@@ -109,6 +115,34 @@ test('an answered question moves to its own list with where; any other note leav
   assert.equal(partOf(r, 'Waiting').lines.length, 3);
   assert.match(lineOf(r, 'Answered', 'paint'), /in Bob's chat.*said by Ann, in a note on the question/);
   assert.match(lineOf(r, 'Waiting', 'dig'), /has a later note, 10 Jan 09:00: look/); assert.match(lineOf(r, 'Waiting', 'mow'), /couldn't be read/); assert.doesNotMatch(lineOf(r, 'Waiting', 'sow'), /note/);
+});
+
+/** A made-up Commercial board. */
+const shop = ({ pending = [], questions = [], over = {} } = {}) => {
+  const asked = [], answers = { '/agents/me': { companyId: 'shop' }, '/companies/shop/agents': [{ id: ann, name: 'Ann' }], '/companies/shop/approvals?status=pending': pending.map(([id, title]) => ({ id, type: 'x', payload: { title }, requestedByAgentId: ann, createdAt: '2030-01-09T10:00:00Z' })), '/companies/shop/owner-questions': { questions }, ...over };
+  for (const [id, , identifier, notes = []] of pending) { answers[`/approvals/${id}/issues`] ??= [{ identifier, title: 'A shop job' }]; answers[`/approvals/${id}/comments`] ??= notes; }
+  return { asked, commercial: { prefix: 'COM', origin: URL_, get: async (path) => { asked.push(path); const v = answers[path]; if (v instanceof Error) throw v; if (v === undefined) throw new Error('the board answered 404'); return v; } } };
+};
+
+test('STA-436: Commercial\'s questions are listed with an agent\'s own seat there, and nothing from its closed card', async () => {
+  const open = (card, question) => ({ id: card, state: 'open', card, cardTitle: 'A shop job', question, askedBy: { name: 'Ann' }, askedAt: '2030-01-09T10:00:00Z' });
+  const s = shop({ pending: [['sell', 'May we sell?', 'COM-2'], ['seal', 'Sealed words', 'COM-38'], ['old', 'May we rent?', 'COM-3', [note(ann, 'Already answered: yes')]], ['hat', 'The CAP hush words', 'COM-4']], questions: [open('COM-5', 'Which sign?'), open('COM-38', 'Sealed ask'), { ...open('COM-6', 'Gone'), state: 'answered' }] });
+  const r = await world({ needs: [ask('paint')] }).run({ commercial: s.commercial }), text = print(r, NOW);
+  assert.match(lineOf(r, 'Waiting', 'sell'), /^Commercial: May we sell\? \| COM-2 \| asked by Ann \| since 9 Jan/); assert.ok(lineOf(r, 'Waiting', 'Which sign')); assert.ok(lineOf(r, 'Waiting', 'May we paint'), 'Staple\'s own are still there');
+  assert.ok(lineOf(r, 'Answered', 'May we rent')); assert.equal(lineOf(r, 'Waiting', 'May we rent'), undefined);
+  assert.ok(lineOf(r, 'Waiting', 'a CAP question')); assert.doesNotMatch(text, /hush|sealed|COM-38|Gone/i); assert.ok(!s.asked.includes('/approvals/seal/comments'));
+  assert.match(text, /Commercial: only its questions were read, 3 waiting for Warwick, and 2 more on a card that is closed/);
+});
+
+test('STA-436: without a seat there, or when that board fails, the answer says so and Staple\'s own list still stands', async () => {
+  const w = world({ needs: [ask('paint')], unread: ['The Commercial board can\'t be read yet.'] }), said = async (commercial) => partOf(await w.run({ commercial }), 'Waiting');
+  assert.deepEqual((await said(null)).unknown, ['The Commercial board can\'t be read yet.']);
+  assert.deepEqual((await said(shop().commercial)).unknown, ['Commercial: only its questions were read, 0 waiting for Warwick. Its blocked cards were not.']);
+  for (const over of [{ '/companies/shop/owner-questions': new Error('the board answered 500') }, { '/approvals/sell/issues': new Error('the board answered 500') }]) {
+    const down = await said(shop({ pending: [['sell', 'May we sell?', 'COM-2']], over }).commercial);
+    assert.deepEqual(down.unknown, ['Commercial\'s questions: the board answered 500']); assert.equal(down.lines.length, 1);
+  }
+  await assert.rejects(commercialQuestions({ get: async () => ({}), prefix: 'COM', origin: URL_ }), /didn't say whose key/);
 });
 
 test('a card still blocked after Warwick\'s yes stays owed, and one blocked on a listed question is not counted twice', async () => {
@@ -175,6 +209,9 @@ test('a blocked card says who and why, or that it doesn\'t', async () => {
   assert.deepEqual(waitsOn({ ...c, blockedBy: [{ identifier: 'TST-8', status: 'todo' }, { identifier: 'TST-9', status: 'done' }] }, [], name), { who: null, why: 'waits for TST-8' });
   const r = await world({ blocked: [card(1), card(2)], needs: [{ ...ask('x', { kind: 'blocked', card: 'TST-2' }), id: 'c2' }] }).run();
   assert.match(lineOf(r, 'Blocked', 'TST-1'), /DOESN'T SAY on whom/); assert.equal(lineOf(r, 'Blocked', 'TST-2'), undefined, 'it is with the decisions');
+  // STA-436: its own question to Warwick is what it waits on, beside anything else it says.
+  const own = await world({ blocked: [card(1), card(3, { unblockDescriptor: { owner: { agentId: bob }, action: 'Bring the paint' } })], needs: [ask('x'), ask('y', { card: 'TST-9', also: [{ card: 'TST-3' }] })] }).run();
+  assert.match(lineOf(own, 'Blocked', 'TST-1'), /held by Ann \| a question on it waits on Warwick, above$/); assert.match(lineOf(own, 'Blocked', 'TST-3'), /waits on Bob: Bring the paint \| a question on it waits on Warwick, above$/);
 });
 
 test('every card in progress is named, each person\'s together, and whoever moved one last comes first', async () => {
@@ -244,7 +281,7 @@ function folders(t) {
   const put = (path, body) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), body); }, key = (token) => JSON.stringify({ token });
   put('Ann/staple-key.json', key('old-made-up')); put('Ann/claim-response.json', key('other-made-up')); put('Ann/staple/claim-response.json', key('good-made-up'));
   put('Bob/staple-key.json', '{ odd-made-up'); put('Bob/claim-response.json', key('old-made-up')); put('Cat/notes.md', 'no key'); put('Dan/staple-key.json', key('down-made-up')); put('Eve/staple-key.json', key('sick-made-up'));
-  put('Fay/paperclip-key.json', key('good-made-up')); put('Gus/staple-key.json', key('good-made-up')); put('Gus/paperclip-key.json', key('other-made-up'));
+  put('Fay/paperclip-key.json', key('good-made-up')); put('Gus/staple-key.json', key('good-made-up')); put('Gus/paperclip-key.json', key('other-made-up')); put('Fay/shop/key.json', key('other-made-up'));
   const prefix = { 'good-made-up': 'STA', 'other-made-up': 'OTH' };
   const fetchImpl = async (u, { method, headers }) => {
     const token = headers.Authorization.slice(7), path = u.slice(URL_.length + 4); asked.push([method, token, path]);
@@ -261,6 +298,7 @@ test('--as finds that agent\'s own key, the first the board accepts for this com
   assert.deepEqual(await find('Ann'), { keyFile: join(root, 'Ann', 'staple/claim-response.json'), name: 'Ann' }, 'past an old key and another company\'s');
   assert.equal((await find('Fay')).keyFile, join(root, 'Fay', 'paperclip-key.json'), 'STA-499: a runner agent\'s key has its own file name');
   asked.length = 0; await find('Gus'); assert.deepEqual([...new Set(asked.map(a => a[1]))], ['good-made-up'], 'and that name is the last one tried');
+  assert.equal((await ownKey({ me: 'Fay', url: URL_, prefix: 'OTH', names: ['shop/claim-response.json', 'shop/key.json'], env, fetchImpl })).keyFile, join(root, 'Fay', 'shop/key.json'), 'STA-436: a seat on another board, by its own file names');
   for (const me of ['Cat', 'Nobody']) await assert.rejects(find(me), says(new RegExp(`${me} has no board key.*Ask Mack`)));
   await assert.rejects(find('Bob'), says(/doesn't accept any key in Bob's own folder.*Mack/));
   await assert.rejects(ownKey({ me: 'Ann', url: URL_, prefix: 'NEW', env, fetchImpl }), says(/^NEW cards belong to another company.*only for OTH and STA\. Nothing is wrong with Ann's key/), 'GH-435: a good key for another company is not a bad key');
