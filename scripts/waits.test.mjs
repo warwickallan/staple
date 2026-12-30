@@ -275,5 +275,5 @@ test("--as finds the key for the board the waiting card is on, by the card's own
   mkdirSync(join(root, 'Keel')); writeFileSync(join(root, 'Keel', 'staple-key.json'), JSON.stringify({ token: 'k' }));
   const d = desk(), other = async (url, init) => (/\/companies\/co$/.test(new URL(url).pathname) ? new Response(JSON.stringify({ issuePrefix: 'OTH' })) : d.deps.fetchImpl(String(url).replace('OTH-1', 'STA-1'), init));
   const args = card => ['wait', card, '--on', 'Pax', '--until', '30 December, 18:00Z', '--why', 'which day?', '--as', 'Keel'], out = { write() {} }, deps = { ...d.deps, fetchImpl: other, env: { STAPLE_AGENT_ROOT: root } };
-  assert.equal(await brief(args('OTH-1'), deps, out), 0); assert.equal(d.writes.length, 1); await assert.rejects(brief(args('STA-1'), deps, out), /doesn't accept any key/);
+  assert.equal(await brief(args('OTH-1'), deps, out), 0); assert.equal(d.writes.length, 1); await assert.rejects(brief(args('STA-1'), deps, out), /STA cards belong to another company.*only for OTH\. Nothing is wrong with Keel's key/);
 });

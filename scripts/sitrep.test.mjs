@@ -260,6 +260,7 @@ test('--as finds that agent\'s own key, the first the board accepts for this com
   assert.deepEqual(await find('Ann'), { keyFile: join(root, 'Ann', 'staple/claim-response.json'), name: 'Ann' }, 'past an old key and another company\'s');
   for (const me of ['Cat', 'Nobody']) await assert.rejects(find(me), says(new RegExp(`${me} has no board key.*Ask Mack`)));
   await assert.rejects(find('Bob'), says(/doesn't accept any key in Bob's own folder.*Mack/));
+  await assert.rejects(ownKey({ me: 'Ann', url: URL_, prefix: 'NEW', env, fetchImpl }), says(/^NEW cards belong to another company.*only for OTH and STA\. Nothing is wrong with Ann's key/), 'GH-435: a good key for another company is not a bad key');
   for (const me of ['Dan', 'Eve']) await assert.rejects(find(me), says(/didn't answer.*Try again/), 'a board that is down is not a missing key');
   assert.deepEqual([...new Set(asked.map(a => a[0]))], ['GET']); asked.length = 0;
   for (const bad of ['../Ann', 'Ann/staple', 'Ann\\staple', '..', 'Ann.old', 'C:', '', undefined]) await assert.rejects(find(bad), says(/letters, numbers and dashes only/), String(bad));
