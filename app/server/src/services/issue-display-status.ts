@@ -61,7 +61,6 @@ export function issueDisplayStatusSql(): SQL<IssueDisplayStatus> {
       WHERE display_agent.company_id = ${companyId}
         AND display_agent.id = ${issues.assigneeAgentId}
         AND display_agent.adapter_type = 'process'
-        AND NULLIF(BTRIM(COALESCE(display_agent.adapter_config->>'command', '')), '') IS NULL
     ) THEN ${issues.status}
     ELSE 'todo' END`;
 }

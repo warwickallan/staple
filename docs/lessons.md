@@ -6,7 +6,7 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## 30 December 2026
 
-- **A card owned by an agent Paperclip cannot run must keep the status that was set.** Paperclip's display rule shows In progress only while it has a run; our agents work in their own chats, and a process adapter with no command is the record that Paperclip cannot start one. *(GH-555.)*
+- **A card owned by a process agent must keep the status that was set.** Paperclip's display rule shows In progress only while it has a run; our chat agents are `adapter_type = process`, even when their record holds a command that does nothing. *(GH-555.)*
 
 ## 25 December 2026: from the week's builds
 

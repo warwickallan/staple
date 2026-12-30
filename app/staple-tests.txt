@@ -180,5 +180,5 @@ server/src/__tests__/inbox-dismissals.test.ts
 server/src/__tests__/sidebar-badges-route.test.ts
 server/src/__tests__/heartbeat-running-followup.test.ts
 
-# Cards owned by agents Paperclip does not run show as In progress (GH-555).
+# Cards owned by process agents show as In progress (GH-555).
 server/src/__tests__/issue-display-status.test.ts

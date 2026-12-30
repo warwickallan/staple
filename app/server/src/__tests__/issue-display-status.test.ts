@@ -23,7 +23,7 @@ describeEmbeddedPostgres("Execution-backed task presentation", () => {
   async function fixture() {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Monitoring");
     const agentId = randomUUID();
-    await ctx.db.insert(agents).values({ id: agentId, companyId: company.companyId, name: "Monitor owner", role: "engineer", status: "paused", adapterType: "process", adapterConfig: { command: "true" } });
+    await ctx.db.insert(agents).values({ id: agentId, companyId: company.companyId, name: "Monitor owner", role: "engineer", status: "paused", adapterType: "hermes_gateway", adapterConfig: {} });
     const nextCheckAt = new Date(Date.now() + 60 * 60_000);
     const issueId = randomUUID();
     await ctx.db.insert(issues).values({
@@ -209,13 +209,13 @@ describeEmbeddedPostgres("Execution-backed task presentation", () => {
     expect((await displayStatus(f.issueId)).displayStatus).toBe("monitoring");
   });
 
-  async function chatOwnedIssue() {
+  async function chatOwnedIssue(adapterConfig: Record<string, unknown> = { command: "/bin/true" }) {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Chat agents");
     const agentId = randomUUID();
-    // Our agents are process adapters with no command: Paperclip cannot run them.
+    // Our chat agents are adapter_type process, whatever command the record holds.
     await ctx.db.insert(agents).values({
       id: agentId, companyId: company.companyId, name: "Chat worker", role: "engineer",
-      status: "idle", adapterType: "process", adapterConfig: {},
+      status: "idle", adapterType: "process", adapterConfig,
     });
     const issueId = randomUUID();
     await ctx.db.insert(issues).values({
@@ -225,7 +225,7 @@ describeEmbeddedPostgres("Execution-backed task presentation", () => {
     return { ...company, agentId, issueId };
   }
 
-  it("shows a card owned by an agent Paperclip does not run as In progress in list, columns and filter", async () => {
+  it("shows a card owned by a process agent as In progress in list, columns and filter", async () => {
     const f = await chatOwnedIssue();
     expect(await displayStatus(f.issueId)).toEqual({ status: "in_progress", displayStatus: "in_progress" });
     const svc = issueService(ctx.db);
@@ -244,6 +244,12 @@ describeEmbeddedPostgres("Execution-backed task presentation", () => {
     }, {});
     expect(boardColumns.in_progress).toEqual([expect.objectContaining({ id: f.issueId })]);
     expect(boardColumns.todo).toBeUndefined();
+  });
+
+  it("shows In progress for a process agent whose command rings a bell and finishes", async () => {
+    const f = await chatOwnedIssue({ command: "node", args: ["ring-bell.mjs"] });
+    expect(await displayStatus(f.issueId)).toEqual({ status: "in_progress", displayStatus: "in_progress" });
+    expect(await issueService(ctx.db).count(f.companyId, { displayStatus: "in_progress" })).toBe(1);
   });
 
   it("keeps Paperclip-run agents on the existing idle, queued, blocked and review display", async () => {
@@ -268,7 +274,7 @@ describeEmbeddedPostgres("Execution-backed task presentation", () => {
     expect((await displayStatus(f.issueId)).displayStatus).toBe("in_review");
   });
 
-  it("keeps blocked and in-review cards of agents Paperclip does not run as Blocked or In review", async () => {
+  it("keeps blocked and in-review cards of process agents as Blocked or In review", async () => {
     const f = await chatOwnedIssue();
     await ctx.db.insert(issueRecoveryActions).values({
       companyId: f.companyId, sourceIssueId: f.issueId, kind: "source", ownerType: "board",
