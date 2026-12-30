@@ -35,6 +35,21 @@ Restart `hermes-gateway` after installing `jarvis-guard` so the live Webapp/gate
 
 Settings: `JB_DIR` (holds `board.key`), `JB_BOARD`, `JS_COCKPIT` (the cockpit's reader files, which are private and never committed here) and `JS_STORE` (a folder it may write in). It needs `git`, and a `node` the service's own account can run.
 
+## Talk to Crumpet
+A switch on the screen. While it's on, what's typed or said goes to Crumpet instead of JARVIS's brain, and Crumpet's lines are shown marked "Crumpet" and said in JARVIS's voice on the device that asked. That device first says "I've passed that to Crumpet." Crumpet can only call out, so it asks for the words and sends lines back. It can only answer: it can't start a conversation.
+
+Set `JARVIS_RELAY_KEY` (32 characters or more, in the environment or the Hermes home's `.env`) and restart the screen. Without it there are no routes and no switch: that's also the way back. The key opens these two routes and nothing else, and a Hermes sign-in doesn't open them:
+```bash
+curl -H "Authorization: Bearer $JARVIS_RELAY_KEY" "https://<screen>/jarvis-relay/next?after=0&wait=25"
+curl -X POST -H "Authorization: Bearer $JARVIS_RELAY_KEY" -H "Content-Type: application/json" -d '{"reply_to": <id>, "text": "Hello.", "done": true}' "https://<screen>/jarvis-relay/say"
+```
+- `next` gives `{"on": true, "message": {"id", "text", "at"}, "thread": [...]}` as soon as there is a message newer than `after`, or `"message": null` and no thread after `wait` seconds (25 at most), or at once when the switch is off. Either hold calls open, or call every 10 seconds or so with `wait=0`: after 60 seconds without a call the screen says Crumpet isn't connected.
+- The same message comes back until it's answered, unless `after` is its id. So if whoever took it dies, another can.
+- `thread` is what was said before the message since the switch went on, oldest first, for an answerer that remembers nothing: `{"who": "warwick" or "crumpet", "text"}`, the last 12 turns and 8,000 characters at most. Several lines of one answer are one turn. It never holds anything from JARVIS's chat, or a message stopped before it was answered, and is cleared when the switch goes off.
+- `say` takes 1 to 2,000 characters of plain text. For several lines, send `"done": false` on all but the last. It gets 409 when the switch is off, or the message was answered, stopped, replaced by a newer one, or left 180 seconds without a line.
+- The switch is off after a restart, and goes off by itself after 30 minutes without a message. It can't be turned on while JARVIS is answering.
+- The words are kept in memory only. They never reach Hermes, JARVIS's saved chat or a log, so reloading the page can lose them, and JARVIS doesn't know what was said. The voice and ears on the Beast do handle the sound, as they do for JARVIS.
+
 ## A private look for the screen
 The screen draws a globe. To draw something else on this machine only, put one file at `<hermes home>/private-look/look.js` (live: `~/.hermes/profiles/jarvis/private-look/look.js`) and reload the page. **It is never committed here.** Take it away and reload to get the globe back. It runs inside the signed-in page, so only put our own code there.
 
