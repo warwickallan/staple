@@ -26,8 +26,8 @@ const HOUR = 3_600_000, PAGE = 1000, CAP_CARD = 'A CAP card';
 const USAGE = 'usage: sitrep.mjs --as <you> (or --key <your board key file>) [--since <date and time>] [--cockpit <its folder>]';
 /** CAP keeps to a number and a link on the board, and Commercial has its own board, so neither repo is read here. Said in the answer. */
 const UNREAD_REPOS = ['FusionOSv2/cap', 'FusionOSv2/commercial'];
-/** The only two openings that say a question is settled, and only from whoever asked it (Marley, 28 Dec 2026). */
-const SETTLED = /^[\s*_>]*(?:already answered|no longer needed)[\s*_]*:[\s*_]*/i;
+/** The only openings that say a question is settled, and only from whoever asked it (Marley, 28 Dec 2026; "overtaken" added 30 Dec). */
+const SETTLED = /^[\s*_>]*(?:(?:already answered|no longer needed)[\s*_]*:|overtaken[\s*_]*[:,.])[\s*_]*/i;
 /** Read straight from the repo, so a merge puts it in use. Everything else outside the app (JARVIS, Honey Badger) is installed by hand. */
 const FROM_REPO = /^(?:scripts|docs|skills|\.github)\/|\.md$|\.test\.[cm]?[jt]sx?$/;
 /** Commercial has its own board. An agent with a seat there keeps that key here, in its own folder. */
@@ -76,11 +76,12 @@ export function boardGet({ url, token, fetchImpl = fetch }) {
   };
 }
 
-/** The question's own notes: settled by whoever asked it, or not. A note after that one, from anybody, puts it back with Warwick. */
+/** The question's own notes: settled by whoever asked it, or not. A note after that one, from anybody, puts it back with Warwick, unless it says the same. */
 export function settledBy(askerId, notes) {
   const said = notes.filter(n => !n.deletedAt && flat(n.body)).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)), last = said[0];
   if (!last) return { note: null, settled: false };
-  return { note: last, settled: Boolean(askerId) && last.authorAgentId === askerId && SETTLED.test(last.body) };
+  const word = askerId && said.find(n => n.authorAgentId === askerId && SETTLED.test(n.body)), settled = Boolean(word) && said.slice(0, said.indexOf(word)).every(n => SETTLED.test(n.body));
+  return { note: settled ? word : last, settled };
 }
 
 /** Who a blocked card waits on and why: the board's own field, then its holder's comment (board-sync.mjs), then the cards it waits for. */

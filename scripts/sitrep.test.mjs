@@ -90,7 +90,7 @@ test('a finished card is proven only with an accepted proof line for every point
   assert.equal(said(6), undefined);
 });
 
-test('a question is settled only by whoever asked it, only with the two openings, and only while nothing is said after', () => {
+test('a question is settled only by whoever asked it, only with the agreed openings, and only while nothing is said after', () => {
   const ok = (...notes) => settledBy(ann, notes).settled;
   assert.ok(ok(note(ann, 'Already answered: yes, in Bob\'s chat'))); assert.ok(ok(note(ann, '**No longer needed:** it rained')));
   for (const bad of ['This was already answered: yes', 'Already answered yes', 'Done, nothing left to do', 'Not already answered: still waiting']) assert.ok(!ok(note(ann, bad)), bad);
@@ -98,6 +98,12 @@ test('a question is settled only by whoever asked it, only with the two openings
   assert.ok(!settledBy(undefined, [{ body: 'Already answered: yes', createdAt: '2030-01-10T09:00:00Z' }]).settled, 'nobody knows who asked');
   assert.ok(!ok(note(ann, 'Already answered: yes'), note(bob, 'It is not', '2030-01-10T10:00:00Z')), 'something was said after');
   assert.ok(!ok({ ...note(ann, 'Already answered: yes'), deletedAt: '2030-01-10T09:30:00Z' }), 'deleted');
+  // STA-436: "overtaken" settles it too, and somebody else saying the same afterwards doesn't put it back.
+  for (const over of ['Overtaken, no answer needed: please press Reject.', '**Overtaken:** it rained', 'Overtaken. It rained']) assert.ok(ok(note(ann, over)), over);
+  for (const bad of ['Overtaken by the rain? No, still needed', 'Not overtaken: still waiting']) assert.ok(!ok(note(ann, bad)), bad);
+  assert.ok(!ok(note(bob, 'Overtaken, do not act on this')), 'somebody else'); assert.ok(ok(note(ann, 'No longer needed: it rained'), note(bob, 'Overtaken, do not act on this', '2030-01-10T10:00:00Z')));
+  assert.equal(settledBy(ann, [note(ann, 'No longer needed: it rained'), note(bob, 'Overtaken, do not act', '2030-01-10T10:00:00Z')]).note.authorAgentId, ann, 'the asker\'s own words are the ones shown');
+  assert.ok(!ok(note(ann, 'Overtaken: it rained'), note(ann, 'It is needed after all', '2030-01-10T10:00:00Z')), 'taken back by the asker');
 });
 
 test('an answered question moves to its own list with where; any other note leaves it owed; an unread one says so', async () => {
