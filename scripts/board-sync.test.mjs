@@ -536,6 +536,17 @@ test('the report lists every closed tool card that never says where it was seen 
   const r = await w.report(); assert.deepEqual(r.found.map(f => [f.key, f.tell]), [['unseen A', 'Keel']]); assert.match(reportText(r), /Closed tools, skills and guards with no line that says where they were seen in use: 1\n- A closed on 2026-12-24, and nothing on it says where it was seen in use/);
   assert.deepEqual((await w.run()).found, []);
 });
+test('STA-515: a looking-only or research card with no GitHub issue is not asked where it was seen in use', async () => {
+  const looking = '## Limits\n- **Looking only.** Change nothing.\n';
+  const done = (id, x = {}) => kept(id, { status: 'done', completedAt: hoursAgo(48), description: '', ...x });
+  const w = office({ cards: [
+    done('A', { title: 'Are our finished tools really in use?', description: looking }),
+    done('B', { title: 'A pruning skill', labels: [{ name: 'research' }] }),
+    done('C', { title: 'A bank skill' }),
+    done('D', { title: 'Resume skill', description: `${link(S, 1)}\n${looking}` }),
+  ], issues: { [S]: [issue(1, { state: 'closed', labels: [{ name: 'type:tool' }] })] } });
+  assert.deepEqual((await w.report()).found.filter(f => f.check === 'unseen').map(f => f.key), ['unseen C', 'unseen D']);
+});
 test('a card in review that nobody has touched for a day is quiet too', () => {
   assert.deepEqual(kinds(look([kept('A', { status: 'in_review', updatedAt: hoursAgo(72) })])), [['quiet A', 'Keel']]);
 });
