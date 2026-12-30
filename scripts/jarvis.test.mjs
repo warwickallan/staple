@@ -1742,7 +1742,7 @@ async def run():
 
     srv = await websockets.serve(upstream_handler, "127.0.0.1", 0, max_size=None, origins=["https://beast.example.ts.net:8452"])
     port = srv.sockets[0].getsockname()[1]
-    app = create_app(ws_upstream_url=f"ws://127.0.0.1:{port}", hermes_public_origin="https://beast.example.ts.net:8452", auth_checker=lambda r: True)
+    app = create_app(ws_upstream_url=f"ws://127.0.0.1:{port}", hermes_public_origin="https://beast.example.ts.net:8452", auth_checker=lambda r: True, relay_key="")   # not the real one on a machine that has it
     loop = asyncio.get_running_loop()
 
     def sync_test():
@@ -3734,7 +3734,7 @@ def start(d):
     hub.open_chat = lambda i: _open_own_chat(Path(d), i)
     hub.upstream_task = asyncio.create_task(hub._read_upstream_loop(up))
     return hub, up, a, b
-async def call(hub, page, i, method, **params):
+async def call(hub, page, i, method, /, **params):
     await hub.handle_client_text(page, json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}))
     await asyncio.sleep(0.01)
 `;
@@ -3931,6 +3931,7 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {},
     $, calls, fetched, location, rows, wait,
     thread: () => $('threadWrap').textContent,
     label: () => $('presenceLabel').textContent,
+    drop: () => { const s = socks.at(-1); s.readyState = 3; s.onclose({ code: 1006 }); },
     event: (type, payload = {}) => socks.at(-1).onmessage({ data: JSON.stringify({ method: 'event', params: { type, payload } }) }),
     list: async () => { $('btnOpenChats').onclick(); await wait(); },
     open: async (id) => { $('btnOpenChats').onclick(); await wait(); rows().find((r) => r.dataset.chat === id).onclick(); await wait(); },
@@ -5997,7 +5998,7 @@ async def nxt(web, after=0, wait=0, headers=AUTH):
 async def say(web, to, text, headers=AUTH, **more):
     return (await web.post("/jarvis-relay/say", json={"reply_to": to, "text": text, **more}, headers=headers)).status_code
 def why(page, i): return (page.reply(i).get("error") or {}).get("message", "")
-def got(page, kind): return [e["payload"] for e in page.events("crumpet." + kind)]
+def got(page, kind): return [{k: v for k, v in e["payload"].items() if k != "n"} for e in page.events("crumpet." + kind)]
 def run(main):
     with tempfile.TemporaryDirectory() as d: print(json.dumps(asyncio.run(main(d))))
 `;
@@ -6353,6 +6354,16 @@ test('jarvis gui: #321 Crumpet: spoken words go to whoever Talk was pressed for,
       assert.equal(page.$('typeInput').value, before && after ? '' : 'Spoken words');
       if (before !== after) assert.match(page.thread(), /switch went (on|off) while you were talking/);
     }
+    for (const spoken of [true, false]) {   // refused: he may not be looking, so he hears it if he spoke
+      const sound = madeUpSound(); sound.navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [] }) };
+      const page = await openPage393({ sound, heard: 'Spoken words', rpc: (m) => m.method === 'crumpet.ask' && { error: { code: 4090, message: "Crumpet isn't connected just now." } } || undefined });
+      page.event('crumpet.state', { on: true, waiting: false });
+      if (spoken) { await page.$('btnTalkStop').onclick(); await page.$('btnTalkStop').onclick(); await mic.done; } else await page.say('Typed words');
+      await later(250);
+      assert.deepEqual(sound.asked, spoken ? ["That didn't go to Crumpet. Your words are in the box."] : []);
+      assert.match(page.thread(), /Not sent\. Crumpet isn't connected just now\./);
+      assert.match(page.label(), /^Ready for Crumpet/);
+    }
   } finally { delete globalThis.MediaRecorder; }
 });
 
@@ -6422,6 +6433,94 @@ test('jarvis gui: #321 Crumpet: its lines are said in order without overlap, and
   silent.event('crumpet.state', { on: true, waiting: false, note: "Crumpet hasn't answered." });
   assert.match(silent.thread(), /Crumpet hasn't answered\./);
   assert.match(silent.label(), /^Ready for Crumpet/);
+});
+
+test('jarvis gui: #321 Crumpet: an answer that comes while the page is away is kept for that page, and only that one', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+${RELAY_321}
+async def main(d):
+    hub, up, a, b, web = build(d); out = {}; i = iter(range(1, 999)); c = hub.crumpet
+    async def ask(page, name): await call(hub, page, next(i), "crumpet.ask", text="Hello", page=name); return (await nxt(web))["message"]["id"]
+    async def back(name, have=0):   # a new connection says who it is
+        p = Page(); hub.clients.add(p); await call(hub, p, next(i), "crumpet.here", page=name, have=have); return p
+    async def missed(name, have=0): p = await back(name, have); hub.clients.discard(p); return [r["text"] for r in got(p, "reply")]
+    await call(hub, a, next(i), "crumpet.switch", on=True); await nxt(web)
+    out["nobody asked"] = [await missed(""), await missed("one")]
+    n = await ask(a, "one"); await hub.remove_client(a)
+    out["away"] = [await say(web, n, "One.", done=False), got(a, "reply"), got(b, "reply")]
+    p = await back("one"); out["back"] = got(p, "reply")
+    await say(web, n, "Two.", done=False); out["the rest"] = [got(p, "reply")[1:], got(b, "reply")[1:]]
+    q = await back("one", c.last_line)   # the old connection still looks open, as a sleeping phone's does
+    await say(web, n, "Three."); out["moved"] = [got(q, "reply"), got(p, "reply")[2:]]
+    first = c.lines[0]["n"]; out["after the end"] = [await missed("one"), await missed("one", first), await missed("one", c.last_line)]
+    out["others"] = [await missed("two"), await missed(""), await missed(None), await missed("one", None), await missed("one", "0")]
+    n = await ask(q, "three"); out["newer words"] = [await missed("one"), await missed("three")]
+    for k in range(25): await say(web, n, str(k), done=False)
+    out["bounded"] = await missed("three")
+    await call(hub, q, next(i), "crumpet.stop"); out["stopped"] = await missed("three")
+    n = await ask(q, ""); await say(web, n, "Unnamed."); out["unnamed"] = await missed("")
+    n = await ask(q, "four"); await say(web, n, "Four."); out["four"] = await missed("four")
+    c.seen = float("-inf"); await call(hub, q, next(i), "crumpet.ask", text="refused", page="five"); out["refused"] = [await missed("four"), await missed("five")]
+    await nxt(web); n = await ask(q, "six"); await say(web, n, "Six."); await call(hub, q, next(i), "crumpet.switch", on=False); out["off"] = await missed("six")
+    out["Hermes"] = len(up.calls); hub.upstream_task.cancel()
+    return out
+run(main)
+`);
+  const line = (text, speak, late) => ({ text, speak, ...(late ? { late } : {}) });
+  assert.deepEqual(res['nobody asked'], [[], []]);
+  assert.deepEqual(res.away, [200, [], [line('One.', false)]]);
+  assert.deepEqual(res.back, [line('One.', true, true)]);
+  assert.deepEqual(res['the rest'], [[line('Two.', true)], [line('Two.', false)]]);
+  assert.deepEqual(res.moved, [[line('Three.', true)], [line('Three.', false)]]);
+  assert.deepEqual(res['after the end'], [['One.', 'Two.', 'Three.'], ['Two.', 'Three.'], []]);
+  assert.deepEqual(res.others, [[], [], [], [], []]);
+  assert.deepEqual(res['newer words'], [[], []]);
+  assert.deepEqual(res.unnamed, []);   // a page from before this has no name, so nobody can claim its answer
+  assert.deepEqual(res.bounded, Array.from({ length: 20 }, (_, k) => String(k + 5)));
+  assert.deepEqual([res.stopped, res.four, res.refused, res.off, res.Hermes], [[], ['Four.'], [[], []], [], 0]);
+});
+
+test('jarvis gui: #321 Crumpet: a page whose connection drops during the wait asks for what it missed, and says it once', async () => {
+  globalThis.MediaRecorder = class { state = 'recording'; start() {} stop() {} };
+  const kept = {}; globalThis.sessionStorage = { getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = v; } };
+  try {
+    const open = async () => {
+      const here = [], asks = [], sound = madeUpSound();
+      const page = await openPage393({ sound, rpc: (m) => { if (m.method === 'crumpet.here') here.push(m.params); if (m.method === 'crumpet.ask') asks.push(m.params); } });
+      return Object.assign(page, { here, asks, sound });
+    };
+    const back = async (p, waiting) => { p.drop(); await later(1100); p.event('crumpet.state', { on: true, waiting }); };
+    const late = (p, text, n) => p.event('crumpet.reply', { text, n, speak: true, late: true });
+    const page = await open(); page.event('crumpet.state', { on: true, waiting: false });
+    assert.deepEqual(page.here, []);   // it has asked nothing
+    await page.say('Hello'); await later(150);
+    const { page: name } = page.asks[0]; assert.ok(name);
+    await back(page, false);   // it was answered meanwhile
+    assert.deepEqual(page.here, [{ page: name, have: 0 }]);
+    page.sound.asked.length = 0;
+    late(page, 'One.', 5); late(page, 'Two.', 6); late(page, 'One.', 5); await later(400);
+    assert.deepEqual(page.sound.asked, ['One.', 'Two.']);
+    assert.deepEqual(crumpets321(page), ['Crumpet One.', 'Crumpet Two.']);
+    assert.match(page.label(), /^Ready for Crumpet/);
+    await back(page, false);
+    assert.deepEqual(page.here[1], { page: name, have: 6 });
+    page.sound.asked.length = 0; page.sound.navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [] }) };
+    await page.$('btnTalkStop').onclick(); late(page, 'Three.', 7); await later(150);   // he is talking: shown, not said over him
+    assert.deepEqual([page.sound.asked, crumpets321(page).at(-1)], [[], 'Crumpet Three.']);
+    assert.match(page.label(), /^Listening for Crumpet/);
+
+    const fresh = await open();   // the phone threw the page away: the same name, still nothing twice
+    assert.deepEqual(fresh.here, [{ page: name, have: 7 }]);
+    assert.doesNotMatch(JSON.stringify(kept), /Hello|One|Two/);   // no words are left in the browser
+
+    fresh.event('crumpet.state', { on: true, waiting: false }); await fresh.say('Again'); fresh.event('crumpet.state', { on: true, waiting: true }); await later(150);
+    assert.notEqual(fresh.asks[0].page, name);
+    fresh.sound.asked.length = 0;
+    await fresh.$('btnTalkStop').onclick();   // Stop: nothing late is wanted, even if the server never heard it
+    late(fresh, 'Late.', 9); await later(150);
+    assert.deepEqual([fresh.sound.asked, crumpets321(fresh)], [[], []]);
+    await back(fresh, false); assert.equal(fresh.here.length, 1);
+  } finally { delete globalThis.sessionStorage; delete globalThis.MediaRecorder; }
 });
 
 test('jarvis gui: #321 Crumpet: he hears that his words were passed on, once, and never over the answer or after Stop', async () => {
