@@ -189,3 +189,27 @@ test('GH-560: what cannot be read leaves the folder', () => {
     assert.equal(existsSync(folder), true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('GH-560: status never walks a leftover folder for links', () => {
+  const root = repo();
+  try {
+    const folder = addWorktree(root, 'status-skip');
+    let walked = 0;
+    const read = {
+      readdirSync: () => { walked += 1; throw new Error('status must not walk'); },
+      lstatSync,
+      readlinkSync,
+      realpathSync,
+    };
+    const rows = leftoverMergedWorktrees({
+      repoRoot: root,
+      cwd: root,
+      read,
+      mergedPrs: [{ number: 13, merged_at: '2026-12-30T02:00:00Z', head: { ref: 'status-skip', sha: headOf(folder) } }],
+    });
+    assert.equal(walked, 0);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].reason, 'finished and still here');
+    assert.equal(existsSync(folder), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
