@@ -51,7 +51,7 @@ export const RULES = Object.freeze({
   // before `from`. The plan is Warwick's own GPT's too, so checks get a weekly share of it: at most maxChecksAWeek asks in any
   // seven days, and none once the plan's week is stopAtPlanUsed percent gone, whoever used it.
   next: Object.freeze({ checker: 'Codex', from: '2026-12-26T21:26:00Z', maxChecksAWeek: 10, stopAtPlanUsed: 60, readingHours: 26 }),
-  // GH-567, Warwick, 30 Dec 2026: when the Grok plan ends on 5 January 2027, Rook does the checking Elon and Kimbal did.
+  // GH-567, Warwick, 29 Dec 2026: when the Grok plan ends on 5 January 2027, Rook does the checking Elon and Kimbal did.
   // Rook shares Codex's weekly share of the GPT plan. A new verdict by Elon or Kimbal from `from` no longer counts.
   rook: Object.freeze({ checker: 'Rook', from: '2027-01-05T00:00:00Z' }),
 });
@@ -1024,7 +1024,7 @@ export function rulesText() {
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
    From ${R.next.from.slice(0, 10)}, ${R.next.checker} (GPT) may check when Gemini's allowance is out (Warwick, 26 Dec 2026).
    Booboo and Beauty are its two seats: they answer on their own cards, by name. Ask with "--to ${R.next.checker}".
-   From ${R.rook.from.slice(0, 10)}, ${R.rook.checker} (GPT) takes over the checks Elon and Kimbal did (Warwick, 30 Dec 2026).
+   From ${R.rook.from.slice(0, 10)}, ${R.rook.checker} (GPT) takes over the checks Elon and Kimbal did (Warwick, 29 Dec 2026).
    Ask with "--to ${R.rook.checker}". Before that day, Rook is refused and told when it starts. A plain "ready" still asks Gravity first.
    Rook never checks CAP, nor a PR that Rook or any other GPT or Codex seat built.
    Rook and Codex share one weekly share of the GPT plan: at most ${R.next.maxChecksAWeek} checks in any seven days
