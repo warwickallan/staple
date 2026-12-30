@@ -244,6 +244,7 @@ function folders(t) {
   const put = (path, body) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), body); }, key = (token) => JSON.stringify({ token });
   put('Ann/staple-key.json', key('old-made-up')); put('Ann/claim-response.json', key('other-made-up')); put('Ann/staple/claim-response.json', key('good-made-up'));
   put('Bob/staple-key.json', '{ odd-made-up'); put('Bob/claim-response.json', key('old-made-up')); put('Cat/notes.md', 'no key'); put('Dan/staple-key.json', key('down-made-up')); put('Eve/staple-key.json', key('sick-made-up'));
+  put('Fay/paperclip-key.json', key('good-made-up')); put('Gus/staple-key.json', key('good-made-up')); put('Gus/paperclip-key.json', key('other-made-up'));
   const prefix = { 'good-made-up': 'STA', 'other-made-up': 'OTH' };
   const fetchImpl = async (u, { method, headers }) => {
     const token = headers.Authorization.slice(7), path = u.slice(URL_.length + 4); asked.push([method, token, path]);
@@ -258,6 +259,8 @@ test('--as finds that agent\'s own key, the first the board accepts for this com
   const { root, env, fetchImpl, asked } = folders(t), find = (me) => ownKey({ me, url: URL_, prefix: 'STA', env, fetchImpl });
   const says = (words) => (e) => words.test(e.message) && !/made-up|board\.example|\.json/.test(e.message) && !e.message.includes(root);
   assert.deepEqual(await find('Ann'), { keyFile: join(root, 'Ann', 'staple/claim-response.json'), name: 'Ann' }, 'past an old key and another company\'s');
+  assert.equal((await find('Fay')).keyFile, join(root, 'Fay', 'paperclip-key.json'), 'STA-499: a runner agent\'s key has its own file name');
+  asked.length = 0; await find('Gus'); assert.deepEqual([...new Set(asked.map(a => a[1]))], ['good-made-up'], 'and that name is the last one tried');
   for (const me of ['Cat', 'Nobody']) await assert.rejects(find(me), says(new RegExp(`${me} has no board key.*Ask Mack`)));
   await assert.rejects(find('Bob'), says(/doesn't accept any key in Bob's own folder.*Mack/));
   await assert.rejects(ownKey({ me: 'Ann', url: URL_, prefix: 'NEW', env, fetchImpl }), says(/^NEW cards belong to another company.*only for OTH and STA\. Nothing is wrong with Ann's key/), 'GH-435: a good key for another company is not a bad key');
