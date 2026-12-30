@@ -51,6 +51,56 @@ test('an open issue in any of the three repos gets one card, with no label neede
   assert.deepEqual((await w.run()).made, []); assert.equal(w.writes.length, 3);
 });
 
+test('GH-556: before a card is made the board is read again, and none is made if the issue already has one', async () => {
+  const cards = [card('X1', S, 900), card('X2', M, 901), card('X3', C, 902)];
+  const writes = [];
+  let listReads = 0;
+  const fetchImpl = async (input, init = {}) => {
+    const u = new URL(input), path = u.pathname.replace(/^\/api/, ''), method = init.method ?? 'GET', reply = (status, body) => new Response(JSON.stringify(body), { status });
+    if (init.headers.Authorization !== 'Bearer k') return reply(401, {});
+    if (method !== 'GET') writes.push({ method, path, body: JSON.parse(init.body) });
+    if (path === '/companies/co/agents') return reply(200, [ASLEEP]);
+    if (path === '/companies/co/labels') return reply(200, []);
+    if (/^\/issues\/.+\/(activity|comments)$/.test(path)) return reply(200, []);
+    if (path === '/companies/co/projects') return reply(200, [{ id: 'p1', name: 'Staple Platform' }, { id: 'p2', name: 'MABEL' }, { id: 'p3', name: 'CAP' }]);
+    if (path === '/companies/co/issues' && method === 'GET') {
+      listReads++;
+      if (listReads > 1 && !cards.some(c => c.id === 'LATE')) cards.push(card('LATE', S, 1));
+      const shown = listReads === 1 ? cards.filter(c => c.id !== 'LATE') : cards;
+      return reply(200, shown.slice(Number(u.searchParams.get('offset') || 0), Number(u.searchParams.get('offset') || 0) + 100));
+    }
+    if (path === '/companies/co/issues') { const c = { id: `N${cards.length}`, identifier: `N${cards.length}`, parentId: null, ...JSON.parse(init.body) }; cards.push(c); return reply(201, c); }
+    const c = cards.find(x => path === `/issues/${x.id}`);
+    return c ? reply(200, c) : reply(404, {});
+  };
+  const board = boardClient({ base: 'http://board', company: 'co', token: 'k', fetchImpl });
+  const all = { [S]: [issue(900), issue(1)], [M]: [issue(901)], [C]: [issue(902)] };
+  const result = await pass({ board, github: null, repos, apply: true, readIssues: r => all[r], log: () => {} });
+  assert.deepEqual(result.made, []);
+  assert.equal(writes.filter(x => x.method === 'POST').length, 0);
+  assert.ok(listReads >= 2, 'the board is read again before a card is made');
+});
+
+test('GH-556: three shifted board reads fail the pass and make nothing', async () => {
+  const writes = [];
+  const page = Array.from({ length: 100 }, (_, i) => card(`D${i}`, S, 900 + i));
+  const fetchImpl = async (input, init = {}) => {
+    const u = new URL(input), path = u.pathname.replace(/^\/api/, ''), method = init.method ?? 'GET', reply = (status, body) => new Response(JSON.stringify(body), { status });
+    if (init.headers.Authorization !== 'Bearer k') return reply(401, {});
+    if (method !== 'GET') writes.push({ method, path });
+    if (path === '/companies/co/projects') return reply(200, [{ id: 'p1', name: 'Staple Platform' }, { id: 'p2', name: 'MABEL' }, { id: 'p3', name: 'CAP' }]);
+    if (path === '/companies/co/issues' && method === 'GET') {
+      const o = Number(u.searchParams.get('offset') || 0);
+      return reply(200, o === 0 ? page : [page[0]]);
+    }
+    if (path === '/companies/co/issues') { writes.push({ method, path }); return reply(201, { id: 'N1', identifier: 'N1' }); }
+    return reply(200, []);
+  };
+  const board = boardClient({ base: 'http://board', company: 'co', token: 'k', fetchImpl });
+  await assert.rejects(() => pass({ board, github: null, repos, apply: true, readIssues: r => [issue(1)], log: () => {} }), /same card twice after three reads/);
+  assert.equal(writes.length, 0);
+});
+
 test('without --apply nothing is written, and the gap is still reported', async () => {
   const w = world({ [M]: [issue(7)] }, []);
   assert.deepEqual((await w.run(false)).lines, ['mabel#7 has no card']); assert.equal(w.writes.length, 0);

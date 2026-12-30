@@ -89,15 +89,30 @@ export async function listCards({ board = null, company = null, keyFile = null, 
     companyId = String(me?.companyId ?? '').trim();
     if (!companyId) throw new Error('could not determine companyId from /api/agents/me; pass --company <id>');
   }
-  const cards = [];
-  for (let offset = 0; ; offset += 100) {
-    const url = `${base}/api/companies/${encodeURIComponent(companyId)}/issues?limit=100&offset=${offset}`;
-    const { body, headers } = await getJson(fetchImpl, url, token);
-    if (!Array.isArray(body)) throw new Error('unexpected Paperclip issues response');
-    cards.push(...body);
-    if (headers.get('X-Paperclip-Has-More') === 'false' || body.length < 100) break;
+  const readOnce = async () => {
+    const cards = [];
+    for (let offset = 0; ; offset += 100) {
+      const url = `${base}/api/companies/${encodeURIComponent(companyId)}/issues?limit=100&offset=${offset}`;
+      const { body, headers } = await getJson(fetchImpl, url, token);
+      if (!Array.isArray(body)) throw new Error('unexpected Paperclip issues response');
+      cards.push(...body);
+      if (headers.get('X-Paperclip-Has-More') === 'false' || body.length < 100) break;
+    }
+    return cards;
+  };
+  // Offset pages can repeat a card and skip another when the board moves between pages. Keep each id once;
+  // a repeat means the list shifted, so read the whole board again. Three shifted reads fail the pass.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const seen = new Set(), cards = [];
+    let twice = false;
+    for (const card of await readOnce()) {
+      if (card?.id != null && seen.has(card.id)) { twice = true; continue; }
+      if (card?.id != null) seen.add(card.id);
+      cards.push(card);
+    }
+    if (!twice) return cards;
   }
-  return cards;
+  throw new Error('the board listed the same card twice after three reads, so this pass makes nothing');
 }
 
 function parseCli(argv) {
