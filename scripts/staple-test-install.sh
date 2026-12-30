@@ -688,7 +688,7 @@ start_unit=$(detect_service_unit)
 if [[ $target == live && -z $start_unit ]]; then
   refuse "Can't tell which service $start_script starts, so can't check that it would start. Live was not stopped."
 fi
-if start_report=$(node "$helper" start-check "$pc" "$instance/config.json" "$start_unit" "$new_dir" "$old_target" 2>&1); then
+if start_report=$(STAPLE_HEALTH_WAIT=$health_timeout node "$helper" start-check "$pc" "$instance/config.json" "$start_unit" "$new_dir" "$old_target" 2>&1); then
   echo "$start_report"
 elif [[ $target == live ]]; then
   refuse "Live was not stopped, and nothing changed: it would not come back up.
