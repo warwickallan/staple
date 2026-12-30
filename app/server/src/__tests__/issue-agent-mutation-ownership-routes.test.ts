@@ -19,6 +19,9 @@ const recoveryActionId = "77777777-7777-4777-8777-777777777777";
 const mockIssueService = vi.hoisted(() => ({
   addComment: vi.fn(),
   assertCheckoutOwner: vi.fn(),
+  createAttachment: vi.fn(),
+  removeComment: vi.fn(),
+  tombstoneComment: vi.fn(),
   create: vi.fn(),
   createChild: vi.fn(),
   decomposeAcceptedPlan: vi.fn(),
@@ -591,6 +594,9 @@ describe("agent issue mutation checkout ownership", () => {
     mockIssueService.getByIdentifier.mockReset();
     mockIssueService.getById.mockReset();
     mockIssueService.getByIdForUpdate.mockReset();
+    mockIssueService.createAttachment.mockReset();
+    mockIssueService.removeComment.mockReset();
+    mockIssueService.tombstoneComment.mockReset();
     mockIssueService.getComment.mockReset();
     mockIssueService.getDependencyReadiness.mockReset();
     mockIssueService.getDependencyReadiness.mockResolvedValue({
@@ -1203,6 +1209,73 @@ describe("agent issue mutation checkout ownership", () => {
       undefined,
       expect.any(Array),
     );
+  });
+
+  // STA-539: an idle card is open to every agent, except what can't be brought back.
+  it.each([
+    [
+      "document upsert",
+      (app: express.Express) =>
+        request(app).put(`/api/issues/${issueId}/documents/plan`).send({ format: "markdown", body: "# peer" }),
+    ],
+    ["work product update", (app: express.Express) => request(app).patch("/api/work-products/product-1").send({ title: "Peer" })],
+    [
+      "attachment upload",
+      (app: express.Express) =>
+        request(app)
+          .post(`/api/companies/${companyId}/issues/${issueId}/attachments`)
+          .attach("file", Buffer.from("report"), { filename: "report.txt", contentType: "text/plain" }),
+    ],
+  ])("allows peer agent %s on another agent's idle card", async (_name, sendRequest) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status: "todo" }));
+    mockIssueService.createAttachment.mockResolvedValue({ id: "attachment-2", issueId, companyId });
+    mockWorkProductService.getById.mockResolvedValue({ id: "product-1", issueId, companyId, type: "artifact" });
+
+    const res = await sendRequest(await createApp(peerActor()));
+
+    expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
+  });
+
+  it.each([
+    ["card delete", (app: express.Express) => request(app).delete(`/api/issues/${issueId}`)],
+    ["work product delete", (app: express.Express) => request(app).delete("/api/work-products/product-1")],
+    ["attachment delete", (app: express.Express) => request(app).delete("/api/attachments/attachment-1")],
+  ])("keeps %s on an idle card to its assignee", async (_name, sendRequest) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status: "todo" }));
+
+    const res = await sendRequest(await createApp(peerActor()));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.error).toBe("Agent cannot mutate another agent's issue");
+    expect(mockIssueService.remove).not.toHaveBeenCalled();
+    expect(mockIssueService.removeAttachment).not.toHaveBeenCalled();
+    expect(mockWorkProductService.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(["todo", "in_progress", "done"])("lets an agent remove its own comment on a peer's %s card", async (status) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status }));
+    mockIssueService.getComment.mockResolvedValue({
+      id: "comment-1", issueId, companyId, authorAgentId: peerAgentId, body: "My own words.",
+    });
+    mockIssueService.tombstoneComment.mockResolvedValue({ id: "comment-1", issueId, companyId, body: "" });
+
+    const res = await request(await createApp(peerActor())).delete(`/api/issues/${issueId}/comments/comment-1`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockIssueService.tombstoneComment).toHaveBeenCalledWith("comment-1", expect.anything(), expect.anything());
+  });
+
+  it.each(["todo", "in_progress"])("still refuses to remove another agent's comment on a peer's %s card", async (status) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status }));
+    mockIssueService.getComment.mockResolvedValue({
+      id: "comment-1", issueId, companyId, authorAgentId: ownerAgentId, body: "Not yours.",
+    });
+
+    const res = await request(await createApp(peerActor())).delete(`/api/issues/${issueId}/comments/comment-1`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(status === "todo" ? 403 : 409);
+    expect(mockIssueService.tombstoneComment).not.toHaveBeenCalled();
+    expect(mockIssueService.removeComment).not.toHaveBeenCalled();
   });
 
   it("denies cross-company agents before comment authorization is evaluated", async () => {

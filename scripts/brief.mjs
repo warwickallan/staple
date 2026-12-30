@@ -272,8 +272,9 @@ export function pointsFor(description, issueBody, { unread = false } = {}) {
   return { points: own.length ? own : its, own: own.length > 0, differ, closes: unread ? null : its.length > 0 && !differ };
 }
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
-/** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by a title that names a skill, hook or guard, because a label gets forgotten. With no issue, "tool" and "script" in the title count too. */
-export const isToolWork = ({ issue, title }) => (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
+/** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by a title that names a skill, hook or guard, because a label gets forgotten. With no issue, "tool" and "script" in the title count too.
+ *  A title that asks a question is answered, not put into use (STA-471), unless its issue has the label. */
+export const isToolWork = ({ issue, title }) => (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || !/\?\s*$/.test(title ?? '') && (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
 /** GH-443: does a line say where it was seen in use? "In use: <where, and what was seen>", held to the same rules as any proof. A quoted line never counts. */
 export const seenInUse = comments => comments.some(c => !c.deletedAt && String(c.body ?? '').split(/\r?\n/).some(l => { const m = /^[\s*_-]*in use\s*[*_]*:[*_]*\s*(\S.*)$/i.exec(l); return m && !validateProof(m[1]); }));
 /** GH-526: the note `finish` left on a card, as { by, at, same }: who ran it, and whether these are the points it proved. Null when it was never
