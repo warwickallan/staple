@@ -1902,6 +1902,41 @@ test('GH-314: board-read validates URLs/tokens, pages GET requests only, and nev
   assert.deepEqual(seenArgs.slice(-2), ['--key', '/agents/Gravity/claim-response.json']);
 });
 
+test('GH-556: a board list that changes between pages keeps each card once, and reads again if a card came back twice', async () => {
+  const all = Array.from({ length: 102 }, (_, i) => ({ id: `c${i}` }));
+  const shifted = [all[101], ...all.slice(0, 101)];
+  let passes = 0;
+  const fetchImpl = async (url) => {
+    const offset = Number(new URL(url).searchParams.get('offset') ?? 0);
+    if (offset === 0) passes++;
+    const list = passes === 1 ? all : shifted;
+    const page = (passes === 1 && offset === 100) ? [all[99], all[100]] : list.slice(offset, offset + 100);
+    const more = offset + page.length < (passes === 1 && offset === 100 ? 102 : list.length);
+    return { ok: true, status: 200, headers: new Headers({ 'X-Paperclip-Has-More': more ? 'true' : 'false' }), text: async () => JSON.stringify(page) };
+  };
+  const cards = await listCards({ board: 'http://127.0.0.1:3100', company: 'co-1', env: { STAPLE_BOARD_KEY: 'tok' }, fetchImpl });
+  assert.equal(cards.length, 102);
+  assert.equal(new Set(cards.map(c => c.id)).size, 102);
+  assert.ok(cards.some(c => c.id === 'c101'), 'the card the first shifted read missed is in the second read');
+  assert.equal(passes, 2, 'a repeated card makes the whole list be read again');
+});
+
+test('GH-556: three shifted board reads fail and say so', async () => {
+  const page = Array.from({ length: 100 }, (_, i) => ({ id: `c${i}` }));
+  let passes = 0;
+  const fetchImpl = async (url) => {
+    const offset = Number(new URL(url).searchParams.get('offset') ?? 0);
+    if (offset === 0) passes++;
+    const body = offset === 0 ? page : [page[0]];
+    return { ok: true, status: 200, headers: new Headers({ 'X-Paperclip-Has-More': offset === 0 ? 'true' : 'false' }), text: async () => JSON.stringify(body) };
+  };
+  await assert.rejects(
+    () => listCards({ board: 'http://127.0.0.1:3100', company: 'co-1', env: { STAPLE_BOARD_KEY: 'tok' }, fetchImpl }),
+    /same card twice after three reads/,
+  );
+  assert.equal(passes, 3);
+});
+
 test('GH-314: --repo ignores cards linked to another governed repo, and a card belongs only to its first link across repos', () => {
   const MABEL = 'FusionOSv2/mabel';
   const stapleCard = { id: 's1', identifier: 'STA-10', status: 'todo', title: 'Staple work', description: `https://github.com/${REPO}/issues/10` };

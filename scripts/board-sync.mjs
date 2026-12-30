@@ -711,6 +711,9 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
   for (const a of create) {
     const projectId = projects.find(p => p.name === a.project)?.id;
     if (!projectId) throw new Error(`the board has no project called ${a.project}`);
+    // Read again just before making a card: the first list may have missed one that already exists.
+    const fresh = await board.cards();
+    if (!planAll({ issuesByRepo, cards: fresh, repos }).actions.some(x => x.type === 'create' && x.repo === a.repo && x.number === a.number)) continue;
     made.push((await board.create({ title: a.title, description: a.description, status: 'backlog', projectId, assigneeAgentId: null, assigneeUserId: null })).identifier);
   }
   for (const a of finish) {

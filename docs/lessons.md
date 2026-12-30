@@ -6,6 +6,7 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## 30 December 2026
 
+- **A board list read 100 cards at a time can repeat one card and miss another if the board moves between pages.** Keep each card once, read the whole list again when any id came back twice, and look again before making a card. *(#556.)*
 - **A card owned by a process agent must keep the status that was set.** Paperclip's display rule shows In progress only while it has a run; our chat agents are `adapter_type = process`, even when their record holds a command that does nothing. *(GH-555.)*
 
 ## 25 December 2026: from the week's builds
