@@ -450,10 +450,17 @@ export async function waitState({ card, comments, board, github, issuesByRepo, c
   // The board's own "blocked by" is a wait too, and needs no time: it ends when the last of those cards is finished.
   const blockers = ['blocked', 'backlog'].includes(card.status) ? (card.blockedBy ?? []).map(b => b.identifier).filter(Boolean).sort() : [];
   if (blockers.length) waits.push({ on: blockers.map(name => ({ kind: 'card', name })), until: null, blockers: true, key: `blocked by ${blockers.join('+')}`, by: null, at: Date.parse(card.blockedTransitionAt) || 0 });
+  // Approvals this key may not see say nothing: such a question is neither missing nor answered. They are read once, and only for a card that waits on Warwick.
+  let read; const approvals = () => (read ??= board.approvals(card.id).catch(e => { if (!/HTTP 40[34]$/.test(e.message)) throw e; return null; }));
+  // Warwick's answer in the Staple App, given after the wait was written, ends it, unless another question on the card is still open.
+  const answered = async since => {
+    const all = await approvals() ?? [], at = all.filter(a => ['approved', 'rejected'].includes(a.status) && a.decidedByUserId && Date.parse(a.decidedAt) > since).map(a => Date.parse(a.decidedAt));
+    return at.length && !all.some(a => a.status === 'pending') ? { at: Math.max(...at), how: 'who has answered the question on it in the Staple App. Read the answer there and don\'t ask again' } : null;
+  };
   for (const w of waits) {
     // With no time on it, "Waiting on Warwick" has no end of its own. Moving the card back into active work after it was written is one.
     if (w.until === null && !w.blockers && !['blocked', 'backlog'].includes(card.status) && movedAt(await board.activity(card.id)) > w.at) continue;
-    const done = w.on.map(on => ({ on, end: endOf(on, { cards, issuesByRepo, github, card, comments, since: w.at }) })), all = done.every(d => d.end), late = w.until !== null && w.until <= now;
+    const done = await Promise.all(w.on.map(async on => ({ on, end: on.kind === 'warwick' ? await answered(w.at) : endOf(on, { cards, issuesByRepo, github, card, comments, since: w.at }) }))), all = done.every(d => d.end), late = w.until !== null && w.until <= now;
     if (!all && !late) { live.push({ ...w, on: await Promise.all(w.on.map(async on => (await isGone(on, { board, github, issuesByRepo, cards }) ? { ...on, gone: true } : on))) }); continue; }
     // The holder who wrote on it, or anybody who moved it, after the wait ended has picked it up. A remark by anybody else, or by a script, has not. One the holder
     // wrote before they were told may not be about the wait at all, so they are still told, once.
@@ -462,12 +469,11 @@ export async function waitState({ card, comments, board, github, issuesByRepo, c
     const at = Math.max(w.at, all ? Math.max(...done.map(d => d.end.at)) : w.until);
     if (((!told || told.includes(over.at(-1))) && comments.some(c => !c.deletedAt && holders(c) && Date.parse(c.createdAt) > at)) || movedAt(field ? activity : await board.activity(card.id)) > at) continue;
     const names = w.on.map(o => o.name).join(' and ').replace(/[@\r\n]/g, ' ');
-    ended.push({ key: w.key, says: all ? `was waiting for ${done.map(d => `${d.on.name}, ${d.on.kind === 'agent' ? d.end.how : `which is ${d.end.how}`}`).join(', and ')}. Carry on with it, or say what it waits for now` : `was waiting on ${names}. It was to be looked at again on ${sayWhen(w.until)}, and nothing has happened. Carry on with it, or say what it waits for now` });
+    ended.push({ key: w.key, says: all ? `was waiting for ${done.map(d => `${d.on.name}, ${['agent', 'warwick'].includes(d.on.kind) ? d.end.how : `which is ${d.end.how}`}`).join(', and ')}. Carry on with it, or say what it waits for now` : `was waiting on ${names}. It was to be looked at again on ${sayWhen(w.until)}, and nothing has happened. Carry on with it, or say what it waits for now` });
   }
   // With a date on it, the holder looks again then, so it needs no question: Warwick may only have to do something.
   const warwick = live.some(w => w.until === null && w.on.some(o => o.kind === 'warwick'));
-  // Approvals this key may not see say nothing, so nobody is told the question is missing.
-  const asked = warwick ? await board.approvals(card.id).catch(e => { if (!/HTTP 40[34]$/.test(e.message)) throw e; return null; }) : null;
+  const asked = warwick ? await approvals() : null;
   return { live, ended, over, ...(asked && !asked.some(a => a.status === 'pending') ? { notAsked: true } : {}) };
 }
 
