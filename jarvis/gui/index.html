@@ -651,6 +651,7 @@
     talkFirst: false, // opened to talk: Talk is made obvious until he does something
     crumpet: null,    // the switch: { on, waiting }. Nothing when this screen has no Crumpet
     crumpetLines: null, // its lines still to be said, while one is being said
+    crumpetAsk: null,   // { page, have }: this page's name for itself once it has asked, and the last line it got
     voiceNote: null,  // why the last answer wasn't heard, and what to play if it can still be
   };
 
@@ -1077,10 +1078,14 @@
       return;
     }
     if (evtType === "crumpet.reply") {
-      if (!app.crumpet || !app.crumpet.waiting) return;   // on its way when Stop was pressed
+      if (!app.crumpet || !(app.crumpet.waiting || payload.late)) return;   // on its way when Stop was pressed
+      if (payload.n) {
+        if (!app.crumpetAsk || payload.n <= app.crumpetAsk.have) return;   // stopped, or it has that one
+        keepCrumpetAsk({ ...app.crumpetAsk, have: payload.n });
+      }
       app.messages.push({ role: "assistant", text: String(payload.text || ""), crumpet: true });
       render();
-      if (payload.speak) sayCrumpet(String(payload.text || ""));
+      if (payload.speak && !(payload.late && app.voiceState === "listening")) sayCrumpet(String(payload.text || ""));
       return;
     }
     if (evtType === "turn.stopped") {   // Stop was accepted after being pressed on another open page
@@ -1322,6 +1327,7 @@
 
       app.ws = ws;
       app.everConnected = true;
+      if (crumpetAsked()) rpcCall(ws, "crumpet.here", app.crumpetAsk).catch(() => {});   // an answer may have come while this page was away
       app.reconnectDelayMs = 800;
       if (app.reconnectTimer) {
         clearTimeout(app.reconnectTimer);
@@ -2107,12 +2113,24 @@
   // Talk to Crumpet: while the switch is on, his words go to Crumpet and never to JARVIS. The server keeps the switch.
   const toCrumpet = () => Boolean(app.crumpet && app.crumpet.on);
 
+  // A phone can drop the page's connection, or the page itself, during the wait. The name is what the answer finds it by.
+  function keepCrumpetAsk(ask) {
+    app.crumpetAsk = ask;
+    try { sessionStorage.setItem("crumpetAsk", JSON.stringify(ask)); } catch {}
+  }
+
+  function crumpetAsked() {
+    try { app.crumpetAsk = app.crumpetAsk || JSON.parse(sessionStorage.getItem("crumpetAsk")); } catch {}
+    return app.crumpetAsk;
+  }
+
   function crumpetThinks() {   // unless a line of its is still being said, or he is talking
     if (!app.crumpetLines && app.voiceState !== "listening") app.voiceState = "thinking";
   }
 
   function hushCrumpet(stopped) {
     app.crumpetLines = null;
+    keepCrumpetAsk(null);
     if (app.crumpet) app.crumpet.waiting = false;
     if (app.audioAbort) app.audioAbort.abort();
     app.audioAbort = null;
@@ -2132,14 +2150,15 @@
     render();
   }
 
-  function giveBack(text, why) {
+  function giveBack(text, why, spoken) {
     app.refusal = why;
     $("typeInput").value = [text, $("typeInput").value].filter(Boolean).join(" ");
     if (app.voiceState === "listening") app.voiceState = "idle";
     render();
+    if (spoken) speakReply("That didn't go to Crumpet. Your words are in the box.", { full: true });   // he may not be looking
   }
 
-  async function askCrumpet(text) {
+  async function askCrumpet(text, spoken) {
     if (app.audioAbort) app.audioAbort.abort();
     stopAudioNodes();
     app.crumpetLines = app.aside = null;
@@ -2148,17 +2167,18 @@
     const mine = { role: "user", text, crumpet: true };
     app.messages.push(mine);
     app.crumpet.waiting = true;
+    keepCrumpetAsk({ page: newClientId(), have: 0 });
     app.voiceState = "thinking";
     render();
     try {
-      await rpcCall(await ensureWs(), "crumpet.ask", { text });
+      await rpcCall(await ensureWs(), "crumpet.ask", { text, page: app.crumpetAsk.page });
       // An answer can take a while, so he hears that it went. Not if anything has happened since: an answer, Stop or newer words.
       if (app.messages[app.messages.length - 1] === mine && app.voiceState === "thinking") speakReply("I've passed that to Crumpet.", { full: true, aside: true });
     } catch (err) {
       app.messages = app.messages.filter((m) => m !== mine);
       if (app.crumpet) app.crumpet.waiting = false;
       if (app.voiceState === "thinking") app.voiceState = "idle";
-      giveBack(text, `Not sent. ${(err && err.message) || err}`);
+      giveBack(text, `Not sent. ${(err && err.message) || err}`, spoken);
     }
   }
 
@@ -2237,7 +2257,7 @@
       giveBack(text, `Not sent. The Crumpet switch went ${toCrumpet() ? "on" : "off"} while you were talking.`);
       return;
     }
-    if (toCrumpet()) return askCrumpet(text);
+    if (toCrumpet()) return askCrumpet(text, opts.crumpet !== undefined);
     if (app.link !== "talk" && (app.link || app.linkTry) && !(await takeUpLink())) {   // said for the new chat he asked for, so not put in the old one
       $("typeInput").value = [text, $("typeInput").value].filter(Boolean).join(" ");
       if (app.voiceState === "listening") app.voiceState = "idle";
