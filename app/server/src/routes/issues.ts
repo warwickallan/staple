@@ -6387,7 +6387,13 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean; allowWriteWithoutRun?: boolean } = {},
+    options: {
+      /** The route destroys something for good, so an idle card keeps it to its assignee. */
+      assigneeOnlyWhenIdle?: boolean;
+      /** The actor is removing words they wrote, whoever holds the card. */
+      ownWords?: boolean;
+      allowWriteWithoutRun?: boolean;
+    } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6449,6 +6455,7 @@ export function issueRoutes(
       return true;
     }
     if (issue.assigneeAgentId !== actorAgentId) {
+      if (options.ownWords) return true;
       if (
         await hasActiveCheckoutManagementOverride(
           actorAgentId,
@@ -6473,9 +6480,8 @@ export function issueRoutes(
           },
         );
       }
-      // Past the run lock the issue is idle, so only channels that have not
-      // adopted the default-open rule still refuse another agent's issue.
-      if (!options.allowVisibleIssueWrite) {
+      // Past the run lock the issue is idle, and every agent may write on it.
+      if (options.assigneeOnlyWhenIdle) {
         res.status(403).json({
           error: "Agent cannot mutate another agent's issue",
           details: {
@@ -12098,9 +12104,7 @@ export function issueRoutes(
       );
       if (!issue) return;
       if (
-        !(await assertAgentIssueMutationAllowed(req, res, issue, {
-          allowVisibleIssueWrite: true,
-        }))
+        !(await assertAgentIssueMutationAllowed(req, res, issue))
       )
         return;
       const keyParsed = issueDocumentKeySchema.safeParse(
@@ -13598,7 +13602,7 @@ export function issueRoutes(
       res.status(404).json({ error: "Issue not found" });
       return;
     }
-    if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    if (!(await assertAgentIssueMutationAllowed(req, res, issue, { assigneeOnlyWhenIdle: true }))) return;
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -15789,7 +15793,7 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true, allowWriteWithoutRun: true },
+        { allowWriteWithoutRun: true },
       );
       if (!issueMutationAccess) return;
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -18524,7 +18528,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!existing) return;
-    if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
+    if (!(await assertAgentIssueMutationAllowed(req, res, existing, { assigneeOnlyWhenIdle: true }))) return;
     const attachments = await svc.listAttachments(id);
 
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -19334,9 +19338,7 @@ export function issueRoutes(
       if (!issue) return;
       if (req.actor.type === "agent") {
         if (
-          !(await assertAgentIssueMutationAllowed(req, res, issue, {
-            allowVisibleIssueWrite: true,
-          }))
+          !(await assertAgentIssueMutationAllowed(req, res, issue))
         )
           return;
         const isLowTrustAllowedHumanInteraction =
@@ -20481,19 +20483,20 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!issue) return;
-    if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
 
     const comment = await svc.getComment(commentId);
+    const actor = getActorInfo(req);
+    const actorOwnsComment =
+      !!comment &&
+      comment.issueId === id &&
+      (actor.actorType === "agent"
+        ? comment.authorAgentId === actor.agentId
+        : comment.authorUserId === actor.actorId);
+    if (!(await assertAgentIssueMutationAllowed(req, res, issue, { ownWords: actorOwnsComment }))) return;
     if (!comment || comment.issueId !== id) {
       res.status(404).json({ error: "Comment not found" });
       return;
     }
-
-    const actor = getActorInfo(req);
-    const actorOwnsComment =
-      actor.actorType === "agent"
-        ? comment.authorAgentId === actor.agentId
-        : comment.authorUserId === actor.actorId;
     const deleteMode = req.query.mode === "cancel" ? "cancel" : "delete";
 
     const authoritativeQueueWake = issue.assigneeAgentId
@@ -21035,9 +21038,7 @@ export function issueRoutes(
         !crossIssueCommentOnlyGrant
       ) {
         if (
-          !(await assertAgentIssueMutationAllowed(req, res, issue, {
-            allowVisibleIssueWrite: true,
-          }))
+          !(await assertAgentIssueMutationAllowed(req, res, issue))
         )
           return;
       }
@@ -22368,7 +22369,7 @@ export function issueRoutes(
       res.status(404).json({ error: "Issue not found" });
       return;
     }
-    if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    if (!(await assertAgentIssueMutationAllowed(req, res, issue, { assigneeOnlyWhenIdle: true }))) return;
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 
