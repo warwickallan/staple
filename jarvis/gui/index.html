@@ -651,6 +651,7 @@
     talkFirst: false, // opened to talk: Talk is made obvious until he does something
     crumpet: null,    // the switch: { on, waiting }. Nothing when this screen has no Crumpet
     crumpetLines: null, // its lines still to be said, while one is being said
+    crumpetMine: null,  // his last words to it, as shown
     crumpetAsk: null,   // { page, have }: this page's name for itself once it has asked, and the last line it got
     voiceNote: null,  // why the last answer wasn't heard, and what to play if it can still be
   };
@@ -1064,7 +1065,7 @@
     if (evtType === "crumpet.state") {
       const was = app.crumpet || {};
       const busy = was.waiting || app.crumpetLines;
-      app.crumpet = payload.gone ? null : { on: Boolean(payload.on), waiting: Boolean(payload.waiting) };
+      app.crumpet = payload.gone ? null : { on: Boolean(payload.on), waiting: Boolean(payload.waiting), held: Boolean(payload.held) };
       if (busy && (payload.stopped || !payload.on)) hushCrumpet(Boolean(payload.stopped));
       if (payload.note) app.messages.push({ role: "note", text: String(payload.note) });
       if (app.crumpet && app.crumpet.waiting) crumpetThinks();
@@ -1075,6 +1076,17 @@
     if (evtType === "crumpet.said") {   // on another device
       app.messages.push({ role: "user", text: String(payload.text || ""), crumpet: true });
       render();
+      return;
+    }
+    if (evtType === "crumpet.missed") {   // Crumpet never collected them: only the page they were said on is told
+      if (!app.crumpetAsk) return;   // it has been told
+      const mine = app.crumpetMine, talking = app.voiceState === "listening";
+      keepCrumpetAsk(null);
+      app.messages = app.messages.filter((m) => m !== mine);
+      if (app.crumpet) app.crumpet.waiting = false;
+      if (app.voiceState === "thinking") app.voiceState = "idle";
+      giveBack(mine ? mine.text : String(payload.text || ""), "Crumpet didn't pick that up.", !talking && "Crumpet didn't pick that up. Your words are in the box.");
+      if (talking) { app.voiceState = "listening"; render(); }   // shown, not said over him
       return;
     }
     if (evtType === "crumpet.reply") {
@@ -2150,12 +2162,12 @@
     render();
   }
 
-  function giveBack(text, why, spoken) {
+  function giveBack(text, why, spoken) {   // spoken: what he hears, if anything
     app.refusal = why;
     $("typeInput").value = [text, $("typeInput").value].filter(Boolean).join(" ");
     if (app.voiceState === "listening") app.voiceState = "idle";
     render();
-    if (spoken) speakReply("That didn't go to Crumpet. Your words are in the box.", { full: true });   // he may not be looking
+    if (spoken) speakReply(spoken, { full: true });   // he may not be looking
   }
 
   async function askCrumpet(text, spoken) {
@@ -2166,6 +2178,8 @@
     app.refusal = "";
     const mine = { role: "user", text, crumpet: true };
     app.messages.push(mine);
+    const earlier = { waiting: app.crumpet.waiting, ask: app.crumpetAsk, mine: app.crumpetMine };
+    app.crumpetMine = mine;
     app.crumpet.waiting = true;
     keepCrumpetAsk({ page: newClientId(), have: 0 });
     app.voiceState = "thinking";
@@ -2173,12 +2187,15 @@
     try {
       await rpcCall(await ensureWs(), "crumpet.ask", { text, page: app.crumpetAsk.page });
       // An answer can take a while, so he hears that it went. Not if anything has happened since: an answer, Stop or newer words.
-      if (app.messages[app.messages.length - 1] === mine && app.voiceState === "thinking") speakReply("I've passed that to Crumpet.", { full: true, aside: true });
+      if (app.messages[app.messages.length - 1] === mine && app.voiceState === "thinking") speakReply(app.crumpet && app.crumpet.held ? "Crumpet isn't picking up just now. I'll hold that for a few minutes." : "I've passed that to Crumpet.", { full: true, aside: true });
     } catch (err) {
       app.messages = app.messages.filter((m) => m !== mine);
-      if (app.crumpet) app.crumpet.waiting = false;
-      if (app.voiceState === "thinking") app.voiceState = "idle";
-      giveBack(text, `Not sent. ${(err && err.message) || err}`, spoken);
+      const still = Boolean(app.crumpet && app.crumpet.on && earlier.waiting);   // only these words were refused: earlier ones still wait
+      if (app.crumpet) app.crumpet.waiting = still;
+      keepCrumpetAsk(earlier.ask);
+      app.crumpetMine = earlier.mine;
+      if (app.voiceState === "thinking" && !still) app.voiceState = "idle";
+      giveBack(text, `Not sent. ${(err && err.message) || err}`, spoken && "That didn't go to Crumpet. Your words are in the box.");
     }
   }
 
@@ -2451,7 +2468,7 @@
       captions.idle = "Ready for Crumpet · tap Talk or type below";
       captions.listening = "Listening for Crumpet… speak naturally";
       captions.interrupted = "Stopped · still switched to Crumpet";
-      if (app.crumpet.waiting) captions.thinking = "Waiting for Crumpet…";
+      if (app.crumpet.waiting) captions.thinking = app.crumpet.held ? "Holding that for Crumpet…" : "Waiting for Crumpet…";
     }
     if (app.crumpetLines) captions.speaking = "Speaking for Crumpet";
     $("btnCrumpet").hidden = !app.crumpet;
