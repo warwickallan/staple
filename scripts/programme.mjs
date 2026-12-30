@@ -450,7 +450,7 @@ const agentOf = login => String(login ?? '').replace(/(-wa)?\[bot\]$/, '').toLow
 // Top-level list items under a "Done when" or "Acceptance" heading. null when there is no such heading.
 export function doneWhen(body) {
   const lines = String(body ?? '').replace(/\r/g, '').split('\n');
-  const at = lines.findIndex(l => /^\s*(#{1,6}\s+|\*\*)\s*(done when|acceptance)\b/i.test(l));
+  const at = lines.findIndex(process.getBuiltinModule('module').createRequire(import.meta.url)('./finish-headings.mjs').isProgrammeFinishHeading);
   if (at < 0) return null;
   let n = 0;
   for (const l of lines.slice(at + 1)) {

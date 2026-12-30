@@ -123,6 +123,9 @@ test('only a yes from Warwick, GPT or Crumpet for this exact commit counts', () 
 test('parsers', () => {
   assert.equal(doneWhen('**Done when**\n1. a\n   - sub\n2. b\n## Notes\n- c'), 2);
   assert.equal(doneWhen('## Acceptance / proof\nprose only'), 0);
+  assert.equal(doneWhen('## Finished when\n1. a\n2. b\n3. c\n4. d'), 4);
+  assert.equal(doneWhen('**Done means**\n1. a\n2. b'), 2);
+  assert.equal(doneWhen('## Finish line\n1. a'), 1);
   assert.equal(doneWhen('text'), null);
   assert.equal(releaseOf({ title: 'Sprint 5' }), null);
   has(releaseProblems(ms({ title: 'Sprint 5' }), []), /not named/);
