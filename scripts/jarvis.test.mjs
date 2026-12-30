@@ -3894,7 +3894,7 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {},
   let moved = '';   // the chat now in use, once one has been carried on
   const fetch = async (url, opts) => {
     fetched.push(url);
-    if (sound && url.endsWith('/voice/tts')) return sound.answer(JSON.parse(opts.body).text, opts.signal);
+    if (sound && url.endsWith('/voice/tts')) { const b = JSON.parse(opts.body); return sound.answer(b.text, opts.signal, b.said); }
     const id = (url.match(/^\/jarvis-api\/chats\/(.+)$/) || [])[1];
     if (wake && url === '/jarvis-api/voice/wake') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => wake() };
     if (questions && url === '/jarvis-api/questions') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => questions() };
@@ -4087,10 +4087,11 @@ function madeUpSound({ page = 'touched', voice = 'on' } = {}) {
     }
   };
   const words = (t) => new TextEncoder().encode(t);
-  s.answer = async (text, signal) => {
+  s.answer = async (text, signal, said) => {
     asked.push(text);
-    s.now = text;
+    if (said && text.startsWith(said)) text = text.slice(said.length).trim();   // as the server does
     const head = { ok: true, status: 200, headers: { get: (h) => (h === 'X-Jarvis-Spoken-Chars' ? String(text.length) : 'false') }, text: async () => 'SECRETDETAIL' };
+    if (!text) return { ...head, body: { getReader: () => ({ read: async () => ({ done: true }) }) } };
     if (s.voice === '502') return { ...head, ok: false, status: 502 };
     if (s.voice === 'unreachable') throw new TypeError('Failed to fetch SECRETDETAIL');
     const pcm = new Uint8Array(12000).map((_, i) => (i * 37) % 251);
@@ -4100,6 +4101,7 @@ function madeUpSound({ page = 'touched', voice = 'on' } = {}) {
       if (parts[0] === 'wait') { parts.shift(); await new Promise((r) => setTimeout(r, 120)); }
       if (parts[0] === 'hold') return new Promise((_, no) => signal.addEventListener('abort', () => no(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
       if (parts[0] === 'break') throw new TypeError('network error SECRETDETAIL');
+      s.now = text;
       return parts.length ? { value: parts.shift(), done: false } : { done: true };
     } }) } };
   };
@@ -4348,6 +4350,167 @@ test('jarvis gui: #321 the looking-it-up line never cuts into the answer, holds 
   await later(150);
   assert.match(off.label(), /^Ready/);
   assert.match(note(off).textContent, /voice is off/);
+});
+
+// #321: speech starts at the first finished sentence, instead of after the whole answer
+test('jarvis gui: #321 the first sentence is picked while the answer is written, and the rest follows on exactly', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sys, tempfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+sys.path.insert(0, "jarvis")
+from gui.server import create_app
+from voice_client import first_sentence as f, speech_after as r, summarize_for_speech as whole
+one = "You have three cards open today. "
+long = one + "One of them is waiting for you. The rest can wait. Then there is more."
+starts = {k: f(v) for k, v in {
+  "named": "Claude: " + one + "One", "bold name": "**Claude:** " + one + "One", "unfinished": one.strip()[:-1], "nothing behind it": one, "short": "Yes. It", "short then more": "Yes. It is on the board now. And",
+  "list": "Here are the three things:\\n1. The first of them\\n2. The", "no": "I looked, and the answer is no. But", "title": "It was Dr. Smith who wrote that one. He", "marks": "**You have three cards open.** One", "too long": "a" * 250 + ". And"}.items()}
+said = f(long)
+out = {"starts": starts, "rest": r(long, said), "joined": (said + " " + r(long, said)[0]) == whole(long)[0],
+  "all said": r(one, said), "changed": r("Something else was written here.", said)[0], "nothing said": r(long, "") == whole(long),
+  "past the end": r("One is here. Two is here. Three is here. Four is here.", "One is here. Two is here. Three is here. Four is here.")}
+with tempfile.TemporaryDirectory() as d:
+    (Path(d) / "config.yaml").write_text("webapp:\\n  public_url: https://beast.example.ts.net:8452\\n", encoding="utf-8")
+    c = TestClient(create_app(hermes_home=Path(d), webapp_url="http://127.0.0.1:9", ws_upstream_url="ws://127.0.0.1:9", voice_url="http://127.0.0.1:9", auth_checker=lambda r: True))
+    e = c.post("/jarvis-api/voice/tts", json={"text": one, "said": one.strip()})
+    out["voice not asked"] = [e.status_code, len(e.content), e.headers["x-jarvis-spoken-chars"]]
+print(json.dumps(out))
+`);
+  const s = 'You have three cards open today.';
+  assert.deepEqual(res, {
+    starts: { named: s, 'bold name': s, unfinished: '', 'nothing behind it': '', short: '', 'short then more': 'Yes. It is on the board now.', list: '', no: 'I looked, and the answer is no.', title: 'It was Dr. Smith who wrote that one.', marks: 'You have three cards open.', 'too long': '' },
+    rest: ['One of them is waiting for you. The rest can wait. Shall I go on?', 'Then there is more.'], joined: true,
+    'all said': ['', ''], 'voice not asked': [200, 0, '0'], changed: 'Something else was written here.', 'nothing said': true, 'past the end': ['Shall I go on?', 'Four is here.'],
+  });
+});
+
+test('jarvis gui: #321 the first sentence goes once, only to the device that asked, and never after Stop', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+${HUB_393}
+async def main(d):
+    hub, up, a, b = start(d)
+    out = {}
+    said = lambda p: [e["payload"] for e in p.events("jarvis.aside")]
+    async def turn(key, *steps, stop=False):
+        n, m = len(said(a)), len(said(b))
+        await call(hub, a, key, "prompt.submit", session_id="live-now", text="private words")
+        await up.say("message.start", "live-now")
+        if stop: await call(hub, a, key + "s", "session.interrupt", session_id="live-now")
+        for s in steps:
+            if s.startswith("mcp__"): await up.say("tool.start", "live-now", tool_id="t", name=s, args={})
+            else: await up.say("message.delta", "live-now", text=s)
+        await up.say("message.complete", "live-now", text="Claude: Done.")
+        out[key] = [said(a)[n:], said(b)[m:]]
+    await turn("plain", "Claude: You have three ", "cards open today.", " One is", " waiting for you now. Two are not. ")
+    await turn("long", "Claude: You have three cards open today. One is", " waiting. The rest", " can wait. And", " there is more. And more.")
+    await turn("unfinished", "You have three cards open")
+    await turn("next", " today. And here is another one. ")
+    await turn("after a look-up", "mcp__staple__list_cards", "You have three cards open today. One")
+    await turn("words first", "I'll look at the board for that. One moment", "mcp__staple__list_cards", "You have three cards open today. One")
+    await turn("stopped", "You have three cards open today. One", stop=True)
+    hub.upstream_task.cancel()
+    return out
+with tempfile.TemporaryDirectory() as d:
+    print(json.dumps(asyncio.run(main(d))))
+`);
+  const s = { text: 'You have three cards open today.', said: 'You have three cards open today.', start: true };
+  assert.deepEqual(res, {
+    plain: [[s], []], long: [[s, { text: 'One is waiting. The rest can wait.', said: 'You have three cards open today. One is waiting. The rest can wait.', start: true }], []], unfinished: [[], []], next: [[], []],   // nothing is carried over from the answer before
+    'after a look-up': [[{ text: 'Let me check the board.' }, s], []],
+    'words first': [[{ text: "I'll look at the board for that.", said: "I'll look at the board for that.", start: true }, s], []],
+    stopped: [[], []],
+  });
+});
+
+test('jarvis gui: #321 the answer follows its first sentence: no gap in the words, no overlap, and Stop ends both', async () => {
+  const first = 'Two today.', rest = 'One waits.', whole = `${first} ${rest}`;
+  const open = async (opts) => { const sound = madeUpSound(opts); const page = await openPage393({ sound }); page.sound = sound; page.event('message.start'); return page; };
+  const begin = (p) => { p.event('message.delta', { text: `Claude: ${first} One` }); p.event('jarvis.aside', { text: first, start: true }); };
+  const answer = (p, text = whole) => p.event('message.complete', { text: `Claude: ${text}` });
+  const note = (p) => p.$('threadWrap').children.find((c) => c.id === 'voiceNote');
+  const order = (p) => p.sound.played.filter((t, i, all) => t !== all[i - 1]);
+
+  const page = await open();
+  begin(page); await later(20);
+  assert.deepEqual(order(page), [first]);   // before the answer is finished
+  assert.equal(page.label(), 'Speaking…');
+  answer(page); await later(200);
+  assert.deepEqual(order(page), [first, rest]);
+  const at = page.sound.starts.map(([, t]) => t);
+  assert.ok(at[2] >= at[1] + 0.25, JSON.stringify(at));
+  assert.deepEqual(page.sound.cut, []);
+  assert.match(page.label(), /^Ready/);
+  assert.equal(note(page), undefined);
+
+  const quick = await open({ page: 'slow' });   // the whole answer is there before the first sentence made a sound: it still comes first
+  begin(quick); await later(20); answer(quick); await later(600);
+  assert.deepEqual(order(quick), [first, rest]);
+
+  const slow = await open({ voice: 'in two goes' });
+  begin(slow); await later(20); slow.sound.voice = 'on'; answer(slow); await later(300);
+  assert.deepEqual(order(slow), [first, rest]);
+  assert.deepEqual(slow.sound.cut, []);
+
+  const looked = await open();   // the look-up line, then the first sentence, then the rest
+  looked.event('jarvis.aside', { text: 'Let me check the board.' }); await later(20);
+  begin(looked); await later(20); answer(looked); await later(250);
+  assert.deepEqual(order(looked), ['Let me check the board.', first, rest]);
+
+  const long = await open();   // a long answer goes on before it's finished, and asks only at the end
+  begin(long); await later(20);
+  long.event('jarvis.aside', { text: rest, said: whole, start: true }); await later(100);
+  assert.deepEqual(order(long), [first, rest]);
+  answer(long, `${whole} Go on?`); await later(150);
+  assert.deepEqual(order(long), [first, rest, 'Go on?']);
+  assert.deepEqual(long.sound.cut, []);
+
+  const lost = await open({ voice: '502' });   // the first part failed, so the next doesn't start in the middle
+  begin(lost); await later(20); lost.sound.voice = 'on';
+  lost.event('jarvis.aside', { text: rest, said: whole, start: true }); await later(30);
+  assert.deepEqual(order(lost), []);
+  answer(lost); await later(150);
+  assert.deepEqual(order(lost), [whole]);
+
+  const only = await open();
+  begin(only); await later(20); answer(only, first); await later(650);
+  assert.deepEqual(order(only), [first]);
+  assert.equal(note(only), undefined);
+  assert.match(only.label(), /^Ready/);
+
+  const early = await open({ voice: 'long' });   // Stop while the answer is still being written
+  begin(early); await later(20);
+  await early.$('btnTalkStop').onclick();
+  assert.deepEqual(early.sound.cut, [first]);
+  answer(early); await later(100);
+  assert.deepEqual(order(early), [first]);
+  assert.match(early.label(), /^Stopped/);
+
+  const late = await open({ voice: 'in two goes' });   // Stop while the rest waits its turn
+  begin(late); await later(20); late.sound.voice = 'on'; answer(late); await later(10);
+  await late.$('btnTalkStop').onclick(); await later(250);
+  assert.deepEqual(order(late), [first]);
+  assert.match(late.label(), /^Stopped/);
+
+  for (const voice of ['refused', '502', 'unreachable', 'empty', 'part-way', 'cut short']) {
+    const p = await open({ voice });
+    if (voice === 'cut short') { p.event('jarvis.aside', { text: first.repeat(5), start: true }); } else begin(p);
+    await later(30); p.sound.voice = 'on'; answer(p); await later(300);
+    assert.equal(p.sound.played.at(-1), whole, voice);   // not heard properly, so the whole answer is said
+    assert.match(p.label(), /^Ready/, voice);
+    assert.equal(note(p), undefined, voice);
+  }
+  const off = await open();   // the voice goes after the first sentence
+  begin(off); await later(20); off.sound.voice = '502'; answer(off); await later(20);
+  assert.match(off.label(), /^Speaking/);   // the first sentence can still be heard
+  await later(600);
+  assert.match(off.label(), /^Ready/);
+  assert.match(note(off).textContent, /stopped part-way/);
+
+  const going = await open({ voice: 'in two goes' });   // the same, while the first sentence is still arriving
+  begin(going); await later(20); going.sound.voice = '502'; answer(going); await later(800);
+  assert.deepEqual(going.sound.played, [first, first]);
+  assert.match(note(going).textContent, /stopped part-way/);
 });
 
 // #404: JARVIS opens like an app, and two links: Talk and New chat

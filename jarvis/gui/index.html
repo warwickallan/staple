@@ -1048,7 +1048,7 @@
       return;
     }
     if (evtType === "jarvis.aside") {   // a look-up takes a while, so JARVIS says so instead of leaving a silence
-      if (app.voiceState === "thinking" && !app.stoppedTurn && !app.stopAsked) speakReply(payload.text, { full: true, aside: true });
+      if (app.voiceState === "thinking" && !app.stoppedTurn && !app.stopAsked) speakReply(payload.text, { full: true, aside: true, start: Boolean(payload.start), said: payload.said });
       return;
     }
     if (evtType === "turn.stopped") {   // Stop was accepted after being pressed on another open page
@@ -1920,10 +1920,11 @@
 
   // An aside is said while JARVIS is still working, so it leaves the state alone, and says nothing on the screen if it fails.
   // An answer lets an aside that can already be heard finish, and drops one that can't.
-  async function speakReply(text, { msgRef = null, full = false, aside = false } = {}) {
+  // With `start` the aside is the beginning of the answer itself: the answer always waits for it, then says only the rest.
+  async function speakReply(text, { msgRef = null, full = false, aside = false, start = false, said = text } = {}) {
     text = answerText(text).replace(/\*\*/g, "");
     if (!text) return;
-    const before = !aside && app.aside && app.aside.until && !app.aside.abort.signal.aborted ? app.aside : null;
+    const before = (!aside || start) && app.aside && (app.aside.start ? start || !full : app.aside.until) && !app.aside.abort.signal.aborted ? app.aside : null;
     app.aside = null;
     if (!before) {
       stopAudioNodes();
@@ -1933,7 +1934,7 @@
     app.audioAbort = abort;
     if (before) abort.signal.addEventListener("abort", () => before.abort.abort());   // Stop ends both
     let allRead = () => {};
-    const line = aside ? (app.aside = { abort, until: 0, read: new Promise((r) => { allRead = r; }) }) : null;
+    const line = aside ? (app.aside = { abort, start, said, whole: false, until: 0, read: new Promise((r) => { allRead = r; }) }) : null;
     if (!aside) {
       app.voiceState = "speaking";
       render();
@@ -1950,12 +1951,18 @@
       app.voiceState = "idle";
       render();
     };
+    const begun = before && before.start ? before : null;   // the first sentence, said while the rest was being written
+    const settle = () => {   // with no sound of its own left to wait for, the first sentence may still be playing
+      const wait = begun && app.audioCtx ? (begun.until - app.audioCtx.currentTime) * 1000 : 0;
+      if (wait > 0) setTimeout(() => finish(ending), wait);
+      else finish(ending);
+    };
 
     try {
       const res = await fetch("/jarvis-api/voice/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, full }),
+        body: JSON.stringify({ text, full, ...(begun && !start ? { said: begun.said } : {}) }),
         signal: abort.signal,
       });
       if (res.status === 401) return finish();   // signed out: that isn't the voice, and the page is on its way to sign in
@@ -1979,8 +1986,13 @@
       }
 
       if (before) {
-        await Promise.race([before.read, new Promise((r) => setTimeout(r, 2000))]);
+        await Promise.race([before.read, new Promise((r) => setTimeout(r, begun ? 30000 : 2000))]);
         if (abort.signal.aborted) return;
+        if (begun && !begun.whole) {   // it wasn't heard properly, so say the answer from the top
+          if (start) return;   // the finished answer does that
+          abort.abort();
+          return speakReply(text, { msgRef, full });
+        }
         before.abort.abort();   // no more of it: what has arrived still plays
       }
       const reader = res.body.getReader();
@@ -1990,7 +2002,7 @@
       while (true) {
         const { value, done } = await reader.read();
         if (done || abort.signal.aborted) break;
-        if (aside && !heard && app.voiceState !== "thinking") break;   // too late to be worth saying
+        if (aside && !heard && app.voiceState !== "thinking" && !(start && app.voiceState === "speaking")) break;   // too late to be worth saying
         if (!value || !value.length) continue;
         // The server passes on whatever the voice service sends, so its error page arrives here looking like sound.
         if (!heard && value.length > 15 && value.every((b) => b > 8 && b < 127)) throw new Error("words, not sound");
@@ -2017,6 +2029,7 @@
         src.start(startAt);
         nextTime = startAt + buf.duration;
         if (line) line.until = nextTime;
+        if (start && !heard) render();
         left += 1;
         app.activeAudioSources.push(src);
         heard += buf.duration;
@@ -2029,12 +2042,14 @@
       // If the voice fails part-way the server still ends the sound neatly, so go by length. Speech runs at about 15
       // characters a second; over 35 means a good part is missing. A cut nearer the end than that can't be told.
       const due = Math.min(Number(res.headers.get("X-Jarvis-Spoken-Chars")) || 0, (text.match(/[a-z0-9]/gi) || []).length) / 35;
-      const nothingToSay = !/[\p{L}\p{N}]/u.test(text);
-      if (heard ? heard < due : !nothingToSay) ending = { say: heard ? VOICE_CUT : VOICE_OFF };
-      if (!left) finish(ending);
+      const nothingToSay = begun && res.headers.get("X-Jarvis-Spoken-Chars") === "0" || !/[\p{L}\p{N}]/u.test(text);
+      if (heard ? heard < due : !nothingToSay) ending = { say: heard || begun ? VOICE_CUT : VOICE_OFF };
+      if (line) line.whole = heard > 0 && !ending;
+      if (!left) settle();
     } catch {
-      ending = { say: heard ? VOICE_CUT : VOICE_OFF };
-      if (!left) finish(ending);
+      if (begun) await begun.read;
+      ending = { say: heard || (begun && begun.whole) ? VOICE_CUT : VOICE_OFF };
+      if (!left) settle();
     } finally {
       allRead();
     }
@@ -2285,7 +2300,7 @@
     const captions = {
       idle: "Ready · tap Talk or type below",
       listening: "Listening… speak naturally",
-      thinking: app.step || (answerText((openAnswer() || {}).text, true) ? "Answering…" : "Thinking…"),
+      thinking: app.step || (app.aside && app.aside.start && app.audioCtx && app.aside.until > app.audioCtx.currentTime ? "Speaking…" : answerText((openAnswer() || {}).text, true) ? "Answering…" : "Thinking…"),
       speaking: `Speaking · ${app.voice}`,
       interrupted: "Stopped · waiting for you",
     };
