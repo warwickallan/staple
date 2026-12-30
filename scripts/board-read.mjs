@@ -46,9 +46,9 @@ export function readToken({ keyFile = null, env = process.env, readFile = readFi
 
 /** `--as <you>`: that agent's own key file, and the name the board gives whoever holds it. It is the first key the board accepts for this
  *  company, as an old key or another board's may lie beside it. When there is none it says why, and never the path or what a file holds. */
-export async function ownKey({ me, url, prefix, env = process.env, fetchImpl = fetch }) {
+export async function ownKey({ me, url, prefix, names = KEY_FILES, env = process.env, fetchImpl = fetch }) {
   if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(me ?? '')) throw new Error('--as takes your own name, as your folder has it: letters, numbers and dashes only.');
-  const root = String(env.STAPLE_AGENT_ROOT ?? '').trim() || DEFAULT_AGENT_ROOT, files = KEY_FILES.map(f => join(root, me, f)).filter(f => existsSync(f));
+  const root = String(env.STAPLE_AGENT_ROOT ?? '').trim() || DEFAULT_AGENT_ROOT, files = names.map(f => join(root, me, f)).filter(f => existsSync(f));
   if (!files.length) throw new Error(`${me} has no board key for Staple in its own folder. Ask Mack for one.`);
   const others = new Set();   // boards a key here does work for
   for (const file of files) {

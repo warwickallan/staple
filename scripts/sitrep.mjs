@@ -30,6 +30,10 @@ const UNREAD_REPOS = ['FusionOSv2/cap', 'FusionOSv2/commercial'];
 const SETTLED = /^[\s*_>]*(?:already answered|no longer needed)[\s*_]*:[\s*_]*/i;
 /** Read straight from the repo, so a merge puts it in use. Everything else outside the app (JARVIS, Honey Badger) is installed by hand. */
 const FROM_REPO = /^(?:scripts|docs|skills|\.github)\/|\.md$|\.test\.[cm]?[jt]sx?$/;
+/** Commercial has its own board. An agent with a seat there keeps that key here, in its own folder. */
+const COMMERCIAL = { prefix: 'COM', names: ['commercial/claim-response.json', 'commercial/com-key.json'] };
+/** A Commercial card nothing is read from while its test is being marked (Marley, 30 Dec 2026). */
+const CLOSED_CARDS = new Set(['COM-38']);
 const ORDER = /^- \*\*((?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth) in the order\b.*?)\*\*\s*(.*)$/;
 
 const flat = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -89,8 +93,35 @@ export function waitsOn(card, comments, nameOf) {
   return on.length ? { who: null, why: `waits for ${on.map(b => b.identifier).join(', ')}` } : null;
 }
 
+/** STA-436: the questions waiting for Warwick on Commercial's board, read with the asking agent's own seat there. Only its questions, not its cards. */
+export async function commercialQuestions({ get, prefix, origin }) {
+  const { companyId } = await get('/agents/me') ?? {};
+  if (!companyId) throw new Error('the board didn\'t say whose key this is');
+  const co = `/companies/${encodeURIComponent(companyId)}`, page = (kind, id) => `${origin}/${prefix}/${kind}/${encodeURIComponent(id)}`;
+  const [people, pending, asked] = await Promise.all([get(`${co}/agents`), get(`${co}/approvals?status=pending`), get(`${co}/owner-questions`)]);
+  const names = new Map(list(people, 'the board').map(a => [a.id, a.name])), cap = (...words) => /\bcap\b/i.test(words.join(' '));
+  const owed = [], settled = []; let closed = 0;
+  await Promise.all(list(pending, 'the board').map(async (a) => {
+    // Which card it is on comes first: nothing from a closed card is read or shown.
+    const cards = list(await get(`/approvals/${encodeURIComponent(a.id)}/issues`), 'the board');
+    if (cards.some(c => CLOSED_CARDS.has(c.identifier))) { closed++; return; }
+    const title = flat(a.payload?.title ?? a.payload?.name ?? a.type), quiet = cap(title, ...cards.map(c => c.title));
+    const line = { text: `Commercial: ${quiet ? 'a CAP question' : clip(title)}`, link: page('approvals', a.id), facts: [cards[0]?.identifier, names.get(a.requestedByAgentId) && `asked by ${names.get(a.requestedByAgentId)}`, `since ${when(a.createdAt)}`] };
+    let notes;
+    try { notes = list(await get(`/approvals/${encodeURIComponent(a.id)}/comments`), 'the board'); } catch { owed.push({ ...line, facts: [...line.facts, 'its later notes couldn\'t be read'] }); return; }
+    const { note, settled: over } = settledBy(a.requestedByAgentId, notes);
+    if (over) settled.push({ ...line, facts: [cards[0]?.identifier, quiet ? null : `"${clip(note.body)}"`, `said by ${names.get(note.authorAgentId) ?? 'whoever asked'}, in a note on the question`, when(note.createdAt)] });
+    else owed.push(note ? { ...line, facts: [...line.facts, `has a later note, ${when(note.createdAt)}: look`] } : line);
+  }));
+  for (const q of list(asked?.questions, 'the board').filter(q => q.state === 'open')) {
+    if (CLOSED_CARDS.has(q.card)) { closed++; continue; }
+    owed.push({ text: `Commercial: ${cap(q.question, q.cardTitle) ? 'a CAP question' : clip(q.question)}`, link: page('issues', q.card), facts: [q.card, q.askedBy?.name && `asked by ${q.askedBy.name}`, `since ${when(q.askedAt)}`] });
+  }
+  return { owed, settled, closed };
+}
+
 /** Every answer, each part read on its own, so one that fails is named and the rest still stand. */
-export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), since = null, now = Date.now }) {
+export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), commercial = null, since = null, now = Date.now }) {
   const { boardReader, githubReader, panel, londonMidnight } = cockpit, started = now();
   const from = since ?? +londonMidnight(+londonMidnight(started) - HOUR);   // the start of yesterday, in London
   const page = (id) => `${new URL(settings.board.url).origin}/${settings.board.prefix}/issues/${id}`;
@@ -144,7 +175,11 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), si
   const answered = { title: 'Answered already, though the board still shows it waiting', lines: [], unknown: [] };
   const owed = await part('Waiting on Warwick', async (unknown) => {
     const { items: listed, notRead } = await waiting, { nameOf } = await common;
-    unknown.push(...notRead);
+    const theirs = commercial && await commercialQuestions(commercial).catch((e) => ({ failed: e.message }));
+    // The cockpit's own reader never reads that board, and says so. That line stays unless it has just been read here.
+    unknown.push(...notRead.filter(u => !theirs || !/^The Commercial board can't be read/.test(u)));
+    if (theirs?.failed) unknown.push(`Commercial's questions: ${theirs.failed}`);
+    else if (theirs) unknown.push(`Commercial: only its questions were read, ${theirs.owed.length} waiting for Warwick${theirs.closed ? `, and ${theirs.closed} more on a card that is closed to this report` : ''}. Its blocked cards were not.`);
     const inReview = await reviews.catch((e) => { unknown.push(`Cards in review: ${e.message}`); return []; });
     const items = [...listed, ...inReview.filter(r => r.his).map(({ c, on, cap }) => ({ id: c.id, kind: 'review', title: cap ? 'A CAP card needs you' : c.title, why: cap ? null : on?.why, who: nameOf(c.assigneeAgentId), card: c.identifier, link: page(c.identifier) }))];
     const asked = new Map(items.filter(i => i.kind === 'approval').map(i => [i.id, i])), folded = new Map(), fold = (id, fact) => folded.set(id, [...(folded.get(id) ?? []), fact]);
@@ -191,7 +226,8 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), si
     for (const l of owes) if (shares(l)) l.into.forEach(id => fold(id, l.words)); else if (l.alone) l.facts.push(l.alone);
     // A card blocked only on questions that are in this list is one thing to do, not two.
     for (const l of owes) if (folded.has(l.id)) l.facts.push(...folded.get(l.id));
-    return owes.filter(l => !shares(l));
+    answered.lines.push(...theirs?.settled ?? []);
+    return [...owes.filter(l => !shares(l)), ...theirs?.owed ?? []];
   });
   answered.at = owed.at;
   if (!owed.lines) { answered.lines = null; answered.unknown = [...owed.unknown]; }
@@ -240,14 +276,14 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), si
   });
 
   const blocked = part('Blocked on somebody else', async () => {
-    const { cards, isCap, nameOf } = await common, { items } = await waiting;
+    const { cards, isCap, nameOf } = await common, { items } = await waiting, asks = new Set(items.filter(i => i.kind === 'approval').flatMap(i => [i.card, ...(i.also ?? []).map(a => a.card)]));
     const above = new Set(items.filter(i => i.kind === 'blocked').flatMap(i => [i.card, ...(i.also ?? []).map(a => a.card)]));
     return Promise.all((await cards('blocked')).filter(c => !above.has(c.identifier)).map(async (c) => {
       const line = (cap, ...facts) => ({ text: `${c.identifier} ${cap ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [nameOf(c.assigneeAgentId) && `held by ${nameOf(c.assigneeAgentId)}`, ...facts] });
       try {
         const whole = { ...c, ...await get(`/issues/${encodeURIComponent(c.id)}`) }, on = waitsOn(whole, list(await get(`/issues/${encodeURIComponent(c.id)}/comments`), 'the board'), nameOf);
         const cap = isCap(c, on?.why);
-        return line(cap, on ? [on.who && `waits on ${on.who}`, !cap && clip(on.why)].filter(Boolean).join(': ') || 'waits on somebody' : 'DOESN\'T SAY on whom');
+        return line(cap, on ? [on.who && `waits on ${on.who}`, !cap && clip(on.why)].filter(Boolean).join(': ') || 'waits on somebody' : asks.has(c.identifier) ? null : 'DOESN\'T SAY on whom', asks.has(c.identifier) && 'a question on it waits on Warwick, above');
       } catch { return line(isCap(c), 'on whom: unknown (it couldn\'t be read)'); }
     }));
   });
@@ -314,7 +350,10 @@ export async function main(argv, { say = console.log, now = Date.now, load = asy
   let settings, cockpit;
   try { settings = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')); cockpit = await load(dir); } catch { throw new Error('the cockpit\'s readers can\'t be loaded, so there is no sitrep. This runs on the HP, where the cockpit is.'); }
   const url = parseBoardUrl(settings.board.url), { prefix } = settings.board, keyFile = flags.key ?? (await ownKey({ me: flags.as, url, prefix })).keyFile, get = boardGet({ url, token: readToken({ keyFile }) });
-  say(print(await sitrep({ gh: ghFor(flags.as), cockpit, settings: { board: { url, prefix } }, keyFile, get, since, now, ...deps }), now()));
+  // No seat there is no fault: the answer then says the Commercial board wasn't read.
+  const seat = flags.as && await ownKey({ me: flags.as, url, ...COMMERCIAL }).catch(() => null);
+  const commercial = seat ? { get: boardGet({ url, token: readToken(seat) }), prefix: COMMERCIAL.prefix, origin: new URL(url).origin } : null;
+  say(print(await sitrep({ gh: ghFor(flags.as), commercial, cockpit, settings: { board: { url, prefix } }, keyFile, get, since, now, ...deps }), now()));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
