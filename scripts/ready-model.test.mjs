@@ -308,7 +308,9 @@ test('a bigger model is not loaded until the voice and ears have left, and the r
 });
 
 test('a bigger model that never gets the room is refused with the reason, and the ready one comes back', async (t) => {
-  const x = await withVoice(t, { times: { wait: 1 } }), r = await x.call(CODER);
+  const x = await withVoice(t, { times: { wait: 6 } }), pending = x.call(CODER);
+  await x.until(() => /voice and ears/.test(x.gate.card.show().reason ?? ''));
+  const r = await pending;
   assert.equal(r.status, 503); assert.match((await r.json()).error, /voice and ears/);
   assert.equal(x.o.loadsOf(CODER), 0); await x.ready();
 });
@@ -553,6 +555,7 @@ test("the gate's doors: turns are for jobs here that send JSON, managing needs t
   assert.equal(await code('/api/pull', { method: 'POST', headers: key, body: '{"model":"a"}' }), 200);
   assert.equal(await code('/api/delete', { method: 'DELETE', headers: key }), 403);
   x.config.allow_local = false; assert.equal((await x.call(CODER)).status, 403);
+  await x.gate.log.written();
   const log = fs.readdirSync(x.at('log')).map((f) => fs.readFileSync(path.join(x.at('log'), f), 'utf8')).join('');
   assert.match(log, /POST \/api\/pull 200/);
 });
