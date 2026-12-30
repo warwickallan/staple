@@ -109,6 +109,15 @@ def step_line(tool_name: str, failed: bool = False, result: Any = None) -> str:
     return "Choosing how to find out" if t.startswith("tool_") else "Working on it"
 
 
+def aside_line(tool_name: str) -> str:
+    """What JARVIS says aloud before a look-up that takes a while. Fixed words: nothing it was asked, nothing it found."""
+    t = str(tool_name or "").strip().lower()
+    if is_brain_tool_name(t):
+        name = brain_name_for_tool(t)
+        return f"Let me check {'your Brain' if name.startswith('Warwick') else 'the Brain' if name == 'Brain' else name}."
+    return "Let me check the board." if t.startswith("mcp__staple__") else ""
+
+
 def step_failed(result: Any, is_error: bool = False) -> bool:
     """Hermes sends no failure flag with a finished step, so it's read from the result's own error fields, never from its words."""
     if is_error:
@@ -1020,6 +1029,7 @@ class _SharedScreenHub:
         self.pending_futures: dict[int, asyncio.Future] = {}
         self.next_uid: int = 1
         self.last_prompt_ws: WebSocket | None = None
+        self.turn_aside: bool = False   # JARVIS has said it is looking something up, once for each answer
         self.turn_in_flight: bool = False
         self.inflight_user_text: str = ""
         self.turn_brain_sources: list[dict[str, str]] = []
@@ -1194,6 +1204,15 @@ class _SharedScreenHub:
                     self._adopt_meta(params)
                     self._adopt_meta(payload)
                     sid = str(params.get("session_id") or self.live_session_id)
+                    if evt_type in ("tool.generating", "tool.start") and not self.turn_aside and not self.turn_stopped:   # whichever comes first
+                        aside = aside_line(payload.get("name") or payload.get("tool_name") or "")
+                        if aside and self.last_prompt_ws in self.clients:   # only the device that asked, as with the answer
+                            self.turn_aside = True
+                            try:
+                                await self.last_prompt_ws.send_text(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                                    "type": "jarvis.aside", "session_id": self.live_session_id, "payload": {"text": aside}}}))
+                            except Exception:
+                                pass
                     if evt_type in ("tool.start", "tool.complete"):
                         t_name = str(payload.get("name") or payload.get("tool_name") or "")
                         t_result = payload.get("result") if payload.get("result") is not None else payload.get("result_text")
@@ -1216,6 +1235,7 @@ class _SharedScreenHub:
                     elif evt_type in ("message.complete", "turn.error", "session.reset"):
                         self.turn_in_flight = False
                         self.turn_stopped = False
+                        self.turn_aside = False
                         self.inflight_user_text = ""
                     if evt_type == "message.complete":
                         attached_srcs = _dedupe_brain_sources(self.turn_brain_sources)
@@ -1483,6 +1503,7 @@ class _SharedScreenHub:
                 self.turn_brain_sources = []
                 self.turn_brain_names = []
                 self.turn_stopped = False
+                self.turn_aside = False
             self.last_prompt_ws = client_ws
             await self.broadcast_event(
                 "user.message",

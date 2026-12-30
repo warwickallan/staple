@@ -4072,7 +4072,7 @@ test('jarvis gui: #393 one plain line says what JARVIS is doing, and goes when i
 // resume() never finishes) or 'slow' (allowed, but takes 300 ms). `voice` is what the server sends back for speech.
 function madeUpSound({ page = 'touched', voice = 'on' } = {}) {
   const played = [], asked = [];
-  const s = { page, voice, played, asked, navigator: { userActivation: { get hasBeenActive() { return s.page === 'touched'; } } } };
+  const s = { page, voice, played, asked, starts: [], cut: [], navigator: { userActivation: { get hasBeenActive() { return s.page === 'touched'; } } } };
   s.AudioContext = class {
     state = 'suspended'; currentTime = 0; destination = {};
     resume() {
@@ -4081,7 +4081,7 @@ function madeUpSound({ page = 'touched', voice = 'on' } = {}) {
     }
     createBuffer(_, n) { const data = new Float32Array(n); return { duration: n / 24000, getChannelData: () => data }; }
     createBufferSource() {
-      const src = { connect() {}, stop: () => src.onended?.(), start: () => { played.push(src.said); setTimeout(() => src.onended?.(), 60); } };
+      const src = { connect() {}, stop: () => { s.cut.push(src.said); src.onended?.(); }, start: (at) => { played.push(src.said); s.starts.push([src.said, at]); setTimeout(() => src.onended?.(), 60); } };
       src.said = s.now;
       return src;
     }
@@ -4094,7 +4094,7 @@ function madeUpSound({ page = 'touched', voice = 'on' } = {}) {
     if (s.voice === '502') return { ...head, ok: false, status: 502 };
     if (s.voice === 'unreachable') throw new TypeError('Failed to fetch SECRETDETAIL');
     const pcm = new Uint8Array(12000).map((_, i) => (i * 37) % 251);
-    const parts = { on: [pcm, pcm], refused: ['break'], empty: [], 'error page': [words('{"detail":"SECRETDETAIL"}')], 'part-way': [pcm, 'break'], 'cut short': [pcm], 'slow part-way': [pcm, 'wait', 'break'], long: [pcm, 'hold'] }[s.voice].slice();
+    const parts = { on: [pcm, pcm], refused: ['break'], empty: [], 'error page': [words('{"detail":"SECRETDETAIL"}')], 'part-way': [pcm, 'break'], 'cut short': [pcm], 'slow part-way': [pcm, 'wait', 'break'], long: [pcm, 'hold'], silent: ['hold'], 'in two goes': [pcm, 'wait', pcm] }[s.voice].slice();
     return { ...head, body: { getReader: () => ({ read: async () => {
       if (signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
       if (parts[0] === 'wait') { parts.shift(); await new Promise((r) => setTimeout(r, 120)); }
@@ -4213,6 +4213,141 @@ test('jarvis gui: #399 speech that works, and speech Warwick stops, show no line
   await later(100);
   assert.equal(page.sound.played.at(-1), 'The next one.');
   assert.equal(page.note(), undefined);
+});
+
+// #321: a look-up takes seconds, so JARVIS says it is looking instead of leaving a silence
+test('jarvis gui: #321 the first look-up in an answer is said once, in fixed words, and only on the device that asked', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+${HUB_393}
+async def main(d):
+    hub, up, a, b = start(d)
+    out = {}
+    said = lambda p: [e["payload"] for e in p.events("jarvis.aside")]
+    async def turn(key, *steps, ask=True, stop=False):
+        n, m = len(said(a)), len(said(b))
+        if ask: await call(hub, a, key, "prompt.submit", session_id="live-now", text="private words")
+        await up.say("message.start", "live-now")
+        if stop: await call(hub, a, key + "s", "session.interrupt", session_id="live-now")
+        for kind, name in steps: await up.say(kind, "live-now", tool_id="t", name=name, args={"question": "private words"})
+        await up.say("message.complete", "live-now", text="Claude: Done.")
+        out[key] = [said(a)[n:], said(b)[m:]]
+    await up.say("tool.start", "live-now", name="mcp__staple__list_cards")
+    out["nobody asked"] = [said(a), said(b)]
+    await turn("early", ("tool.generating", "mcp__warwick_brain__ask"), ("tool.start", "mcp__warwick_brain__ask"), ("tool.start", "mcp__staple__list_cards"))
+    n = len(said(a)); await call(hub, a, "g", "prompt.submit", session_id="live-now", text="x"); await up.say("tool.generating", "live-now", name="mcp__staple__sitrep")
+    out["before it starts"] = said(a)[n:]
+    await up.say("message.complete", "live-now", text="Claude: Done.")
+    await turn("again", ("tool.start", "mcp__staple__read_card"))
+    await turn("other", ("tool.start", "tool_search"), ("tool.start", "memory"), ("tool.start", "mcp__staple_brain__ask"))
+    await turn("plain")
+    await turn("stopped", ("tool.start", "mcp__staple__read_card"), stop=True)
+    hub.clients.discard(a)
+    await turn("left", ("tool.start", "mcp__staple__read_card"), ask=False)
+    hub.upstream_task.cancel()
+    return out
+with tempfile.TemporaryDirectory() as d:
+    print(json.dumps(asyncio.run(main(d))))
+`);
+  assert.deepEqual(res, {
+    'nobody asked': [[], []],
+    'before it starts': [{ text: 'Let me check the board.' }],
+    early: [[{ text: 'Let me check your Brain.' }], []],
+    again: [[{ text: 'Let me check the board.' }], []],
+    other: [[{ text: "Let me check Staple's Brain." }], []],
+    plain: [[], []], stopped: [[], []], left: [[], []],
+  });
+});
+
+test('jarvis gui: #321 the looking-it-up line never cuts into the answer, holds it up, or outlives Stop', async () => {
+  const line = 'Let me check the board.';
+  const open = async (opts) => { const sound = madeUpSound(opts); const page = await openPage393({ sound }); page.sound = sound; page.event('message.start'); return page; };
+  const aside = (p) => p.event('jarvis.aside', { text: line });
+  const answer = (p) => p.event('message.complete', { text: 'Claude: Three cards.' });
+  const note = (p) => p.$('threadWrap').children.find((c) => c.id === 'voiceNote');
+
+  const page = await open();
+  page.event('jarvis.step', { text: 'Looking at the board', failed: false });
+  aside(page);
+  await later(20);
+  assert.deepEqual(page.sound.played, [line, line]);
+  assert.equal(page.label(), 'Looking at the board…');   // still working, and Stop still stops the work
+  answer(page);   // while the line can still be heard
+  await later(200);
+  assert.deepEqual(page.sound.cut, []);
+  const [, last, first] = page.sound.starts;
+  assert.ok(first[0] === 'Three cards.' && first[1] >= last[1] + 0.25, JSON.stringify(page.sound.starts));   // after it, not over it
+  assert.match(page.label(), /^Ready/);
+  assert.doesNotMatch(page.thread(), /Let me check/);   // said, never written into the chat
+
+  const quick = await open({ page: 'slow' });   // the answer is there before the line made a sound
+  aside(quick); await later(20); answer(quick);
+  await later(500);
+  assert.deepEqual([...new Set(quick.sound.played)], ['Three cards.']);
+
+  const stop = await open({ voice: 'long' });
+  aside(stop); await later(20);
+  await stop.$('btnTalkStop').onclick();
+  assert.deepEqual(stop.sound.cut, [line]);
+  aside(stop); await later(30);
+  assert.deepEqual(stop.sound.asked, [line]);   // a late one means nothing once it's stopped
+  assert.match(stop.label(), /^Stopped/);
+
+  const both = await open();   // Stop while the answer waits for the line
+  aside(both); await later(20); answer(both);
+  await both.$('btnTalkStop').onclick();
+  await later(150);
+  assert.ok(!both.sound.played.includes('Three cards.'));
+  assert.match(both.label(), /^Stopped/);
+
+  const arriving = await open({ voice: 'in two goes' });   // the rest of the line is still on its way: the answer waits for it
+  aside(arriving); await later(20); arriving.sound.voice = 'on'; answer(arriving);
+  await later(300);
+  const at = arriving.sound.starts.map(([, t]) => t);   // the line's two pieces, a gap, then the answer's two
+  assert.equal(at.length, 4);
+  assert.ok(at.every((t, i) => !i || t >= at[i - 1] + 0.249) && at[2] > at[1] + 0.39, JSON.stringify(at));
+
+  const halfway = await open({ voice: 'in two goes' });
+  aside(halfway); await later(20); halfway.sound.voice = 'on'; answer(halfway); await later(10);
+  await halfway.$('btnTalkStop').onclick();
+  await later(250);
+  assert.deepEqual(halfway.sound.played, [line]);   // Stop ends the line and the answer behind it
+
+  const never = await open({ voice: 'silent' });
+  aside(never); await later(20); never.sound.voice = 'on'; answer(never);
+  await later(60);
+  assert.deepEqual(never.sound.played, ['Three cards.', 'Three cards.']);   // no waiting for a line nobody has heard
+
+  const slow = await open();   // the line ends before the answer's sound begins
+  aside(slow); await later(20);
+  const say = slow.sound.answer;
+  slow.sound.answer = async (...a) => { await later(200); return say(...a); };
+  answer(slow); await later(120);
+  assert.match(slow.label(), /^Speaking/);
+  await later(250);
+  assert.match(slow.label(), /^Ready/);
+
+  const failed = await open({ page: 'slow' });
+  aside(failed); await later(20);
+  failed.event('error', { message: 'No' });
+  await later(450);
+  assert.deepEqual(failed.sound.played, []);   // too late to be worth saying
+
+  for (const voice of ['refused', '502', 'unreachable', 'empty', 'part-way']) {
+    const p = await open({ voice });
+    aside(p); await later(30);
+    assert.equal(p.label(), 'Thinking…', voice);
+    assert.equal(note(p), undefined, voice);
+    p.sound.voice = 'on';
+    answer(p); await later(250);
+    assert.ok(p.sound.played.includes('Three cards.'), voice);
+    assert.match(p.label(), /^Ready/, voice);
+    assert.equal(note(p), undefined, voice);
+  }
+  const off = await open();   // the line was fine, then the voice went
+  aside(off); await later(20); off.sound.voice = '502'; answer(off);
+  await later(150);
+  assert.match(off.label(), /^Ready/);
+  assert.match(note(off).textContent, /voice is off/);
 });
 
 // #404: JARVIS opens like an app, and two links: Talk and New chat

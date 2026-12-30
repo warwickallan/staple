@@ -68,6 +68,8 @@ If the gate says `loading` or `unknown`, or something doesn't answer, the page a
 Way back: put the previous `server.py` back in both folders and restart both services.
 
 ## How long each spoken line took
+When an answer needs the Brain or the board, JARVIS says so aloud first ("Let me check your Brain."), once an answer and only on the device that asked. The words are fixed in `aside_line` in `gui/server.py`, and never appear in the chat. The answer waits for that line to end, and Stop ends both. Way back: `aside_line` returning `""`.
+
 The screen adds one record for each line it is asked to speak: `{"at": "2026-12-27T09:14:02Z", "first_s": 0.71, "total_s": 2.3, "result": "ok"}`. Times and result only: no words, chat names or ids. It's `voice-times.jsonl` in the screen's own `plugin-data` folder, under the Hermes home the screen is started with (`--hermes-home` or `JARVIS_HERMES_HOME`).
 - `at`: when the line was asked for (UTC). `first_s`: seconds from then to the first sound leaving the Beast, or `null` if there was none. `total_s`: seconds until it ended.
 - `result`: `ok`; `failed` (the voice refused, broke or was cut short); or `stopped` (the page left first: Stop, a newer line, or a browser holding its sound back). A line stopped before any sound is still written.

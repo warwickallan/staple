@@ -633,6 +633,7 @@
     step: "",         // what JARVIS is doing, until it answers
     mediaRecorder: null,
     audioAbort: null,
+    aside: null,      // the "let me check" line, while it may still be sounding
     audioCtx: null,
     activeAudioSources: [],
     link: (/^\?open=(talk|new)$/.exec(location.search || "") || [])[1] || "",   // a home-screen link still to be acted on. Nothing else in the address counts
@@ -1044,6 +1045,10 @@
       if (app.voiceState !== "thinking" || app.stoppedTurn || app.stopAsked) return;
       app.step = payload.failed ? payload.text : `${payload.text}…`;
       render();
+      return;
+    }
+    if (evtType === "jarvis.aside") {   // a look-up takes a while, so JARVIS says so instead of leaving a silence
+      if (app.voiceState === "thinking" && !app.stoppedTurn && !app.stopAsked) speakReply(payload.text, { full: true, aside: true });
       return;
     }
     if (evtType === "turn.stopped") {   // Stop was accepted after being pressed on another open page
@@ -1913,23 +1918,33 @@
     return ctx.state === "running";
   }
 
-  async function speakReply(text, { msgRef = null, full = false } = {}) {
+  // An aside is said while JARVIS is still working, so it leaves the state alone, and says nothing on the screen if it fails.
+  // An answer lets an aside that can already be heard finish, and drops one that can't.
+  async function speakReply(text, { msgRef = null, full = false, aside = false } = {}) {
     text = answerText(text).replace(/\*\*/g, "");
     if (!text) return;
-    stopAudioNodes();
-    if (app.audioAbort) {
-      app.audioAbort.abort();
-      app.audioAbort = null;
+    const before = !aside && app.aside && app.aside.until && !app.aside.abort.signal.aborted ? app.aside : null;
+    app.aside = null;
+    if (!before) {
+      stopAudioNodes();
+      if (app.audioAbort) app.audioAbort.abort();
     }
     const abort = new AbortController();
     app.audioAbort = abort;
-    app.voiceState = "speaking";
-    render();
+    if (before) abort.signal.addEventListener("abort", () => before.abort.abort());   // Stop ends both
+    let allRead = () => {};
+    const line = aside ? (app.aside = { abort, until: 0, read: new Promise((r) => { allRead = r; }) }) : null;
+    if (!aside) {
+      app.voiceState = "speaking";
+      render();
+    }
     const chat = app.freshChats;
     const after = lastSaid();
     let heard = 0;   // seconds of sound so far
+    let left = 0;   // pieces of this line still to play
     let ending = null;   // what to say once the sound that did arrive has been played
     const finish = (note) => {
+      if (aside) return;
       if (abort.signal.aborted || (app.voiceState !== "speaking" && app.voiceState !== "idle")) return;   // something newer is going on
       if (note && chat === app.freshChats && after === lastSaid()) app.voiceNote = { ...note, after };
       app.voiceState = "idle";
@@ -1953,8 +1968,7 @@
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) {
-        app.voiceState = "idle";
-        render();
+        finish();
         return;
       }
       if (!app.audioCtx) app.audioCtx = new AudioCtx({ sampleRate: 24000 });
@@ -1964,13 +1978,19 @@
         return;
       }
 
+      if (before) {
+        await Promise.race([before.read, new Promise((r) => setTimeout(r, 2000))]);
+        if (abort.signal.aborted) return;
+        before.abort.abort();   // no more of it: what has arrived still plays
+      }
       const reader = res.body.getReader();
       let leftover = new Uint8Array(0);
-      let nextTime = app.audioCtx.currentTime + 0.03;
+      let nextTime = Math.max(app.audioCtx.currentTime + 0.03, before ? before.until + 0.15 : 0);
 
       while (true) {
         const { value, done } = await reader.read();
         if (done || abort.signal.aborted) break;
+        if (aside && !heard && app.voiceState !== "thinking") break;   // too late to be worth saying
         if (!value || !value.length) continue;
         // The server passes on whatever the voice service sends, so its error page arrives here looking like sound.
         if (!heard && value.length > 15 && value.every((b) => b > 8 && b < 127)) throw new Error("words, not sound");
@@ -1996,11 +2016,14 @@
         const startAt = Math.max(app.audioCtx.currentTime, nextTime);
         src.start(startAt);
         nextTime = startAt + buf.duration;
+        if (line) line.until = nextTime;
+        left += 1;
         app.activeAudioSources.push(src);
         heard += buf.duration;
         src.onended = () => {
           app.activeAudioSources = app.activeAudioSources.filter((s) => s !== src);
-          if (!app.activeAudioSources.length && app.voiceState === "speaking") finish(ending);
+          left -= 1;
+          if (!left && app.voiceState === "speaking") finish(ending);
         };
       }
       // If the voice fails part-way the server still ends the sound neatly, so go by length. Speech runs at about 15
@@ -2008,10 +2031,12 @@
       const due = Math.min(Number(res.headers.get("X-Jarvis-Spoken-Chars")) || 0, (text.match(/[a-z0-9]/gi) || []).length) / 35;
       const nothingToSay = !/[\p{L}\p{N}]/u.test(text);
       if (heard ? heard < due : !nothingToSay) ending = { say: heard ? VOICE_CUT : VOICE_OFF };
-      if (!app.activeAudioSources.length) finish(ending);
+      if (!left) finish(ending);
     } catch {
       ending = { say: heard ? VOICE_CUT : VOICE_OFF };
-      if (!app.activeAudioSources.length) finish(ending);
+      if (!left) finish(ending);
+    } finally {
+      allRead();
     }
   }
 
