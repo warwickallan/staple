@@ -43,6 +43,7 @@ from character import load_character_state, set_dial  # noqa: E402
 from usage_report import build_daily_report  # noqa: E402
 from voice_client import first_sentence, next_sentences, speech_after, summarize_for_speech  # noqa: E402
 import waiting_questions  # noqa: E402
+from gui.crumpet_relay import KEY_MIN, CrumpetRelay  # noqa: E402
 
 # The only two links the screen takes (#404), matched whole: nothing else in an address is ever passed on.
 OPEN_LINKS = {"open=talk": "?open=talk", "open=new": "?open=new"}
@@ -1044,6 +1045,7 @@ class _SharedScreenHub:
         self.rpc_sids: dict[int, str] = {}
         self.open_chat: Callable[[str], dict[str, Any] | None] | None = None
         self.is_empty: Callable[[str], bool] | None = None
+        self.crumpet: CrumpetRelay | None = None   # only when its key is set
 
     def _move_to(self, session_id: str) -> None:
         """Another chat is now the shared one. Nothing known about the last one may be taken for this one's."""
@@ -1359,6 +1361,13 @@ class _SharedScreenHub:
         })
         await self.broadcast_raw(frame, skip=skip)
 
+    async def send_event(self, ws: WebSocket | None, evt_type: str, payload: dict[str, Any]) -> None:
+        if ws in self.clients:
+            try:
+                await ws.send_text(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": evt_type, "session_id": self.live_session_id, "payload": payload}}))
+            except Exception:
+                pass
+
     async def replay_since(self, client_ws: WebSocket, after_seq: int) -> None:
         for ev in list(self.recent_events):
             if ev["seq"] > after_seq:
@@ -1393,6 +1402,14 @@ class _SharedScreenHub:
 
         method = msg.get("method")
         orig_id = msg.get("id")
+        if str(method).startswith("crumpet."):   # never passed on to Hermes, whether or not it's set up
+            if self.crumpet is None:
+                await self.send_event(client_ws, "crumpet.state", {"gone": True})
+                why = "Crumpet isn't set up on this screen."
+            else:
+                why = await self.crumpet.handle(client_ws, method, msg.get("params"))
+            await client_ws.send_text(json.dumps({"jsonrpc": "2.0", "id": orig_id, **({"error": {"code": 4090, "message": why}} if why else {"result": {"ok": True}})}))
+            return
         params = dict(msg.get("params") or {})
 
         if method in ("session.create", "session.resume"):
@@ -1494,6 +1511,10 @@ class _SharedScreenHub:
                     "jsonrpc": "2.0", "id": orig_id,
                     "error": {"code": 4091, "message": "Another chat was opened on your other device, so this wasn't sent."},
                 }))
+            return
+
+        if method == "prompt.submit" and self.crumpet is not None and self.crumpet.on:   # said on a page that hadn't heard yet
+            await client_ws.send_text(json.dumps({"jsonrpc": "2.0", "id": orig_id, "error": {"code": 4090, "message": "The screen is switched to Crumpet, so this wasn't sent to JARVIS."}}))
             return
 
         if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress", "session.mutate", "session.stats", "session.account_usage"):
@@ -1660,6 +1681,7 @@ def create_app(
     voice_url: str = "http://127.0.0.1:8463/v1",
     ears_url: str = "http://127.0.0.1:8464/v1",
     card_url: str | None = None,
+    relay_key: str | None = None,
     board_caller: Callable[[str, dict[str, Any]], Any] | None = None,
     auth_checker: Callable[[Request], bool | Awaitable[bool]] | None = None,
 ) -> FastAPI:
@@ -1675,6 +1697,10 @@ def create_app(
     hub.is_empty = lambda chat_id: _chat_is_empty(home, chat_id)
     hub.on_shortened = lambda stored_id, at: _remember_shortened(home, stored_id, at)
 
+    relay_key = (relay_key if relay_key is not None else env_map.get("JARVIS_RELAY_KEY") or os.environ.get("JARVIS_RELAY_KEY", "")).strip()
+    if len(relay_key) >= KEY_MIN:
+        hub.crumpet = CrumpetRelay(relay_key, hub)
+
     def call_board(tool_name: str, args: dict[str, Any] | None = None, read: Callable[[str], Any] | None = None) -> Any:
         if board_caller is not None:
             return board_caller(tool_name, args or {})
@@ -1686,6 +1712,8 @@ def create_app(
                 raise HTTPException(status_code=403, detail="Cross-origin POST refused")
 
     async def is_authenticated(req: Request) -> bool:
+        if hub.crumpet is not None and hub.crumpet.opens(req.headers):   # Crumpet's key is no sign-in, and isn't shown to Hermes to find out
+            return False
         if auth_checker is not None:
             res = auth_checker(req)
             if asyncio.iscoroutine(res):
@@ -1722,6 +1750,9 @@ def create_app(
         if has_dotdot_path(raw_path) or has_dotdot_path(req.url.path):
             return JSONResponse({"detail": "Invalid path"}, status_code=400)
         return await call_next(req)
+
+    if hub.crumpet is not None:
+        hub.crumpet.add_routes(app)
 
     @app.get("/", response_model=None)
     async def serve_index(req: Request) -> Response:
@@ -2118,6 +2149,8 @@ def create_app(
             hub.clients.add(ws)   # before connecting, so a page that is leaving doesn't close the shared connection
             sub = await hub.ensure_upstream(target, fwd_headers, offered)
             await ws.accept(subprotocol=sub or accepted_sub)
+            if hub.crumpet is not None:
+                await hub.send_event(ws, "crumpet.state", hub.crumpet.state())
             while True:
                 msg = await ws.receive()
                 mtype = msg.get("type")
