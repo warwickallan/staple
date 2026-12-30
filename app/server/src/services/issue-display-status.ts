@@ -56,5 +56,12 @@ export function issueDisplayStatusSql(): SQL<IssueDisplayStatus> {
       AND ${issues.executionPolicy}->'monitor' IS NOT NULL
       AND COALESCE(${issues.executionPolicy}#>>'{monitor,serviceName}', '') <> ${PROVIDER_QUOTA_MONITOR_SERVICE_NAME}
       THEN 'monitoring'
+    WHEN EXISTS (
+      SELECT 1 FROM agents display_agent
+      WHERE display_agent.company_id = ${companyId}
+        AND display_agent.id = ${issues.assigneeAgentId}
+        AND display_agent.adapter_type = 'process'
+        AND NULLIF(BTRIM(COALESCE(display_agent.adapter_config->>'command', '')), '') IS NULL
+    ) THEN ${issues.status}
     ELSE 'todo' END`;
 }

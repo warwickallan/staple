@@ -4,6 +4,10 @@ One line each, newest first: what went wrong or nearly did, and what to do inste
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
 `node scripts/lessons-gap.mjs` lists merged PRs whose lesson isn't here yet; `--write` adds them.
 
+## 30 December 2026
+
+- **A card owned by an agent Paperclip cannot run must keep the status that was set.** Paperclip's display rule shows In progress only while it has a run; our agents work in their own chats, and a process adapter with no command is the record that Paperclip cannot start one. *(GH-555.)*
+
 ## 25 December 2026: from the week's builds
 
 - **Before writing rules to fix one batch of faults, agree the pass mark and the number of tries.** Each new set of rules can fix some faults and make others. *(mabel#105 and mabel#141: the third try did worse than the second, and the agreed limit ended it there.)*
