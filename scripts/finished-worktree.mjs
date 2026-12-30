@@ -97,7 +97,7 @@ export function outsideLink(folder, read = fsRead) {
   return scanFolder(folder, read)?.outside ?? null;
 }
 
-export function leaveReason({ folder, headSha, cwd, mainPath, run = git, read = fsRead }) {
+export function leaveReason({ folder, headSha, cwd, mainPath, run = git, read = fsRead, walkLinks = true }) {
   if (!folder) return 'no worktree on that branch';
   if (mainPath && samePath(folder, mainPath)) return 'it is the main checkout';
   if (cwd && (samePath(cwd, folder) || isInside(cwd, folder))) return 'the command is running from it';
@@ -112,6 +112,7 @@ export function leaveReason({ folder, headSha, cwd, mainPath, run = git, read = 
   if (dirty.length) return 'something in it is changed or untracked';
   const extra = ignored.find(path => !allowedIgnored(path));
   if (extra) return `it has ignored files other than node_modules (${extra})`;
+  if (!walkLinks) return null;
   const scan = scanFolder(folder, read);
   if (scan?.unread) return `part of it could not be read (${scan.unread})`;
   if (scan?.outside) return `a link or junction in it points outside the folder (${scan.outside})`;
@@ -188,7 +189,7 @@ export function leftoverMergedWorktrees({ repoRoot, mergedPrs = [], cwd = proces
     const pr = byBranch.get(tree.branch);
     if (!pr) continue;
     const headSha = pr.head?.sha ?? pr.headSha;
-    const why = leaveReason({ folder: tree.path, headSha, cwd, mainPath, run, read });
+    const why = leaveReason({ folder: tree.path, headSha, cwd, mainPath, run, read, walkLinks: false });
     out.push({
       path: tree.path,
       branch: tree.branch,
