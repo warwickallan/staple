@@ -6171,12 +6171,12 @@ test('jarvis gui: #321 Crumpet: silence, absence and a forgotten switch all end 
   const res = runPythonTest(`
 ${RELAY_321}
 async def main(d):
-    hub, up, a, b, web = build(d); c = hub.crumpet; out = {"limits": [c.answer_s, c.gone_s, c.idle_s]}
+    hub, up, a, b, web = build(d); c = hub.crumpet; out = {"limits": [c.answer_s, c.hold_s, c.quiet_s, c.gone_s, c.idle_s]}
     async def ask(i): await call(hub, a, i, "crumpet.ask", text="Hello"); m = (await nxt(web))["message"]; return m and m["id"]
     await call(hub, a, 1, "crumpet.switch", on=True)
     await call(hub, a, 2, "crumpet.ask", text="Anyone?"); out["never called"] = [why(a, 2), c.message, got(a, "state")[-1], got(b, "said")]
-    c.seen = time.monotonic() - 59; await call(hub, a, 3, "crumpet.ask", text="Hello"); out["59 s ago"] = why(a, 3)
-    c.seen = time.monotonic() - 61; await call(hub, a, 4, "crumpet.ask", text="Hello"); out["61 s ago"] = [why(a, 4), c.message]
+    c.seen = time.monotonic() - 299; await call(hub, a, 3, "crumpet.ask", text="Hello"); out["299 s ago"] = why(a, 3); await call(hub, a, 12, "crumpet.stop")
+    c.seen = time.monotonic() - 301; await call(hub, a, 4, "crumpet.ask", text="Hello"); out["301 s ago"] = [why(a, 4), c.message]
     await nxt(web); c.answer_s = 0.2; n = await ask(5); await asyncio.sleep(0.35)
     out["silent"] = [got(a, "state")[-1], got(b, "state")[-1], await say(web, n, "late"), got(a, "reply"), await nxt(web)]
     n = await ask(6); codes = []
@@ -6192,10 +6192,10 @@ async def main(d):
 run(main)
 `);
   const gone = "Crumpet isn't connected just now.", quiet = { on: true, waiting: false };
-  assert.deepEqual(res.limits, [180, 60, 1800]);
+  assert.deepEqual(res.limits, [180, 300, 30, 300, 1800]);
   assert.deepEqual(res['never called'], [gone, null, quiet, []]);
-  assert.equal(res['59 s ago'], '');
-  assert.deepEqual(res['61 s ago'], [gone, null]);
+  assert.equal(res['299 s ago'], '');
+  assert.deepEqual(res['301 s ago'], [gone, null]);
   assert.deepEqual(res.silent, [{ ...quiet, note: "Crumpet hasn't answered." }, { ...quiet, note: "Crumpet hasn't answered." }, 409, [], { on: true, message: null }]);
   assert.deepEqual(res['trails off'], [[200, 200, 200], { ...quiet, note: "Crumpet didn't finish its answer." }, 409]);
   assert.equal(res['talking keeps it on'], true);
@@ -6204,6 +6204,95 @@ run(main)
   assert.deepEqual(res['left on'].slice(1), [{ on: false, message: null }, 409]);
   assert.equal(res['never used'], false);
   assert.deepEqual(res.restarted, [{ on: false, message: null }, { on: false, waiting: false }]);
+});
+
+test('jarvis gui: #321 Crumpet: words said while its calls have stopped for a while are held, and it gets them when it calls again', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+${RELAY_321}
+async def main(d):
+    hub, up, a, b, web = build(d); c = hub.crumpet; out = {}; i = iter(range(1, 999)); last = lambda: got(a, "state")[-1]
+    async def ask(text, ago, page="p"): c.seen = time.monotonic() - ago; n = next(i); await call(hub, a, n, "crumpet.ask", text=text, page=page); return why(a, n)
+    await call(hub, a, next(i), "crumpet.switch", on=True)
+    out["29 s"] = [await ask("Hello", 29), last()]
+    out["31 s"] = [await ask("Held", 31), last(), got(b, "state")[-1]]
+    m = await nxt(web); out["collected"] = [m["message"]["text"], last(), got(b, "state")[-1]]
+    n = len(got(a, "state")); await nxt(web); out["told once"] = len(got(a, "state")) - n
+    out["answered"] = [await say(web, m["message"]["id"], "Here."), got(a, "reply")[-1], last()]
+    await ask("First", 200, "one"); out["refused later"] = [await ask("Second", 301, "two"), c.state(), c.page]
+    m = await nxt(web); out["first is still there"] = [m["message"]["text"], await say(web, m["message"]["id"], "Yes.")]
+    lines = list(c.lines); await ask("Third", 301, "three"); out["last answer kept"] = c.lines == lines
+    c.hold_s, c.answer_s = 0.2, 0.5; await ask("Never", 100); await asyncio.sleep(0.3); out["never collected"] = [got(a, "missed"), last(), got(b, "missed"), got(b, "state")[-1], await nxt(web)]
+    async def back(name): p = Page(); hub.clients.add(p); await call(hub, p, next(i), "crumpet.here", page=name, have=0); hub.clients.discard(p); return got(p, "missed")
+    out["the page was away"] = [await back("p"), await back("other")]
+    await ask("Newer", 1); out["not after newer words"] = await back("p"); out["taken back"] = [t["text"] for t in (await nxt(web))["thread"]]
+    await ask("Slow", 100); await asyncio.sleep(0.12); m = await nxt(web); await asyncio.sleep(0.25); await nxt(web); out["its time starts when collected"] = c.message is not None
+    await asyncio.sleep(0.35); out["and isn't renewed by asking"] = last()
+    await ask("Stopped", 100); await call(hub, a, next(i), "crumpet.stop"); out["stopped"] = [last(), (await nxt(web))["message"]]
+    out["Hermes"] = len(up.calls); hub.upstream_task.cancel()
+    return out
+run(main)
+`);
+  const waiting = { on: true, waiting: true }, held = { ...waiting, held: true }, quiet = { on: true, waiting: false };
+  assert.deepEqual(res['29 s'], ['', waiting]);
+  assert.deepEqual(res['31 s'], ['', held, held]);
+  assert.deepEqual(res.collected, ['Held', waiting, waiting]);
+  assert.equal(res['told once'], 0);
+  assert.deepEqual(res.answered, [200, { text: 'Here.', speak: true }, quiet]);
+  assert.deepEqual(res['refused later'], ["Crumpet isn't connected just now.", held, 'one']);
+  assert.deepEqual(res['first is still there'], ['First', 200]);
+  assert.equal(res['last answer kept'], true);
+  assert.deepEqual(res['never collected'], [[{ text: 'Never' }], quiet, [], { ...quiet, note: "Crumpet didn't pick that up." }, { on: true, message: null }]);
+  assert.deepEqual(res['the page was away'], [[{ text: 'Never' }], []]);
+  assert.deepEqual(res['not after newer words'], []);
+  assert.deepEqual(res['taken back'], ['Hello', 'Held', 'Here.', 'First', 'Yes.']);
+  assert.equal(res['its time starts when collected'], true);
+  assert.deepEqual(res["and isn't renewed by asking"], { ...quiet, note: "Crumpet hasn't answered." });
+  assert.deepEqual(res.stopped, [{ ...quiet, stopped: true }, null]);
+  assert.equal(res.Hermes, 0);
+});
+
+test('jarvis gui: #321 Crumpet: he hears that his words are held, and words refused later leave the earlier ones waiting', async () => {
+  const sound = madeUpSound(); let refuse = false, page, n = 0; const asks = [], here = [];
+  page = await openPage393({ sound, rpc: (m) => {
+    if (m.method === 'crumpet.here') here.push(m.params.page);
+    if (m.method !== 'crumpet.ask') return undefined;
+    asks.push(m.params.page);
+    if (refuse) return { error: { code: 4090, message: "Crumpet isn't connected just now." } };
+    page.event('crumpet.state', { on: true, waiting: true, held: true }); return undefined;
+  } });
+  page.event('crumpet.state', { on: true, waiting: false });
+  await page.say('First'); await later(100);
+  assert.deepEqual(sound.asked, ["Crumpet isn't picking up just now. I'll hold that for a few minutes."]);
+  await later(300);
+  assert.equal(page.label(), 'Holding that for Crumpet…');
+  refuse = true; await page.say('Second'); await later(50);
+  assert.equal(page.$('typeInput').value, 'Second');
+  assert.equal(page.label(), 'Holding that for Crumpet…');
+  page.drop(); await later(1100);
+  assert.deepEqual(here, [asks[0]]);   // it still asks for the answer to the first
+  page.event('crumpet.state', { on: true, waiting: true });   // collected
+  assert.equal(page.label(), 'Waiting for Crumpet…');
+  sound.asked.length = 0; page.event('crumpet.reply', { text: 'One.', n: ++n, speak: true }); await later(100);
+  assert.deepEqual([sound.asked, crumpets321(page)], [['One.'], ['Crumpet One.']]);
+  page.event('crumpet.missed', { text: 'First' });
+  assert.equal(page.$('typeInput').value, 'First Second');   // the ones that waited, not the refused ones again
+
+  // the hold ran out: said once, and his words are back in the box, unless he is talking, when they are only shown
+  globalThis.MediaRecorder = class { state = 'recording'; start() {} stop() {} };
+  try {
+    for (const talking of [false, true]) {
+      refuse = false; const s = madeUpSound(); s.navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [] }) };
+      const p = await openPage393({ sound: s }); p.event('crumpet.state', { on: true, waiting: false });
+      await p.say('My  words'); await later(400); s.asked.length = 0;
+      if (talking) { p.event('crumpet.state', { on: true, waiting: false }); await p.$('btnTalkStop').onclick(); }   // as after a reload: while it waits, that button is Stop
+      for (let k = 0; k < 2; k++) p.event('crumpet.missed', { text: 'My words' });
+      p.event('crumpet.state', { on: true, waiting: false }); await later(100);
+      assert.deepEqual(s.asked, talking ? [] : ["Crumpet didn't pick that up. Your words are in the box."]);
+      assert.equal(p.$('typeInput').value, 'My  words');
+      assert.match(p.thread(), /Crumpet didn't pick that up\./); assert.doesNotMatch(p.thread(), /My {1,2}words/);
+      if (talking) assert.match(p.label(), /^Listening for Crumpet/);
+    }
+  } finally { delete globalThis.MediaRecorder; }
 });
 
 test('jarvis gui: #321 Crumpet gets the talk so far with each message: bounded, only since the switch went on, and gone when it goes off', { skip: SCREEN_SKIP }, () => {
@@ -6460,7 +6549,7 @@ async def main(d):
     await call(hub, q, next(i), "crumpet.stop"); out["stopped"] = await missed("three")
     n = await ask(q, ""); await say(web, n, "Unnamed."); out["unnamed"] = await missed("")
     n = await ask(q, "four"); await say(web, n, "Four."); out["four"] = await missed("four")
-    c.seen = float("-inf"); await call(hub, q, next(i), "crumpet.ask", text="refused", page="five"); out["refused"] = [await missed("four"), await missed("five")]
+    c.seen = float("-inf"); await call(hub, q, next(i), "crumpet.ask", text="refused", page="five"); out["refused"] = [await missed("four"), await missed("five")]   # the last answer is still kept
     await nxt(web); n = await ask(q, "six"); await say(web, n, "Six."); await call(hub, q, next(i), "crumpet.switch", on=False); out["off"] = await missed("six")
     out["Hermes"] = len(up.calls); hub.upstream_task.cancel()
     return out
@@ -6477,7 +6566,7 @@ run(main)
   assert.deepEqual(res['newer words'], [[], []]);
   assert.deepEqual(res.unnamed, []);   // a page from before this has no name, so nobody can claim its answer
   assert.deepEqual(res.bounded, Array.from({ length: 20 }, (_, k) => String(k + 5)));
-  assert.deepEqual([res.stopped, res.four, res.refused, res.off, res.Hermes], [[], ['Four.'], [[], []], [], 0]);
+  assert.deepEqual([res.stopped, res.four, res.refused, res.off, res.Hermes], [[], ['Four.'], [['Four.'], []], [], 0]);
 });
 
 test('jarvis gui: #321 Crumpet: a page whose connection drops during the wait asks for what it missed, and says it once', async () => {

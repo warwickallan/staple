@@ -30,8 +30,10 @@ def plain(text: str) -> str:
 
 
 class CrumpetRelay:
-    answer_s: float = 180   # with no line from Crumpet for this long, the wait is over
-    gone_s: float = 60   # Crumpet counts as connected this long after it last asked for words
+    answer_s: float = 180   # with no line from Crumpet for this long after it took the words, the wait is over
+    hold_s: float = 300   # words it hasn't taken yet are kept this long
+    quiet_s: float = 30   # it last asked longer ago than this: he is told his words are held, not passed on
+    gone_s: float = 300   # and longer ago than this: not connected. Its calls do stop for a minute or more and start again
     idle_s: float = 30 * 60   # the switch goes off by itself
 
     def __init__(self, key: str, hub: Any) -> None:
@@ -39,6 +41,8 @@ class CrumpetRelay:
         self.hub = hub
         self.on = False
         self.message: dict[str, Any] | None = None   # the one waiting for an answer
+        self.taken = self.held = False   # whether Crumpet has collected it; whether he was told it's being held
+        self.missed = ""   # words it never collected, until he says something else: the page they were said on puts them back in the box
         self.asker: Any = None   # the device it was said on: only that one speaks the answer
         self.page = ""   # the page it was said on, by the name that page gave itself: its connection can drop and come back during the wait
         self.lines: list[dict[str, Any]] = []   # the answer to its last message, numbered, so that page can ask for what it missed
@@ -57,7 +61,7 @@ class CrumpetRelay:
         return scheme.lower() == "bearer" and hmac.compare_digest(key.strip().encode(), self._key)
 
     def state(self, **extra: Any) -> dict[str, Any]:
-        return {"on": self.on, "waiting": self.message is not None, **extra}
+        return {"on": self.on, "waiting": self.message is not None, **({"held": True} if self.held else {}), **extra}
 
     async def _tell(self, **extra: Any) -> None:
         await self.hub.broadcast_event("crumpet.state", self.state(**extra))
@@ -77,10 +81,21 @@ class CrumpetRelay:
     def _put(self, message: dict[str, Any] | None, asker: Any = None) -> None:
         """The one waiting message, or none. Every way a wait starts or ends comes through here."""
         self.message, self.asker = message, asker
+        self.taken, self.missed = False, ""
+        self.held = message is not None and time.monotonic() - self.seen > self.quiet_s
         self.turns, self.now = (self.turns + self.now)[-THREAD_TURNS:], [{"who": "warwick", "text": message["text"]}] if message else []
-        self._answer = self._later(self._answer, self.answer_s if message else None, lambda: self._unanswered("Crumpet hasn't answered."))
+        self._answer = self._later(self._answer, self.hold_s if message else None, self._uncollected)
         self.changed.set()
         self.changed = asyncio.Event()
+
+    async def _uncollected(self) -> None:
+        asker, text = self.asker, self.message["text"]
+        self.now = []   # taken back, like words stopped before any answer
+        self._put(None)
+        self.missed = text
+        await self.hub.send_event(asker, "crumpet.missed", {"text": text})
+        await self.hub.send_event(asker, "crumpet.state", self.state())
+        await self.hub.broadcast_event("crumpet.state", self.state(note="Crumpet didn't pick that up."), skip=asker)
 
     async def _unanswered(self, note: str) -> None:
         self._put(None)
@@ -118,6 +133,8 @@ class CrumpetRelay:
             if self.page and params.get("page") == self.page and type(have) is int:
                 if self.message is not None:
                     self.asker = ws   # the rest of the answer comes here
+                if self.missed:
+                    await self.hub.send_event(ws, "crumpet.missed", {"text": self.missed})
                 for line in [x for x in self.lines if x["n"] > have]:
                     await self.hub.send_event(ws, "crumpet.reply", {**line, "speak": True, "late": True})
             return ""
@@ -129,11 +146,9 @@ class CrumpetRelay:
         if not text:
             return "There were no words in it."
         self._idle = self._later(self._idle, self.idle_s, self._left_on)
-        self.page, self.lines = str(params.get("page") or "")[:64], []
-        if time.monotonic() - self.seen > self.gone_s:
-            self._put(None)
-            await self._tell()
+        if time.monotonic() - self.seen > self.gone_s:   # earlier words still being held stay held
             return "Crumpet isn't connected just now."
+        self.page, self.lines = str(params.get("page") or "")[:64], []
         self.last_id = max(self.last_id + 1, int(time.time() * 1000))   # still newer than any before a restart
         self._put({"id": self.last_id, "text": text, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, ws)
         await self.hub.broadcast_event("crumpet.said", {"text": text}, skip=ws)
@@ -158,7 +173,13 @@ class CrumpetRelay:
         until = self.seen + wait
         while self.on:
             if self.message is not None and self.message["id"] > after:
-                return {"on": True, "message": self.message, "thread": self.thread()}
+                found = {"on": True, "message": self.message, "thread": self.thread()}
+                if not self.taken:
+                    held, self.taken, self.held = self.held, True, False
+                    self._answer = self._later(self._answer, self.answer_s, lambda: self._unanswered("Crumpet hasn't answered."))
+                    if held:
+                        await self._tell()
+                return found
             try:
                 await asyncio.wait_for(self.changed.wait(), until - time.monotonic())
             except asyncio.TimeoutError:
