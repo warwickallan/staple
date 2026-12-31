@@ -6661,3 +6661,138 @@ test('jarvis gui: #321 Crumpet: he hears that his words were passed on, once, an
   const other = await open(); other.event('crumpet.said', { text: 'Hello' }); other.event('crumpet.state', { on: true, waiting: true }); await later(100);
   assert.deepEqual(other.sound.asked, []);   // only where he asked
 });
+
+test('jarvis gui: #321 Gemini signed out: the chat moves to Claude once, says so, and asks the same question', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import asyncio, json, sqlite3, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from gui.server import _SharedScreenHub, _read_shared_thread
+OUT = {"layer": "auth", "code": "auth_permanent", "retryable": False, "provider": "google-ai-ultra", "auth_kind": "oauth"}
+class Page:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+class Hermes:
+    close_code = None
+    def __init__(self, busy=0, refuse=False, slow=0, wrong=False):
+        self.q, self.calls, self.busy, self.refuse, self.slow, self.wrong = asyncio.Queue(), [], busy, refuse, slow, wrong
+    def __aiter__(self): return self
+    async def __anext__(self): return json.dumps(await self.q.get())
+    async def close(self): self.close_code = 1000
+    async def send(self, t):
+        m = json.loads(t); p = m["params"]
+        self.calls.append([m["method"], p.get("value") or p.get("text") or ""])
+        reply = {"result": {}}
+        if m["method"] == "config.set":
+            await asyncio.sleep(self.slow)
+            self.busy -= 1
+            reply = {"error": {"code": 1, "message": "busy"}} if self.busy >= 0 or self.refuse else {"result": {"key": "model", "value": "other" if self.wrong else "claude-sonnet-5-5", "confirm_required": False}}
+        await self.q.put({"jsonrpc": "2.0", "id": m["id"], **reply})
+async def case(fault=OUT, asks=("What is due?",), then=(), early=False, begun=False, stop=False, leave=False, second=None, **kw):
+    hub, page, other, up = _SharedScreenHub("ws://x", "http://x"), Page(), Page(), Hermes(**kw)
+    hub.clients.update({page, other}); hub.upstream = up; hub.live_session_id = "s1"
+    task = asyncio.create_task(hub._read_upstream_loop(up))
+    async def event(kind, payload):
+        await up.q.put({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "session_id": "s1", "payload": payload}}); await asyncio.sleep(0.03)
+    failed = {"text": "The model provider rejected the API key", "status": "error", "error": "invalid_grant", "error_surface": fault}
+    for i, a in enumerate(asks):
+        await hub.handle_client_text(page, json.dumps({"id": i, "method": "prompt.submit", "params": {"text": a}})); await asyncio.sleep(0.02)
+    if early: await event("error", {"message": "Hermes could not start", "error_surface": fault})
+    if begun: await event("message.start", {}); await event("message.delta", {"text": "Gemini: Well"})
+    if leave: await hub.remove_client(page); await hub.remove_client(other)
+    if asks or not early: await event("message.complete", failed)
+    if stop: await hub.handle_client_text(page, json.dumps({"id": 9, "method": "session.interrupt", "params": {}}))
+    if second: await hub.handle_client_text(page, json.dumps({"id": 8, "method": "prompt.submit", "params": {"text": second}}))
+    if hub.moving: await asyncio.wait([hub.moving], timeout=8)
+    await asyncio.sleep(0.05)
+    for kind, payload in then: await event(kind, failed if payload is None else payload)
+    seen = lambda p: [[m["params"]["type"], m["params"]["payload"].get("text", m["params"]["payload"].get("message")), m["params"]["payload"].get("speak")] for m in p.sent if m.get("method") == "event" and m["params"]["type"] not in ("message.start", "message.delta", "user.message")]
+    out = {"calls": up.calls, "page": seen(page), "other": seen(other), "busy": hub.turn_in_flight, "open": hub.upstream is not None, "kept": [e["type"] for e in hub.recent_events]}
+    task.cancel()
+    return out
+MARK = ("user", "[System: The active model for this chat has changed to claude-sonnet-5-5 via provider x.]")
+FAILED = ("assistant", "Your request was not processed. Send it again if you still want me to carry it out.")   # both as Hermes saved them after a real 401
+async def run():
+    done = [("message.start", {}), ("message.complete", {"text": "Claude: Two."})]
+    r = {
+        "live": await case(begun=True, then=done), "cold": await case(early=True, then=done), "finishing": await case(busy=2),
+        "again": await case(then=[("message.complete", None)]), "stop": await case(slow=0.2, stop=True), "refused": await case(refuse=True), "wrong": await case(wrong=True),
+        "left": await case(leave=True), "two": await case(asks=("One?", "Two?")), "second": await case(slow=0.2, second="And tomorrow?"),
+        "opening": await case(asks=(), early=True),
+        "others": [await case(fault=f) for f in ({**OUT, "layer": "rate_limit"}, {**OUT, "provider": "claude-subscription-directsdk-experimental"}, None)],
+    }
+    with tempfile.TemporaryDirectory() as d:
+        conn = sqlite3.connect(Path(d) / "state.db")
+        conn.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary TEXT)")
+        conn.execute("INSERT INTO sessions VALUES ('s1', 'x', 'Test', 1.0)")
+        for i, (role, text) in enumerate([("user", "q"), MARK, ("user", "q"), ("assistant", "Claude: a"), ("user", "r"), FAILED, MARK, ("user", "r"), ("assistant", "Claude: b"), ("user", "t"), FAILED, ("user", "t"), ("user", "t"), MARK, ("user", "u")]):
+            conn.execute("INSERT INTO messages(session_id, role, content, timestamp, active, compacted) VALUES ('s1', ?, ?, ?, 1, 0)", (role, text, float(i)))
+        conn.commit(); conn.close()
+        r["reloaded"] = [m["text"] for m in _read_shared_thread(Path(d))["messages"]]
+    print(json.dumps(r))
+asyncio.run(run())
+`);
+  const TO = ['config.set', 'claude-sonnet-5-5 --provider claude-subscription-directsdk-experimental --session'], ASK = ['prompt.submit', 'What is due?'];
+  const LINE = "Gemini's sign-in has run out, so I'm on Claude.", MOVED = ['jarvis.moved', LINE, null], SAID = ['jarvis.aside', LINE, null];
+  const NOT = ['turn.error', "Gemini's sign-in has run out, and I couldn't move to Claude just now. Please ask me again.", null];
+  for (const how of ['live', 'cold']) {
+    assert.deepEqual(res[how].calls, [ASK, TO, ASK], how);
+    assert.deepEqual(res[how].page.filter((e) => e[1] !== 'Well'), [MOVED, SAID, ['message.complete', 'Claude: Two.', true]], how);   // no error, and none of Hermes's own words
+    assert.deepEqual(res[how].other, [MOVED, ['message.complete', 'Claude: Two.', false]], how);   // shown everywhere, said only where he asked
+    assert.equal(res[how].busy, false);
+  }
+  assert.deepEqual(res.finishing.calls, [ASK, TO, TO, TO, ASK]);
+  assert.deepEqual([res.again.calls, res.again.page.at(-1), res.again.busy], [[ASK, TO, ASK], NOT, false]);   // once for each question
+  assert.deepEqual([res.stop.calls, res.stop.page.at(-1), res.stop.busy], [[ASK, TO, ['session.interrupt', '']], ['message.complete', '', false], false]);
+  for (const how of ['refused', 'wrong']) assert.deepEqual([res[how].calls, res[how].page, res[how].busy], [[ASK, TO, TO, TO, TO], [NOT], false], how);
+  assert.deepEqual([res.left.calls, res.left.open, res.left.kept.at(-1)], [[ASK, TO, ASK], true, 'jarvis.moved']);   // the phone slept: it's all there when it wakes
+  assert.deepEqual(res.two.calls.slice(2), [TO, ['prompt.submit', 'One?\n\nTwo?']]);
+  assert.deepEqual(res.second.calls, [ASK, TO, ASK, ['prompt.submit', 'And tomorrow?']]);
+  assert.deepEqual([res.opening.calls, res.opening.page], [[], [['error', "Gemini's sign-in has run out. Ask me anything and I'll answer on Claude.", null]]]);
+  for (const o of res.others) assert.deepEqual([o.calls, o.page.map((e) => e[0])], [[ASK], ['message.complete']]);
+  const FAILED = 'Your request was not processed. Send it again if you still want me to carry it out.';
+  assert.deepEqual(res.reloaded, ['q', 'Claude: a', 'r', 'Claude: b', 't', FAILED, 't', 't', 'u']);   // what he asked twice himself stays
+});
+
+test('jarvis gui: #321 Gemini signed out: the page shows and says it before the answer, however quick Claude is', async () => {
+  const LINE = "Gemini's sign-in has run out, so I'm on Claude.";
+  const open = async (opts) => {
+    const sound = madeUpSound(opts), page = await openPage393({ sound }); page.sound = sound;
+    page.$('typeInput').value = 'Hello'; page.$('typeForm').onsubmit({ preventDefault() {} }); await later(30);
+    page.event('message.start'); page.event('message.delta', { text: 'Gemini: Half a thought' });
+    return page;
+  };
+  const move = (p) => { p.event('jarvis.moved', { text: LINE }); p.event('jarvis.aside', { text: LINE, must: true }); };
+  const answer = (p) => { p.event('message.start'); p.event('message.complete', { text: 'Claude: Two things.' }); };
+  const order = (p) => p.sound.played.filter((t, i, all) => t !== all[i - 1]);
+
+  const page = await open(); move(page); await later(60);
+  assert.match(page.thread(), /sign-in has run out, so I'm on Claude\./);
+  assert.doesNotMatch(page.thread(), /Half a thought/);
+  assert.match(page.label(), /Thinking/);
+  answer(page); await later(200);
+  assert.deepEqual([order(page), page.sound.cut], [[LINE, 'Two things.'], []]);
+  assert.match(page.thread(), /so I'm on Claude\..*Two things\./);
+
+  const quick = await open({ voice: 'silent' }); move(quick); await later(20);   // the answer comes before any of the line could be heard
+  quick.sound.voice = 'on'; answer(quick); await later(200);
+  assert.deepEqual(order(quick), [`${LINE} Two things.`]);
+
+  const early = await open({ voice: 'silent' }); move(early); await later(20);   // the same, when he starts speaking at the first sentence
+  const made = early.sound.answer;   // the made-up voice is half a second long, which is short for this much
+  early.sound.answer = async (...args) => { const r = await made(...args); return { ...r, headers: { get: (h) => (h === 'X-Jarvis-Spoken-Chars' ? '10' : 'false') } }; };
+  early.sound.voice = 'on'; early.event('jarvis.aside', { text: 'One thing.', said: 'One thing.', start: true }); await later(60);
+  early.event('message.complete', { text: 'Claude: One thing. And another.' }); await later(200);
+  assert.deepEqual(order(early), [`${LINE} One thing.`, 'And another.']);
+
+  const stopped = await open({ voice: 'long' }); move(stopped); await later(20);
+  await stopped.$('btnTalkStop').onclick(); await later(50);
+  assert.deepEqual(stopped.sound.cut, [LINE]);
+  assert.match(stopped.label(), /^Stopped/);
+
+  const woke = await openPage393({ sound: madeUpSound() });   // it slept through it: shown, not said
+  woke.event('jarvis.moved', { text: LINE, replay: true }); await later(50);
+  assert.match(woke.thread(), /so I'm on Claude/);
+  assert.doesNotMatch(woke.label(), /Thinking/);
+});

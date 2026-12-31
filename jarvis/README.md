@@ -52,6 +52,15 @@ curl -X POST -H "Authorization: Bearer $JARVIS_RELAY_KEY" -H "Content-Type: appl
 - If words said with Talk are refused, he hears "That didn't go to Crumpet. Your words are in the box."
 - The words are kept in memory only. They never reach Hermes, JARVIS's saved chat or a log, so reloading the page can lose them, and JARVIS doesn't know what was said. The voice and ears on the Beast do handle the sound, as they do for JARVIS.
 
+## When Gemini's sign-in runs out
+If an answer fails because Gemini's sign-in has run out, the screen moves that chat to Claude, shows and says "Gemini's sign-in has run out, so I'm on Claude.", and asks Claude the same question once. Stop cancels it.
+- Only Hermes's own sign-in fault for `google-ai-ultra` starts it. A slow, busy or used-up Gemini doesn't.
+- The only place it can move to is the Claude subscription, fixed in `CLAUDE_ROUTE` in `gui/server.py`. `fallback_providers` stays empty, and the guard still checks every question.
+- It changes that chat only, not the profile's settings. If Claude can't be reached either, it says so and stops.
+- To get Gemini back, sign in again on the Beast (`hermes auth add google-ai-ultra`), then pick Gemini.
+
+Way back: `gemini_signed_out` returning `False`.
+
 ## A private look for the screen
 The screen draws a globe. To draw something else on this machine only, put one file at `<hermes home>/private-look/look.js` (live: `~/.hermes/profiles/jarvis/private-look/look.js`) and reload the page. **It is never committed here.** Take it away and reload to get the globe back. It runs inside the signed-in page, so only put our own code there.
 

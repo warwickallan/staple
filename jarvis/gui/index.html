@@ -1058,8 +1058,18 @@
       render();
       return;
     }
+    if (evtType === "jarvis.moved") {   // Gemini's sign-in ran out: whatever it had begun goes, and Claude is asked the same thing
+      const begun = openAnswer();
+      app.messages = app.messages.filter((m) => m !== begun);
+      app.messages.push({ role: "note", text: String(payload.text) });
+      app.refusal = app.step = "";
+      app.brain = "Claude";
+      if (!payload.replay && !app.stoppedTurn && !app.stopAsked) app.voiceState = "thinking";
+      render();
+      return;
+    }
     if (evtType === "jarvis.aside") {   // a look-up takes a while, so JARVIS says so instead of leaving a silence
-      if (app.voiceState === "thinking" && !app.stoppedTurn && !app.stopAsked) speakReply(payload.text, { full: true, aside: true, start: Boolean(payload.start), said: payload.said });
+      if (app.voiceState === "thinking" && !app.stoppedTurn && !app.stopAsked) speakReply(payload.text, { full: true, aside: true, start: Boolean(payload.start), said: payload.said, must: Boolean(payload.must) });
       return;
     }
     if (evtType === "crumpet.state") {
@@ -1972,9 +1982,11 @@
   // An answer lets an aside that can already be heard finish, and drops one that can't.
   // With `start` the aside is the beginning of the answer itself: the answer always waits for it, then says only the rest.
   // `ended` is called once the line is over, however it ended: finished, failed, or cut off by Stop or something newer.
-  async function speakReply(text, { msgRef = null, full = false, aside = false, start = false, said = text, ended = null } = {}) {
+  async function speakReply(text, { msgRef = null, full = false, aside = false, start = false, said = text, must = false, ended = null } = {}) {
     text = answerText(text).replace(/\*\*/g, "");
     if (!text) return ended && ended();
+    const owed = (!aside || start) && app.aside;   // a line he has to hear, and the answer came before any of it could be
+    if (owed && owed.must && !owed.until && !owed.abort.signal.aborted) text = `${owed.said} ${text}`;
     const before = (!aside || start) && app.aside && (app.aside.start ? start || !full : app.aside.until) && !app.aside.abort.signal.aborted ? app.aside : null;
     app.aside = null;
     if (!before) {
@@ -1986,7 +1998,7 @@
     if (ended) abort.signal.addEventListener("abort", ended);
     if (before) abort.signal.addEventListener("abort", () => before.abort.abort());   // Stop ends both
     let allRead = () => {};
-    const line = aside ? (app.aside = { abort, start, said, whole: false, until: 0, read: new Promise((r) => { allRead = r; }) }) : null;
+    const line = aside ? (app.aside = { abort, start, said, must, whole: false, until: 0, read: new Promise((r) => { allRead = r; }) }) : null;
     if (!aside) {
       app.voiceState = "speaking";
       render();
