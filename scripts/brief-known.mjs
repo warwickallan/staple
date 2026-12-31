@@ -64,8 +64,11 @@ export async function decisionsByWords({ question, env, now = Date.now(), load =
   if (!dir) throw new Error('no list here');
   const { notes } = await D.readRegister(dir, { now });
   if (!notes.length) throw new Error('nothing in the list');
-  return sortDecisions(notes, D.nearestFirst({ items: D.textsOf(notes), question }).ids).now.slice(0, KNOWN_LIMITS.shown).map(n => ({
-    answer: n.answer, state: D.stateOf(n), date: n.date.slice(0, 10), title: n.question, says: n.words, covers: n.covers, not: n.not, for: n.for, partly: (n.partly ?? []).map(D.partLine), source: n.id }));
+  return sortDecisions(notes, D.nearestFirst({ items: D.textsOf(notes), question }).ids).now.slice(0, KNOWN_LIMITS.shown).map(n => {
+    const provenanceMark = (D.decisionProvenanceMark ?? D.quotedMark)?.(n);
+    return { answer: n.answer, state: D.stateOf(n), date: n.date.slice(0, 10), title: n.question, says: n.words, covers: n.covers, not: n.not, for: n.for, partly: (n.partly ?? []).map(D.partLine), source: n.id,
+      ...(provenanceMark ? { provenanceMark } : {}) };
+  });
 }
 
 /** { now, found, history, unread, more } for the brief, or null when this card isn't one to ask about. It never throws.
@@ -100,13 +103,17 @@ export async function alreadyKnownAbout({ outcome, env = process.env, ask = askB
 }
 
 const BY_WORDS = "Warwick's decisions that hold, found by their words alone, so they may not be about this and one that says it another way may be missing:";
+const decisionQuote = (text, max, { provenanceMark }) => {
+  const mark = typeof provenanceMark === 'string' ? flat(provenanceMark) : '';
+  return { quote: text, max, ...(mark ? { suffix: `(${mark})` } : {}) };
+};
 /** The least a start may show of it, for when the rest has no room: the nearest decisions, a line each, then what to run. */
 export function shortKnown({ now, more, failed, gap, byWords }, items = KNOWN_LIMITS.shown) {
   if (!now.length && !failed && !gap) return ["7. Warwick's decisions: the list was read, and none in it is plainly about this job."];
   const shown = now.slice(0, items);
   const heading = !now.length ? `Warwick's decisions: ${byWords ? 'none shares a word with this job, and they were searched by words alone.' : 'NOT READ.'}` : byWords ? BY_WORDS : "Warwick's decisions that hold, nearest first (open one before you rely on it):";
   return [`7. ${heading}`,
-    ...shown.map(x => ({ quote: `${x.date} ${flat(x.answer).toUpperCase()} (${flat(x.state)}): ${flat(x.title)}`.slice(0, KNOWN_LIMITS.short) + ` | ${flat(x.source)}`, max: KNOWN_LIMITS.short + 90 })),
+    ...shown.map(x => decisionQuote(`${x.date} ${flat(x.answer).toUpperCase()} (${flat(x.state)}): ${flat(x.title)}`.slice(0, KNOWN_LIMITS.short) + ` | ${flat(x.source)}`, KNOWN_LIMITS.short + 90, x)),
     ...(shown.length < now.length ? [`   [cut to fit: ${now.length - shown.length} more not shown]`] : []), `   Before you start, ask it yourself: ${more}`];
 }
 
@@ -118,10 +125,10 @@ export function knownLines({ now, found, history, unread, more, failed, gap, byW
   const put = (heading, list, each) => { const shown = list.slice(0, Math.max(0, left)); left -= shown.length; if (shown.length) lines.push(`   ${heading}`, ...shown.flatMap(each)); };
   const parts = x => (x.partly ?? []).map(p => quote(`HISTORY, ${p}`));
   put(byWords ? BY_WORDS : "Warwick's decisions that hold, nearest first:", now, x => [
-    quote(`${x.date} ${flat(x.answer).toUpperCase()} (${flat(x.state)}): ${flat(x.title)}`), quote(`Warwick said: "${flat(x.says)}"`), quote(`Covers: ${flat(x.covers)}${x.not ? ` | Not: ${flat(x.not)}` : ''}`, 420),
+    quote(`${x.date} ${flat(x.answer).toUpperCase()} (${flat(x.state)}): ${flat(x.title)}`), decisionQuote(`Warwick said: "${flat(x.says)}"`, KNOWN_LIMITS.line, x), quote(`Covers: ${flat(x.covers)}${x.not ? ` | Not: ${flat(x.not)}` : ''}`, 420),
     ...(x.for && !/^everyone$/i.test(flat(x.for)) ? [quote(`For: ${flat(x.for)}`)] : []), ...parts(x), quote(`Source: ${flat(x.source)}`)]);
   put('Reports, lessons and earlier jobs:', found, x => [quote(`${x.date ?? 'no date'}, ${flat(x.kind)}: ${flat(x.title)}`), quote(x.says), ...parts(x), ...(x.newer ? [quote(`There is a newer report on the same card, from ${x.newer}`)] : []), quote(`Source: ${flat(x.source)}`, 400)]);
-  put('Replaced or ended: history, not an answer:', history, x => [quote(`${x.date ?? 'no date'} (${flat(x.state)}): ${flat(x.title)} | Source: ${flat(x.source)}`, 400)]);
+  put('Replaced or ended: history, not an answer:', history, x => [decisionQuote(`${x.date ?? 'no date'} (${flat(x.state)}): ${flat(x.title)} | Source: ${flat(x.source)}`, 400, x)]);
   if (!total) lines.push(unread.length ? '   Nothing found in what could be read.' : "   Nothing close to this job was found. Open cards aren't searched.");
   if (total > items) lines.push(`   [cut to fit: ${total - Math.max(0, items)} more not shown]`);
   if (unread.length) lines.push('   NOT READ:', ...unread.map(u => quote(u, 300)));

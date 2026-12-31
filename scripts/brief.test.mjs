@@ -2151,6 +2151,29 @@ test('a private card\'s brief is the same as it was, with no word of what was le
   }
 });
 
+test('the job brief keeps the full decision mark on forwarded results after truncating quotes or titles', async t => {
+  const words = 'Use the sample timetable for the fixture.', mark = 'QUOTED BY GPT, NOT READ IN THE CHAT';
+  const forwarded = { ...decided(1, words), provenanceMark: mark };
+  const direct = { ...decided(2, words), kind: `Warwick's decision, ${mark}` };
+  const long = { ...decided(3, words.repeat(50)), title: `Decision 3 ${'timetable '.repeat(80)}`, provenanceMark: mark };
+  const history = { ...long, state: 'ended', provenanceMark: 'quoted by Crumpet, not read in the chat' };
+  const known = { now: [forwarded, direct, long], history: [history] };
+  const w = await knownWorld(t, {}, known);
+  const brief = await runBrief('STA-7', w.cfg);
+  const said = brief.text.split('\n').filter(line => line.includes('Warwick said:'));
+  assert.deepEqual(said.slice(0, 2).map(line => line.trim()), [
+    `> Warwick said: "${words}" (${mark})`, `> Warwick said: "${words}"`,
+  ]);
+  assert.ok(said[2].endsWith(`... (${mark})`));
+  assert.match(brief.text, /\(ended\): Decision 3 .*\.\.\. \(quoted by Crumpet, not read in the chat\)/);
+  assert.deepEqual(brief.brief.alreadyKnown.now, known.now);
+  const start = await runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7', keepDecisions: true });
+  const compact = start.decisions(3).split('\n');
+  assert.ok(compact.some(line => line.endsWith(`Decision 1 | note-1 (${mark})`)));
+  assert.ok(compact.some(line => line.endsWith('Decision 2 | note-2')));
+  assert.ok(compact.some(line => line.includes('Decision 3') && line.endsWith(`| note-3 (${mark})`) && line.length < long.title.length));
+});
+
 test('a card made from another open card is told what is known; from a private or unreadable one it is told nothing, with no word of it', async (t) => {
   const above = (over = {}) => ({ id: 'u6', identifier: 'STA-6', companyId: 'comp-a', visibility: 'open', title: 'SECRET garden', status: 'todo', description: '', ...over });
   for (const [what, up, asks] of [['open', above(), 1], ['private', above({ visibility: 'private' }), 0], ["another company's", above({ companyId: 'comp-b' }), 0], ['unreadable', null, 0]]) {

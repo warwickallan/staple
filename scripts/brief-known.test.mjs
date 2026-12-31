@@ -118,6 +118,28 @@ test("the list is read with the Brain's own code, so what was replaced never sho
   await assert.rejects(decisionsByWords({ question: 'ferns', env: { STAPLE_BRAIN_DIR: join(dir, 'none') } }));
 });
 
+test('the local fallback uses the installed proof formatter, with older formatters still supported', async () => {
+  const words = 'Use the sample timetable for the fixture.';
+  const makeNote = proof => ({ id: proof, date: '2026-12-02T09:00Z', question: 'Which timetable?', words, proof });
+  const notes = ['forwarded', 'direct'].map(makeNote);
+  const register = { folderHere: async () => 'fixture', readRegister: async () => ({ notes }), textsOf: x => x,
+    nearestFirst: () => ({ ids: notes.map(n => n.id) }), stateOf: () => 'stands', partLine: () => '',
+    quotedMark: n => n.proof === 'forwarded' ? 'quoted by Crumpet, not read in the chat' : '' };
+  const sortDecisions = (rows, ids) => ({ now: rows.filter(n => ids.includes(n.id)) });
+  const local = formatter => decisionsByWords({ question: 'Which timetable?', env: {}, load: async file =>
+    file === 'decisionRegister.mjs' ? { ...register, ...formatter } : { sortDecisions } });
+  for (const [formatter, expected] of [
+    [{ decisionProvenanceMark: n => n.proof === 'forwarded' ? 'QUOTED BY GPT, NOT READ IN THE CHAT' : '' }, 'QUOTED BY GPT, NOT READ IN THE CHAT'],
+    [{}, 'quoted by Crumpet, not read in the chat'],
+  ]) {
+    const [forwarded, direct] = await local(formatter);
+    assert.equal(forwarded.provenanceMark, expected);
+    assert.equal(forwarded.says, words);
+    assert.equal(direct.says, words);
+    assert.equal(Object.hasOwn(direct, 'provenanceMark'), false);
+  }
+});
+
 test('the short form gives each decision a line, says how it was found and what to run, and says when none was read', () => {
   const short = (k, n) => shortKnown({ ...nothing, ...k }, n)?.map(l => l.quote ?? l).join('\n'), two = [pond, { ...pond, title: 'x'.repeat(900), source: 'n2' }];
   assert.match(short({}), /the list was read, and none in it is plainly about this job\.$/);
