@@ -26,6 +26,7 @@ import {
   runServes,
   runUnlogged,
   whoHas,
+  saysShort,
 } from './brief.mjs';
 import { logClosings } from './closed-log.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
@@ -2078,6 +2079,64 @@ test('a card with finish points still needs a proof for each one, whatever --pro
   assert.equal(res.ok, false); assert.match(res.text, /each one needs its own proof line on the card/);
   assert.match((await w.finish({ log: LOG })).text, /missing proof for point\(s\): #1, #2/);
   assert.deepEqual([w.card().status, w.posts.length, w.read()], ['in_progress', 0, w.old]);
+});
+
+// GH-526: a proof line that began "Partial" and said what was missing was counted as proof, so the close read as a pass.
+test('GH-526: a text that says it falls short is known by its own words, and one that only mentions them is not', () => {
+  for (const t of ['Partial. The gate shuts, the lock is missing', '**Partial:** the gate shuts', 'PARTLY, the search is slow', 'I opened work/a.txt and point 2 is partly met', 'It was only partial.', 'Result: partial', 'Verdict: **partial**', 'The gate works partly.', 'This is partial evidence', 'Partially proven at abc1234', 'https://example.com/run/4 Partial, the lock is missing'])
+    assert.deepEqual(saysShort(t), ['partial'], t);
+  for (const t of ['Inconclusive: two of five runs agreed', 'I ran work/a.mjs and the result was inconclusive']) assert.deepEqual(saysShort(t), ['inconclusive'], t);
+  assert.deepEqual(saysShort('Point 1 is partly met and point 2 is inconclusive').sort(), ['inconclusive', 'partial']);
+  for (const t of ['', null, 'I opened work/a.txt and saw a line that says "partly met" refused', 'I saw “Partial” refused', 'I saw `inconclusive` refused', 'A decision partly replaced by a newer one is shown', 'I ran it and saw that a partial reply is kept', 'It comes partly from the old page', 'None were inconclusive', 'The result was not partial.', "It isn't partly met, it is met", 'I opened work/partial.txt and saw the page'])
+    assert.deepEqual(saysShort(t), [], String(t));
+});
+
+const TWO = { description: '## Done when\n1. The gate shuts.\n2. The lock turns.' }, SHUT = 'Proof 1: I opened https://example.com/gate.png and saw the gate shut';
+const said = (w, ...lines) => { w.mock.state.comments.u1 = lines.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:0${i}:00.000Z`, body })); };
+const HALF = 'Partial. I opened https://example.com/lock.png and saw the lock turn once, not yet twice';
+
+test('GH-526: a proof line that says it is partial or inconclusive proves nothing, and the refusal says how to close it honestly', async (t) => {
+  const w = await noPoints(t, TWO);
+  for (const [line, word] of [[HALF, 'partial'], ['I opened https://example.com/lock.png and saw that this point is partly met', 'partial'], ['I ran https://example.com/run/4 and the result was inconclusive', 'inconclusive']]) {
+    said(w, SHUT, `Proof 2: ${line}`);
+    for (const log of [undefined, LOG]) {
+      const r = await w.finish({ log }); assert.deepEqual([r.ok, r.missingPoints, w.read()], [false, [2], w.old], line);
+      assert.ok(r.text.includes(`MISSING PROOF (point #2): the proof says itself that it is ${word}`), r.text);
+      assert.ok(r.text.includes(`--log "<wanted> | ${word}: <what was done> | <still open>"`), r.text);
+    }
+  }
+  said(w, SHUT, `Proof 2: ${HALF}`, 'Proof 2: I opened https://example.com/lock2.png and saw the lock turn twice'); assert.equal((await w.finish({ log: LOG })).ok, true, 'a later full proof counts');
+});
+
+test('GH-526: a card that really ends partial closes when its log line says so, and the line carries the word', async (t) => {
+  for (const log of ['Lock the gate | Partial: the gate shuts and the lock turns once | the second turn', 'Lock the gate | The gate shuts | point 2 is only partly met']) {
+    const w = await noPoints(t, TWO); said(w, SHUT, `Proof 2: ${HALF}`);
+    const r = await w.finish({ log }), [, done, open] = log.split(' | '); assert.equal(r.ok, true, r.text);
+    assert.equal(w.read(), `- 2026-12-28 | Lock the gate | ${done} | Proof: WRK-1, https://example.com/gate.png, https://example.com/lock.png | Still open: ${open}\n${w.old}`);
+    assert.match(r.text, /NOT PROVEN, closed as partial/); assert.match(r.text, /Not every point is proven: #2 is partial, and this close says so/); assert.doesNotMatch(r.text, /Every point has a proof line/);
+    assert.deepEqual(r.points.map(p => p.proved), [true, false]);
+  }
+});
+
+test('GH-526: the log has to say the same word, about what was done or is still open, and it never stands in for a missing proof', async (t) => {
+  const w = await noPoints(t, TWO), no = async (log, missing, ...lines) => { said(w, SHUT, ...lines); const r = await w.finish({ log }); assert.deepEqual([r.ok, r.missingPoints, w.read()], [false, missing, w.old], log); return r; };
+  await no('A partial lock: is it partly met? | Done | none', [2], `Proof 2: ${HALF}`);
+  await no('Lock | Inconclusive: it turned once | none', [2], `Proof 2: ${HALF}`);
+  await no('Lock | Not partial | none', [2], `Proof 2: ${HALF}`);
+  for (const line of ['no proof here', 'Proof 2: todo', 'Proof 2: partial', 'Proof 2: Partial. The lock turns once']) { const r = await no('Lock | Partial: it turned once | none', [2], line); assert.doesNotMatch(r.text, /close it as that/, line); }
+  const both = await noPoints(t, TWO); said(both, 'Proof 1: I ran https://example.com/run/4 and it was inconclusive', `Proof 2: ${HALF}`);
+  const one = await both.finish({ log: 'Lock | Partial: it turned once | none' }); assert.deepEqual([one.ok, one.missingPoints], [false, [1]]); assert.match(one.text, /<wanted> \| inconclusive and partial: /);
+  assert.equal((await both.finish({ log: 'Lock | Inconclusive and partly done | none' })).ok, true);
+  const newer = await noPoints(t, TWO); said(newer, SHUT, 'Proof 2: I ran https://example.com/run/4 and it was inconclusive', `Proof 2: ${HALF}`);
+  assert.equal((await newer.finish({ log: 'Lock | Partial: it turned once | none' })).ok, true, 'the newest line is the one that counts');
+});
+
+test('GH-526: a card with no finish points is held to the same: partial closes only when the log says so', async (t) => {
+  const w = await noPoints(t), proof = 'Partial. I opened https://example.com/pr/9 and saw the page load, not yet on a phone';
+  for (const log of [LOG, undefined]) { const r = await w.finish({ proof, log }); assert.deepEqual([r.ok, w.card().status, w.posts.length, w.read()], [false, 'in_progress', 0, w.old]); assert.match(r.text, /says itself that it is partial.*--log "<wanted> \| partial: /); }
+  assert.equal((await w.finish({ proof: 'Partial, I think', log: 'Tidy page | Partial: tidied | the phone' })).ok, false, 'it still has to point at something');
+  assert.equal((await w.finish({ proof, log: 'Tidy page | Partial: tidied | the phone' })).ok, true); assert.equal(w.card().status, 'done');
+  assert.match(w.posts[0].body, /> Partial\. I opened/); assert.match(w.read(), /^- 2026-12-28 \| Tidy page \| Partial: tidied \| .* \| Still open: the phone\n/);
 });
 
 test('without a good proof or a log line the card and the log stay as they were', async (t) => {
