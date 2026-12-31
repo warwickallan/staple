@@ -16,7 +16,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
-import { ownKey, parseBoardUrl, readToken } from './board-read.mjs';
+import { approvalDecisionAt, ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { holderSays } from './board-sync.mjs';
 import { extractGitHubIssueRef, extractPointProofs, pointsFor } from './brief.mjs';
 import { GH_AS, inApp, REPO, REPOS } from './programme.mjs';
@@ -26,8 +26,8 @@ const HOUR = 3_600_000, PAGE = 1000, CAP_CARD = 'A CAP card';
 const USAGE = 'usage: sitrep.mjs --as <you> (or --key <your board key file>) [--since <date and time>] [--cockpit <its folder>]';
 /** CAP keeps to a number and a link on the board, and Commercial has its own board, so neither repo is read here. Said in the answer. */
 const UNREAD_REPOS = ['FusionOSv2/cap', 'FusionOSv2/commercial'];
-/** The only openings that say a question is settled, and only from whoever asked it (Marley, 28 Dec 2026; "overtaken" added 30 Dec). */
-const SETTLED = /^[\s*_>]*(?:(?:already answered|no longer needed)[\s*_]*:|overtaken[\s*_]*[:,.])[\s*_]*/i;
+/** An asker can report that the question no longer needs an answer. */
+const SETTLED = /^[\s*_]*(?:no longer needed[\s*_]*:|overtaken[\s*_]*[:,.])[\s*_]*/i;
 /** Read straight from the repo, so a merge puts it in use. Everything else outside the app (JARVIS, Honey Badger) is installed by hand. */
 const FROM_REPO = /^(?:scripts|docs|skills|\.github)\/|\.md$|\.test\.[cm]?[jt]sx?$/;
 /** Commercial has its own board. An agent with a seat there keeps that key here, in its own folder. */
@@ -111,7 +111,7 @@ export async function commercialQuestions({ get, prefix, origin }) {
     let notes;
     try { notes = list(await get(`/approvals/${encodeURIComponent(a.id)}/comments`), 'the board'); } catch { owed.push({ ...line, facts: [...line.facts, 'its later notes couldn\'t be read'] }); return; }
     const { note, settled: over } = settledBy(a.requestedByAgentId, notes);
-    if (over) settled.push({ ...line, facts: [cards[0]?.identifier, quiet ? null : `"${clip(note.body)}"`, `said by ${names.get(note.authorAgentId) ?? 'whoever asked'}, in a note on the question`, when(note.createdAt)] });
+    if (over) settled.push({ ...line, facts: [cards[0]?.identifier, `called off by ${names.get(note.authorAgentId) ?? 'the asker'} in a note`, when(note.createdAt)] });
     else owed.push(note ? { ...line, facts: [...line.facts, `has a later note, ${when(note.createdAt)}: look`] } : line);
   }));
   for (const q of list(asked?.questions, 'the board').filter(q => q.state === 'open')) {
@@ -173,7 +173,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
   })();
   reviews.catch(() => {});
 
-  const answered = { title: 'Answered already, though the board still shows it waiting', lines: [], unknown: [] };
+  const answered = { title: 'Answered on the board or called off by the asker', lines: [], unknown: [] };
   const owed = await part('Waiting on Warwick', async (unknown) => {
     const { items: listed, notRead } = await waiting, { nameOf } = await common;
     const theirs = commercial && await commercialQuestions(commercial).catch((e) => ({ failed: e.message }));
@@ -190,14 +190,14 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
       if (i.kind === 'blocked') base.facts.unshift('blocked card');
       if (i.kind === 'review') return { ...base, facts: [`${i.card} is in review`, i.who && `held by ${i.who}`, i.why ? clip(i.why) : 'waits on Warwick'] };
       if (i.kind === 'blocked') {
-        // The card may name the question it waits for. The board's own record then says whether Warwick has answered that one.
+        // The card may name the question it waits for. Check its approval record for a decision.
         let on;
-        try { on = list(await get(`/issues/${encodeURIComponent(i.id)}/approvals`), 'the board'); } catch { return { ...base, facts: [...base.facts, 'whether it was answered in the app couldn\'t be read'] }; }
-        const text = `${i.title} ${i.why ?? ''}`, named = on.filter(a => text.includes(a.id.slice(0, 8))), byPerson = a => ['approved', 'rejected'].includes(a.status) && a.decidedByUserId;
+        try { on = list(await get(`/issues/${encodeURIComponent(i.id)}/approvals`), 'the board'); } catch { return { ...base, facts: [...base.facts, 'whether a decision was recorded couldn\'t be read'] }; }
+        const text = `${i.title} ${i.why ?? ''}`, named = on.filter(a => text.includes(a.id.slice(0, 8))), byPerson = a => approvalDecisionAt(a) !== null;
         // A yes can still need Warwick's own hands. While its card is blocked on Warwick it stays owed; only a no leaves nothing to do.
         const yes = named.filter(a => byPerson(a) && a.status === 'approved').sort((a, b) => Date.parse(b.decidedAt) - Date.parse(a.decidedAt))[0];
         if (yes && named.every(byPerson)) {
-          base.facts.push(`Warwick said yes in the Staple App, ${when(yes.decidedAt)}, and the card still waits on Warwick`);
+          base.facts.push(`the board records an approval, ${when(yes.decidedAt)}, and the card still waits on Warwick`);
           if (quiet) return base;
           if (i.why) base.facts.push(`the card says: "${clip(i.why)}"`);
           try {
@@ -206,8 +206,8 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
           } catch { base.facts.push('what was said since couldn\'t be read'); }
           return base;
         }
-        if (named.length && named.every(byPerson)) { answered.lines.push({ text: base.text, link: i.link, facts: [i.card, ...named.map(a => `${a.status} in the Staple App, ${when(a.decidedAt)}`), 'the card still says it waits on Warwick'] }); return null; }
-        if (named.length && named.every(a => asked.has(a.id))) return { ...base, into: named.map(a => a.id), words: `${i.card} is blocked on this`, alone: 'the question it names is answered (below), and the card still waits on Warwick' };
+        if (named.length && named.every(byPerson)) { answered.lines.push({ text: base.text, link: i.link, facts: [i.card, ...named.map(a => `${a.status} on the board, ${when(a.decidedAt)}`), 'the card still says it waits on Warwick'] }); return null; }
+        if (named.length && named.every(a => asked.has(a.id))) return { ...base, into: named.map(a => a.id), words: `${i.card} is blocked on this`, alone: 'the asker called off the question it names, and the card still waits on Warwick' };
         // On the same card it is most likely the same ask, so it shares that line, with its own words kept in case it isn't.
         const cards = [i.card, ...(i.also ?? []).map(a => a.card)], beside = [...asked.values()].find(a => on.some(o => o.id === a.id)) ?? [...asked.values()].find(a => a.card && cards.includes(a.card));
         const later = on.filter(a => byPerson(a) && Date.parse(a.decidedAt) > Date.parse(i.since));
@@ -219,7 +219,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
       let asker, notes;
       try { [asker, notes] = await Promise.all([get(`/approvals/${encodeURIComponent(i.id)}`), get(`/approvals/${encodeURIComponent(i.id)}/comments`)]); list(notes, 'the board'); } catch { return { ...base, facts: [...base.facts, 'its later notes couldn\'t be read'] }; }
       const { note, settled } = settledBy(asker?.requestedByAgentId, notes);
-      if (settled) { answered.lines.push({ id: i.id, text: `${base.text}${quiet ? '' : `: "${clip(note.body)}"`}`, link: i.link, facts: [i.card, `said by ${nameOf(note.authorAgentId) ?? 'whoever asked'}, in a note on the question`, when(note.createdAt)] }); return null; }
+      if (settled) { answered.lines.push({ ...base, facts: [i.card, `called off by ${nameOf(note.authorAgentId) ?? 'the asker'} in a note`, when(note.createdAt)] }); return null; }
       return note ? { ...base, facts: [...base.facts, `has a later note, ${when(note.createdAt)}: look`] } : base;
     }));
     // Only into a question still owed: beside one that is answered, a card keeps its own line.

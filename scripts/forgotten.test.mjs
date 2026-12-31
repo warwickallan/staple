@@ -109,7 +109,7 @@ test('only new words on a card touched since then are looked at, once each, and 
 });
 
 test('an answered question no decision note names is listed, with its words only when its card is open to all', async () => {
-  const ask = (id, o = {}) => ({ id: `${id}-1111-2222`, type: 'request_board_approval', status: 'approved', decidedAt: ago(9 * DAY), requestedByAgentId: 'x', payload: { title: `Paint the ${id}?` }, ...o });
+  const ask = (id, o = {}) => ({ id: `${id}-1111-2222`, type: 'request_board_approval', status: 'approved', decidedByUserId: 'w', decidedAt: ago(9 * DAY), requestedByAgentId: 'x', payload: { title: `Paint the ${id}?` }, ...o });
   const on = { aaaa1111: [{ id: 'p' }], bbbb1111: [{ id: 'r' }], cccc1111: [], dddd1111: [{ id: 'p' }, { id: 'r' }], eeee1111: [{ id: 'unknown' }] };
   const go = (approvals, decisions = ['# x']) => unnamedAnswers({ approvals, decisions, agents: [{ id: 'x', name: 'Fern' }], cards: [{ id: 'p', identifier: 'STA-1', title: 'Shed', visibility: 'open' }, { id: 'r', identifier: 'STA-7', title: 'House', visibility: 'private' }], cardsOf: async a => on[a.id.slice(0, 8)] ?? [{ id: 'p' }] });
   const all = await go(Object.keys(on).map(k => ask(k)));
@@ -117,7 +117,7 @@ test('an answered question no decision note names is listed, with its words only
   assert.deepEqual(all[0], { id: 'aaaa1111', at: NOW - 9 * DAY, yes: true, by: 'Fern', cards: ['STA-1'], title: 'Paint the aaaa1111?' });
   for (const note of ['proof: approval AAAA1111-1111-2222', 'answered in approval aaaa1111.']) assert.deepEqual(await go([ask('aaaa1111')], [note]), [], note);
   assert.equal((await go([ask('aaaa1111')], ['commit 9aaaa1111f'])).length, 1, 'part of a longer number is not its name');
-  for (const o of [{ status: 'pending', decidedAt: null }, { payload: { kind: 'device', title: 'A phone' } }, { type: 'hire_agent' }]) assert.deepEqual(await go([ask('aaaa1111', o)]), []);
+  for (const o of [{ status: 'pending', decidedAt: null }, { payload: { kind: 'device', title: 'A phone' } }, { type: 'hire_agent' }, { decidedByUserId: null }, { decidedByUserId: 'board' }, { decidedAt: 'unknown' }]) assert.deepEqual(await go([ask('aaaa1111', o)]), []);
   const list = (answers, answersError) => /in no decision note[^\n]*\n([^#]*)\n\n##/.exec(report({ chats: [], unread: [], board: null, answers, answersError, now: NOW, hours: 24 }).text)[1];
   assert.match(list([all[0], all[1]]), /, yes, STA-1, asked by Fern, approval aaaa1111: Paint the aaaa1111\?\n- .*, STA-7, .* bbbb1111: \(words left out/);
   assert.equal(list([]), 'None.'); assert.equal(list(null, 'off'), 'NOT checked: off');
@@ -269,8 +269,8 @@ test("the list shows unrecorded words, hides a private card's, and says so in Bu
   const { root, out, key, decisions, rules, sync } = world(t), posts = [], words = 'Warwick: "plant the roses by the wall"';
   const fetchImpl = async (url) => (/comments$/.test(url) ? { ok: true, status: 200, json: async () => (/\/(p|r)\//.test(url) ? [{ authorAgentId: 'x', createdAt: ago(HOUR), body: words }] : []) } : { ...await board(url), text: async () => JSON.stringify(/agents\/me/.test(url) ? { companyId: 'c' } : cards.map(c => ({ ...c, updatedAt: ago(HOUR) }))) });
   const go = (args, extra = {}) => main(['--key', key, ...args], { root, out, decisions, rules, sync, now: NOW, env: {}, fetchImpl, say: () => {}, post: (s) => posts.push(s), ...extra }), text = () => readFileSync(join(out, readdirSync(out).find(f => f.endsWith('.md'))), 'utf8');
-  assert.equal(await go([]), 0); assert.deepEqual(posts, []); assert.match(text(), /- STA-1: "plant the roses by the wall"\n- STA-7: \(private, words left out\)/);
-  assert.equal(await go(['--tell', 'Fern']), 0); assert.equal(posts.length, 1); assert.match(posts[0], /0 answered questions in no decision note\./); assert.match(posts[0], /^@Marley the daily list .* ready\. 3 of 5 messages .* 2 of Warwick's words on cards not in/); assert.doesNotMatch(posts[0], /roses|shed|Zebra/);
+  assert.equal(await go([]), 0); assert.deepEqual(posts, []); assert.match(text(), /## Unverified card quotes attributed to Warwick\n- STA-1: "plant the roses by the wall"\n- STA-7: \(private, words left out\)/);
+  assert.equal(await go(['--tell', 'Fern']), 0); assert.equal(posts.length, 1); assert.match(posts[0], /0 answered questions in no decision note\./); assert.match(posts[0], /^@Marley the daily list .* ready\. 3 of 5 messages .* 2 unverified card quotes attributed to Warwick/); assert.doesNotMatch(posts[0], /roses|shed|Zebra/);
   // A page that couldn't be read, or a check that failed, is never a clean run.
   const seen = { needs: [{ where: 'a.md', line: 1, owner: 'Fern', says: 'secret words' }], dead: [], unread: [] };
   assert.equal(await go(['--tell', 'Fern'], { look: () => seen }), 0); assert.match(posts.at(-1), /1 lines say something needs Warwick with no source, 0 point/); assert.doesNotMatch(posts.at(-1), /secret words/);

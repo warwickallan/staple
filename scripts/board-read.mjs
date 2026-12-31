@@ -12,6 +12,14 @@ import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_BOARD = 'http://127.0.0.1:3100';
 export const DEFAULT_AGENT_ROOT = 'C:/Paperclip/Agents';
+
+/** A resolution on a board approval record. The record identifies a board user, without identifying the client they used. */
+export function approvalDecisionAt(approval) {
+  if (!['approved', 'rejected'].includes(approval?.status)) return null;
+  if (typeof approval.decidedByUserId !== 'string' || !approval.decidedByUserId.trim() || approval.decidedByUserId === 'board') return null;
+  const at = Date.parse(approval.decidedAt);
+  return Number.isFinite(at) ? at : null;
+}
 /** The key files an agent's own folder may hold, in the order they are tried. The last is the name the Codex runner gives its agent's key. */
 const KEY_FILES = ['staple-key.json', 'claim-response.json', 'staple/claim-response.json', 'paperclip-key.json'];
 

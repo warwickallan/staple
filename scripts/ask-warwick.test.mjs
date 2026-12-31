@@ -27,6 +27,13 @@ test('the asker gets the answer word for word on the next pass, again every 15 m
   w.list = []; await w.pass(T0 + 40 * MIN); assert.equal(w.posts.length, 2); assert.deepEqual(w.notes.told, {});
 });
 
+test('a structured answer remains deliverable without a display name', () => {
+  const recorded = messageFor(answered({ answer: { words, by: null, at: iso(T0), choice: null } }));
+  assert.match(recorded, /the board recorded an answer/);
+  assert.ok(recorded.includes(`\n${words}\n`));
+  assert.doesNotMatch(recorded, /Warwick/);
+});
+
 test('an hour without acting raises one alarm to Marley, and --check fails until it is done', async () => {
   const w = world([answered()]);
   await w.pass(T0 + MIN); assert.equal(check(w.notes, T0 + MIN), null);
@@ -124,7 +131,7 @@ test('the asker is told once that a question or an approval was passed back, wit
   assert.equal(w.posts.length, 2);
   assert.ok(w.posts[0].startsWith('@BeastLLM ')); assert.ok(w.posts[0].includes('\nwtf you talking about lol\n')); assert.ok(w.posts[0].includes('Can it go live?')); assert.ok(w.posts[0].includes('--again q1'));
   assert.ok(w.posts[1].includes('\nPassed back, no reason given\n')); assert.ok(w.posts[1].includes('May I switch it on?')); assert.ok(w.posts[1].includes('again a1 --title'));
-  for (const said of w.posts) { assert.match(said, /isn't a yes or a no/); assert.ok(!/answered/.test(said)); }
+  for (const said of w.posts) { assert.match(said, /the board shows.*passed back to you for revision/); assert.doesNotMatch(said, /answered|Warwick/); }
   await w.pass(T0 + 20 * MIN); await w.pass(T0 + 90 * MIN);
   assert.equal(w.posts.length, 2); assert.equal(check(w.notes, T0 + 90 * MIN), null);
 });
