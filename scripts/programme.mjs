@@ -34,6 +34,7 @@ import { firstIssueNumber, plan as cardSyncPlan } from './github-card-sync.mjs';
 import { DEFAULT_USAGE_DIR } from './usage-dir.mjs';
 import { saysOff } from './closing-rule.mjs';
 import { formatLeftovers, leftoverMergedWorktrees, tidyMergedWorktree } from './finished-worktree.mjs';
+import { FINISH_HEADING_ALT, isProgrammeFinishHeading } from './finish-headings.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -450,7 +451,7 @@ const agentOf = login => String(login ?? '').replace(/(-wa)?\[bot\]$/, '').toLow
 // Top-level list items under a "Done when" or "Acceptance" heading. null when there is no such heading.
 export function doneWhen(body) {
   const lines = String(body ?? '').replace(/\r/g, '').split('\n');
-  const at = lines.findIndex(l => /^\s*(#{1,6}\s+|\*\*)\s*(done when|acceptance)\b/i.test(l));
+  const at = lines.findIndex(isProgrammeFinishHeading);
   if (at < 0) return null;
   let n = 0;
   for (const l of lines.slice(at + 1)) {
@@ -702,7 +703,7 @@ export function dispatchProblems({ issue, merged = [], gap = null }) {
 
 export function dispatchText({ repo = REPO, issue, merged = [], gap = null }) {
   const where = repo === REPO ? '' : `${repo} `;
-  const done = section(issue?.body, '(done when|acceptance)');
+  const done = section(issue?.body, `(?:${FINISH_HEADING_ALT})`);
   const lines = [`DISPATCH ${where}#${issue.number}: ${issue.title}`];
   if (merged.length) {
     lines.push('', 'Merged PRs:');
@@ -963,7 +964,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), tellVerdict(pr, repo),
   ].join('\n');
   const intro = String(issue?.body ?? '').replace(/\r/g, '').split(/\n\s*\n|\n#/)[0].trim();
-  const done = section(issue?.body, '(done when|acceptance)'), risks = section(issue?.body, 'risks?');
+  const done = section(issue?.body, `(?:${FINISH_HEADING_ALT})`), risks = section(issue?.body, 'risks?');
   return [
     `CHECK of ${where}PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
     issue ? `Issue ${!issueRepo || issueRepo === REPO ? '' : issueRepo}#${issue.number}: ${issue.title}` : 'No issue.', intro,

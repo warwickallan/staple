@@ -465,6 +465,13 @@ test('a card with a proof line for every point of its issue, or of its own, is f
   for (const card of [{ description: link(S, 1) }, { description: body }]) { assert.deepEqual(await at(card, [proof(1), proof(2)]), ['proven A']); assert.deepEqual(await at(card, [proof(1)]), []); assert.deepEqual(await at(card, [{ body: 'All done!' }]), []); }
   // GH-526: a card's own points come before its issue's, however many each has.
   const own = { description: `${link(S, 1)}\n${body}3. It locks.\n` }; assert.deepEqual(await at(own, [proof(1), proof(2)]), []); assert.deepEqual(await at(own, [proof(1), proof(2), proof(3)]), ['proven A']);
+  // GH-568: the same check reads "Finished when" and "Done means".
+  for (const heading of ['Finished when', 'Done means']) {
+    const headed = `**${heading}**\n1. It opens.\n2. It shuts.\n`;
+    const seen = async (card, comments) => (await office({ cards: [kept('A', card)], issues: { [S]: card.description === headed ? [] : [issue(1, { body: headed })] }, comments: { A: comments } }).report()).found.map(f => f.key);
+    assert.deepEqual(await seen({ description: headed }, [proof(1), proof(2)]), ['proven A'], heading);
+    assert.deepEqual(await seen({ description: link(S, 1) }, [proof(1)]), [], heading);
+  }
 });
 
 test("a blocked card whose holder's key can't fill the field in says on whom in the holder's own comment, and nobody else's counts", async () => {
