@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  addLogLine,
   extractGitHubIssueRef,
   extractProofRefs,
   findCardLogEntry,
@@ -26,6 +27,7 @@ import {
   runUnlogged,
   whoHas,
 } from './brief.mjs';
+import { logClosings } from './closed-log.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 
 const SECRET_BOARD_TOKEN = 'pcp_test_super_secret_board_token_987654';
@@ -1703,7 +1705,7 @@ test('finish --log: closes at the same moment never lose a line, and a failed wr
   rmSync(`${log}.new`);
 
   assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'written');
-  assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'duplicate');
+  assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'present');
   assert.equal((await runFinish('WRK-2', cfg)).logStatus, 'written');
   assert.deepEqual(readdirSync(dir), ['Log.md']);
   assert.equal(readFileSync(log, 'utf8').split('\n').length, 4);
@@ -1959,6 +1961,108 @@ test('a tool, skill or guard is not finished until a line on its card says where
   assert.deepEqual([isToolWork({ title: 'Can Codex enforce the cache guard?' }), isToolWork({ title: 'Why did the guard refuse? Fix it' }), isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'Can the guard do this?' })], [false, true, true], 'a question is answered, not put into use, unless its issue says it is a tool');
 });
 
+// STA-515: a looking-only or research card with no GitHub issue is not a tool, even if the title says tools.
+test('STA-515: a looking-only or research card with no GitHub issue is not asked for an In use line', async (t) => {
+  const looking = '## Limits\n- **Looking only.** Change nothing.\n';
+  assert.equal(isToolWork({ title: 'Are our finished tools really in use?', description: looking }), false);
+  assert.equal(isToolWork({ title: 'A pruning skill', labels: [{ name: 'research' }] }), false);
+  assert.equal(isToolWork({ title: 'One vault for skills (research)' }), false);
+  assert.equal(isToolWork({ title: 'A bank skill' }), true, 'a skill it built is still asked');
+  assert.equal(isToolWork({ issue: { labels: [] }, title: 'Resume skill', description: looking }), true, 'a linked issue still counts');
+  const w = await noPoints(t, { title: 'Are our finished tools really in use?', description: looking });
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  assert.equal(w.card().status, 'done');
+  for (const card of [{ title: 'Audit existing tools', description: looking }, { title: 'Review the pruning skill', labels: [{ name: 'research' }] }]) {
+    const research = await noPoints(t, card);
+    assert.equal((await research.finish({ proof: SEEN, log: LOG })).ok, true, card.title);
+  }
+  for (const title of ['Build the indexing tool', 'Build the pruning skill', 'Build the deletion guard']) {
+    const tool = await noPoints(t, { title, description: '## Outcome\nLooking only was the previous job.' });
+    assert.equal((await tool.finish({ proof: SEEN, log: LOG })).reason, 'not_in_use', title);
+  }
+});
+
+test('STA-515: finish replaces the board check line, and never replaces a line an agent wrote', async (t) => {
+  const auto = '- 2026-12-27 | Job | Closed, with no finish note on the card | Proof: WRK-1 | Still open: not said on the card | Written by the board check from the board\'s record, 27 December 2026, 18:00Z (closing 4, 2026-12-27T17:00:00.000Z)\n';
+  const w = await noPoints(t);
+  const quotation = `> ${auto.trimEnd()} (quoted in an earlier note)\r\n`;
+  writeFileSync(w.log, `${quotation}${auto.trimEnd()}\r\n${auto}${w.old.trimEnd()}`);
+  const replaced = await w.finish({ proof: SEEN, log: LOG });
+  assert.equal(replaced.ok, true, replaced.text);
+  assert.equal(replaced.logStatus, 'replaced');
+  assert.equal(w.read(), `${quotation}${replaced.logLine}\r\n${w.old.trimEnd()}`);
+
+  const done = await noPoints(t, { status: 'done', description: '## Done when\n1. The page looks right.' });
+  done.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Proof #1: ${SEEN}` }];
+  writeFileSync(done.log, `${auto}${done.old}`);
+  const logged = await done.finish({ log: LOG });
+  assert.equal(logged.ok, true, logged.text);
+  assert.equal(logged.logStatus, 'replaced');
+  assert.equal(done.read().split('\n').filter(l => /WRK-1\b/.test(l)).length, 1);
+  assert.doesNotMatch(done.read(), /Written by the board check/);
+
+  const own = await noPoints(t, { status: 'done', description: '## Done when\n1. The page looks right.' });
+  own.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Proof #1: ${SEEN}` }];
+  const agent = '- 2026-12-27 | Job | Did it | Proof: WRK-1 | Still open: none\n';
+  writeFileSync(own.log, `${agent}${own.old}`);
+  const refused = await own.finish({ log: LOG });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.logStatus, 'duplicate');
+  assert.match(refused.text, /an agent wrote, and a line an agent wrote is never replaced/);
+  assert.equal(own.read(), `${agent}${own.old}`);
+
+  const matching = '- 2026-12-27 | Tidy page | Tidied | Proof: WRK-1 | Still open: none\r\n';
+  writeFileSync(own.log, `${auto}${matching}${own.old}`);
+  assert.equal((await own.finish({ log: LOG })).logStatus, 'replaced');
+  assert.equal(own.read(), `${matching}${own.old}`);
+});
+
+test('STA-515: if the log changes while it is being written, nothing already in it is lost', async (t) => {
+  const w = await noPoints(t);
+  let once = false;
+  const extra = '- 2026-12-21 | Other job | Done | Proof: WRK-9 | Still open: none\n';
+  const finish = await w.finish({
+    proof: SEEN, log: LOG,
+    writeFile: (p, s, o) => {
+      if (!once && String(p).endsWith('.new') && s) { once = true; writeFileSync(w.log, w.read() + extra); }
+      writeFileSync(p, s, o);
+    },
+  });
+  assert.equal(finish.ok, true, finish.text);
+  assert.match(w.read(), /Proof: WRK-1/);
+  assert.match(w.read(), /Proof: WRK-9/);
+  assert.match(w.read(), /- 2026-12-20 \| old/);
+});
+
+test('STA-515: the board check rechecks under the finish writer’s claim and keeps a finish that wins the race', async (t) => {
+  const w = await noPoints(t, { status: 'done', statusVersion: 4, completedAt: '2026-12-28T17:00:00.000Z' });
+  let attempts = 0;
+  const run = board => logClosings({ board, cards: [w.card()], projects: [{ id: 'proj-1', name: 'Core Workbench' }], agents: [], now: w.cfg.clock.now(), projectsDir: w.cfg.projectsDir, apply: true });
+  const board = await run({ comments: async () => {
+    const finish = await w.finish({ proof: SEEN, log: LOG, writeFile: (path, data, options) => {
+      if (data && path === `${w.log}.new`) {
+        attempts++;
+        assert.throws(() => addLogLine(w.log, () => { assert.fail('a second writer read the claimed log'); }), { code: 'EEXIST' });
+      }
+      writeFileSync(path, data, options);
+    } });
+    assert.equal(finish.logStatus, 'written', finish.text);
+    return [];
+  } });
+  assert.deepEqual([board.wrote, board.found, attempts], [[], [], 1]);
+  assert.equal(w.read(), `- 2026-12-28 | Tidy page | Tidied | Proof: WRK-1, https://example.com/pr/9 | Still open: none\n${w.old}`);
+});
+
+test('STA-515: a different authored line arriving during a write is reported and kept', async (t) => {
+  const w = await noPoints(t), authored = '- 2026-12-28 | Tidy page | A different result | Proof: WRK-1 | Still open: none\n';
+  const finish = await w.finish({ proof: SEEN, log: LOG, writeFile: (path, data, options) => {
+    if (data) writeFileSync(w.log, authored + w.old);
+    writeFileSync(path, data, options);
+  } });
+  assert.deepEqual([finish.ok, finish.logStatus, finish.existingLogLine, w.read()], [false, 'duplicate', authored.trimEnd(), authored + w.old]);
+  assert.deepEqual(readdirSync(join(w.cfg.projectsDir, 'Core Workbench')), ['Log.md']);
+});
+
 test('a finish that says something is still off is refused until an open card, or a reason, is named for it', async (t) => {
   const at = async (log, proof = SEEN, comments = []) => { const w = await noPoints(t); w.mock.state.comments.u1 = comments.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:00:0${i}.000Z`, body })); const r = await w.finish({ log, proof }); return [r.ok, r.reason ?? null, w.card().status, w.read() === w.old, r.text]; };
   const no = await at('a gate | built | It stays off until somebody turns it on'); assert.deepEqual(no.slice(0, 4), [false, 'still_off', 'in_progress', true]);
@@ -2001,9 +2105,24 @@ test('a card already done is noted and logged once, and running it again changes
   const again = await w.finish({ proof: SEEN, log: LOG }); assert.deepEqual([again.ok, again.logStatus, w.posts.length, w.read()], [true, 'present', 1, after]);
 });
 
-test('a card whose log line was written by hand is still closed, and gets no second line', async (t) => {
-  const w = await noPoints(t); writeFileSync(w.log, '- 2026-12-27 | Tidy | Tidied | Proof: WRK-1 | Still open: none\n'); const had = w.read();
-  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true); assert.deepEqual([w.card().status, w.read()], ['done', had]);
+test('STA-515: the same authored content is idempotent with different dates and proof, for either kind of finish', async (t) => {
+  const had = '- 2026-12-27 | Tidy page | Tidied | Proof: WRK-1, https://example.com/other | Still open: none\r\n';
+  const withPoints = await noPoints(t, { status: 'done', description: '## Done when\n1. The page looks right.' });
+  withPoints.mock.state.comments.u1 = [{ body: `Proof #1: ${SEEN}`, authorAgentId: 'agent-1' }];
+  const withoutPoints = await noPoints(t);
+  for (const [w, flags] of [[withPoints, {}], [withoutPoints, { proof: SEEN }]]) {
+    writeFileSync(w.log, had);
+    const r = await w.finish({ ...flags, log: LOG });
+    assert.deepEqual([r.ok, r.logStatus, w.card().status, w.read()], [true, 'present', 'done', had], r.text);
+  }
+});
+
+test('STA-515: a different authored line is identified and holds an open card even with --proof', async (t) => {
+  const w = await noPoints(t);
+  const had = '- 2026-12-27 | Tidy | Tidied | Proof: WRK-1 | Still open: Quoted "Written by the board check from the board\'s record, 27 December 2026, 18:00Z" (closing 4, 2026-12-27T17:00:00.000Z)';
+  writeFileSync(w.log, had);
+  const r = await w.finish({ proof: SEEN, log: LOG });
+  assert.deepEqual([r.ok, r.logStatus, r.existingLogLine, w.card().status, w.posts.length, w.read()], [false, 'duplicate', had, 'in_progress', 0, had], r.text);
 });
 
 // GH-517: "Already known". The asking itself is tested in brief-known.test.mjs; here it is a stand-in.

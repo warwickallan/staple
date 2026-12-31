@@ -5,7 +5,7 @@
 // done twice. So it is a new closing only when both are new. The line carries them, so the log itself says which closings it has: a pass that died, ran twice or lost its
 // status file can't write one again. A line somebody else wrote is never touched. What couldn't be written is reported and tried on the next pass.
 import { readFileSync } from 'node:fs';
-import { addLogLine, extractPointProofs, extractProofRefs, findCardLogEntry, isToolWork, parseSections, pointsFor, resolveProjectLog, seenInUse } from './brief.mjs';
+import { addLogLine, boardCheckClosing, extractPointProofs, extractProofRefs, findCardLogEntries, isToolWork, parseSections, pointsFor, resolveProjectLog, seenInUse } from './brief.mjs';
 import { sayWhen } from './waits.mjs';
 
 const MINUTE = 60_000, DAY = 86_400_000;
@@ -22,8 +22,8 @@ export function field(text, most) {
 
 /** What a log says of a card: every line for it, and among them those this script wrote, by closing. */
 export function linesFor(logText, identifier) {
-  const all = String(logText).split(/\r?\n/).filter(l => findCardLogEntry(l, identifier));
-  return { all: all.length, ours: all.map(l => /\(closing (\d+), ([\d:.TZ-]+)\)\s*$/.exec(l)).filter(Boolean).map(m => ({ version: Number(m[1]), at: m[2] })) };
+  const all = findCardLogEntries(logText, identifier);
+  return { all: all.length, ours: all.map(boardCheckClosing).filter(Boolean) };
 }
 /** Does the log already have this closing? Our own line for it, or, for a card's first closing, any line somebody wrote. `last`: the closing dealt with before, and how many lines there were then. */
 export function hasClosing(logText, card, last = null) {
@@ -43,7 +43,7 @@ export function closingLine({ card, comments, issue = null, agents, now, after =
   const beside = said.find(c => !AUTO.test(c.body) && Math.abs(at(c) - Date.parse(card.completedAt)) <= 10_000), words = beside && `Written with the closing (${nameOf(beside, agents)}): "${field(beside.body, 240).replace(/"/g, "'")}"`;
   const done = note ? `Closed. ${one ? `Its finish note (${by}): ${field(one, 240)}` : `${field(note.body, 400).replace(/ \(points [0-9a-f]+\).*$/, '')} (${by}, ${sayWhen(at(note))})`}` : `Closed, with no finish note on the card${words ? `. ${words}` : ''}`;
   const finish = said.find(c => !AUTO.test(c.body) && /^\W*proof\W/im.test(c.body)), left = (finish?.body ?? '').split(/\r?\n/).map(l => LEFT.exec(l.replace(/\*\*/g, ''))?.[1]).filter(Boolean);
-  const open = [...(left.length ? [field(left.join(' '), 300)] : []), ...(issue?.state === 'open' ? [`its issue #${issue.number} is still open`] : []), ...(isToolWork({ issue, title: card.title }) && !seenInUse(comments) ? ['the card does not say where it was seen in use'] : [])];
+  const open = [...(left.length ? [field(left.join(' '), 300)] : []), ...(issue?.state === 'open' ? [`its issue #${issue.number} is still open`] : []), ...(isToolWork({ issue, title: card.title, description: card.description, labels: card.labels }) && !seenInUse(comments) ? ['the card does not say where it was seen in use'] : [])];
   const refs = extractProofRefs({ card }, [...proofs.map(v => ({ proofs: v })), { proofs: one ? [{ text: one }] : [] }]).replace(/\|/g, '%7C');
   return `- ${card.completedAt.slice(0, 10)} | ${field(wantedOf(its?.outcome ?? sec.outcome) || card.title, 240)} | ${done} | Proof: ${refs} | Still open: ${open.join('; ') || 'not said on the card'} | Written by the board check from the board's record, ${sayWhen(now)} (closing ${card.statusVersion}, ${card.completedAt})`;
 }

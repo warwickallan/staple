@@ -274,8 +274,17 @@ export function pointsFor(description, issueBody, { unread = false } = {}) {
 }
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
 /** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by a title that names a skill, hook or guard, because a label gets forgotten. With no issue, "tool" and "script" in the title count too.
- *  A title that asks a question is answered, not put into use (STA-471), unless its issue has the label. */
-export const isToolWork = ({ issue, title }) => (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || !/\?\s*$/.test(title ?? '') && (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
+ *  A question in the title (STA-471) only counts if the issue has the tool label.
+ *  STA-515: a card with no GitHub issue whose own limits say "Looking only", or that is marked as research, built nothing, so it is not asked for an "In use:" line. */
+export function isToolWork({ issue, title, description, labels } = {}) {
+  if (!issue && !extractGitHubIssueRef(description) && lookingOnlyOrResearch({ description, labels, title })) return false;
+  return (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || !/\?\s*$/.test(title ?? '') && (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
+}
+const lookingOnlyOrResearch = ({ description, labels, title }) => /\blooking only\b/i.test(parseSections(description).limits ?? '')
+  || (labels ?? []).some(l => String(l?.name ?? l).trim().toLowerCase() === 'research')
+  || /\bno issue:\s*research\b/i.test(String(description ?? ''))
+  || /\(research\)/i.test(title ?? '')
+  || /^research\s*:/i.test(title ?? '');
 /** GH-443: does a line say where it was seen in use? "In use: <where, and what was seen>", held to the same rules as any proof. A quoted line never counts. */
 export const seenInUse = comments => comments.some(c => !c.deletedAt && String(c.body ?? '').split(/\r?\n/).some(l => { const m = /^[\s*_-]*in use\s*[*_]*:[*_]*\s*(\S.*)$/i.exec(l); return m && !validateProof(m[1]); }));
 /** GH-526: the note `finish` left on a card, as { by, at, same }: who ran it, and whether these are the points it proved. Null when it was never
@@ -514,7 +523,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
     putOff: putOff({ card, comments: commentsState.ok ? comments : null, activity, agentsById: ctx.agentsById }),
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
     projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
-    taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, toolWork: isToolWork({ issue: ghIssue, title: card.title }), issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
+    taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, toolWork: isToolWork({ issue: ghIssue ?? (ghRef ? { labels: [] } : null), title: card.title, description: card.description, labels: card.labels }), issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
     finishedWhen: !fwSec ? { status: ghResult.kind, message: ghResult.message, points: [], openingLine: null, rawText: null, changedSince: false, closed: false }
       : { status: fwSec.finishPoints.length || fwSec.doneWhen ? 'ok' : 'no_finish_line', source: fwSource, ...(ghFail ? { fromCardFallback: true } : {}), message: fwSec.finishPoints.length || fwSec.doneWhen ? null : 'This card has no finish line yet', openingLine: fwSec.openingLine, points: fwSec.finishPoints, rawText: fwSec.finishPoints.length ? null : fwSec.doneWhen, ...(finishMismatch ? { cardDiff: { openingLine: cardSec.openingLine, points: cardSec.finishPoints, rawText: cardSec.finishPoints.length ? null : cardSec.doneWhen } } : {}), changedSince, issueVersionStatus, closed: ghClosed, ...(ghIssue ? { stateReason: ghIssue.state_reason ?? null } : {}) },
     heldTo: pointsFor(card.description, ghIssue?.body, { unread: ghFail }),
@@ -1040,15 +1049,41 @@ export function resolveProjectLog(project, depsOrOverrides = {}) {
 
 /** Find a dated log entry matching cardIdentifier as a whole token (PRJ-12 does not match PRJ-120). */
 export function findCardLogEntry(logContent, cardIdentifier) {
+  return findCardLogEntries(logContent, cardIdentifier)[0] ?? null;
+}
+/** Every dated log line that belongs to this card, in the order they sit in the log. */
+export function findCardLogEntries(logContent, cardIdentifier) {
   const id = String(cardIdentifier ?? '').trim();
-  if (!id) return null;
-  const tokenRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(id)}(?![A-Za-z0-9_-])`, 'i');
+  if (!id) return [];
+  const tokenRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(id)}(?![A-Za-z0-9_-])`, 'i'), found = [];
   for (const line of String(logContent ?? '').replace(/\r\n?/g, '\n').split('\n')) {
     // a line belongs to the card its proof names; its other text may name a follow-up card
     const own = (/\|\s*Proof:([^|]*)/.exec(line)?.[1] ?? line).replace(/https?:\/\/\S+/g, ' ');
-    if (/^\s*[-*]\s+\d{4}-\d{2}-\d{2}\b/.test(line) && tokenRe.test(own)) return line;
+    if (/^\s*[-*]\s+\d{4}-\d{2}-\d{2}\b/.test(line) && tokenRe.test(own)) found.push(line);
   }
-  return null;
+  return found;
+}
+/** Identify an automatic closing by the separate attribution field written by the board check. */
+export function boardCheckClosing(line) {
+  const match = /\| Still open: [^|]* \| Written by the board check from the board's record, \d{1,2} [A-Z][a-z]+ \d{4}, \d{2}:\d{2}Z \(closing (\d+), (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\)\s*$/.exec(line);
+  return match ? { version: Number(match[1]), at: match[2] } : null;
+}
+
+/** Replace the first automatic entry, or remove them all if the authored entry already exists. */
+function replaceBoardCheckEntries(text, automatic, replacement) {
+  return text.split(/(?<=\n)|(?<=\r)(?!\n)/).map(part => {
+    const line = part.replace(/(?:\r\n|[\r\n])$/, '');
+    if (!automatic.has(line)) return part;
+    const revised = replacement === null ? '' : replacement + part.slice(line.length);
+    replacement = null;
+    return revised;
+  }).join('');
+}
+
+/** Compare the three authored fields, independent of the date and proof references. */
+function sameLogContent(line, parts) {
+  const fields = /^\s*[-*]\s+\d{4}-\d{2}-\d{2}\s*\|([^|]*)\|([^|]*)\|\s*Proof:.*?\|\s*Still open:([^|]*)$/.exec(line);
+  return fields?.slice(1).every((field, i) => field.trim() === parts[i]) ?? false;
 }
 
 /** Splice a single new dated log line newest-first without altering any existing line or line ending. */
@@ -1289,30 +1324,55 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
     return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'read_error', logPath: resolved.logPath, logLine, reason: why, text: lines.join('\n') };
   }
 
-  const existing = findCardLogEntry(currentLog, brief.card.identifier);
-  if (existing && hasProof) {
+  const planOf = text => {
+    const entries = findCardLogEntries(text, brief.card.identifier);
+    const automatic = new Set(entries.filter(boardCheckClosing));
+    const authored = entries.filter(line => !automatic.has(line));
+    const conflict = authored.find(line => !sameLogContent(line, parts));
+    if (conflict) return { kind: 'conflict', line: conflict };
+    if (authored.length && !automatic.size) return { kind: 'present', line: authored[0] };
+    if (!automatic.size) return { kind: 'written', line: logLine, text: insertLogEntry(text, logLine) };
+    return {
+      kind: 'replaced', line: authored[0] ?? logLine,
+      text: replaceBoardCheckEntries(text, automatic, authored.length ? null : logLine),
+    };
+  };
+  const refuseTheirs = line => {
     drop();
-    const failed = await close();
-    if (failed) return failed;
-    lines.push(`Project log: entry already present for ${brief.card.identifier} (${resolved.logPath}), so nothing was added.`);
-    return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: 'present', logPath: resolved.logPath, logLine: existing, text: lines.join('\n') };
-  }
-  if (existing) {
-    drop();
-    lines.push(`CANNOT LOG ${brief.card.identifier}: ${resolved.logPath} already contains a log entry for ${brief.card.identifier} (${existing}).`);
-    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'duplicate', logPath: resolved.logPath, existingLogLine: existing, reason: 'duplicate', text: lines.join('\n') };
-  }
+    lines.push(`CANNOT LOG ${brief.card.identifier}: ${resolved.logPath} already contains a log entry for ${brief.card.identifier} that an agent wrote, and a line an agent wrote is never replaced (${line}).`);
+    return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'duplicate', logPath: resolved.logPath, existingLogLine: line, reason: 'duplicate', text: lines.join('\n') };
+  };
+
+  let plan = planOf(currentLog);
+  if (plan.kind === 'conflict') return refuseTheirs(plan.line);
 
   const failed = await close();
   if (failed) { drop(); return failed; }
-  const updatedLog = insertLogEntry(currentLog, logLine);
   try {
-    deps.writeFile(claim, updatedLog, 'utf8');
-    renameSync(claim, resolved.logPath);
+    const latest = readLog(resolved.logPath, deps.readFile);
+    if (latest !== currentLog) {
+      currentLog = latest;
+      plan = planOf(currentLog);
+    }
+    for (let n = 0; ; n++) {
+      if (plan.kind === 'conflict') return refuseTheirs(plan.line);
+      if (plan.kind === 'present') { drop(); break; }
+      deps.writeFile(claim, plan.text, 'utf8');
+      const afterWrite = readLog(resolved.logPath, deps.readFile);
+      if (afterWrite === currentLog) {
+        const beforeRename = readLog(resolved.logPath, deps.readFile);
+        if (beforeRename === currentLog) { renameSync(claim, resolved.logPath); break; }
+        currentLog = beforeRename;
+      } else currentLog = afterWrite;
+      if (n === 4) { drop(); return cannotWrite({ message: 'the log changed while it was being written' }); }
+      plan = planOf(currentLog);
+    }
   } catch (e) { drop(); return cannotWrite(e); }
 
-  lines.push(`Project log updated (${resolved.logPath}):\n${logLine}`);
-  return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: 'written', logPath: resolved.logPath, logLine, text: lines.join('\n') };
+  lines.push(plan.kind === 'present'
+    ? `Project log: entry already present for ${brief.card.identifier} (${resolved.logPath}), so nothing was added.`
+    : `Project log updated (${resolved.logPath}):\n${plan.line}`);
+  return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: plan.kind, logPath: resolved.logPath, logLine: plan.line, text: lines.join('\n') };
 }
 
 /** List recently closed cards (status=done) that do not yet have an entry in their project's Log.md (no LLM calls). */

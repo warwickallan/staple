@@ -167,7 +167,7 @@ export async function notInUse({ board, github: gh = null, issuesByRepo, cards, 
   const notes = {}, held = new Set();
   for (const a of planAll({ issuesByRepo, cards, repos }).actions.filter(x => x.type === 'finish' && x.status === 'done')) {
     const issue = issuesByRepo[a.repo].find(i => i.number === a.number && !i.pull_request);
-    const card = cards.find(c => c.id === a.card), comments = await board.comments(a.card), why = whyNotClosed({ card, unused: isToolWork({ issue, title: card?.title }) && !seenInUse(comments), comments, cards, elsewhere: gh && !hasWords(comments) ? wordsElsewhere({ github: gh, repo: a.repo, number: a.number }) : null });
+    const card = cards.find(c => c.id === a.card), comments = await board.comments(a.card), why = whyNotClosed({ card, unused: isToolWork({ issue, title: card?.title, description: card?.description, labels: card?.labels }) && !seenInUse(comments), comments, cards, elsewhere: gh && !hasWords(comments) ? wordsElsewhere({ github: gh, repo: a.repo, number: a.number }) : null });
     // With nothing written anywhere there is nothing to hold it for: it closes, and is reported after.
     if (why === null || why === NOTHING) continue;
     held.add(a.card); notes[refOf(a.repo, a.number)] = `Left open: ${why}`;
@@ -794,13 +794,13 @@ const issueIn = issuesByRepo => c => { const h = homeOf(c.description); return h
 /** closedAnyway, with what only this script knows: a card's issue and who holds it. */
 export const handClosed = ({ board, github: gh = null, cards, agents, issuesByRepo, before, now }) => closedAnyway({ board, cards, before, now, holder: c => agents.find(a => a.id === c.assigneeAgentId)?.name ?? null,
   elsewhere: c => { const h = homeOf(c.description); return !gh ? null : h ? wordsElsewhere({ github: gh, ...h }) : []; },
-  unused: (c, comments) => isToolWork({ issue: issueIn(issuesByRepo)(c), title: c.title }) && !seenInUse(comments) });
+  unused: (c, comments) => isToolWork({ issue: issueIn(issuesByRepo)(c), title: c.title, description: c.description, labels: c.labels }) && !seenInUse(comments) });
 
 /** Every closed card for a tool, skill or guard with no line that says where it was seen in use, however long ago it closed. Only the report lists these: a pass tells nobody
  *  about old ones. A private card is left out. */
 export async function neverSeen({ board, cards, agents, issuesByRepo }) {
   const issueOf = issueIn(issuesByRepo), found = [];
-  for (const c of cards.filter(x => x.status === 'done' && x.visibility !== 'private' && isToolWork({ issue: issueOf(x), title: x.title }))) {
+  for (const c of cards.filter(x => x.status === 'done' && x.visibility !== 'private' && isToolWork({ issue: issueOf(x), title: x.title, description: x.description, labels: x.labels }))) {
     if (seenInUse([await board.comments(c.id)].flat())) continue;
     found.push({ key: `unseen ${c.identifier}`, check: 'unseen', tell: agents.find(a => a.id === c.assigneeAgentId)?.name ?? LEAD, says: `${c.identifier} closed${c.completedAt ? ` on ${c.completedAt.slice(0, 10)}` : ''}, and nothing on it says where it was seen in use` });
   }
