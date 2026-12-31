@@ -224,6 +224,13 @@ function world(t) {
   const decisions = join(dir, 'decisions'); mkdirSync(decisions); writeFileSync(join(decisions, '2026-01-01-bins.md'), '> move the bins to the back');
   return { root, out, key, decisions, rules: join(dir, 'none'), sync: join(dir, 'none') };
 }
+test("GH-599: skills nobody uses are listed by owner with what is known, and what couldn't be read is said", () => {
+  const page = (more) => report({ chats: [], unread: [], board: null, now: NOW, hours: 24, ...more }).text, at = Date.parse('2026-11-02T10:00:00Z'), s = (o) => ({ owner: 'Moss', name: 'oiling', added: at, used: null, opened: null, unsure: null, ...o });
+  const text = page({ skills: { idle: [s(), s({ name: 'raking', used: at + DAY }), s({ name: 'digging', opened: at + DAY }), s({ name: 'sowing', unsure: "Codex chats couldn't all be read" })], unread: [{ kind: 'Codex', bad: 1, why: 'EBUSY' }] } });
+  for (const x of ['- Moss: oiling, never used (added 2026-11-02)', '- Moss: raking, last used 2026-11-03 (added 2026-11-02)', '- Moss: digging, never used (added 2026-11-02; its file was opened in a Claude chat 2026-11-03,', "- Moss: sowing, can't tell: no use seen, but Codex chats couldn't all be read", 'NOT all read: Codex chats (1: EBUSY).', 'Chats on the Beast,']) assert.ok(text.includes(x), x);
+  assert.match(page({ skills: { idle: [], unread: [] } }), /## Skills nobody uses[^\n]*\nNone\./); assert.match(page({ skillsError: 'off' }), /## Skills nobody uses\nNOT checked: off/);
+});
+
 const cards = [
   { id: 'p', identifier: 'STA-1', title: 'Shed', status: 'blocked', updatedAt: ago(HOUR), unblockDescriptor: { owner: { agentId: 'x' }, action: 'More nails' } },
   { id: 'q', identifier: 'STA-2', title: 'Gate', status: 'blocked', updatedAt: ago(HOUR), unblockDescriptor: { owner: { userId: 'w' }, action: 'Pick a colour' } },
@@ -275,6 +282,9 @@ test("the list shows unrecorded words, hides a private card's, and says so in Bu
   const seen = { needs: [{ where: 'a.md', line: 1, owner: 'Fern', says: 'secret words' }], dead: [], unread: [] };
   assert.equal(await go(['--tell', 'Fern'], { look: () => seen }), 0); assert.match(posts.at(-1), /1 lines say something needs Warwick with no source, 0 point/); assert.doesNotMatch(posts.at(-1), /secret words/);
   assert.equal(await go(['--tell', 'Fern'], { look: () => ({ ...seen, unread: [{ where: 'b', why: 'off' }] }) }), 1); assert.equal(await go(['--tell', 'Fern'], { look: () => { throw new Error('off'); } }), 1); assert.match(posts.at(-1), /RULES AND NOTES WERE NOT CHECKED/);
+  // The same for skills.
+  assert.equal(await go(['--tell', 'Fern'], { idle: () => ({ idle: [{ owner: 'Moss', name: 'oiling', added: NOW, used: null }], unread: [] }) }), 0); assert.match(posts.at(-1), /1 skills nobody seems to use\./); assert.doesNotMatch(posts.at(-1), /oiling/);
+  assert.equal(await go(['--tell', 'Fern'], { idle: () => ({ idle: [], unread: [{ kind: 'Codex', bad: 1, why: 'off' }] }) }), 1); assert.match(posts.at(-1), /Codex CHATS NOT ALL READ/); assert.equal(await go(['--tell', 'Fern'], { idle: () => { throw new Error('off'); } }), 1); assert.match(posts.at(-1), /SKILLS WERE NOT CHECKED/);
   posts.splice(1);
   assert.equal(await go(['--tell', 'Fern'], { decisions: join(out, 'nowhere') }), 1); assert.match(posts[1], /THE DECISIONS LIST WAS NOT CHECKED/); assert.match(text(), /NOT checked: /);
   await assert.rejects(go(['--tell', '../Fern']), /usage/); await assert.rejects(go(['--tell', 'Fern'], { post: () => { throw new Error('Buzz: down'); } }), /Buzz: down/);

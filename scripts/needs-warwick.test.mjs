@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { adviceFor, deadPointers, lookThrough, needsWarwick, sentencesOf } from './needs-warwick.mjs';
+import { adviceFor, deadPointers, idleSkills, lookThrough, needsWarwick, sentencesOf } from './needs-warwick.mjs';
 
 const lines = (text, more) => needsWarwick(text, more).map(x => x.line);
 
@@ -77,4 +77,52 @@ test('every page is looked at where it is kept, a repo on its main branch, and o
   assert.deepEqual([far.dead, far.elsewhere.map(x => [x.line, x.owner, x.path, x.elsewhere])], [[], [[2, 'Marley', 'C:/Garden/none/plan.md', 'Beast']]]);
   assert.ok(calls.every(c => /^repos\/g\/(?:up|down)\/(?:git\/trees\/HEAD\?recursive=1|contents\/AGENTS\.md)$/.test(c)), 'it only reads');
   assert.throws(() => lookThrough({ vault: join(dir, 'none'), agents, github, notes: new Set(), repos: {} }), /no page was found/);
+});
+
+const NOW = Date.now(), DAY = 86_400_000, ago = days => new Date(NOW - days * DAY).toISOString();
+/** A made-up skills folder, { name: [days since it was added, its header lines] }, and made-up chats of each kind. */
+function shed(t, skills, { claude = [], codex = [] } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'skills-')), put = (path, text) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [name, [, ...head]] of Object.entries(skills)) put(`skills/${name}/SKILL.md`, ['---', `name: ${name}`, ...head, '---', 'Do it.'].join('\n'));
+  put('claude/Fern/a.jsonl', ''); put('claude/Fern/a/subagents/b.jsonl', claude.map(r => JSON.stringify(r)).join('\n')); put('codex/2026/c.jsonl', codex.map(r => JSON.stringify(r)).join('\n'));
+  const folders = { Claude: [join(root, 'claude')], Codex: [join(root, 'codex')] };
+  return { root, folders, run: (more = {}) => idleSkills({ folder: join(root, 'skills'), folders: more.folders ?? folders, now: NOW, added: p => NOW - skills[p.split(/[\\/]/).at(-1)][0] * DAY }) };
+}
+const calls = (days, name, input, id = 'c1') => ({ type: 'assistant', timestamp: ago(days), message: { content: [{ type: 'tool_use', id, name, input }] } });
+const codex = (days, input) => ({ type: 'response_item', timestamp: ago(days), payload: { type: 'custom_tool_call', name: 'exec', input } });
+const names = r => r.idle.map(x => x.name);
+
+test('GH-599: a skill nobody has used a week after it was added is listed under its owner, and a newer one is not', async t => {
+  const r = await shed(t, { oiling: [8, 'owner: Moss'], raking: [6, 'owner: Moss'], 'cap-safe-handoff': [9], sweeping: [9] }).run();
+  assert.deepEqual(r.idle.map(x => [x.owner, x.name, x.used, x.unsure]), [['Moss', 'oiling', null, null], ['Silas', 'sweeping', null, null], ['Travers', 'cap-safe-handoff', null, null]]);
+  assert.deepEqual(r.unread, []);
+});
+
+test('GH-599: one not used for a month is listed with the day it last was, and one used since, or retired, is not', async t => {
+  const r = await shed(t, { oiling: [90], raking: [90], digging: [90], typing: [90], old: [90, 'description: Retired 29 Dec 2026. Use raking.'], older: [90, 'status: retired'], folded: [90, 'description: >', '  Retired, use raking.'] }, {
+    claude: [calls(40, 'Skill', { skill: 'oiling' }), calls(31, 'Skill', { skill: 'oiling' }), calls(29, 'Skill', { skill: 'raking' }), { type: 'user', timestamp: ago(2), message: { content: '<command-message>typing</command-message>\n<command-name>/typing</command-name>' } }],
+    codex: [codex(3, 'Get-Content -Raw C:\\\\Vault\\\\Skills\\\\digging\\\\SKILL.md')],
+  }).run();
+  assert.deepEqual(r.idle.map(x => [x.name, new Date(x.used).toISOString()]), [['oiling', ago(31)]]);
+});
+
+test("GH-599: talk of a skill, a look at its file, an edit, a search or a call that failed isn't use", async t => {
+  const all = { oiling: [20], raking: [20], digging: [20], sowing: [20] };
+  const r = await shed(t, all, {
+    claude: [{ type: 'user', timestamp: ago(1), message: { content: 'use the oiling skill, <command-name>/oiling</command-name>' } }, { type: 'assistant', timestamp: ago(1), message: { content: [{ type: 'text', text: 'I read oiling/SKILL.md' }] } },
+      calls(2, 'Read', { file_path: 'C:\\Vault\\Skills\\oiling\\SKILL.md' }), calls(1, 'Skill', { skill: 'raking' }, 'bad'), { type: 'user', timestamp: ago(1), message: { content: [{ type: 'tool_result', tool_use_id: 'bad', is_error: true, content: 'Unknown skill' }] } }],
+    codex: [codex(1, 'apply_patch *** Update File: C:/Vault/Skills/digging/SKILL.md'), codex(1, 'cat Skills/sowing/SKILL.md Skills/raking/SKILL.md'), { type: 'response_item', timestamp: ago(1), payload: { type: 'message', role: 'developer', content: [{ text: 'Skills/sowing/SKILL.md' }] } }],
+  }).run();
+  assert.deepEqual(names(r), Object.keys(all).sort());
+  assert.deepEqual(r.idle.filter(x => x.opened).map(x => [x.name, new Date(x.opened).toISOString()]), [['oiling', ago(2)]]);
+});
+
+test("GH-599: when chats of a kind can't be read, the skill isn't called unused and the kind is named", async t => {
+  const s = shed(t, { oiling: [20], raking: [20, 'owner: ChatGPT'], digging: [20] }, { claude: [calls(1, 'Skill', { skill: 'digging' })] });
+  const gone = await s.run({ folders: { ...s.folders, Codex: [join(s.root, 'nowhere')] } });
+  assert.deepEqual(gone.unread.map(u => [u.kind, u.why]), [['Codex', 'ENOENT']]);
+  assert.deepEqual(gone.idle.map(x => [x.name, x.unsure]), [['raking', "ChatGPT's own chats aren't kept here"], ['oiling', "Codex chats couldn't all be read"]]);
+  assert.deepEqual((await s.run()).idle.map(x => [x.name, x.unsure]), [['raking', "ChatGPT's own chats aren't kept here"], ['oiling', null]]);
+  await assert.rejects(shed(t, {}).run(), /ENOENT|no shared skill/);
 });

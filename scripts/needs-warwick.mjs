@@ -1,8 +1,11 @@
 // Lines in our own rules and notes that say something needs Warwick's yes and give no source for it, and pointers to files that are gone or retired
 // (STA-483, part of GH-524). A made-up "needs Warwick" stops work that Warwick never stopped. It only lists: the line, the file and whose it is. Nothing
 // is changed or held up, no model is used, and a file a line points to is never opened: only its name is read, and whether it is there.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+//
+// It also finds shared skills that nobody uses (GH-599). From a chat it keeps only a skill's name and when, never what was said.
+import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
 
 const NEEDS = /\b(?:needs?|requires?|without|until|waits? for|waits on|awaits|only (?:with|on|after))\b.{0,50}?\b(?:Warwick['’]s|his)\s+(?:own\s+)?(?:yes|ok|words?|say(?:-so)?|approval|permission|go-ahead)\b/i;
 const NOTHING = /\b(?:nothing|none)\b.*\b(?:waits?|needs?)\b|\b(?:doesn['’]t|don['’]t|no longer|never|not) needs?\b/i;
@@ -124,4 +127,79 @@ export function lookThrough({ vault, agents, github, notes, repos = REPOS }) {
   } catch (e) { unread.push({ where: repo, why: e.message.split('\n')[0].slice(0, 120) }); }
   if (!pages) throw new Error('no page was found to look at');
   return { needs, dead, elsewhere, unread, pages };
+}
+
+const DAY = 86_400_000;
+export const NEW_DAYS = 7, IDLE_DAYS = 30;
+/** Owners who work where no chat is kept on this PC. */
+const AWAY = /^(?:chat)?gpt$/i;
+
+/** The shared skills in use: { name, names, owner, added }. A retired one says so in its status or at the start of its description. */
+export function sharedSkills(folder, added = p => Math.min(...[p, join(p, 'SKILL.md')].map(x => statSync(x).birthtimeMs))) {
+  return readdirSync(folder, { withFileTypes: true }).filter(d => d.isDirectory() && existsSync(join(folder, d.name, 'SKILL.md'))).flatMap(({ name }) => {
+    const head = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(readFileSync(join(folder, name, 'SKILL.md'), 'utf8'))?.[1].replace(/\r/g, '') ?? '';
+    const field = k => new RegExp(`^${k}:[ \\t]*(?:[>|][+-]?[ \\t]*\\n[ \\t]*)?["'[]*(.*?)["'\\]]*[ \\t]*$`, 'm').exec(head)?.[1] ?? '';
+    if (/^(?:retired|archived|superseded)\b/i.test(field('status')) || /^retired\b/i.test(field('description'))) return [];
+    return [{ name, names: [...new Set([name, field('name') || name])], owner: field('owner') || SKILL_LEADS.get(name) || 'Silas', added: added(join(folder, name)) }];
+  });
+}
+
+/** The one skill whose file this call opens, or null. A call that opens several is a search, and one that writes is an edit. */
+const opens = (input) => {
+  const s = JSON.stringify(input ?? '').replace(/\\+/g, '/'), found = new Set([...s.matchAll(/([\w.-]+)\/+SKILL\.md\b/gi)].map(m => m[1]));
+  return found.size === 1 && !/apply_patch|Set-Content|Out-File|WriteAllText|writeFile|old_string|"content":/i.test(s) ? [...found][0] : null;
+};
+const blocks = c => (Array.isArray(c) ? c : [{ type: 'text', text: String(c ?? '') }]);
+/** How each kind of chat records a skill. Claude names the skill it runs; opening the file may only be somebody checking it. Codex has no other way to use one. */
+const KINDS = {
+  Claude: { may: l => l.includes('"Skill"') || l.includes('SKILL.md') || l.includes('<command-name>') || l.includes('"is_error":true'), read(row, on) {
+    for (const x of blocks(row.message?.content)) {
+      if (row.type === 'assistant' && x?.type === 'tool_use') { if (x.name === 'Skill') on.used(x.input?.skill, x.id); else on.opened(opens(x.input)); }
+      if (row.type === 'user' && x?.type === 'tool_result' && x.is_error) on.failed(x.tool_use_id);
+      if (row.type === 'user' && x?.type === 'text') on.used(/^\s*(?:<command-message>[^<]*<\/command-message>\s*)?<command-name>\/?([\w:.-]+)<\/command-name>/.exec(x.text)?.[1]);
+    }
+  } },
+  Codex: { may: l => l.includes('SKILL.md'), read(row, on) { if (/call$/.test(row.payload?.type ?? '')) on.used(opens(row.payload.arguments ?? row.payload.input)); } },
+};
+const chatsIn = dir => readdirSync(dir, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? chatsIn(join(dir, e.name)) : e.name.endsWith('.jsonl') ? [join(dir, e.name)] : []));
+
+/** When each skill was last used, and last only opened, in the chats kept in `folders` ({ Claude: [...], Codex: [...] }) and touched since then. A kind that can't be read, or not all of it, is named. */
+export async function skillUses({ folders, since }) {
+  const used = new Map(), opened = new Map(), unread = [];
+  const keep = (map, name, at) => { if (name && at > (map.get(name) ?? 0)) map.set(name, at); };
+  for (const [kind, dirs] of Object.entries(folders)) {
+    let bad = 0, why = '';
+    const missed = e => { bad++; why ||= e.code ?? e.message; };
+    for (const dir of dirs) {
+      let files = [];
+      try { files = chatsIn(dir); } catch (e) { missed(e); }
+      for (const file of files) try {
+        if (statSync(file).mtimeMs < since) continue;
+        const calls = [], failed = new Set();
+        for await (const line of createInterface({ input: createReadStream(file, 'utf8'), crlfDelay: Infinity })) {
+          if (!KINDS[kind].may(line)) continue;
+          let row; try { row = JSON.parse(line); } catch { continue; }   // the last line of a chat in use can be half written
+          const at = Date.parse(row.timestamp);
+          KINDS[kind].read(row, { used: (name, id) => calls.push({ name, id, at }), opened: name => keep(opened, name, at), failed: id => failed.add(id) });
+        }
+        for (const c of calls) if (!c.id || !failed.has(c.id)) keep(used, c.name, c.at);
+      } catch (e) { missed(e); }
+    }
+    if (bad) unread.push({ kind, why, bad });
+  }
+  return { used, opened, unread };
+}
+
+/** Skills never used a week after they were added, or not for a month: { idle, unread }. One that might have been used where nobody here can read has `unsure`, the reason. */
+export async function idleSkills({ folder, folders, now, added }) {
+  const skills = sharedSkills(folder, added);
+  if (!skills.length) throw new Error('no shared skill was found');
+  const { used, opened, unread } = await skillUses({ folders, since: Math.min(...skills.map(s => s.added)) }), idle = [];
+  for (const s of skills) {
+    const last = map => Math.max(0, ...s.names.map(n => map.get(n) ?? 0)), use = last(used), look = last(opened);
+    if (use ? now - use <= IDLE_DAYS * DAY : now - s.added <= NEW_DAYS * DAY) continue;
+    const unsure = AWAY.test(s.owner) ? `${s.owner}'s own chats aren't kept here` : unread.length ? `${unread.map(u => u.kind).join(' and ')} chats couldn't all be read` : null;
+    idle.push({ name: s.name, owner: s.owner, added: s.added, used: use || null, opened: look || null, unsure });
+  }
+  return { idle: idle.sort((a, b) => a.owner.localeCompare(b.owner) || a.name.localeCompare(b.name)), unread };
 }
