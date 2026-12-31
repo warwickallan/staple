@@ -39,15 +39,13 @@ test('the faulty folder reports every planted fault, at the right level', () => 
     'error half.md frontmatter',       // no description
     'error no-front.md frontmatter',   // no frontmatter at all
     'warn MEMORY.md index-line',       // over 150 characters
-    'warn alpha.md live-state',        // "Next step"
     'warn beta.md duplicate',          // description nearly the same as alpha's
-    'warn beta.md live-state',         // "awaiting" (the date on the same line doesn't count)
     'warn odd-type.md type',           // "gossip"
     'warn stray.md index',             // never mentioned in MEMORY.md
     // twin.md "Seen on 13 Dec" is a bare date: no longer a warning
   ].sort());
   assert.equal(r.errors, 6);
-  assert.equal(r.warnings, 6);
+  assert.equal(r.warnings, 4);
 });
 
 test('exit code: 1 only on errors, 0 on warnings or a clean pass, 2 on bad usage', () => {
@@ -57,14 +55,14 @@ test('exit code: 1 only on errors, 0 on warnings or a clean pass, 2 on bad usage
   assert.match(clean.stdout, /^memory-check: PASS {2}4 files, 0 errors, 0 warnings/);
   const faulty = run(fixture('faulty'), '--today', TODAY);
   assert.equal(faulty.status, 1);
-  assert.match(faulty.stdout, /^memory-check: FAIL {2}9 files, 6 errors, 6 warnings/);
-  const dir = tmp({ 'MEMORY.md': '- [A](a.md): pending item\n', 'a.md': fact('A', 'An example') });
+  assert.match(faulty.stdout, /^memory-check: FAIL {2}9 files, 6 errors, 4 warnings/);
+  const dir = tmp({ 'MEMORY.md': '- [A](a.md): example\n', 'a.md': fact('A', 'An example', 'gossip') });
   try {
     const warnOnly = run(dir, '--today', TODAY, '--json');
     assert.equal(warnOnly.status, 0);
     const json = JSON.parse(warnOnly.stdout);
     assert.equal(json.result, 'WARN');
-    assert.deepEqual(json.findings.map(f => f.rule), ['live-state']);
+    assert.deepEqual(json.findings.map(f => f.rule), ['type']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
   assert.equal(run().status, 2);
   assert.equal(run(fixture('clean'), '--today', '13-12-2026').status, 2);
@@ -74,7 +72,7 @@ test('a missing MEMORY.md is an error, and then no fact is reported as missing f
   const dir = tmp({ 'a.md': fact('A', 'An example') });
   try {
     const r = checkMemory(dir, { today: TODAY });
-    assert.deepEqual(rules(r), ['error MEMORY.md index']);
+    assert.deepEqual(rules(r), ['error MEMORY.md no MEMORY.md here']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -103,55 +101,6 @@ test('frontmatter: quoted values, continuation lines, unclosed blocks and repeat
   assert.equal(parseFrontmatter('---\nname: A\n').reason, 'frontmatter is not closed');
   assert.match(parseFrontmatter('---\nname: A\nname: B\n---\n').reason, /appears twice/);
   assert.equal(parseFrontmatter('no fence').reason, 'no frontmatter');
-});
-
-// PR 99 review (nice-to-have) & #71 follow-up: live state is "pending", "awaiting", "waiting on", "next step(s)" and "TODO". Dates never warn.
-test('live words ("pending", "awaiting", "waiting on", "next step(s)", "TODO") warn; dates and partial words never do', () => {
-  const dated = [
-    'Seen on 13 Dec.', 'Deploy on 13 Dec: tonight.', 'Note: deploy 2026-12-13.', 'Check again (13 Dec).',
-    '- Owner-only rule (Warwick, 13 Dec): only the owner tells Warwick.', 'On Dec 13th we agreed.', '13 December: x',
-  ];
-  const live = ['Status: pending.', 'Awaiting review.', 'Waiting on Marley.', 'Next step: ask the owner.',
-    'Next steps are on the card.', 'TODO: move this to the card.', 'todo: lowercase still matches.',
-    'Deploy on 13 Dec, pending sign-off.'];
-  const body = (lines) => lines.join('\n');
-  for (const [lines, expected] of [[dated, []], [live, live.map(() => 'warn a.md live-state')]]) {
-    const dir = tmp({ 'MEMORY.md': '- [A](a.md): example\n', 'a.md': fact('A', 'An example', 'user', body(lines)) });
-    try {
-      // With today set to the date in the text, and with no today at all: the result is the same.
-      assert.deepEqual(rules(checkMemory(dir, { today: TODAY })), expected);
-      assert.deepEqual(rules(checkMemory(dir)), expected);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  }
-  for (const s of ['pendingly', 'next stepping stone', 'awaitingly', 'TODOs', 'myTODO', 'pseudocode', 'waiting onward']) {
-    const dir = tmp({ 'MEMORY.md': '- [A](a.md): example\n', 'a.md': fact('A', 'An example', 'user', s) });
-    try { assert.equal(checkMemory(dir).result, 'PASS', s); } finally { rmSync(dir, { recursive: true, force: true }); }
-  }
-});
-
-test('TODO and waiting on do not trigger inside code fences, inline code, or > quoted lines', () => {
-  const body = [
-    'Inline `TODO` and `waiting on` are ignored.',
-    '> TODO: quoted note',
-    '  > waiting on someone in an indented quote',
-    '>> TODO: nested quote',
-    '```',
-    'TODO: inside backtick fence',
-    'waiting on fence example',
-    '```',
-    '~~~',
-    'TODO: inside tilde fence',
-    '~~~',
-  ].join('\n');
-  const dir = tmp({
-    'MEMORY.md': '- [A](a.md): example\n> TODO: quoted in index\n',
-    'a.md': fact('A', 'An example', 'user', body),
-  });
-  try {
-    const r = checkMemory(dir, { today: TODAY });
-    assert.equal(r.result, 'PASS');
-    assert.deepEqual(r.findings, []);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // Marley's pilot, 13 Dec, finding 1 (material): Claude Code memory nests the type under metadata:.
@@ -202,4 +151,40 @@ test('near-duplicate descriptions use word overlap, and the report names file an
   const text = formatReport(checkMemory(fixture('faulty'), { today: TODAY }));
   assert.match(text, /^ERROR alpha\.md:6 {2}\[link\] broken \[\[missing-note\]\]$/m);
   assert.match(text, /^WARN {2}stray\.md {2}\[index\] not mentioned in MEMORY\.md$/m);
+});
+
+test('words like "pending" or "next step" are not a finding (the live-state rule is gone)', () => {
+  const dir = tmp({ 'MEMORY.md': '- [A](a.md): pending, waiting on the next step\n', 'a.md': fact('A', 'An example', 'user', 'TODO: awaiting review.') });
+  try { assert.deepEqual(checkMemory(dir).findings, []); } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('second indexes that MEMORY.md links to are followed; only MEMORY.md has a line limit', () => {
+  const long = 'x'.repeat(200);
+  const dir = tmp({
+    'MEMORY.md': '- [Infra](INDEX-INFRA.md): machines\n- [Build](build/INDEX.md): building\n',
+    'INDEX-INFRA.md': `- [A](a.md): ${long}\n- [More](INDEX-MORE.md)\n`,
+    'INDEX-MORE.md': '- [B](b.md)\n',
+    'INDEX-ORPHAN.md': '- [C](c.md)\n',
+    'a.md': fact('A', 'An example'),
+    'b.md': fact('B', 'Another example about a different thing'),
+    'c.md': fact('C', 'Third sample on some other subject'),
+  });
+  try {
+    mkdirSync(join(dir, 'build'));
+    writeFileSync(join(dir, 'build', 'INDEX.md'), '- [D](d.md)\n');
+    writeFileSync(join(dir, 'build', 'd.md'), fact('D', 'Fourth note concerning lunch'));
+    // An index nothing links to is an ordinary file, so it and the note only it names are still reported.
+    assert.deepEqual(rules(checkMemory(dir)), ['error INDEX-ORPHAN.md frontmatter', 'warn INDEX-ORPHAN.md index', 'warn c.md index']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('archive folders are not checked, and a link into one still resolves', () => {
+  const dir = tmp({ 'MEMORY.md': '- [A](a.md) [old](archive-fusion/old.md)\n', 'a.md': fact('A', 'An example', 'user', 'See [[old]].') });
+  try {
+    mkdirSync(join(dir, 'archive-fusion'));
+    writeFileSync(join(dir, 'archive-fusion', 'old.md'), 'no frontmatter, [[gone]]\n');
+    const r = checkMemory(dir);
+    assert.deepEqual(r.findings, []);
+    assert.equal(r.files, 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

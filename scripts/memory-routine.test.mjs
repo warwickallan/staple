@@ -27,7 +27,7 @@ function rig(agents) {
   return { root, local, dir: (n) => join(root, 'mem-' + n), env: { STAPLE_AGENTS_LOCAL: local, STAPLE_BOARD_KEY: KEY, STAPLE_URL: 'http://board.test' } };
 }
 const CLEAN = { 'MEMORY.md': '- [A](a.md): a note\n', 'a.md': fact('A', 'A note') };
-const FAULTY = { 'MEMORY.md': '- [A](a.md): a note\n- [gone](gone.md): missing\n', 'a.md': fact('A', 'A note', 'user', 'Next step: ship it.'), 'b.md': fact('B', 'Something else entirely', 'gossip') };
+const FAULTY = { 'MEMORY.md': '- [A](a.md): a note\n- [gone](gone.md): missing\n', 'a.md': fact('A', 'A note', 'gossip'), 'b.md': fact('B', 'Something else entirely') };
 
 // status: map card -> board status; posts and gets are recorded.
 function board(statuses = {}) {
@@ -56,8 +56,8 @@ test('M1: a clean and a faulty agent give PASS and FAIL lines with per-rule coun
     assert.equal(pm['/api/issues/id-STA-1/comments'], 'memory-check PASS: 0 errors, 0 warnings — 2026-12-14');
     const faulty = pm['/api/issues/id-STA-2/comments'];
     const real = checkMemory(r.dir('Bob'), { today: '2026-12-14' });
-    assert.match(faulty, /^memory-check FAIL: 1 errors, 3 warnings \(/);
-    assert.match(faulty, /live-state 1/); assert.match(faulty, /link 1/); assert.match(faulty, /type 1/);
+    assert.match(faulty, /^memory-check FAIL: 1 errors, 2 warnings \(/);
+    assert.match(faulty, /index 1/); assert.match(faulty, /link 1/); assert.match(faulty, /type 1/);
     assert.match(faulty, / — 2026-12-14$/);
     assert.equal(real.errors, 1);
     assert.equal(out.code, EXIT_FINDINGS);
@@ -82,14 +82,14 @@ test('M1b: warnings only exit 0; --agents limits the run; memory may be a MEMORY
 test('M2: privacy: file names, link targets and fact text stay out of the card and stdout, in the local report only', async () => {
   const files = {
     'MEMORY.md': '- [S](zzqsecretname.md): s\n- [x](zzqlinktarget.md): broken\n',
-    'zzqsecretname.md': fact('S', 'S fact', 'user', 'pending zzqfacttext'),
+    'zzqsecretname.md': fact('S', 'S fact', 'gossip', 'zzqfacttext'),
   };
   const r = rig({ Ann: { files, card: 'STA-1' } });
   try {
     const b = board({ 'STA-1': 'todo' });
     const out = await go(r, ['--live'], b);
     const body = b.posts()[0].body.body;
-    for (const s of ['zzqsecretname', 'zzqlinktarget', 'zzqfacttext', 'pending', r.root]) {
+    for (const s of ['zzqsecretname', 'zzqlinktarget', 'zzqfacttext', 'gossip', r.root]) {
       assert.ok(!body.includes(s), `card body leaks ${s}`);
       assert.ok(!out.stdout.includes(s) && !out.stderr.includes(s), `output leaks ${s}`);
     }
@@ -132,11 +132,11 @@ test('M4: same counts as the last post means no new POST; changed counts post ex
     assert.equal(b.posts().length, 1);
     await go(r, ['--live', '--force'], b);
     assert.equal(b.posts().length, 1, 'same line, no new post');
-    writeFileSync(join(r.dir('Ann'), 'c.md'), fact('C', 'Third thing', 'user', 'awaiting a reply'));
+    writeFileSync(join(r.dir('Ann'), 'c.md'), fact('C', 'Third thing', 'gossip'));
     writeFileSync(join(r.dir('Ann'), 'MEMORY.md'), FAULTY['MEMORY.md'] + '- [C](c.md): c\n');
     await go(r, ['--live'], b);
     assert.equal(b.posts().length, 2);
-    assert.match(b.posts()[1].body.body, /live-state 2/);
+    assert.match(b.posts()[1].body.body, /type 2/);
   } finally { cleanup(r); }
 });
 
@@ -207,7 +207,7 @@ test('M6c: dry-run without card still checks faulty memory and exits 3 (EXIT_FIN
     const dry = await go(r, [], b);
     assert.equal(b.calls.length, 0, 'dry-run never touches the board');
     assert.equal(dry.code, EXIT_FINDINGS);
-    assert.match(dry.stdout, /FaultyNoCard: memory-check FAIL: 1 errors, 3 warnings.*\| no post: no card/);
+    assert.match(dry.stdout, /FaultyNoCard: memory-check FAIL: 1 errors, 2 warnings.*\| no post: no card/);
     assert.match(dry.stdout, /CleanBank: memory-check PASS: 0 errors, 0 warnings — 2026-12-14 \(bank only\) \| no post: no card/);
     assert.match(dry.stdout, /EmptyBank: memory-check FAIL: 1 errors, 0 warnings \(empty 1\) — 2026-12-14 \(bank only\) \| no post: no card/);
     assert.match(dry.stdout, /BrokenBank: memory-check FAIL: 1 errors, 0 warnings \(link 1\) — 2026-12-14 \(bank only\) \| no post: no card/);
@@ -251,5 +251,53 @@ test('a done or cancelled home card gets no POST: "skipped: home card <status>";
   } finally { cleanup(r); }
 });
 
-// (b) bare-date drop: NOT applied. memory-check.test.mjs asserts a bare date warning (the faulty fixture's twin.md "13 Dec",
-// beta.md's date, and the withoutProvenance cases), so it stays as is; no test of "bare date no longer flagged" belongs here.
+test('a failure left overnight is posted again and named for its agent, once a day, until it is fixed', async () => {
+  const r = rig({ Ann: { files: FAULTY, card: 'STA-1' }, Bob: { files: CLEAN, card: 'STA-2' } });
+  try {
+    const b = board({ 'STA-1': 'todo', 'STA-2': 'todo' });
+    const DAY = 86_400_000;
+    const first = await go(r, ['--live'], b);
+    assert.ok(!/STILL-FAILING/.test(first.stdout));
+    const again = await go(r, ['--live'], b);
+    assert.ok(!/STILL-FAILING/.test(again.stdout), 'same day: not yet');
+    const next = await go(r, ['--live'], b, { now: NOW + DAY });
+    assert.match(next.stdout, /^STILL-FAILING Ann since 2026-12-14$/m);
+    assert.match(next.stdout, /Bob: unchanged/);
+    assert.equal(next.code, EXIT_FINDINGS);
+    const ann = () => b.posts().filter((p) => p.path.includes('STA-1'));
+    assert.equal(ann().length, 2);
+    assert.match(ann()[1].body.body, /FAIL.*\| Ann: still failing since 2026-12-14$/);
+    assert.ok(!ann()[1].body.body.includes('@'), 'no mention: a mention can wake a seat');
+    await go(r, ['--live', '--force'], b, { now: NOW + DAY });
+    assert.equal(ann().length, 2, 'once a day');
+    writeFileSync(join(r.dir('Ann'), 'MEMORY.md'), '- [A](a.md) [B](b.md)\n');
+    const fixed = await go(r, ['--live'], b, { now: NOW + 2 * DAY });
+    assert.ok(!/STILL-FAILING/.test(fixed.stdout));
+    assert.equal(ann().length, 3);
+    const after = await go(r, ['--live'], b, { now: NOW + 3 * DAY });
+    assert.match(after.stdout, /Ann: unchanged/);
+  } finally { cleanup(r); }
+});
+
+test('state written before this change still counts its posted FAIL as the start', async () => {
+  const r = rig({ Ann: { files: FAULTY, card: 'STA-1' } });
+  try {
+    const b = board({ 'STA-1': 'todo' });
+    await go(r, ['--live'], b);
+    const file = join(r.root, 'memory-routine-state.json');
+    const state = JSON.parse(readFileSync(file, 'utf8'));
+    delete state.agents.Ann.failSince;
+    writeFileSync(file, JSON.stringify(state));
+    const next = await go(r, ['--live'], b, { now: NOW + 86_400_000 });
+    assert.match(next.stdout, /STILL-FAILING Ann since 2026-12-14/);
+  } finally { cleanup(r); }
+});
+
+test('a memory path with no MEMORY.md says so, not "unreadable"', async () => {
+  const r = rig({ Ann: { asFile: true, card: 'STA-1' } });
+  try {
+    rmSync(r.dir('Ann'), { recursive: true, force: true });
+    const out = await go(r, [], board({}));
+    assert.match(out.stdout, /Ann: memory-check FAIL: 1 errors, 0 warnings \(no MEMORY.md here 1\)/);
+  } finally { cleanup(r); }
+});

@@ -5,14 +5,17 @@
 //
 //   node scripts/memory-check.mjs <memory folder> [--today YYYY-MM-DD] [--json]
 //
-// ERROR (exit 1): MEMORY.md missing; a fact file with no frontmatter, unreadable frontmatter, or a missing
+// An index is any MEMORY.md, plus any INDEX*.md an index links to (second indexes). Folders named archive* are not
+// checked, but a link into one still resolves.
+//
+// ERROR (exit 1): MEMORY.md missing ("no MEMORY.md here"); a fact file with no frontmatter, unreadable frontmatter, or a missing
 //   name, description or type; a broken [[link]] or file link; two facts with the same name.
 // WARN (exit 0): a type outside user/feedback/project/reference; near-identical descriptions; a fact file the
-//   index never mentions; an index line over 150 characters; a line that reads as live state ("pending",
-//   "awaiting", "waiting on", "next step", "next steps" or "TODO"). Live state belongs on the card, not in memory (#71, Pax point 1).
+//   index never mentions; a MEMORY.md line over 150 characters. There is no live-state rule: matching words like
+//   "waiting on" was nearly all noise (STA-175, 30 Dec 2026).
 //   Dates are never flagged: a bare date is usually provenance, and flagging it was noise (PR 99 review).
 //   --today and checkMemory's `today` option are still accepted, so existing callers keep working, but no rule uses them.
-// Fenced and inline code are ignored; quoted (`>`) lines are ignored for live state. Content is reported by file and line only; the checker repairs nothing.
+// Fenced and inline code are ignored. Content is reported by file and line only; the checker repairs nothing.
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,7 +25,8 @@ export const REQUIRED = Object.freeze(['name', 'description', 'type']);
 export const TYPES = Object.freeze(['user', 'feedback', 'project', 'reference']);
 export const MAX_INDEX_LINE = 150;
 export const NEAR_DUPLICATE = 0.85;
-const LIVE_WORDS = /\b(pending|awaiting|waiting on|next step|next steps|todo)\b/i;
+const ARCHIVE_DIR = /^(memory-)?archive(\b|_)/i;
+const SECOND_INDEX = /^INDEX[\w-]*\.md$/i;
 
 // Frontmatter: '---' first line, 'key: value' lines, '---'. Indented lines continue the previous value.
 export function parseFrontmatter(text) {
@@ -88,18 +92,34 @@ export function similarity(a, b) {
   return both / (x.size + y.size - both);
 }
 
+// Every .md file, split into the ones to check and the archived ones (link targets only).
 function listMarkdown(dir) {
-  const out = [];
-  const walk = (d) => {
+  const out = [], archived = [];
+  const walk = (d, old) => {
     for (const e of readdirSync(d, { withFileTypes: true })) {
       if (e.name.startsWith('.')) continue;
       const p = join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.isFile() && e.name.toLowerCase().endsWith('.md')) out.push(p);
+      if (e.isDirectory()) walk(p, old || ARCHIVE_DIR.test(e.name));
+      else if (e.isFile() && e.name.toLowerCase().endsWith('.md')) (old ? archived : out).push(p);
     }
   };
-  walk(dir);
-  return out.sort();
+  walk(dir, false);
+  return { files: out.sort(), archived: archived.sort() };
+}
+
+// MEMORY.md files, then every INDEX*.md that one of them (or an index found this way) links to.
+function findIndexes(files) {
+  const found = new Set(files.filter(f => basename(f) === INDEX));
+  const byName = new Map(files.map(f => [basename(f, '.md').toLowerCase(), f]));
+  for (const f of found) {   // a Set grows while it is walked, so chains are followed
+    for (const line of proseLines(readFileSync(f, 'utf8'))) for (const link of linksIn(line)) {
+      let p = link.target.split('#')[0];
+      try { p = decodeURIComponent(p); } catch { /* keep as written */ }
+      const target = link.kind === 'wiki' ? byName.get(p.replace(/\.md$/i, '').toLowerCase()) : resolve(dirname(f), p);
+      if (target && SECOND_INDEX.test(basename(target)) && files.includes(target)) found.add(target);
+    }
+  }
+  return found;
 }
 
 export function checkMemory(dir, _options = {}) {   // _options.today is accepted for old callers and unused
@@ -107,11 +127,12 @@ export function checkMemory(dir, _options = {}) {   // _options.today is accepte
   if (!existsSync(root) || !statSync(root).isDirectory()) throw new Error(`not a folder: ${dir}`);
   const findings = [];
   const add = (level, file, line, rule, message) => findings.push({ level, file: relative(root, file).split(sep).join('/'), line, rule, message });
-  const files = listMarkdown(root);
+  const { files, archived } = listMarkdown(root);
   const indexPath = join(root, INDEX);
-  const isIndexFile = (f) => basename(f) === INDEX;   // a nested MEMORY.md is an index too, never a fact
+  const indexes = findIndexes(files);
+  const isIndexFile = (f) => indexes.has(f);   // an index is never a fact
   const facts = files.filter(f => !isIndexFile(f));
-  const byStem = new Map(files.map(f => [basename(f, '.md').toLowerCase(), f]));
+  const byStem = new Map([...archived, ...files].map(f => [basename(f, '.md').toLowerCase(), f]));
   const names = new Map();
 
   // Facts: frontmatter, required fields, type, duplicate names.
@@ -139,13 +160,12 @@ export function checkMemory(dir, _options = {}) {   // _options.today is accepte
     }
   }
 
-  // Every file: links and live state. The index: line length.
+  // Every file: links. MEMORY.md: line length (it is what loads at start-up).
   const indexed = new Set();
-  if (!existsSync(indexPath)) add('error', indexPath, 0, 'index', `${INDEX} is missing`);
+  if (!existsSync(indexPath)) add('error', indexPath, 0, 'no MEMORY.md here', 'no MEMORY.md here');
   for (const f of files) {
     const lines = proseLines(readFileSync(f, 'utf8'));
     const isIndex = isIndexFile(f);
-    const bodyStart = isIndex ? 0 : (parseFrontmatter(lines.join('\n')).bodyStart ?? 0);
     lines.forEach((line, i) => {
       const n = i + 1;
       for (const link of linksIn(line)) {
@@ -164,12 +184,8 @@ export function checkMemory(dir, _options = {}) {   // _options.today is accepte
       }
       if (isIndex) {
         for (const g of facts) if (line.includes(basename(g))) indexed.add(g);
-        if (line.length > MAX_INDEX_LINE) add('warn', f, n, 'index-line', `${line.length} characters (over ${MAX_INDEX_LINE})`);
+        if (basename(f) === INDEX && line.length > MAX_INDEX_LINE) add('warn', f, n, 'index-line', `${line.length} characters (over ${MAX_INDEX_LINE})`);
       }
-      if (i < bodyStart && !isIndex) return;   // frontmatter: links checked above, no live-state scan
-      if (/^\s*>/.test(line)) return;          // quoted text: not the author's own live state
-      const why = LIVE_WORDS.exec(line)?.[0];
-      if (why) add('warn', f, n, 'live-state', `reads as live state ("${why}"): put it on the card`);
     });
   }
   if (existsSync(indexPath)) for (const g of facts) if (!indexed.has(g)) add('warn', g, 0, 'index', `not mentioned in ${INDEX}`);
