@@ -5,8 +5,8 @@
 //
 // --tell signs in to Buzz and GitHub as that name, so nothing else has to be set. Only STAPLE_GH, if it is set, comes before it.
 //
-// GH-524: it also lists unverified card quotes attributed to Warwick that aren't in the decisions list, and messages that look like more than one
-// ask when the replies name only one card, and waits set more than a day ahead. With --tell it says in Buzz, as you, that the list is ready, so a timer can run it: counts only.
+// GH-524: it also lists messages that look like more than one ask when the replies name only one card, and everything the board check's last pass
+// found, by who it is for: that check wakes nobody about those. With --tell it says in Buzz, as you, that the list is ready, so a timer can run it: counts only.
 //
 // It lists board approval decisions that no note in the decisions list names, however old. It never writes the note:
 // whoever asked does, with `decisions.mjs add`.
@@ -33,12 +33,12 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
 import { approvalDecisionAt, listCards, parseBoardUrl, readToken } from './board-read.mjs';
-import { STAPLE_ROOM, holderSays } from './board-sync.mjs';
+import { STAPLE_ROOM } from './board-sync.mjs';
 import { adviceFor, idleSkills, lookThrough } from './needs-warwick.mjs';
 import { buzz } from './programme.mjs';
 
-const OUT = 'C:/Paperclip/Agents/Marley/forgotten', DECISIONS = 'C:/Vault/Decisions', RULES = 'C:/Staple/AGENTS.md', SYNC = 'C:/ClaudeStuff/ClaudeHP/logs/board-sync/status.json';
-export const FEW_WORDS = 4, STILL_DAYS = 2, SHOWN = 700, NEAR = 120;
+const OUT = 'C:/Paperclip/Agents/Marley/forgotten', DECISIONS = 'C:/Vault/Decisions', SYNC = 'C:/ClaudeStuff/ClaudeHP/logs/board-sync/status.json';
+export const FEW_WORDS = 4, STILL_DAYS = 2, SHOWN = 700;
 const DAY = 86_400_000;
 /** Chats whose words are never shown: MABEL's, for its customers, and Travers's, for CAP. */
 const PRIVATE = /alfie|mabel|travers|(?:^|[^a-z])cap(?:$|[^a-z])/i;
@@ -126,14 +126,8 @@ export async function readChats({ root, since, names = {} }) {
 
 /** Cards that have stopped. The board's own notes don't count as movement: only a change to the card, or somebody's comment. */
 export async function stoppedCards(cards, { now, comments }) {
-  const still = [], blocked = [], theirs = [];
+  const still = [], theirs = [];
   for (const c of cards) {
-    if (c.status === 'blocked') {
-      // Its holder may only have been able to say so in a comment: the same comment board-sync takes, so the two lists agree.
-      const said = !c.unblockDescriptor?.action && (c.assigneeAgentId || c.assigneeUserId) ? (await comments(c)).findLast(m => holderSays(c, [m])) : null;
-      blocked.push(said ? { ...c, unblockDescriptor: { action: /\bwaiting on [^\n]*/i.exec(said.body)[0] } } : c);
-      continue;
-    }
     if (c.assigneeUserId && ['todo', 'in_progress', 'in_review'].includes(c.status)) { theirs.push(c); continue; }
     if (c.status !== 'in_progress') continue;
     let moved = Date.parse(c.updatedAt);
@@ -141,49 +135,10 @@ export async function stoppedCards(cards, { now, comments }) {
     for (const m of await comments(c)) if (m.authorAgentId || m.authorUserId) moved = Math.max(moved, Date.parse(m.createdAt));
     if (now - moved >= STILL_DAYS * DAY) still.push({ ...c, moved });
   }
-  return { still, blocked, theirs };
+  return { still, theirs };
 }
 
 const plain = (s) => String(s).toLowerCase().replace(/['’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-const runs = (s) => { const w = plain(s).split(' '); return w.length < 3 ? [w.join(' ')] : w.slice(2).map((_, i) => w.slice(i, i + 3).join(' ')); };
-/** Is this quote in one of these texts? What an agent left out ("...", "[...]") is passed over, and a typo put right doesn't hide a match. */
-export function recorded(quote, texts) {
-  const parts = quote.split(/\[?(?:\.{3}|…)\]?|\[[^\]]*\]/).filter(p => plain(p).split(' ').length >= 3), list = (parts.length ? parts : [quote]).map(runs);
-  return texts.some(t => list.every(l => l.filter(r => ` ${t} `.includes(` ${r} `)).length >= l.length * 0.6));
-}
-/** Text a card attributes to Warwick, as a lead to verify against its source. Card text alone does not prove who spoke. */
-export function quotesOf(text) {
-  const found = [], lines = String(text ?? '').split(/\r?\n/);
-  lines.forEach((line, i) => {
-    // Close behind the name, in the same sentence, or following on from another quote of Warwick's: anything further off is usually somebody else's.
-    let from = null, quoted = false;
-    for (const m of line.matchAll(/\bWarwick\b|"([^"\n]+)"|“([^”\n]+)”/g)) {
-      const words = m[1] ?? m[2];
-      if (!words) { from = m.index + 7; quoted = false; continue; }
-      const between = from === null ? null : line.slice(from, m.index).replace(quoted ? /^[\s.,;)]+/ : '', '');
-      from = between !== null && between.length <= NEAR && !/[.!?]\s/.test(between) ? m.index + m[0].length : null;
-      quoted = from !== null;
-      if (quoted) found.push(words);
-    }
-    if (!/\bWarwick\b/.test(line)) return;
-    let below = i + 1;
-    if (/:[\s*_]*$/.test(line)) { while (lines[below] !== undefined && !lines[below].trim()) below++; const said = []; while (/^\s*>/.test(lines[below] ?? '')) said.push(lines[below++].replace(/^[\s>]+/, '')); if (said.length) found.push(said.join(' ').replace(/^["“]|["”]$/g, '')); }
-  });
-  return found.map(q => q.replace(/\s+/g, ' ').trim()).filter(q => wordCount(q) >= FEW_WORDS);
-}
-/** Unverified quotes from the cards since then that aren't already in the decisions list. Matches in the house rules are only counted. */
-export async function unrecorded(cards, { since, comments, decisions, rules = '' }) {
-  const lost = [], house = [plain(rules)], list = decisions.map(plain); let inRules = 0;
-  for (const c of cards.filter(x => Date.parse(x.updatedAt) >= since)) {
-    const said = (await comments(c)).filter(m => !m.deletedAt && Date.parse(m.createdAt) >= since).map(m => m.body), seen = new Set();
-    for (const q of [...(Date.parse(c.createdAt) >= since ? [c.description] : []), ...said].flatMap(quotesOf)) {
-      if (seen.has(plain(q)) || recorded(q, list)) continue;
-      seen.add(plain(q));
-      if (recorded(q, house)) inRules++; else lost.push({ card: c, words: q });
-    }
-  }
-  return { lost, inRules };
-}
 /** Approval decisions recorded by the board that no note names by ID (its first eight characters are enough). `cardsOf` gives
  *  the cards a question is on: its words are shown only when every one of them is open to all. */
 export async function unnamedAnswers({ approvals, cards, decisions, cardsOf, agents = [] }) {
@@ -247,13 +202,10 @@ const time = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' '
 const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 const clip = (s) => s.length > SHOWN ? `${s.slice(0, SHOWN)}… (${s.length} characters in all)` : s;
 
-export function report({ chats, unread, board, boardError, orders = null, ordersError = 'it was not asked for', answers = null, answersError = ordersError, yeses = null, yesesError = ordersError, merged = null, waits = null, pages = null, pagesError = 'it was not asked for', skills = null, skillsError = 'it was not asked for', now, hours }) {
+export function report({ chats, unread, board, boardError, answers = null, answersError = 'it was not asked for', yeses = null, yesesError = answersError, merged = null, check = null, pages = null, pagesError = 'it was not asked for', skills = null, skillsError = 'it was not asked for', now, hours }) {
   const missed = chats.flatMap(c => c.asks.filter(a => !a.card && enough(a.words)).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
   const all = chats.flatMap(c => c.asks), short = all.filter(a => !a.card && !enough(a.words)).length, named = all.filter(a => a.card).length;
   const several = chats.flatMap(c => c.asks.filter(a => a.cards?.size === 1 && a.wants > 1).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
-  // A card waiting on Warwick says so at the start of its action, though its owner is the agent who will ask.
-  const onPerson = (c) => /^\s*waiting on warwick\b/i.test(c.unblockDescriptor?.action ?? '') || c.unblockDescriptor?.owner === 'board' || Boolean(c.unblockDescriptor?.owner?.userId);
-  const on = (c) => c.unblockDescriptor?.action ? ` | waits on ${onPerson(c) ? 'WARWICK' : 'an agent'}: ${hides(c) ? '(private)' : c.unblockDescriptor.action.replace(/\s+/g, ' ').replace(/^ ?waiting on warwick: ?/i, '')}` : ' | who it waits on is not filled in: read the card';
   const hides = (c) => c.visibility === 'private' || PRIVATE.test(c.title);
   const card = (c, more = '') => `- ${c.identifier} ${hides(c) ? '(private)' : c.title}${more}`;
   const part = (title, list, none) => ['', `## ${title}`, ...(list.length ? list : [none])];
@@ -261,16 +213,14 @@ export function report({ chats, unread, board, boardError, orders = null, orders
     `# Possibly forgotten, ${time(now)}`, '', `Messages Warwick typed in the last ${hours} hours: ${all.length}. A card was named after ${named}, ${short} were only a few words, and ${missed.length} are listed.`, '', 'This sees only the Claude chats kept on this PC. Anything Warwick asked elsewhere is NOT here: the Hermes agents, GPT, or a chat on another machine.',
     ...part('No card named before Warwick wrote again', missed.map(a => `- ${time(a.at)}, ${a.chat.name}: ${a.chat.hidden ? '(private chat, words left out)' : clip(a.words)}`), 'None.'),
     ...part('Looks like more than one ask, but the replies name one card', several.map(a => `- ${time(a.at)}, ${a.chat.name}, ${a.card}: ${a.chat.hidden ? '(private chat, words left out)' : clip(a.words)}`), 'None.'),
-    ...(orders ? part('Unverified card quotes attributed to Warwick and not in the decisions list', [...orders.lost.map(o => `- ${o.card.identifier}: ${hides(o.card) ? '(private, words left out)' : `"${clip(o.words)}"`}`), ...(orders.inRules ? [`(${orders.inRules} more match the house rules.)`] : [])], 'None.')
-      : ['', '## Unverified card quotes attributed to Warwick and not in the decisions list', `NOT checked: ${ordersError}`]),
     ...(answers ? part('Answered, but in no decision note (whoever asked records it: decisions.mjs add <file> --approval <id>)', answers.map(a => `- ${time(a.at)}, ${a.yes ? 'yes' : 'no'}, ${a.cards.join(', ') || 'on no card'}${a.by ? `, asked by ${a.by}` : ''}, approval ${a.id}: ${a.title === null ? '(words left out: private, or its card could not be told)' : clip(a.title)}`), 'None.')
       : ['', '## Answered, but in no decision note', `NOT checked: ${answersError}`]),
     ...(yeses ? part('A yes to one job that could be lost, by who asked', [...yeses.found.map(y => `- ${y.by}: ${y.card} ${y.why}. The yes: ${y.note}`), ...(yeses.unlinked.length ? [`(${yeses.unlinked.length} more don't say which card does the job: ${yeses.unlinked.join(', ')})`] : []), ...(yeses.found.length ? [HOW_CARRIED] : [])], 'None.')
       : ['', '## A yes to one job that could be lost', `NOT checked: ${yesesError}`]),
     ...(merged ? part('All its work has merged, and nothing said since: close it, or say what is left', merged.map(m => `- ${m.card} (${m.status.replace('_', ' ')}, ${m.holder ?? 'nobody on it'}), merged ${time(Date.parse(m.merged))}`), 'None.')
       : ['', '## All its work has merged, and nothing said since', "NOT known: the board check's last pass has no list of them."]),
-    ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on}, looked at again ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
-      : ['', '## Waits set more than a day ahead', "NOT known: the board check's last pass has no list of waits."]),
+    ...(check ? part('What the board check found, by who it is for', [...check.found.map(f => `- ${f.tell}: ${f.says} (since ${time(Date.parse(f.since))})`), ...(check.error ? [`ITS LAST PASS FAILED, so this may be old: ${check.error}`] : []), `(From its pass at ${time(Date.parse(check.at))}.)`])
+      : ['', '## What the board check found', "NOT known: the board check's last pass has no list."]),
     ...(pages ? [
       ...part("Says something needs Warwick, with no source beside it (each line ends with what its owner does)", pages.needs.map(x => `- ${x.where}:${x.line} (${x.owner}): ${PRIVATE.test(x.owner) ? '(words left out)' : clip(x.says)} To do: ${adviceFor(x)}.`), 'None.'),
       ...part('Points to a file that is gone or retired', pages.dead.map(x => `- ${x.where}:${x.line} (${x.owner}): ${x.path} ${x.why}`), 'None.'),
@@ -284,7 +234,6 @@ export function report({ chats, unread, board, boardError, orders = null, orders
     ] : ['', '## Skills nobody uses', `NOT checked: ${skillsError}`]),
     ...(board ? [
       ...part(`In progress, nothing for ${STILL_DAYS} days`, board.still.map(c => card(c, ` (last moved ${time(c.moved)})`)), 'None.'),
-      ...part('Blocked', [...board.blocked].sort((a, b) => onPerson(b) - onPerson(a)).map(c => card(c, on(c))), 'None.'),
       ...part('Waiting on a person', board.theirs.map(c => card(c, ` (${c.status.replace('_', ' ')})`)), 'None.'),
     ] : ['', '## Cards', `The board could not be read, so stopped cards are NOT in this list: ${boardError}`]),
     ...(unread.length ? part('Chats that could not be read', unread.map(u => `- ${u.name}: ${u.why}`)) : []),
@@ -295,14 +244,18 @@ export function report({ chats, unread, board, boardError, orders = null, orders
 
 /** What Buzz needs to speak as this agent: its own sign-in for GitHub, unless one is set already, and its own Buzz name. */
 export const speakAs = (name, env = {}) => ({ ...env, STAPLE_GH: env.STAPLE_GH ?? `node C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs ${name} gh`, STAPLE_BUZZ_IDENTITY: `C:/Paperclip/Agents/${name}/buzz-identity.txt`, STAPLE_BUZZ_DIR: 'C:/ClaudeStuff/ClaudeHP/buzz-bell' });
-export async function main(argv, { root = join(homedir(), '.claude', 'projects'), out = OUT, now = Date.now(), fetchImpl = fetch, env = process.env, say = console.log, decisions = DECISIONS, rules = RULES, sync = SYNC, post = null, look = null, idle = null } = {}) {
+export async function main(argv, { root = join(homedir(), '.claude', 'projects'), out = OUT, now = Date.now(), fetchImpl = fetch, env = process.env, say = console.log, decisions = DECISIONS, sync = SYNC, post = null, look = null, idle = null } = {}) {
   const { flags, words } = parseArgs(argv, ['key', 'hours', 'tell']);
   const hours = Number(flags.hours ?? 24);
   if (words.length || !(hours > 0 && hours <= 24 * 14) || (flags.tell !== undefined && !/^[A-Za-z][A-Za-z0-9-]*$/.test(flags.tell))) throw new Error('usage: forgotten.mjs --key <your board key file> [--hours 24] [--tell <your own name>]');
   const file = join(out, 'settings.json'), settings = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
   const { chats, unread } = await readChats({ root, since: now - hours * 3_600_000, names: settings.names });
-  let board = null, boardError = null, orders = null, ordersError = null, answers = null, answersError = null, yeses = null, yesesError = null, waits = null, merged = null;
-  try { ({ waits = null, mergedOpen: merged = null } = JSON.parse(readFileSync(sync, 'utf8'))); } catch { /* the list says they aren't known */ }
+  let board = null, boardError = null, answers = null, answersError = null, yeses = null, yesesError = null, waits = null, merged = null, check = null;
+  try {
+    const last = JSON.parse(readFileSync(sync, 'utf8')), found = Object.values(last.findings ?? {});
+    ({ waits = null, mergedOpen: merged = null } = last);
+    if (last.findings && found.every(f => f.says)) check = { at: last.at, error: last.error, found: found.sort((a, b) => a.tell.localeCompare(b.tell) || a.since.localeCompare(b.since)) };
+  } catch { /* the list says they aren't known */ }
   try {
     const url = parseBoardUrl(env.STAPLE_URL || settings.url || ''), token = readToken({ keyFile: flags.key, env });
     const get = async (path, what) => {
@@ -314,7 +267,6 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
     const comments = (c) => listOf(`/issues/${encodeURIComponent(c.id)}/comments`, `the comments of ${c.identifier}`);
     const cards = await listCards({ board: url, keyFile: flags.key, env, fetchImpl });
     board = await stoppedCards(cards, { now, comments });
-    try { orders = await unrecorded(cards, { since: now - hours * 3_600_000, comments, decisions: readDecisions(decisions), rules: existsSync(rules) ? readFileSync(rules, 'utf8') : '' }); } catch (e) { ordersError = e.message; }
     try {
       const company = `/companies/${encodeURIComponent(cards[0]?.companyId ?? '')}`, cardsOf = a => listOf(`/approvals/${encodeURIComponent(a.id)}/issues`, 'the cards of a question');
       const approvals = await listOf(`${company}/approvals`, "the board's questions"), agents = await listOf(`${company}/agents`, "the board's agents");
@@ -322,16 +274,16 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
       const whole = async c => (c.descriptionTruncated ? get(`/issues/${encodeURIComponent(c.id)}`, `the text of ${c.identifier}`) : c);
       try { yeses = await yesesAdrift({ notes: readNotes(decisions), approvals, agents, cards, comments, whole, cardsOf, waits, now }); } catch (e) { yesesError = e.message; }
     } catch (e) { answersError = e.message; yesesError = e.message; }
-  } catch (e) { boardError = e.message; ordersError = e.message; answersError = e.message; yesesError = e.message; }
+  } catch (e) { boardError = e.message; answersError = e.message; yesesError = e.message; }
   let pages = null, pagesError;
   if (look) try { pages = look(new Set(readNotes(decisions).map(n => n.id))); } catch (e) { pagesError = e.message; }
   let skills = null, skillsError;
   if (idle) try { skills = await idle(now); } catch (e) { skillsError = e.message; }
-  const r = report({ chats, unread, board, boardError, pages, pagesError, skills, skillsError, orders, waits, ordersError, answers, answersError, yeses, yesesError, merged, now, hours });
+  const r = report({ chats, unread, board, boardError, pages, pagesError, skills, skillsError, check, answers, answersError, yeses, yesesError, merged, now, hours });
   mkdirSync(out, { recursive: true });
   const to = join(out, `${new Date(now).toISOString().slice(0, 16).replace(':', '')}.md`);
   writeFileSync(to, r.text);
-  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} unverified card quotes attributed to Warwick.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses to one job that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES TO ONE JOB WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.elsewhere?.length ? ` ${pages.elsewhere.length} pointers to another machine not checked.` : ''}${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${skills ? `${skills.idle.length} skills nobody seems to use.${skills.unread.length ? ` ${skills.unread.map(u => u.kind).join(' AND ')} CHATS NOT ALL READ FOR SKILLS.` : ''} ` : idle ? 'SKILLS WERE NOT CHECKED. ' : ''}${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
+  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${check && !check.error ? `${check.found.length} things the board check found.` : 'WHAT THE BOARD CHECK FOUND IS NOT KNOWN.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses to one job that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES TO ONE JOB WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.elsewhere?.length ? ` ${pages.elsewhere.length} pointers to another machine not checked.` : ''}${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${skills ? `${skills.idle.length} skills nobody seems to use.${skills.unread.length ? ` ${skills.unread.map(u => u.kind).join(' AND ')} CHATS NOT ALL READ FOR SKILLS.` : ''} ` : idle ? 'SKILLS WERE NOT CHECKED. ' : ''}${board ? `${board.still.length} cards still, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
   say(counts);
   if (flags.tell) {
     const send = post ?? (text => buzz(speakAs(flags.tell, env)).say(STAPLE_ROOM, text));
@@ -339,7 +291,7 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
     // Whoever asked hears which card and which yes, by its time. The words stay in the list.
     if (yeses?.found.length) send(`The decisions list records a yes for these jobs. Check the source on the decision note and update the card:\n\n${[...new Set(yeses.found.map(y => y.by))].map(by => `@${by}\n${yeses.found.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (recorded ${time(y.at)})`).join('\n')}`).join('\n\n')}\n\n${HOW_CARRIED}`);
   }
-  return board && orders && answers && yeses && !unread.length && (!look || (pages && !pages.unread.length)) && (!idle || (skills && !skills.unread.length)) ? 0 : 1;
+  return board && answers && yeses && !unread.length && (!look || (pages && !pages.unread.length)) && (!idle || (skills && !skills.unread.length)) ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

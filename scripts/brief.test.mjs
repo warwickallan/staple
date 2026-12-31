@@ -2376,3 +2376,17 @@ test('GH-435: the newest move counts, a deleted comment does not, and a person i
     comments: [{ authorUserId: 'user-9', createdAt: later, body: 'Taken back.', deletedAt: later }, { authorUserId: 'user-9', createdAt: '2026-12-22T10:04:00.000Z', body: 'Not this month.' }] });
   assert.deepEqual(p, { by: 'a person', at: later, from: 'todo', words: 'Not this month.', commentsUnread: false });
 });
+
+test("GH-435: what the card's holder wrote after a request is what is next, and without one the request still is", async (t) => {
+  const c = (id, authorAgentId, createdAt, body) => ({ id, authorAgentId, createdAt, body }), ask = c('c1', 'agent-2', '2026-12-18T09:00:00.000Z', 'Next step: count the pots.');
+  const at = async (comments) => (await runBrief('CARD-OFF', (await putOffWorld(t, { status: 'in_progress', activity: [], comments })).cfg)).brief.nowAndNext.nextComment.body;
+  assert.match(await at([ask, c('c2', 'agent-1', '2026-12-18T10:00:00.000Z', 'Counted: nine.')]), /Counted: nine/);
+  for (const more of [[], [c('c2', 'agent-2', '2026-12-18T10:00:00.000Z', 'Thanks.')]]) assert.match(await at([ask, ...more]), /count the pots/);
+  assert.match(await at([c('c0', 'agent-1', '2026-12-17T09:00:00.000Z', 'Starting.'), ask]), /count the pots/, 'written before the request, so it answers nothing');
+});
+test('GH-435: when a brief is too long, what the card is for goes before a finish point or a limit does, and it says so', async (t) => {
+  const points = Array.from({ length: 12 }, (_, i) => `${i + 1}. Point ${i + 1} ${'word '.repeat(20)}end-${i + 1}.`).join('\n'), description = `## Outcome\nGreen.\n\n## Done when\n${points}\n\n## Limits\n- Never the pond.`;
+  const w = await knownWorld(t, { description }, new Error('no reply')), go = maxChars => runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7', maxChars }), whole = await go(20_000);
+  let r = whole, max = whole.text.length; while (!r.trimmed.includes('why')) r = await go(max -= 20);
+  assert.equal(r.overLimit, false); assert.ok(r.text.length <= max); assert.match(r.text, /Title:\n> [\s\S]*\[cut to fit: the company aim, the project and the outcome\. [\s\S]*end-12\.[\s\S]*Never the pond\./); assert.doesNotMatch(r.text, /1\. Company aim/); assert.match(whole.text, /1\. Company aim/);
+});
