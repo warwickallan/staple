@@ -85,7 +85,7 @@ export function deadPointers(text, { there, skipLimits = false }) {
 
 const REPOS = { 'warwickallan/staple': 'Keel', 'FusionOSv2/staple-app': 'Keel', 'FusionOSv2/brain': 'Keel', 'FusionOSv2/cockpit': 'Keel', 'FusionOSv2/mabel': 'Percy' };
 const PAGES = ['CLAUDE.md', 'AGENTS.md', 'DECISIONS.md', 'WAYFINDER.md', 'docs/DECISIONS.md', 'docs/WAYFINDER.md'];
-const SKILL_LEADS = { 'cap-safe-handoff': 'Travers' };   // Every other skill is Silas's.
+const SKILL_LEADS = new Map([['cap-safe-handoff', 'Travers']]);   // Every other skill is Silas's.
 const list = dir => (existsSync(dir) ? readdirSync(dir) : []);
 
 /** The pages on this PC: { file, owner }. Not CAP's or Commercial's, and not the start file of an agent whose folder is closed to the builders. */
@@ -95,7 +95,7 @@ export function pagesHere({ vault, agents, closed = ['Veritas'] }) {
   return [
     { file: join(vault, 'Home.md'), owner: 'Marley' }, { file: join(vault, 'MABEL', 'AGENTS.md'), owner: 'Percy' }, { file: join(vault, 'Projects', 'MABEL', 'MABEL.md'), owner: 'Percy' },
     ...names.map(n => ({ file: join(vault, 'Agents', n, 'contract.md'), owner: n })), ...start,
-    ...list(join(vault, 'Skills')).map(n => ({ file: join(vault, 'Skills', n, 'SKILL.md'), owner: SKILL_LEADS[n] ?? 'Silas' })),
+    ...list(join(vault, 'Skills')).map(n => ({ file: join(vault, 'Skills', n, 'SKILL.md'), owner: SKILL_LEADS.get(n) ?? 'Silas' })),
     { file: join(projects, 'Staple.md'), owner: 'Marley' }, ...list(projects).filter(n => n !== 'CAP').map(n => ({ file: join(projects, n, `${n}.md`), owner: 'Marley' })),
     ...['SCHEMA.md', 'SPEC.md'].map(f => ({ file: join(vault, 'Brain', f), owner: 'Marley' })),
   ].filter(p => existsSync(p.file) && statSync(p.file).isFile());
