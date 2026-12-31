@@ -33,7 +33,7 @@ import { mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, statS
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, roomFor, standingFail } from './programme.mjs';
-import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
+import { approvalDecisionAt, listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { acceptedFinish, extractPointProofs, isToolWork, parseSections, pointsFor, seenInUse } from './brief.mjs';
 import { logClosings } from './closed-log.mjs';
 import { NOTHING, closedAnyway, hasWords, saysStaysOpen, whyNotClosed } from './closing-rule.mjs';
@@ -452,10 +452,16 @@ export async function waitState({ card, comments, board, github, issuesByRepo, c
   if (blockers.length) waits.push({ on: blockers.map(name => ({ kind: 'card', name })), until: null, blockers: true, key: `blocked by ${blockers.join('+')}`, by: null, at: Date.parse(card.blockedTransitionAt) || 0 });
   // Approvals this key may not see say nothing: such a question is neither missing nor answered. They are read once, and only for a card that waits on Warwick.
   let read; const approvals = () => (read ??= board.approvals(card.id).catch(e => { if (!/HTTP 40[34]$/.test(e.message)) throw e; return null; }));
-  // Warwick's answer in the Staple App, given after the wait was written, ends it, unless another question on the card is still open.
+  // A board approval decided after the wait was written ends it, unless another question on the card is still open.
   const answered = async since => {
-    const all = await approvals() ?? [], at = all.filter(a => ['approved', 'rejected'].includes(a.status) && a.decidedByUserId && Date.parse(a.decidedAt) > since).map(a => Date.parse(a.decidedAt));
-    return at.length && !all.some(a => a.status === 'pending') ? { at: Math.max(...at), how: 'who has answered the question on it in the Staple App. Read the answer there and don\'t ask again' } : null;
+    const all = await approvals() ?? [];
+    if (all.some(a => a.status === 'pending')) return null;
+    const decisions = all.map(approval => ({ at: approvalDecisionAt(approval), status: approval.status })).filter(d => d.at !== null && d.at > since);
+    if (!decisions.length) return null;
+    const at = Math.max(...decisions.map(d => d.at));
+    const answers = new Set(decisions.filter(d => d.at === at).map(d => d.status === 'approved' ? 'yes' : 'no'));
+    const outcome = answers.size === 1 ? `a ${[...answers][0]} on the approval` : 'both a yes and a no on its approvals';
+    return { at, how: `and the board records ${outcome}. Read the decision there. Don't ask again` };
   };
   for (const w of waits) {
     // With no time on it, "Waiting on Warwick" has no end of its own. Moving the card back into active work after it was written is one.

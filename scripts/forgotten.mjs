@@ -5,10 +5,10 @@
 //
 // --tell signs in to Buzz and GitHub as that name, so nothing else has to be set. Only STAPLE_GH, if it is set, comes before it.
 //
-// GH-524: it also lists Warwick's words that are quoted on a card but aren't in the decisions list, and messages that look like more than one
+// GH-524: it also lists unverified card quotes attributed to Warwick that aren't in the decisions list, and messages that look like more than one
 // ask when the replies name only one card, and waits set more than a day ahead. With --tell it says in Buzz, as you, that the list is ready, so a timer can run it: counts only.
 //
-// It lists every question Warwick answered on the board or in the Staple App that no note in the decisions list names, however old. It never writes the note:
+// It lists board approval decisions that no note in the decisions list names, however old. It never writes the note:
 // whoever asked does, with `decisions.mjs add`.
 //
 // A yes to one job, and the card that does the job, must point at each other: the note has a line "card: STA-12", or "card: none, <why>", and the card has the note's name
@@ -31,7 +31,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
-import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
+import { approvalDecisionAt, listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { STAPLE_ROOM, holderSays } from './board-sync.mjs';
 import { adviceFor, lookThrough } from './needs-warwick.mjs';
 import { buzz } from './programme.mjs';
@@ -150,7 +150,7 @@ export function recorded(quote, texts) {
   const parts = quote.split(/\[?(?:\.{3}|…)\]?|\[[^\]]*\]/).filter(p => plain(p).split(' ').length >= 3), list = (parts.length ? parts : [quote]).map(runs);
   return texts.some(t => list.every(l => l.filter(r => ` ${t} `.includes(` ${r} `)).length >= l.length * 0.6));
 }
-/** Warwick's words as a card quotes them: what stands in quotation marks after Warwick's name on a line, or in the quoted lines just below one. */
+/** Text a card attributes to Warwick, as a lead to verify against its source. Card text alone does not prove who spoke. */
 export function quotesOf(text) {
   const found = [], lines = String(text ?? '').split(/\r?\n/);
   lines.forEach((line, i) => {
@@ -170,7 +170,7 @@ export function quotesOf(text) {
   });
   return found.map(q => q.replace(/\s+/g, ' ').trim()).filter(q => wordCount(q) >= FEW_WORDS);
 }
-/** Warwick's words on the cards since then that aren't in the decisions list. Those that stand in the house rules are only counted. */
+/** Unverified quotes from the cards since then that aren't already in the decisions list. Matches in the house rules are only counted. */
 export async function unrecorded(cards, { since, comments, decisions, rules = '' }) {
   const lost = [], house = [plain(rules)], list = decisions.map(plain); let inRules = 0;
   for (const c of cards.filter(x => Date.parse(x.updatedAt) >= since)) {
@@ -183,14 +183,15 @@ export async function unrecorded(cards, { since, comments, decisions, rules = ''
   }
   return { lost, inRules };
 }
-/** The questions Warwick answered that no note names by its id (its first eight characters are enough). Letting a phone or a screen in is not a question. `cardsOf` gives
+/** Approval decisions recorded by the board that no note names by ID (its first eight characters are enough). `cardsOf` gives
  *  the cards a question is on: its words are shown only when every one of them is open to all. */
 export async function unnamedAnswers({ approvals, cards, decisions, cardsOf, agents = [] }) {
   const named = new Set(decisions.flatMap(d => d.toLowerCase().match(/\b[0-9a-f]{8}\b/g) ?? [])), gone = [];
   for (const a of approvals) {
-    if (!a.decidedAt || !['approved', 'rejected'].includes(a.status) || a.type !== 'request_board_approval' || a.payload?.kind || named.has(a.id.slice(0, 8).toLowerCase())) continue;
+    const at = approvalDecisionAt(a);
+    if (at === null || a.type !== 'request_board_approval' || a.payload?.kind || named.has(a.id.slice(0, 8).toLowerCase())) continue;
     const on = (await cardsOf(a)).map(x => cards.find(c => c.id === x.id) ?? x), open = on.length > 0 && on.every(c => c.visibility === 'open' && !PRIVATE.test(c.title ?? '')) && !PRIVATE.test(a.payload?.title ?? '');
-    gone.push({ id: a.id.slice(0, 8), at: Date.parse(a.decidedAt), yes: a.status === 'approved', by: agents.find(x => x.id === a.requestedByAgentId)?.name ?? null, cards: on.map(c => c.identifier).filter(Boolean), title: open ? String(a.payload?.title ?? '').replace(/\s+/g, ' ').trim() : null });
+    gone.push({ id: a.id.slice(0, 8), at, yes: a.status === 'approved', by: agents.find(x => x.id === a.requestedByAgentId)?.name ?? null, cards: on.map(c => c.identifier).filter(Boolean), title: open ? String(a.payload?.title ?? '').replace(/\s+/g, ' ').trim() : null });
   }
   return gone.sort((a, b) => a.at - b.at);
 }
@@ -258,8 +259,8 @@ export function report({ chats, unread, board, boardError, orders = null, orders
     `# Possibly forgotten, ${time(now)}`, '', `Messages Warwick typed in the last ${hours} hours: ${all.length}. A card was named after ${named}, ${short} were only a few words, and ${missed.length} are listed.`, '', 'This sees only the Claude chats kept on this PC. Anything Warwick asked elsewhere is NOT here: the Hermes agents, GPT, or a chat on another machine.',
     ...part('No card named before Warwick wrote again', missed.map(a => `- ${time(a.at)}, ${a.chat.name}: ${a.chat.hidden ? '(private chat, words left out)' : clip(a.words)}`), 'None.'),
     ...part('Looks like more than one ask, but the replies name one card', several.map(a => `- ${time(a.at)}, ${a.chat.name}, ${a.card}: ${a.chat.hidden ? '(private chat, words left out)' : clip(a.words)}`), 'None.'),
-    ...(orders ? part("Warwick's words on a card, not in the decisions list", [...orders.lost.map(o => `- ${o.card.identifier}: ${hides(o.card) ? '(private, words left out)' : `"${clip(o.words)}"`}`), ...(orders.inRules ? [`(${orders.inRules} more are in the house rules.)`] : [])], 'None.')
-      : ['', "## Warwick's words on a card, not in the decisions list", `NOT checked: ${ordersError}`]),
+    ...(orders ? part('Unverified card quotes attributed to Warwick and not in the decisions list', [...orders.lost.map(o => `- ${o.card.identifier}: ${hides(o.card) ? '(private, words left out)' : `"${clip(o.words)}"`}`), ...(orders.inRules ? [`(${orders.inRules} more match the house rules.)`] : [])], 'None.')
+      : ['', '## Unverified card quotes attributed to Warwick and not in the decisions list', `NOT checked: ${ordersError}`]),
     ...(answers ? part('Answered, but in no decision note (whoever asked records it: decisions.mjs add <file> --approval <id>)', answers.map(a => `- ${time(a.at)}, ${a.yes ? 'yes' : 'no'}, ${a.cards.join(', ') || 'on no card'}${a.by ? `, asked by ${a.by}` : ''}, approval ${a.id}: ${a.title === null ? '(words left out: private, or its card could not be told)' : clip(a.title)}`), 'None.')
       : ['', '## Answered, but in no decision note', `NOT checked: ${answersError}`]),
     ...(yeses ? part('A yes to one job that could be lost, by who asked', [...yeses.found.map(y => `- ${y.by}: ${y.card} ${y.why}. The yes: ${y.note}`), ...(yeses.unlinked.length ? [`(${yeses.unlinked.length} more don't say which card does the job: ${yeses.unlinked.join(', ')})`] : []), ...(yeses.found.length ? [HOW_CARRIED] : [])], 'None.')
@@ -321,13 +322,13 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
   mkdirSync(out, { recursive: true });
   const to = join(out, `${new Date(now).toISOString().slice(0, 16).replace(':', '')}.md`);
   writeFileSync(to, r.text);
-  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} of Warwick's words on cards not in the decisions list.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses to one job that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES TO ONE JOB WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.elsewhere?.length ? ` ${pages.elsewhere.length} pointers to another machine not checked.` : ''}${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
+  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} unverified card quotes attributed to Warwick.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses to one job that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES TO ONE JOB WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.elsewhere?.length ? ` ${pages.elsewhere.length} pointers to another machine not checked.` : ''}${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
   say(counts);
   if (flags.tell) {
     const send = post ?? (text => buzz(speakAs(flags.tell, env)).say(STAPLE_ROOM, text));
     send(`@Marley the daily list of what may have been forgotten is ready. ${counts}`);
     // Whoever asked hears which card and which yes, by its time. The words stay in the list.
-    if (yeses?.found.length) send(`Warwick said yes to these, and the job could be lost. Put it right on the card:\n\n${[...new Set(yeses.found.map(y => y.by))].map(by => `@${by}\n${yeses.found.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (yes of ${time(y.at)})`).join('\n')}`).join('\n\n')}\n\n${HOW_CARRIED}`);
+    if (yeses?.found.length) send(`The decisions list records a yes for these jobs. Check the source on the decision note and update the card:\n\n${[...new Set(yeses.found.map(y => y.by))].map(by => `@${by}\n${yeses.found.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (recorded ${time(y.at)})`).join('\n')}`).join('\n\n')}\n\n${HOW_CARRIED}`);
   }
   return board && orders && answers && yeses && !unread.length && (!look || (pages && !pages.unread.length)) ? 0 : 1;
 }
