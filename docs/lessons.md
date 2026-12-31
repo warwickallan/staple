@@ -6,7 +6,7 @@ line here and names it under **Lesson** in the PR template (#18). Keep each line
 
 ## 30 December 2026
 
-- **A dated checker change must be tested on both sides of the date, including tests whose default clock is already past it.** A test that listed Rook among names whose verdict never counts would fail after 5 January. *(GH-567.)*
+- **A dated checker change must be tested on both sides of the date, including tests whose default clock is already past it.** A test that listed Rook among names whose verdict never counts would fail after the Rook cutoff. *(GH-567.)*
 - **`programme.mjs status` must not walk leftover work folders for links.** Merge already does that walk before it removes anything. Status only needs the quick checks, then "finished and still here". *(GH-560.)*
 - **Two checks of the same handover must use the same rules.** Loose phrases anywhere in the text let a wrong page pass and a right one fail. Look for the exact headings, in order, each at the start of its own line. *(#564.)*
 - **A test that reads the gate log, or a 503 reason, must wait for that thing to be there.** The log is written behind the gate, and the reason is set on the next tick; a short wait or an immediate read fails by chance. *(#561.)*

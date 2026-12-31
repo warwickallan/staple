@@ -52,9 +52,9 @@ export const RULES = Object.freeze({
   // before `from`. The plan is Warwick's own GPT's too, so checks get a weekly share of it: at most maxChecksAWeek asks in any
   // seven days, and none once the plan's week is stopAtPlanUsed percent gone, whoever used it.
   next: Object.freeze({ checker: 'Codex', from: '2026-12-26T21:26:00Z', maxChecksAWeek: 10, stopAtPlanUsed: 60, readingHours: 26 }),
-  // GH-567, Warwick, 29 Dec 2026: when the Grok plan ends on 5 January 2027, Rook does the checking Elon and Kimbal did.
+  // GH-567, Warwick, 29 Dec 2026: Rook takes over at the cutoff below and does the checking Elon and Kimbal did.
   // Rook shares Codex's weekly share of the GPT plan. A new verdict by Elon or Kimbal from `from` no longer counts.
-  rook: Object.freeze({ checker: 'Rook', from: '2027-01-05T00:00:00Z' }),
+  rook: Object.freeze({ checker: 'Rook', from: '2026-12-31T04:00:00Z' }),
 });
 export const clock = { now: () => Date.now() };   // tests set it, so none of them depends on today's date
 const relieved = (repo, who, at) => !rulesFor(repo).checkers && agentsNamed(who).join() === RULES.relief.checker
@@ -525,7 +525,7 @@ const grokSeat = who => {
   const words = String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? [];
   return ['elon', 'kimbal', 'grok'].find(n => words.includes(n)) ?? null;
 };
-// GH-567: from 5 January 2027 a new verdict by Elon, Kimbal or Grok no longer counts. One given before that day still does.
+// GH-567: from the cutoff a new verdict by Elon, Kimbal or Grok no longer counts. Earlier verdicts still count.
 const grokEnded = (who, at) => {
   const seat = grokSeat(who);
   if (!seat) return null;
@@ -928,7 +928,7 @@ export function readyPlan({ problems = [], ci, to = null, checkers, full = () =>
   let can = whoMayCheck(x, checkers ?? askable(repo));
   const own = rulesFor(repo).checkers && (checkers ?? checkersFor(repo));
   if (isNext(to) && !rulesFor(repo).checkers && !nextIn(repo)) return { refuse: [`${RULES.next.checker} starts checking on ${RULES.next.from.slice(0, 10)}, not before; ask ${can.join(' or ') || 'Marley'}`] };
-  if (isRook(to) && !rulesFor(repo).checkers && !rookIn(repo)) return { refuse: [`${RULES.rook.checker} starts checking on ${RULES.rook.from.slice(0, 10)}, not before; ask ${can.join(' or ') || 'Marley'}`] };
+  if (isRook(to) && !rulesFor(repo).checkers && !rookIn(repo)) return { refuse: [`${RULES.rook.checker} starts checking on ${RULES.rook.from.slice(0, 16).replace('T', ' ') + ' UTC'}, not before; ask ${can.join(' or ') || 'Marley'}`] };
   // Its share of the plan is looked at only when it would be the one asked. Rook and Codex share that one share.
   const why = can.some(isShare) && (to ? isShare(to) : isShare(can[0])) ? full(to ?? can[0]) : null;
   if (why) {
@@ -1003,6 +1003,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
 
 export function rulesText() {
   const R = RULES;
+  const rookFrom = R.rook.from.slice(0, 16).replace('T', ' ') + ' UTC';
   return `STAPLE: HOW WORK IS PLANNED, CHECKED AND RELEASED (printed from the checks themselves)
 
 1. PLAN. Every open issue has one type (${TYPES.map(t => t.slice(5)).join(', ')}) and one risk (${RISKS.map(t => t.slice(5)).join(', ')}).
@@ -1025,12 +1026,12 @@ export function rulesText() {
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
    From ${R.next.from.slice(0, 10)}, ${R.next.checker} (GPT) may check when Gemini's allowance is out (Warwick, 26 Dec 2026).
    Booboo and Beauty are its two seats: they answer on their own cards, by name. Ask with "--to ${R.next.checker}".
-   From ${R.rook.from.slice(0, 10)}, ${R.rook.checker} (GPT) takes over the checks Elon and Kimbal did (Warwick, 29 Dec 2026).
-   Ask with "--to ${R.rook.checker}". Before that day, Rook is refused and told when it starts. A plain "ready" still asks Gravity first.
+   From ${rookFrom}, ${R.rook.checker} (GPT) takes over the checks Elon and Kimbal did (Warwick, 29 Dec 2026).
+   Ask with "--to ${R.rook.checker}". Before the cutoff, Rook is refused and told when it starts. A plain "ready" still asks Gravity first.
    Rook never checks CAP, nor a PR that Rook or any other GPT or Codex seat built.
    Rook and Codex share one weekly share of the GPT plan: at most ${R.next.maxChecksAWeek} checks in any seven days
    and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. Codex never checks CAP.
-   From ${R.rook.from.slice(0, 10)} a new verdict by Elon or Kimbal no longer counts; one given before that day still does.
+   From ${rookFrom} a new verdict by Elon or Kimbal no longer counts; one given before the cutoff still does.
    PRs checked while the Veritas cover ran are still judged as they were.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
    own instructions, not here. A fresh one says "fresh", before or after the commit: Marley asks the usual checker to start a new chat, never a

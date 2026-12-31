@@ -1988,7 +1988,7 @@ test('GH-407: until Gemini is back, a fresh Veritas verdict counts at any risk; 
   assert.match(rulesText(), /PRs checked while the Veritas cover ran are still judged as they were/);
 });
 
-// ---- STA-353: Codex checks from the day Warwick said so, and takes over Grok's checks on 5 January 2027. Made-up dates and rooms; no Codex is run. --------
+// ---- STA-353: Codex checks from the day Warwick said so, with Rook taking over Grok's checks at the cutoff. Made-up dates and rooms; no Codex is run. --------
 const FROM = Date.parse(PROGRAMME.next.from), LIMIT = PROGRAMME.next.maxChecksAWeek;
 const onDay = (t, at) => { const was = clock.now; t.after(() => { clock.now = was; }); clock.now = () => at; };
 const planAt = (usedPercent, at = clock.now() - 3_600_000, resetsAt = clock.now() + 3 * 86_400_000) => () => ({ fetchedAt: new Date(at).toISOString(), windows: [{ kind: 'seven_day', usedPercent, resetsAt: new Date(resetsAt).toISOString() }] });
@@ -2020,11 +2020,11 @@ test('STA-353: from its start date Codex can be asked, is told how to answer, an
   assert.equal(cap.code, 1); assert.match(cap.text, /wouldn't count here/);
   for (const name of ['Codex', 'Codex, GPT-6.2 Sol', 'Booboo', 'Beauty, fresh']) for (const v of ['PASS', 'FAIL']) has(checkProblems(capJob({ pr: pr({ body: 'Built by: Percy (Claude)' }), comments: [capSays(name, v, 'marley-wa[bot]')] })), /no checker's verdict yet: (Codex|Booboo|Beauty)'s doesn't count/);
   assert.match(rulesText(), /From 2026-12-26, Codex \(GPT\) may check when Gemini's allowance is out/);
-  assert.match(rulesText(), /From 2027-01-05, Rook \(GPT\) takes over the checks Elon and Kimbal did/);
+  assert.match(rulesText(), /From 2026-12-31 04:00 UTC, Rook \(GPT\) takes over the checks Elon and Kimbal did/);
 });
 
 test('STA-353: at its weekly limit Codex is refused in plain words that name the next free checker, and nothing is posted', t => {
-  onDay(t, FROM + 9 * 86_400_000);
+  onDay(t, FROM + 2 * 86_400_000);
   const under = readyCase({ room: codexAsks(LIMIT - 1), plan: planAt(10) }); assert.equal(under.go('--to', 'Codex').code, 0);
   for (const [over, re] of [
     [{ room: codexAsks(LIMIT), plan: planAt(10) }, new RegExp(`Codex has had ${LIMIT} checks in the last seven days, and ${LIMIT} is its weekly limit`)],
@@ -2053,19 +2053,19 @@ test('STA-353: a new plan week starts at nothing used, and only the last seven d
   assert.deepEqual(seen, ['staple', 'mabel'].map(room => [room, Math.floor(clock.now() / 1000) - 7 * 86400]));
 });
 
-// ---- GH-567: from 5 January 2027 Rook takes over Elon and Kimbal's checks. Made-up dates; no Rook is run. --------
-const ROOK = Date.parse(PROGRAMME.rook.from);
+// ---- GH-567: from 31 December 2026 at 04:00 UTC Rook takes over Elon and Kimbal's checks. Made-up dates; no Rook is run. --------
+const ROOK = Date.parse('2026-12-31T04:00:00Z');
 const rookAsks = n => Array.from({ length: n }, (_, i) => `@Rook ready to check: ${PR_URL(REPO, 200 + i)} at \`${SHA}\`. Risk NORMAL.`);
 
-test('GH-567: before 5 January Rook is refused by date, and a plain ready still asks Gravity first', t => {
+test('GH-567: before the cutoff Rook is refused by date, and a plain ready still asks Gravity first', t => {
   onDay(t, ROOK - 1000);
   const x = readyCase(), r = x.go('--to', 'Rook');
-  assert.equal(r.code, 1); assert.match(r.text, /Rook starts checking on 2027-01-05, not before; ask /); assert.deepEqual(x.asks, []);
+  assert.equal(r.code, 1); assert.match(r.text, /Rook starts checking on 2026-12-31 04:00 UTC, not before; ask /); assert.deepEqual(x.asks, []);
   assert.equal(who(readyCase()), 'Gravity');
   assert.equal(who(readyCase({ built: 'Carbon (Gemini)' })), 'Veritas');
 });
 
-test('GH-567: from 5 January --to Rook asks Rook, its PASS counts as a GPT check, and a plain ready still asks Gravity first', t => {
+test('GH-567: at the cutoff --to Rook asks Rook, its PASS counts as a GPT check, and a plain ready still asks Gravity first', t => {
   onDay(t, ROOK);
   for (const risk of ['normal', 'high']) {
     const x = readyCase({ risk, plan: planAt(10) }), r = x.go('--to', 'rook');
@@ -2107,28 +2107,28 @@ test('GH-567: Rook and Codex share one weekly share, and a refusal names the nex
   assert.match(readyCase({ room: asked, plan: planAt(99) }).go('--to', 'Rook').text, /Rook was already asked at this commit/);
 });
 
-test('GH-567: from 5 January a new Elon or Kimbal verdict no longer counts; one given before that day still does', t => {
+test('GH-567: at the cutoff a new Elon or Kimbal verdict no longer counts; one given before the cutoff still does', t => {
   const job = { pr: pr({ body: 'Built by: Keel (Opus)' }), files: ['carbon-buzz/x.mjs'], issue: issue(), repo: REPO };
   const by = (who, created_at) => ({ ...say(`Cross-family check (${who}, at \`${SHA}\`): **PASS**\nRan: x`, 'marley-wa[bot]'), created_at });
   onDay(t, ROOK - 1000);
-  for (const who of ['Elon', 'Kimbal', 'Grok']) assert.deepEqual(checkProblems({ ...job, comments: [by(who, '2027-01-04T23:59:59Z')] }), [], who);
+  for (const who of ['Elon', 'Kimbal', 'Grok']) assert.deepEqual(checkProblems({ ...job, comments: [by(who, '2026-12-31T03:59:59Z')] }), [], who);
   onDay(t, ROOK);
   for (const who of ['Elon', 'Kimbal', 'Grok']) {
-    has(checkProblems({ ...job, comments: [by(who, '2027-01-05T00:00:00Z')] }), new RegExp(`no checker's verdict yet: ${who}'s doesn't count`));
-    assert.deepEqual(checkProblems({ ...job, comments: [by(who, '2027-01-04T23:59:59Z')] }), [], `${who} before`);
+    has(checkProblems({ ...job, comments: [by(who, '2026-12-31T04:00:00Z')] }), new RegExp(`no checker's verdict yet: ${who}'s doesn't count`));
+    assert.deepEqual(checkProblems({ ...job, comments: [by(who, '2026-12-31T03:59:59Z')] }), [], `${who} before`);
   }
 });
 
 test('GH-567: the printed rules say Rook, the shared share, the ended Grok verdicts, and that old Veritas checks still stand', () => {
   const r = rulesText();
-  assert.match(r, /From 2027-01-05, Rook \(GPT\) takes over the checks Elon and Kimbal did/);
-  assert.match(r, /Before that day, Rook is refused and told when it starts\. A plain "ready" still asks Gravity first/);
+  assert.match(r, /From 2026-12-31 04:00 UTC, Rook \(GPT\) takes over the checks Elon and Kimbal did/);
+  assert.match(r, /Before the cutoff, Rook is refused and told when it starts\. A plain "ready" still asks Gravity first/);
   assert.match(r, /Rook never checks CAP, nor a PR that Rook or any other GPT or Codex seat built/);
   assert.match(r, /Rook and Codex share one weekly share of the GPT plan: at most 10 checks/);
-  assert.match(r, /From 2027-01-05 a new verdict by Elon or Kimbal no longer counts; one given before that day still does/);
+  assert.match(r, /From 2026-12-31 04:00 UTC a new verdict by Elon or Kimbal no longer counts; one given before the cutoff still does/);
   assert.match(r, /PRs checked while the Veritas cover ran are still judged as they were/);
   assert.doesNotMatch(r, /Until 2026-12-27 10:40Z/);
-  assert.doesNotMatch(r, /from 2027-01-05 it takes over/);
+  assert.doesNotMatch(r, /from 2027-01-05 it takes over/i);
 });
 
 test('A verdict that says "fresh" after the commit is read as fresh, the same as before it; "not fresh" isn\'t', () => {
