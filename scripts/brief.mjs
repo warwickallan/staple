@@ -1063,25 +1063,27 @@ export function findCardLogEntries(logContent, cardIdentifier) {
   }
   return found;
 }
-/** The board check's automatic line for a closing: it ends with the closing version and time, and says the board check wrote it. */
-export const isBoardCheckLogLine = line => /Written by the board check from the board's record/.test(String(line ?? '')) && /\(closing \d+, [\d:.TZ-]+\)\s*$/.test(String(line ?? ''));
-/** Put `newLine` in place of `oldLine`, leaving every other line and every line ending as it was. */
-export function replaceLogEntry(rawContent, oldLine, newLine) {
-  const raw = String(rawContent ?? ''), from = String(oldLine ?? ''), to = String(newLine ?? '');
-  const n = raw.indexOf(from);
-  return n < 0 ? raw : `${raw.slice(0, n)}${to}${raw.slice(n + from.length)}`;
+/** Identify an automatic closing by the separate attribution field written by the board check. */
+export function boardCheckClosing(line) {
+  const match = /\| Still open: [^|]* \| Written by the board check from the board's record, \d{1,2} [A-Z][a-z]+ \d{4}, \d{2}:\d{2}Z \(closing (\d+), (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\)\s*$/.exec(line);
+  return match ? { version: Number(match[1]), at: match[2] } : null;
 }
-/** Drop the first copy of `line`, leaving every other line and every line ending as it was. */
-export function dropLogEntry(rawContent, line) {
-  const raw = String(rawContent ?? ''), target = String(line ?? '');
-  if (!target) return raw;
-  let dropped = false;
-  return raw.split(/(\r\n|\n|\r)/).reduce((out, part, i, all) => {
-    if (i % 2) return out;
-    const eol = all[i + 1] ?? '';
-    if (!dropped && part === target) { dropped = true; return out; }
-    return `${out}${part}${eol}`;
-  }, '');
+
+/** Replace the first automatic entry, or remove them all if the authored entry already exists. */
+function replaceBoardCheckEntries(text, automatic, replacement) {
+  return text.split(/(?<=\n)|(?<=\r)(?!\n)/).map(part => {
+    const line = part.replace(/(?:\r\n|[\r\n])$/, '');
+    if (!automatic.has(line)) return part;
+    const revised = replacement === null ? '' : replacement + part.slice(line.length);
+    replacement = null;
+    return revised;
+  }).join('');
+}
+
+/** Compare the three authored fields, independent of the date and proof references. */
+function sameLogContent(line, parts) {
+  const fields = /^\s*[-*]\s+\d{4}-\d{2}-\d{2}\s*\|([^|]*)\|([^|]*)\|\s*Proof:.*?\|\s*Still open:([^|]*)$/.exec(line);
+  return fields?.slice(1).every((field, i) => field.trim() === parts[i]) ?? false;
 }
 
 /** Splice a single new dated log line newest-first without altering any existing line or line ending. */
@@ -1322,14 +1324,18 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
     return { ok: false, card: brief.card.identifier, points: report, missingPoints, logStatus: 'read_error', logPath: resolved.logPath, logLine, reason: why, text: lines.join('\n') };
   }
 
-  const theirsOf = text => findCardLogEntries(text, brief.card.identifier).filter(l => !isBoardCheckLogLine(l));
   const planOf = text => {
-    const theirs = theirsOf(text), ours = findCardLogEntries(text, brief.card.identifier).filter(isBoardCheckLogLine);
-    if (theirs.length) return { kind: 'theirs', line: theirs[0] };
-    if (!ours.length) return { kind: 'insert', text: insertLogEntry(text, logLine) };
-    let next = text;
-    for (const line of ours.slice(1)) next = dropLogEntry(next, line);
-    return { kind: 'replace', text: replaceLogEntry(next, ours[0], logLine) };
+    const entries = findCardLogEntries(text, brief.card.identifier);
+    const automatic = new Set(entries.filter(boardCheckClosing));
+    const authored = entries.filter(line => !automatic.has(line));
+    const conflict = authored.find(line => !sameLogContent(line, parts));
+    if (conflict) return { kind: 'conflict', line: conflict };
+    if (authored.length && !automatic.size) return { kind: 'present', line: authored[0] };
+    if (!automatic.size) return { kind: 'written', line: logLine, text: insertLogEntry(text, logLine) };
+    return {
+      kind: 'replaced', line: authored[0] ?? logLine,
+      text: replaceBoardCheckEntries(text, automatic, authored.length ? null : logLine),
+    };
   };
   const refuseTheirs = line => {
     drop();
@@ -1338,14 +1344,7 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
   };
 
   let plan = planOf(currentLog);
-  if (plan.kind === 'theirs' && hasProof) {
-    drop();
-    const failed = await close();
-    if (failed) return failed;
-    lines.push(`Project log: entry already present for ${brief.card.identifier} (${resolved.logPath}), so nothing was added.`);
-    return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: 'present', logPath: resolved.logPath, logLine: plan.line, text: lines.join('\n') };
-  }
-  if (plan.kind === 'theirs') return refuseTheirs(plan.line);
+  if (plan.kind === 'conflict') return refuseTheirs(plan.line);
 
   const failed = await close();
   if (failed) { drop(); return failed; }
@@ -1354,9 +1353,10 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
     if (latest !== currentLog) {
       currentLog = latest;
       plan = planOf(currentLog);
-      if (plan.kind === 'theirs') return refuseTheirs(plan.line);
     }
     for (let n = 0; ; n++) {
+      if (plan.kind === 'conflict') return refuseTheirs(plan.line);
+      if (plan.kind === 'present') { drop(); break; }
       deps.writeFile(claim, plan.text, 'utf8');
       const afterWrite = readLog(resolved.logPath, deps.readFile);
       if (afterWrite === currentLog) {
@@ -1366,12 +1366,13 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
       } else currentLog = afterWrite;
       if (n === 4) { drop(); return cannotWrite({ message: 'the log changed while it was being written' }); }
       plan = planOf(currentLog);
-      if (plan.kind === 'theirs') return refuseTheirs(plan.line);
     }
   } catch (e) { drop(); return cannotWrite(e); }
 
-  lines.push(`Project log updated (${resolved.logPath}):\n${logLine}`);
-  return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: plan.kind === 'replace' ? 'replaced' : 'written', logPath: resolved.logPath, logLine, text: lines.join('\n') };
+  lines.push(plan.kind === 'present'
+    ? `Project log: entry already present for ${brief.card.identifier} (${resolved.logPath}), so nothing was added.`
+    : `Project log updated (${resolved.logPath}):\n${plan.line}`);
+  return { ok: true, card: brief.card.identifier, points: report, missingPoints, logStatus: plan.kind, logPath: resolved.logPath, logLine: plan.line, text: lines.join('\n') };
 }
 
 /** List recently closed cards (status=done) that do not yet have an entry in their project's Log.md (no LLM calls). */

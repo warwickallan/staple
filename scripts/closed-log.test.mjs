@@ -158,7 +158,7 @@ test('what the record does not say is not made up; words that came with the clos
   assert.match(at([], tool), /Still open: the card does not say where it was seen in use \|/);
   assert.match(at([use], tool), /Still open: not said on the card \|/);
   // STA-515: looking only, or marked as research, and no GitHub issue: not asked where it was seen in use.
-  assert.match(at([], { card: { title: 'Are our finished tools really in use?', description: '## Limits\n- **Looking only.** Change nothing.\n' } }), /Still open: not said on the card \|/);
+  assert.match(at([], { card: { title: 'Audit existing tools', description: '## Limits\n- **Looking only.** Change nothing.\n' } }), /Still open: not said on the card \|/);
   assert.match(at([], { card: { title: 'A pruning skill', labels: [{ name: 'research' }] } }), /Still open: not said on the card \|/);
   assert.equal(field('one\ntwo | **three** `four`', 80), 'one two / three four');
 });

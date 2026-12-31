@@ -540,7 +540,7 @@ test('STA-515: a looking-only or research card with no GitHub issue is not asked
   const looking = '## Limits\n- **Looking only.** Change nothing.\n';
   const done = (id, x = {}) => kept(id, { status: 'done', completedAt: hoursAgo(48), description: '', ...x });
   const w = office({ cards: [
-    done('A', { title: 'Are our finished tools really in use?', description: looking }),
+    done('A', { title: 'Audit existing tools', description: looking }),
     done('B', { title: 'A pruning skill', labels: [{ name: 'research' }] }),
     done('C', { title: 'A bank skill' }),
     done('D', { title: 'Resume skill', description: `${link(S, 1)}\n${looking}` }),
