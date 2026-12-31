@@ -219,10 +219,27 @@ export function isTestOnlyProof(proofText) {
   return hasTestWord && rest.length < 10;
 }
 
-function validateProof(text) {
+const QUOTED_RE = /"[^"]*"|“[^”]*”|`[^`]*`/g;
+const PART = 'partial(?:ly)?|partly', SHORT_RE = new RegExp([
+  `^(?:${PART})\\b`,
+  `\\b(?:${PART})[\\s-]+(?:met|proven|proved|done|completed?|finished|verified|confirmed|tested|seen|shown|covered|built|fixed|passed|working|works|true|pass|proof|success|result|evidence|there|read)\\b`,
+  `(?:\\b(?:is|was|are|were|only|works?|worked|remains?|still)|[:(,;—–])\\s*(?:only\\s+)?(?:${PART})\\s*(?:[.,;:)!—–]|$)`,
+  '\\binconclusive\\b',
+].join('|'), 'gi');
+const DENIED_RE = /\b(?:no|not|never|none|nothing|zero|0|without|\w+n't)\s+(?:\w+\s+){0,2}$/i;
+/** GH-526: the words by which a text says it falls short: "partial", "inconclusive", both or neither. A word in quotes is only being talked about, and "not partial" says the opposite. */
+export function saysShort(text) {
+  const claim = String(text ?? '').replace(QUOTED_RE, ' ').replace(PROOF_POINTER_RE, ' ').replace(/\*+|__/g, '').replace(/^[^A-Za-z]+/, '');
+  return [...new Set([...claim.matchAll(SHORT_RE)].filter(m => !DENIED_RE.test(claim.slice(0, m.index))).map(m => /inconclusive/i.test(m[0]) ? 'inconclusive' : 'partial'))];
+}
+const shortReason = words => `the proof says itself that it is ${words.join(' and ')}, so it doesn't prove the point (if it only mentions the word, put the word in quotes)`;
+
+/** Why a line proves nothing, or null. `short` leaves out what a line that admits it falls short may say: that something isn't done. */
+function validateProof(text, { short = false } = {}) {
   const clean = String(text ?? '').trim().replace(/^[-*]\s+/, '');
-  const claim = clean.replace(/"[^"]*"/g, ' ');
-  if (!clean || UNFINISHED_PROOF_RE.test(claim) || UNFINISHED_STATE_RE.test(claim.replace(PROOF_POINTER_RE, ' ').replace(/^[^A-Za-z]+/, ''))) return 'proof states the work is unfinished or missing';
+  const claim = clean.replace(/"[^"]*"/g, ' '), falls = saysShort(clean);
+  if (falls.length && !short) return shortReason(falls);
+  if (!clean || !short && (UNFINISHED_PROOF_RE.test(claim) || UNFINISHED_STATE_RE.test(claim.replace(PROOF_POINTER_RE, ' ').replace(/^[^A-Za-z]+/, '')))) return 'proof states the work is unfinished or missing';
   if (isTestOnlyProof(clean)) return 'passing tests alone never makes an outcome finished';
   const pointers = clean.match(PROOF_POINTER_RE) ?? [];
   if (!pointers.length) return 'proof must point to something openable (link, commit, file, comment, or screenshot)';
@@ -256,7 +273,8 @@ export function extractPointProofs(comments, finishPoints, agentsById = new Map(
       const num = Number(m[1]), text = m[2].trim(), bucket = byPoint.get(num);
       if (!bucket || !text) continue;
       const entry = { author: who, createdAt: when, text }, failReason = validateProof(text);
-      if (failReason) bucket.rejected.push({ ...entry, reason: failReason });
+      const short = saysShort(text);
+      if (failReason) bucket.rejected.push({ ...entry, reason: failReason, ...(short.length && !validateProof(text, { short: true }) ? { short } : {}) });
       else bucket.valid.push(entry);
     }
   }
@@ -1177,15 +1195,20 @@ export function extractProofRefs(brief, report) {
 
 const NO_POINTS_NOTE = '**Closed on one proof**';
 /** GH-506: why a card with no finish points can't be closed on this proof, or null when it can. */
-function closeProblem(brief, proof) {
+function closeProblem(brief, proof, said) {
   const { card, finishedWhen: fw, taskFor } = brief;
   if (fw.fromCardFallback || !['ok', 'no_finish_line'].includes(fw.status)) return `${taskFor.ghMessage ?? fw.message}, so it can't be told whether this card has a finish line`;
   if (card.status === 'cancelled') return 'this card was cancelled';
   if (card.heldByPerson) return 'a person holds this card, so it is theirs to close';
   // The board check reports a finished card with an open issue, and closes the card itself once the issue is closed.
   if (taskFor.ghStatus === 'open' && card.status !== 'done') return `its issue ${taskFor.linkedRef} is still open. Close the issue first; the board check then closes this card, and you can run this again to log it`;
-  return /[\r\n]/.test(proof) ? 'the proof must be one line' : validateProof(proof);
+  if (/[\r\n]/.test(proof)) return 'the proof must be one line';
+  const words = saysShort(proof);
+  return words.every(w => said.has(w)) ? validateProof(proof, { short: words.length > 0 }) : `${shortReason(words)}. ${sayShort(words)}`;
 }
+/** GH-526: a card that really ends short can close, when the close says so itself: the words its log line admits, in what was done or what is still open. */
+const admitted = log => { const [, ...rest] = String(log ?? '').split('|'); return new Set(rest.flatMap(saysShort)); };
+const sayShort = words => `If that is really how it ends, close it as that: --log "<wanted> | ${words.join(' and ')}: <what was done> | <still open>"`;
 /** Says on the card that there were no finish points and what it was closed on, and moves it to done, in one write. */
 async function closeOnProof(brief, proof, deps, ctx) {
   const { card, finishedWhen: fw } = brief, said = brief.comments.some(c => String(c.body ?? '').startsWith(NO_POINTS_NOTE)), closed = card.status === 'done';
@@ -1201,6 +1224,7 @@ export async function runFinish(cardRef, depsOverrides = {}) {
   const loaded = await loadSingleCard(cardRef, depsOverrides), res = await finishCard(loaded, depsOverrides);
   const { heldTo: { points, closes }, taskFor: { linkedRef } } = loaded.brief;
   if (!res.ok || !points.length || !linkedRef) return res;
+  if (res.points.some(p => !p.proved)) return { ...res, text: `${res.text}\nIts issue ${linkedRef} stays open, because not every point is proven.` };
   return closes === false ? { ...res, text: `${res.text}\nThese are the card's own points, not those of its issue ${linkedRef}, so they prove nothing there and it won't close by itself.` } : noteFinished(loaded, res);
 }
 /** GH-526: says on the card that this check passed, and on which points. The board check closes the card's issue by it once the card is done. */
@@ -1230,20 +1254,23 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
   const refuse = reason => ({ ok: false, card: brief.card.identifier, reason, points: [], missingPoints: [], text: `CANNOT FINISH ${brief.card.identifier}: ${reason}.` });
   if (points.length && hasProof) return refuse('this card has finish points, so each one needs its own proof line on the card, not --proof');
   if (!points.length && !hasProof) return refuse(`${brief.finishedWhen.message || (brief.finishedWhen.rawText ? 'Finish line has no numbered or bulleted points to verify individually' : 'This card has no finish line yet')}. If the work is done, say what proves it: --proof "<what was seen, and where>" --log "<wanted> | <done> | <still open>"`);
-  if (hasProof) { const why = closeProblem(brief, proof); if (why) return refuse(why); }
-  const proofMap = extractPointProofs(brief.comments, points, ctx.agentsById), report = [], missingPoints = [], lines = [`=== Finish check: ${brief.card.identifier} ===`];
+  if (hasProof) { const why = closeProblem(brief, proof, admitted(depsOverrides.log)); if (why) return refuse(why); }
+  const proofMap = extractPointProofs(brief.comments, points, ctx.agentsById), said = admitted(depsOverrides.log), endsShort = [], report = [], missingPoints = [], lines = [`=== Finish check: ${brief.card.identifier} ===`];
   if (points.length) lines.push(`Checked against ${!own ? `the points of its issue ${brief.taskFor.linkedRef}` : closes ? `the card's own points, which are the same as those of its issue ${brief.taskFor.linkedRef}` : "the card's own points"}:`);
   for (const pt of points) {
-    const bucket = proofMap.get(pt.number) ?? { valid: [], rejected: [] }, proved = bucket.valid.length > 0;
-    if (!proved) missingPoints.push(pt.number);
-    report.push({ number: pt.number, text: pt.text, proved, proofs: bucket.valid, rejected: bucket.rejected });
+    const bucket = proofMap.get(pt.number) ?? { valid: [], rejected: [] }, proved = bucket.valid.length > 0, last = proved ? null : bucket.rejected.filter(x => x.short).at(-1), agreed = last?.short.every(w => said.has(w));
+    if (last) endsShort.push({ number: pt.number, words: last.short });
+    if (!proved && !agreed) missingPoints.push(pt.number);
+    report.push({ number: pt.number, text: pt.text, proved, proofs: agreed ? [last] : bucket.valid, rejected: bucket.rejected });
     lines.push(`${pt.number}. ${quoteText(pt.text, { maxLines: 2, maxChars: 200 }).replace(/\n/g, '\n   ')}`);
     if (proved) for (const pr of bucket.valid) lines.push(`   PROOF (${pr.author}${pr.createdAt ? `, ${pr.createdAt}` : ''}): ${quoteText(pr.text, { maxLines: 2, maxChars: 220 }).replace(/^> /, '')}`);
-    else lines.push(`   MISSING PROOF (point #${pt.number}): ${bucket.rejected[0]?.reason ?? 'no proof found on card'}`);
+    else if (agreed) lines.push(`   NOT PROVEN, closed as ${last.short.join(' and ')} (${last.author}${last.createdAt ? `, ${last.createdAt}` : ''}): ${quoteText(last.text, { maxLines: 2, maxChars: 220 }).replace(/^> /, '')}`);
+    else lines.push(`   MISSING PROOF (point #${pt.number}): ${(last ?? bucket.rejected[0])?.reason ?? 'no proof found on card'}`);
   }
   if (hasProof) report.push({ number: null, text: null, proved: true, proofs: [{ author: ctx.agentName, createdAt: null, text: proof }], rejected: [] });
   const proofsOk = missingPoints.length === 0;
-  lines.push(hasProof ? `No finish points. Proof given: ${proof}` : proofsOk ? "Every point has a proof line. Someone else still has to check that they're true." : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
+  lines.push(hasProof ? `No finish points. Proof given: ${proof}` : proofsOk && endsShort.length ? `Not every point is proven: ${endsShort.map(x => `#${x.number} is ${x.words.join(' and ')}`).join(', ')}, and this close says so.` : proofsOk ? "Every point has a proof line. Someone else still has to check that they're true." : `CANNOT FINISH: missing proof for point(s): ${missingPoints.map(n => `#${n}`).join(', ')}.`);
+  if (!proofsOk && missingPoints.every(n => endsShort.some(x => x.number === n))) lines.push(`${sayShort([...new Set(endsShort.flatMap(x => x.words))])}. If it has an issue, that then stays open.`);
   if (!proofsOk) return { ok: false, card: brief.card.identifier, points: report, missingPoints, text: lines.join('\n') };
   // Merged isn't in use: a skill sat merged and unused for nine days because nothing asked.
   if (brief.taskFor.toolWork && !seenInUse([...brief.comments, { body: proof }])) {

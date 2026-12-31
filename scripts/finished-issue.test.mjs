@@ -1,6 +1,9 @@
 // GH-526: a card finished with proof for every point closes its own GitHub issue, and nothing else does.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { acceptedFinish, parseFinishPoints, runFinish } from './brief.mjs';
 import { boardClient, branchReader, nextStatus, pass, report } from './board-sync.mjs';
 
@@ -68,6 +71,14 @@ test('a card marked done by hand never closes its issue, even with proof on it, 
   // Opened again after it was accepted, then marked done by hand: the old note no longer counts. Running the check again does.
   const again = world(); await again.finish(); again.move('done'); again.move('in_progress'); again.move('done'); r = await again.pass(); assert.deepEqual([r.closed, about(r)], [[], [OPEN]]);
   await again.finish('moss'); assert.equal(again.notes.A.length, 3); assert.deepEqual((await again.pass()).closed, ['staple#5']); assert.match(again.gh[0].at(-1), /Finished by Moss/);
+});
+
+test('a card closed as partial never closes its issue, and leaves no note that the check passed', async (t) => {
+  const projectsDir = mkdtempSync(join(tmpdir(), 'partial-')); t.after(() => rmSync(projectsDir, { recursive: true, force: true })); mkdirSync(join(projectsDir, 'Garden')); writeFileSync(join(projectsDir, 'Garden', 'Log.md'), '- old\n');
+  const w = world({ proofs: `${PROOFS.split('\n')[0]}\n- Proof 2: Partial. I ran work/gate.txt and saw it shut once` });
+  assert.equal((await w.finish()).ok, false); const res = await w.finish('fern', { log: 'A shed | Partial: green, and the gate shut once | the gate', projectsDir });
+  assert.equal(res.ok, true, res.text); assert.match(res.text, /Its issue warwickallan\/staple#5 stays open, because not every point is proven\.$/); assert.equal(w.notes.A.length, 1, 'no note'); w.move('done');
+  const r = await w.pass(); assert.deepEqual([r.closed, w.gh, about(r)], [[], [], [OPEN]]);
 });
 
 test('one finished on different or fewer points than the issue has now stays open, and says so', async () => {
