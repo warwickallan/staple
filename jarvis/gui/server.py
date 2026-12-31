@@ -68,6 +68,22 @@ _DATE_RE = _RE.compile(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|
 _BRAIN_TOOL_RE = _RE.compile(r"^mcp__[a-z0-9_]*brain__ask$")
 
 
+# When Gemini's sign-in has run out the chat carries on with Claude's subscription: this one route only, and for this chat only (#321).
+GEMINI_PROVIDER = "google-ai-ultra"
+CLAUDE_MODEL = "claude-sonnet-5-5"
+CLAUDE_ROUTE = f"{CLAUDE_MODEL} --provider claude-subscription-directsdk-experimental --session"
+MOVED_LINE = "Gemini's sign-in has run out, so I'm on Claude."
+NOT_MOVED_LINE = "Gemini's sign-in has run out, and I couldn't move to Claude just now. Please ask me again."
+MODEL_MARKER = "[System: The active model for this chat has changed to "
+FAILED_TURN = "Your request was not processed. Send it again if you still want me to carry it out."   # Hermes saves this as an answer
+
+
+def gemini_signed_out(payload: dict[str, Any]) -> bool:
+    """Hermes's own word for what went wrong, never the text: a slow, busy or used-up Gemini isn't this."""
+    fault = payload.get("error_surface")
+    return isinstance(fault, dict) and fault.get("layer") == "auth" and fault.get("provider") == GEMINI_PROVIDER
+
+
 def is_brain_tool_name(name: str | None) -> bool:
     """True only for read-only Brain ask tools (Staple's, Warwick's, MABEL's)."""
     return bool(_BRAIN_TOOL_RE.match(str(name or "").strip().lower()))
@@ -891,6 +907,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 else:
                     live_fallback_keys.add((role, unwrapped, ts))
         items: list[dict[str, Any]] = []   # in the order they were said; Hermes may keep the opening ones live too
+        just_moved = False
         line_at = 0   # just after the last message JARVIS only has a summary of
         seen_msg_keys: set[tuple[Any, ...]] = set()
         seen_tool_keys: set[tuple[Any, ...]] = set()
@@ -925,6 +942,19 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
             in_live = (uid_str in live_uids) if uid_str else ((role, txt, ts) in live_fallback_keys or (int(act or 0) == 1 and int(cmp or 0) == 0))
             if not in_live:
                 line_at = len(items) + 1
+            if role == "user" and txt.startswith(MODEL_MARKER):   # Hermes's note to the brain, not something Warwick said
+                just_moved = True
+                continue
+            if just_moved and role == "user":   # asked again of Claude when Gemini's sign-in had run out: once is enough to read
+                failed = len(items) > 1 and items[-1]["role"] == "assistant" and items[-1]["text"] == FAILED_TURN
+                asked = items[-2 if failed else -1] if items else {}
+                if asked.get("role") == "user" and asked["text"] == txt:
+                    if failed:
+                        items.pop()
+                        line_at = min(line_at, len(items))
+                    just_moved, turn_answer = False, None
+                    continue
+            just_moved = False
             if role == "user":
                 pending_brain_sources = []
                 pending_brain_names = []
@@ -1039,6 +1069,11 @@ class _SharedScreenHub:
         self.turn_brain_sources: list[dict[str, str]] = []
         self.turn_brain_names: list[str] = []
         self.turn_stopped: bool = False
+        self.turn_asks: list[str] = []   # what has been asked since the last answer
+        self.last_ask: str = ""
+        self.moving: asyncio.Task | None = None   # Gemini's sign-in has run out, and the chat is on its way to Claude
+        self.move_stopped: bool = False
+        self.moved: bool = False   # once for each question
         self.event_seq: int = 0
         self.recent_events: list[dict[str, Any]] = []
         self.left_sids: set[str] = set()   # chats this connection has moved on from: their late words go nowhere
@@ -1056,6 +1091,7 @@ class _SharedScreenHub:
         self.revision = None
         self.turn_in_flight = False
         self.turn_stopped = False
+        self.turn_asks, self.last_ask, self.moved = [], "", False
         self.inflight_user_text = ""
         self.turn_brain_sources = []
         self.turn_brain_names = []
@@ -1100,6 +1136,38 @@ class _SharedScreenHub:
         except Exception:
             pass
         return True
+
+    async def _move_to_claude(self, sid: str, text: str) -> None:
+        """Gemini's sign-in has run out: move this chat to Claude, say so, and ask Claude the same question once."""
+        ok = False
+        try:
+            for wait in (0.3, 0.7, 1.5, 0):   # Hermes may still be finishing the turn that failed
+                res = (await self.call_upstream("config.set", {"session_id": sid, "key": "model", "value": CLAUDE_ROUTE})).get("result")
+                ok = isinstance(res, dict) and res.get("value") == CLAUDE_MODEL and not res.get("confirm_required")
+                if ok or self.move_stopped:
+                    break
+                await asyncio.sleep(wait)
+            if ok and not self.move_stopped:
+                await self.broadcast_event("jarvis.moved", {"text": MOVED_LINE}, record=True)
+                await self._say_early({"text": MOVED_LINE, "must": True})
+                self.turn_brain_sources, self.turn_brain_names = [], []
+                self.turn_words, self.turn_said, self.turn_settled = "", "", False
+                self.turn_aside = True   # that line does instead of the look-up one
+                ok = not (await self.call_upstream("prompt.submit", {"session_id": sid, "text": text, "queued": True})).get("error")
+        except Exception:
+            ok = False
+        finally:
+            self.moving = None
+        if self.upstream is None or self.live_session_id != sid or (ok and not self.move_stopped):
+            return
+        self.turn_in_flight = self.turn_stopped = False
+        self.turn_asks, self.inflight_user_text = [], ""
+        if self.move_stopped:
+            await self.broadcast_event("message.complete", {"text": "", "status": "interrupted", "speak": False}, record=True)
+        else:
+            await self.broadcast_event("turn.error", {"message": NOT_MOVED_LINE}, record=True)
+        if not self.clients:
+            asyncio.create_task(self.close_if_idle())
 
     async def ensure_upstream(self, target: str, fwd_headers: dict[str, str], offered: list[str]) -> str | None:
         async with self.connect_lock:
@@ -1149,6 +1217,7 @@ class _SharedScreenHub:
                     if is_submit and msg.get("error"):
                         self.turn_in_flight = False
                         self.inflight_user_text = ""
+                        self.turn_asks = self.turn_asks[:-1]
                     if is_interrupt and not msg.get("error"):
                         self.turn_stopped = True
                         self.turn_in_flight = False
@@ -1220,6 +1289,18 @@ class _SharedScreenHub:
                     self._adopt_meta(params)
                     self._adopt_meta(payload)
                     sid = str(params.get("session_id") or self.live_session_id)
+                    if evt_type in ("error", "message.complete") and gemini_signed_out(payload):
+                        if self.moving is not None or (evt_type == "error" and self.turn_in_flight):
+                            continue   # the end of the turn, which follows, decides
+                        if evt_type == "error":   # found on opening the chat, before anything was asked
+                            payload = {"message": "Gemini's sign-in has run out. Ask me anything and I'll answer on Claude."}
+                        elif self.last_ask and not self.moved and not self.turn_stopped:
+                            self.moved, self.move_stopped = True, False
+                            self.moving = asyncio.create_task(self._move_to_claude(sid, "\n\n".join(self.turn_asks) or self.last_ask))
+                            continue
+                        elif not self.turn_stopped:
+                            evt_type, payload = "turn.error", {"message": NOT_MOVED_LINE}
+                            params = {**params, "type": evt_type}
                     if evt_type in ("tool.generating", "tool.start", "message.start"):
                         self.turn_words, self.turn_said, self.turn_settled = "", "", False
                     if evt_type == "message.delta" and not self.turn_settled and not self.turn_stopped:
@@ -1259,6 +1340,7 @@ class _SharedScreenHub:
                         self.turn_aside = self.turn_settled = False
                         self.turn_words = self.turn_said = ""
                         self.inflight_user_text = ""
+                        self.turn_asks = []
                     if evt_type == "message.complete":
                         attached_srcs = _dedupe_brain_sources(self.turn_brain_sources)
                         payload["brain_sources"] = attached_srcs
@@ -1520,7 +1602,10 @@ class _SharedScreenHub:
         if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress", "session.mutate", "session.stats", "session.account_usage"):
             params["session_id"] = self.live_session_id
 
+        if method == "prompt.submit" and self.moving is not None:   # it goes after the question being moved, to Claude as well
+            await asyncio.wait([self.moving])
         if method == "session.interrupt":
+            self.move_stopped = True
             if self.execution_generation is not None:   # every page's calls pass here, so this is never older than the page's own
                 params["execution_generation"] = self.execution_generation
 
@@ -1570,7 +1655,9 @@ class _SharedScreenHub:
         if method == "prompt.submit":
             self.submit_rpc_uids.add(uid)
             self.turn_in_flight = True
-            self.inflight_user_text = str(params.get("text") or "")
+            self.inflight_user_text = self.last_ask = str(params.get("text") or "")
+            self.turn_asks.append(self.last_ask)
+            self.moved = False
         elif method == "session.interrupt":
             self.interrupt_rpc_uids.add(uid)
         elif method == "session.mutate":
