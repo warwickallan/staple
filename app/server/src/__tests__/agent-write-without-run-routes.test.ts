@@ -1249,4 +1249,47 @@ describePostgres("agent card writes without a heartbeat run (tasks:write_without
       runtimeConfig: { heartbeat: HEARTBEAT },
     }).where(eq(agents.id, peerId));
   }, 60_000);
+
+  it("lets a granted process seat attach a file wherever it may comment, and nowhere else (GH-585)", async () => {
+    const granted = await requestJson("PATCH", `/agents/${writerId}/permission-grants`, boardToken,
+      { permissionKey: "tasks:write_without_run", enabled: true });
+    expect(granted.status, granted.text).toBe(200);
+    const [peerActiveId, peerPrivateId] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      { id: peerActiveId, companyId: companyAId, title: "Peer in_progress card", status: "in_progress",
+        assigneeAgentId: peerId, responsibleUserId: boardUserId, issueNumber: 11 },
+      { id: peerPrivateId, companyId: companyAId, title: "Peer private card", status: "todo", visibility: "private",
+        assigneeAgentId: peerId, responsibleUserId: boardUserId, issueNumber: 12 },
+    ]);
+    const attach = async (issueId: string, companyId = companyAId) => {
+      const body = new FormData();
+      body.append("file", new Blob(["proof"], { type: "text/plain" }), "proof.txt");
+      const response = await fetch(`${baseUrl}/api/companies/${companyId}/issues/${issueId}/attachments`, {
+        method: "POST", headers: { authorization: `Bearer ${writerToken}` }, body,
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+
+    // The fixture adapter stands for a seat Paperclip runs: today's rule.
+    expect(await attach(ownUnlockedInProgressId)).toBe(401);
+    expect(await attach(peerActiveId)).toBe(409);
+
+    await db.update(agents).set({ adapterType: "process" }).where(eq(agents.id, writerId));
+    try {
+      for (const id of [ownOpenIssueId, ownUnlockedInProgressId, peerActiveId, doneIssueId]) {
+        expect(await attach(id), id).toBe(201);
+      }
+      expect(await attach(peerPrivateId)).toBe(404);
+      expect(await attach(foreignIssueId, companyBId)).toBe(403);
+
+      const audit = await db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, peerActiveId), eq(activityLog.action, "issue.attachment_added"),
+      ));
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ actorType: "agent", agentId: writerId, runId: null });
+    } finally {
+      await db.update(agents).set({ adapterType: ADAPTER }).where(eq(agents.id, writerId));
+    }
+  }, 60_000);
 });

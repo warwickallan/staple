@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { asksIn, main, quotesOf, readChat, readDecisions, recorded, report, stoppedCards, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
+import { HOW_CARRIED, asksIn, carriedOut, main, quotesOf, readChat, readDecisions, recorded, report, speakAs, stoppedCards, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
 
 const NOW = Date.now(), HOUR = 3_600_000, DAY = 24 * HOUR;
 const ago = (ms) => new Date(NOW - ms).toISOString();
@@ -165,6 +165,36 @@ test('a yes to one job is listed under whoever asked when its card is parked, dr
   const app = [note(N, 'STA-1, STA-2', { chat: 'the Staple App', proof: `answered in the Staple App: approval ${AP}` })], approvals = [{ id: AP, requestedByAgentId: 'm' }];
   assert.deepEqual(await why(app, [c(1, 'todo'), c(2, 'todo')], { 'STA-1': [says('approval 0a1b2c3d')] }, { approvals }), ["Moss STA-2 doesn't mention the yes, so whoever has it may not know"]);
   assert.deepEqual(await why(app, [c(1, 'todo'), c(2, 'todo')], { 'STA-1': [says('approval 0a1b2c3d')] }, { approvals, cardsOf: async () => [{ id: 'c2' }] }), []);
+});
+test('GH-569: a line on its card saying it was carried out takes that one yes off, whatever happened to the card', async () => {
+  const now = Date.parse('2026-12-20T12:00:00Z'), AP = '0a1b2c3d-1111-4222-8333-444455556666', N = '2026-12-18-dig-pond', M = '2026-12-18-dig-pond-again';
+  const note = (id, card, proof = 'c1 m1') => ({ id, text: `---\ndate: 2026-12-18T09:00:00Z\nchat: Fern\nanswer: yes\nlasts: once\ncard: ${card}\nreplaces:\nproof: ${proof}\n---\n` });
+  const go = async (notes, status, body, more = {}) => [...new Set((await yesesAdrift({ notes, cards: ['STA-1', 'STA-2'].map(x => ({ id: x, identifier: x, status, description: '', updatedAt: new Date(now - 5 * 86_400_000).toISOString() })), agents: [{ id: 'f', name: 'Fern' }], now,
+    comments: async c => (c.id === 'STA-1' ? [{ createdAt: new Date(now - 4 * 86_400_000).toISOString(), body, ...more }] : []), ...more })).found.map(f => `${f.note} ${f.card}`))];
+  const done = `Carried out: ${N} | dug on 19 December`, app = note(N, 'STA-1', `answered in the Staple App: approval ${AP}`);
+  for (const status of ['todo', 'in_progress', 'in_review', 'backlog', 'blocked', 'cancelled']) {
+    assert.deepEqual(await go([note(N, 'STA-1')], status, done), [], status);
+    if (status !== 'blocked') assert.ok((await go([note(N, 'STA-1')], status, `The yes: ${N}`)).length, `${status}: still named without the line`);
+  }
+  for (const line of [`- **Carried out:** \`${N}\` | dug`, `Pond.\r\n\r\ncarried out: ${N}.md | dug\r\nMore.`]) assert.deepEqual(await go([note(N, 'STA-1')], 'backlog', line), [], line);
+  for (const id of ['0a1b2c3d', '0A1B2C3D-1111', `approval ${AP}`]) assert.deepEqual(await go([app], 'backlog', `Carried out: ${id} | dug`), [], id);
+  // It counts only for the yes it names, on that yes's own card, and only when it says what was done.
+  for (const line of ['Carried out: | dug', 'Carried out: dug on 19 December', 'Carried out: 2026-12-18-dig | dug', 'Carried out: 0a1b2c3 | dug', 'Carried out: 0a1b2c3e | dug', `Carried out: ${M} | dug`, `> ${done}`, `- > ${done}`, `Not carried out: ${N} | rain`, `It says "${done}"`,
+    `Carried out: ${N}`, `Carried out: ${N} |`, `Carried out: ${N} | .`, `Carried out: ${N} | <what was done, and when>`, `\`\`\`\n${done}\n\`\`\``, `~~~\n${done}`, HOW_CARRIED])
+    assert.deepEqual(await go([app], 'backlog', line), [`${N} STA-1`], line);
+  assert.deepEqual(await go([note(N, 'STA-1')], 'backlog', 'Carried out: 0a1b2c3d | dug'), [`${N} STA-1`], 'a yes given in a chat has no approval number');
+  assert.deepEqual(await go([note(N, 'STA-1'), note(M, 'STA-1')], 'backlog', done), [`${M} STA-1`], 'the other yes on that card stays');
+  assert.deepEqual(await go([note(N, 'STA-2')], 'backlog', done), [`${N} STA-2`], 'on another card it clears nothing');
+  assert.deepEqual(await go([note(N, 'STA-1, STA-2')], 'backlog', done), [`${N} STA-2`], 'a yes with two cards is cleared card by card');
+  assert.deepEqual(await go([note(N, 'STA-1')], 'backlog', done, { deletedAt: '2026-12-19' }), [`${N} STA-1`], 'a deleted comment says nothing');
+  assert.deepEqual(await go([note(N, 'STA-1')], 'cancelled', '', { whole: async c => ({ ...c, description: done }) }), [], 'the card\'s own text counts, whole');
+  assert.equal(carriedOut(null, { note: N }), false);
+});
+test('GH-569: the list says once how to take a yes off it, and --tell needs no sign-in set beside it', () => {
+  const at = found => report({ chats: [], unread: [], board: { still: [], blocked: [], theirs: [] }, now: 0, hours: 24, yeses: { found, unlinked: [] } }).text.split(HOW_CARRIED).length - 1, y = { note: '2026-12-18-dig-pond', at: 0, by: 'Fern', card: 'STA-1', why: 'is parked' };
+  assert.equal(at([y, { ...y, card: 'STA-2' }]), 1); assert.equal(at([]), 0);
+  assert.match(speakAs('Fern', { A: '1' }).STAPLE_GH, /85-gh-as\.mjs Fern gh$/); assert.match(speakAs('Fern').STAPLE_BUZZ_IDENTITY, /\/Fern\//);
+  assert.equal(speakAs('Fern', { STAPLE_GH: 'node own.mjs' }).STAPLE_GH, 'node own.mjs');
 });
 test('the list shows yeses that could be lost and cards whose work has all merged, and says plainly when either is not known', () => {
   const at = more => report({ chats: [], unread: [], board: { still: [], blocked: [], theirs: [] }, now: Date.parse('2026-12-20T12:00:00Z'), hours: 24, ...more }).text;

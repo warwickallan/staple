@@ -274,10 +274,11 @@ export function pointsFor(description, issueBody, { unread = false } = {}) {
 }
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
 /** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by a title that names a skill, hook or guard, because a label gets forgotten. With no issue, "tool" and "script" in the title count too.
+ *  A question in the title (STA-471) only counts if the issue has the tool label.
  *  STA-515: a card with no GitHub issue whose own limits say "Looking only", or that is marked as research, built nothing, so it is not asked for an "In use:" line. */
 export function isToolWork({ issue, title, description, labels } = {}) {
   if (!issue && !extractGitHubIssueRef(description) && lookingOnlyOrResearch({ description, labels, title })) return false;
-  return (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
+  return (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || !/\?\s*$/.test(title ?? '') && (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
 }
 const lookingOnlyOrResearch = ({ description, labels, title }) => /\blooking only\b/i.test(parseSections(description).limits ?? '')
   || (labels ?? []).some(l => String(l?.name ?? l).trim().toLowerCase() === 'research')

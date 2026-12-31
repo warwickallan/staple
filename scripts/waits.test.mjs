@@ -156,6 +156,20 @@ test('a day with nothing written and no wait is put to the holder, in progress, 
   const spent = office({ cards: [kept('A', { updatedAt: ago(25) })], comments: { A: [said('Waiting on Pax until 28 December, 08:00Z: x', 40), said('Pax answered.', 25)] } }); assert.deepEqual(await spent.keys(), [['quiet A', 'Keel']], 'a wait that ended and was picked up no longer covers it');
 });
 
+test('STA-468: a question Warwick answers after the wait was written ends it, and its holder is told once, never to ask again', async () => {
+  const yes = (h, extra = {}) => ({ status: 'approved', decidedByUserId: 'w', decidedAt: new Date(at(h)).toISOString(), ...extra }), open = { status: 'pending' };
+  const blocked = a => office({ cards: [kept('A', { status: 'blocked', updatedAt: ago(1) })], comments: { A: [said('Unblock owner: Warwick. Waiting on Warwick: which day?')] }, approvals: { A: a } });
+  for (const a of [[yes(1)], [yes(1, { status: 'rejected' })]]) {
+    const w = blocked(a), [post] = await w.pass(at(2)); assert.match(post, /@Keel\n- A \(blocked, Keel\) was waiting for Warwick, who has answered the question on it in the Staple App\. Read the answer there and don't ask again\./); assert.doesNotMatch(post, /no open question|Ask it there|@Warwick/);
+    assert.deepEqual(await w.pass(at(3)), []); w.comments.A.push(on(4, 'Read it, carrying on.')); assert.deepEqual((await w.look(at(5))).waits.filter(f => f.check === 'ended'), []);
+  }
+  for (const [why, a, want] of [['another question is still open', [yes(1), open], []], ['answered before the wait was written', [yes(-5)], ['asked A']], ['taken back by its asker', [yes(1, { status: 'cancelled', decidedByUserId: null })], ['asked A']], ['settled by an agent', [yes(1, { decidedByUserId: null })], ['asked A']]]) assert.deepEqual((await blocked(a).keys(at(2))).map(k => k[0]), want, why);
+  // The same with a date on it, and beside something else that is still waited for.
+  const dated = (text, a) => office({ cards: [kept('A'), kept('STA-9', { status: 'todo', assigneeAgentId: 'mack' })], comments: { A: [said(text)] }, approvals: { A: a } }).keys(at(2));
+  assert.deepEqual((await dated('Waiting on Warwick until 31 December, 18:00Z: one press', [yes(1)])).map(k => k[1]), ['Keel']); assert.deepEqual(await dated('Waiting on Warwick until 31 December, 18:00Z: one press', []), []);
+  assert.deepEqual(await dated('Waiting on Warwick and STA-9 until 31 December, 18:00Z: x', [yes(1)]), []);
+});
+
 test('a wait on Warwick is never chased, tells nobody, and its holder hears once if nothing is open in the Staple App', async () => {
   const cards = () => [kept('A', { status: 'blocked', updatedAt: ago(900), unblockDescriptor: { owner: { agentId: 'keel' }, action: 'Waiting on Warwick: which day?' } })];
   for (const [why, a, want] of [['asked', [{ status: 'pending' }], []], ['never asked', [], [['asked A', 'Keel']]], ['answered', [{ status: 'approved' }], [['asked A', 'Keel']]], ['not allowed to look', 403, []]]) {
@@ -275,5 +289,5 @@ test("--as finds the key for the board the waiting card is on, by the card's own
   mkdirSync(join(root, 'Keel')); writeFileSync(join(root, 'Keel', 'staple-key.json'), JSON.stringify({ token: 'k' }));
   const d = desk(), other = async (url, init) => (/\/companies\/co$/.test(new URL(url).pathname) ? new Response(JSON.stringify({ issuePrefix: 'OTH' })) : d.deps.fetchImpl(String(url).replace('OTH-1', 'STA-1'), init));
   const args = card => ['wait', card, '--on', 'Pax', '--until', '30 December, 18:00Z', '--why', 'which day?', '--as', 'Keel'], out = { write() {} }, deps = { ...d.deps, fetchImpl: other, env: { STAPLE_AGENT_ROOT: root } };
-  assert.equal(await brief(args('OTH-1'), deps, out), 0); assert.equal(d.writes.length, 1); await assert.rejects(brief(args('STA-1'), deps, out), /doesn't accept any key/);
+  assert.equal(await brief(args('OTH-1'), deps, out), 0); assert.equal(d.writes.length, 1); await assert.rejects(brief(args('STA-1'), deps, out), /STA cards belong to another company.*only for OTH\. Nothing is wrong with Keel's key/);
 });

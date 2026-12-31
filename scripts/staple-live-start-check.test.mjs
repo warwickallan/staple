@@ -69,8 +69,8 @@ if [[ $1 == */staple-test-install.mjs ]]; then
 fi
 exec "${process.execPath}" "$@"
 `);
-  p.service = ({ path = join(p.shim, 'node'), argv = `${path} ${p.home}/pc/node_modules/paperclipai/dist/index.js run --instance default`, reload = 'no' } = {}) => writeFileSync(p.unit,
-    `LoadState=loaded\nActiveState=active\nNRestarts=0\nNeedDaemonReload=${reload}\nEnvironment=PAPERCLIP_SERVICE_MANAGED=1 PAPERCLIP_HOME=${p.home}/.paperclip "NOTE=two words"\nExecStart={ path=${path} ; argv[]=${argv} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n`);
+  p.service = ({ path = join(p.shim, 'node'), argv = `${path} ${p.home}/pc/node_modules/paperclipai/dist/index.js run --instance default`, reload = 'no', limit = '5min' } = {}) => writeFileSync(p.unit,
+    `LoadState=loaded\nActiveState=active\nNRestarts=0\nTimeoutStartUSec=${limit}\nNeedDaemonReload=${reload}\nEnvironment=PAPERCLIP_SERVICE_MANAGED=1 PAPERCLIP_HOME=${p.home}/.paperclip "NOTE=two words"\nExecStart={ path=${path} ; argv[]=${argv} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n`);
   p.service();
   p.record = (payloadPath) => { mkdirSync(p.cli, { recursive: true }); writeFileSync(join(p.cli, 'install.json'), JSON.stringify({ schemaVersion: 1, source: 'npm', version: '1', previous: [], payloadPath })); };
   p.install = (env = {}) => {
@@ -147,4 +147,24 @@ test('a folder left by a failed attempt: the refusal says what to do, and doing 
   assert.ok(move, `says how to move it aside: ${r.said}`);
   assert.equal(spawnSync('bash', ['-c', move]).status, 0);
   assert.equal(p.install().code, 0);
+});
+
+test("STA-521: a service given less time to start than the installer waits is refused before live stops", { skip }, async (t) => {
+  const p = await liveHome(t);
+  for (const [limit, why] of [["1min 30s", /takes over 90s to start, but this installer waits 300s/], ["", /could not be read/]]) {
+    p.service({ limit });
+    const r = p.install();
+    await untouched(p, r);
+    assert.match(r.said, why);
+    rmSync(join(p.home, "installs/new-fixture"), { recursive: true });
+  }
+  p.service({ limit: "infinity" });
+  const r = p.install();
+  assert.equal(r.code, 0, r.said);
+});
+
+test("STA-521: systemd's time words are read, and anything else is not", async () => {
+  const { seconds } = await import("./staple-test-install.mjs");
+  assert.deepEqual(["5min", "1min 30s", "1h", "500ms", "infinity"].map(seconds), [300, 90, 3600, 0.5, Infinity]);
+  for (const bad of ["", undefined, "5 min", "soon", "5min x"]) assert.equal(seconds(bad), null, String(bad));
 });

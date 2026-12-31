@@ -1958,6 +1958,7 @@ test('a tool, skill or guard is not finished until a line on its card says where
   assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
   const own = await noPoints(t, { title: 'A bank skill' }); assert.equal((await own.finish({ proof: `In use: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
   assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [{ name: 'type:skill' }] }, title: 'Resume skill' }), isToolWork({ issue: { labels: [] }, title: 'A page for tools' }), isToolWork({ title: 'Garden page' })], [true, true, false, false], 'by its label, or by a title that names a skill, hook or guard');
+  assert.deepEqual([isToolWork({ title: 'Can Codex enforce the cache guard?' }), isToolWork({ title: 'Why did the guard refuse? Fix it' }), isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'Can the guard do this?' })], [false, true, true], 'a question is answered, not put into use, unless its issue says it is a tool');
 });
 
 // STA-515: a looking-only or research card with no GitHub issue is not a tool, even if the title says tools.

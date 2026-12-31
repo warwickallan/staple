@@ -3,6 +3,8 @@
 //
 //   node scripts/forgotten.mjs --key <your board key file> [--hours 24] [--tell <your own name>]
 //
+// --tell signs in to Buzz and GitHub as that name, so nothing else has to be set. Only STAPLE_GH, if it is set, comes before it.
+//
 // GH-524: it also lists Warwick's words that are quoted on a card but aren't in the decisions list, and messages that look like more than one
 // ask when the replies name only one card, and waits set more than a day ahead. With --tell it says in Buzz, as you, that the list is ready, so a timer can run it: counts only.
 //
@@ -11,6 +13,7 @@
 //
 // A yes to one job, and the card that does the job, must point at each other: the note has a line "card: STA-12", or "card: none, <why>", and the card has the note's name
 // or its approval's id on it. A yes whose card is parked, dropped, quiet or silent about it is listed under whoever asked, and --tell names the card to them, with no words.
+// Once the job is done, a line on that card takes that yes off the list, whatever happens to the card (GH-569): "Carried out: <the note's name> | <what was done, and when>".
 // Open cards whose work has all merged, with nothing said since, come from the board check's last pass. Nothing here closes or changes a card.
 //
 // Last come lines in our own rules and notes that say something needs Warwick and give no source, and pointers to files that are gone or retired (needs-warwick.mjs, STA-483).
@@ -191,6 +194,16 @@ export async function unnamedAnswers({ approvals, cards, decisions, cardsOf, age
   }
   return gone.sort((a, b) => a.at - b.at);
 }
+export const HOW_CARRIED = "Already done? Write this on its card, on a line of its own, and it drops off: Carried out: <the note's name, or the first 8 or more characters of its approval number> | <what was done, and when>";
+/** Whether this text has a line saying the job of this yes was done. It must name this yes and say what was done. A quoted line, an example in a code block or an unfilled form says nothing. */
+export function carriedOut(text, { note, approval = null }) {
+  return String(text ?? '').replace(/^ {0,3}(`{3,}|~{3,})[\s\S]*?(?:^ {0,3}\1|$(?![\s\S]))/gm, '').split(/\r?\n/).some(line => {
+    const [, name, done] = /^ {0,3}(?:[-*•]\s+)?[*_]*carried out[*_]*:[*_]*\s*([^|]*)\|(.*)$/i.exec(line) ?? [];
+    if (name === undefined || !/[\p{L}\p{N}]/u.test(done.replace(/<[^>]*>/g, ''))) return false;
+    const said = name.replace(/[`*_]/g, '').trim().toLowerCase().replace(/^approval\s+/, '').replace(/\.md$/, '');
+    return said === note.toLowerCase() || (/^[0-9a-f][0-9a-f-]{7,35}$/.test(said) && Boolean(approval?.toLowerCase().startsWith(said)));
+  });
+}
 /** Each yes to one job that could be lost, under whoever asked, and how many notes don't say which card does the job. `whole(c)` gives a card with its full text, `cardsOf` the cards
  *  a question is on: the board shows the question there, so that card names it already. A card on another board can't be looked up here. */
 export async function yesesAdrift({ notes, cards, approvals = [], agents = [], comments, whole = c => c, cardsOf = () => [], waits = null, now }) {
@@ -206,11 +219,13 @@ export async function yesesAdrift({ notes, cards, approvals = [], agents = [], c
       const c = cards.find(x => x.identifier === name);
       if (!c) { if (boards.has(name.split('-')[0])) say(name, "isn't on the board"); continue; }
       if (c.status === 'done') continue;
+      const said = [await comments(c)].flat().filter(m => !m.deletedAt), about = (await whole(c)).description;
+      if ([about, ...said.map(m => m.body)].some(x => carriedOut(x, { note: n.id, approval: id }))) continue;
       if (c.status === 'cancelled') { say(name, 'was cancelled'); continue; }
-      const said = [await comments(c)].flat().filter(m => !m.deletedAt), wait = waits?.find(w => w.card === name && Date.parse(w.until) > now), moved = Math.max(Date.parse(c.updatedAt), ...said.map(m => Date.parse(m.createdAt)));
+      const wait = waits?.find(w => w.card === name && Date.parse(w.until) > now), moved = Math.max(Date.parse(c.updatedAt), ...said.map(m => Date.parse(m.createdAt)));
       if (c.status === 'backlog') say(name, wait ? `is parked, waiting on ${wait.on}` : 'is parked');
       else if (c.status !== 'blocked' && !wait && now - moved >= STILL_DAYS * DAY) say(name, `has had nothing on it for ${Math.floor((now - moved) / DAY)} days`);
-      const text = [(await whole(c)).description, ...said.map(m => m.body)].join('\n').toLowerCase();
+      const text = [about, ...said.map(m => m.body)].join('\n').toLowerCase();
       // Warwick's own words on the card tie it to the yes as well. A few words, or a pressed button's, could be about anything.
       const words = plain((/^## Warwick's words\r?\n((?:>.*(?:\r?\n|$))+)/m.exec(n.text)?.[1] ?? '').replace(/^>/gm, '')), quoted = words.split(' ').length >= 4 && !/\bpressed\b/.test(words) && ` ${plain(text)} `.includes(` ${words} `);
       if (!quoted && !text.includes(n.id.toLowerCase()) && !(id && (text.includes(id.slice(0, 8)) || (await cardsOf({ id })).some(x => x.id === c.id)))) say(name, "doesn't mention the yes, so whoever has it may not know");
@@ -247,7 +262,7 @@ export function report({ chats, unread, board, boardError, orders = null, orders
       : ['', "## Warwick's words on a card, not in the decisions list", `NOT checked: ${ordersError}`]),
     ...(answers ? part('Answered, but in no decision note (whoever asked records it: decisions.mjs add <file> --approval <id>)', answers.map(a => `- ${time(a.at)}, ${a.yes ? 'yes' : 'no'}, ${a.cards.join(', ') || 'on no card'}${a.by ? `, asked by ${a.by}` : ''}, approval ${a.id}: ${a.title === null ? '(words left out: private, or its card could not be told)' : clip(a.title)}`), 'None.')
       : ['', '## Answered, but in no decision note', `NOT checked: ${answersError}`]),
-    ...(yeses ? part('A yes to one job that could be lost, by who asked', [...yeses.found.map(y => `- ${y.by}: ${y.card} ${y.why}. The yes: ${y.note}`), ...(yeses.unlinked.length ? [`(${yeses.unlinked.length} more don't say which card does the job: ${yeses.unlinked.join(', ')})`] : [])], 'None.')
+    ...(yeses ? part('A yes to one job that could be lost, by who asked', [...yeses.found.map(y => `- ${y.by}: ${y.card} ${y.why}. The yes: ${y.note}`), ...(yeses.unlinked.length ? [`(${yeses.unlinked.length} more don't say which card does the job: ${yeses.unlinked.join(', ')})`] : []), ...(yeses.found.length ? [HOW_CARRIED] : [])], 'None.')
       : ['', '## A yes to one job that could be lost', `NOT checked: ${yesesError}`]),
     ...(merged ? part('All its work has merged, and nothing said since: close it, or say what is left', merged.map(m => `- ${m.card} (${m.status.replace('_', ' ')}, ${m.holder ?? 'nobody on it'}), merged ${time(Date.parse(m.merged))}`), 'None.')
       : ['', '## All its work has merged, and nothing said since', "NOT known: the board check's last pass has no list of them."]),
@@ -270,6 +285,8 @@ export function report({ chats, unread, board, boardError, orders = null, orders
   return { text, asked: all.length, missed: missed.length, several: several.length };
 }
 
+/** What Buzz needs to speak as this agent: its own sign-in for GitHub, unless one is set already, and its own Buzz name. */
+export const speakAs = (name, env = {}) => ({ ...env, STAPLE_GH: env.STAPLE_GH ?? `node C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs ${name} gh`, STAPLE_BUZZ_IDENTITY: `C:/Paperclip/Agents/${name}/buzz-identity.txt`, STAPLE_BUZZ_DIR: 'C:/ClaudeStuff/ClaudeHP/buzz-bell' });
 export async function main(argv, { root = join(homedir(), '.claude', 'projects'), out = OUT, now = Date.now(), fetchImpl = fetch, env = process.env, say = console.log, decisions = DECISIONS, rules = RULES, sync = SYNC, post = null, look = null } = {}) {
   const { flags, words } = parseArgs(argv, ['key', 'hours', 'tell']);
   const hours = Number(flags.hours ?? 24);
@@ -307,10 +324,10 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
   const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${orders ? `${orders.lost.length} of Warwick's words on cards not in the decisions list.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses to one job that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES TO ONE JOB WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.elsewhere?.length ? ` ${pages.elsewhere.length} pointers to another machine not checked.` : ''}${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
   say(counts);
   if (flags.tell) {
-    const home = `C:/Paperclip/Agents/${flags.tell}`, send = post ?? (text => buzz({ ...env, STAPLE_GH: env.STAPLE_GH ?? `node C:/ClaudeStuff/ClaudeHP/scripts/85-gh-as.mjs ${flags.tell} gh`, STAPLE_BUZZ_IDENTITY: `${home}/buzz-identity.txt`, STAPLE_BUZZ_DIR: 'C:/ClaudeStuff/ClaudeHP/buzz-bell' }).say(STAPLE_ROOM, text));
+    const send = post ?? (text => buzz(speakAs(flags.tell, env)).say(STAPLE_ROOM, text));
     send(`@Marley the daily list of what may have been forgotten is ready. ${counts}`);
     // Whoever asked hears which card and which yes, by its time. The words stay in the list.
-    if (yeses?.found.length) send(`Warwick said yes to these, and the job could be lost. Put it right on the card:\n\n${[...new Set(yeses.found.map(y => y.by))].map(by => `@${by}\n${yeses.found.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (yes of ${time(y.at)})`).join('\n')}`).join('\n\n')}`);
+    if (yeses?.found.length) send(`Warwick said yes to these, and the job could be lost. Put it right on the card:\n\n${[...new Set(yeses.found.map(y => y.by))].map(by => `@${by}\n${yeses.found.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (yes of ${time(y.at)})`).join('\n')}`).join('\n\n')}\n\n${HOW_CARRIED}`);
   }
   return board && orders && answers && yeses && !unread.length && (!look || (pages && !pages.unread.length)) ? 0 : 1;
 }
