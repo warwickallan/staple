@@ -104,11 +104,12 @@ test('a closed card that only changes hands, or is marked done twice, has not cl
   }
 });
 
-test('what could not be written is reported, told once, and tried again until it can', async t => {
+test('what could not be written is kept for the daily list, wakes nobody, and is tried again until it can', async t => {
   const w = world(t, { log: null }), first = await w.go();
   assert.match(first.found[0].says, /^ABC-7 closed with no line in the log of Garden: no log was found for it among the project pages/);
   const status = nextStatus(null, { now: '2026-12-20T12:00:00.000Z', found: first.found, logs: first.logs });
-  assert.match(status.post, /@Marley\n- ABC-7 closed with no line/);
+  assert.equal(status.post, null);
+  assert.deepEqual(Object.values(status.status.findings).map(f => [f.tell, f.says]), [['Marley', first.found[0].says]]);
   assert.equal(nextStatus(status.status, { now: '2026-12-20T12:05:00.000Z', found: first.found, logs: first.logs }).post, null);
   writeFileSync(w.path, OLD);
   assert.deepEqual((await w.go({ before: status.status.logs })).wrote, ['ABC-7']);

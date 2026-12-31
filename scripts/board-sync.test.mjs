@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closedAnyhow, handClosed, mergedOpen, CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, wantsCard } from './board-sync.mjs';
+import { closedAnyhow, handClosed, mergedOpen, CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, deadQuestions, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, unreadable, wantsCard } from './board-sync.mjs';
 
 const S = 'warwickallan/staple', M = 'FusionOSv2/mabel', C = 'FusionOSv2/cap', repos = [S, M, C];
 const link = (repo, n) => `https://github.com/${repo}/issues/${n}`;
@@ -190,14 +190,14 @@ test('a refused write stops the pass, and the next pass finishes the job without
   assert.equal(r.made.length, 1); assert.deepEqual(r.lines, []);
 });
 
-test('it speaks once about each change, on the third failure and not before, and again when all is well', () => {
+test('it wakes nobody about a change, speaks on the third failure and not before, and once more when it works again', () => {
   const now = '2026-12-24T15:00:00.000Z', lines = ['mabel#1 has no card']; let s = null, post;
   const step = x => { ({ status: s, post } = nextStatus(s, { now, ...x })); return post; };
   assert.equal(step({ lines: [] }), null); assert.equal(s.agreedAt, now);
-  assert.match(step({ lines }), /mabel#1 has no card/); assert.equal(step({ lines }), null);
+  assert.equal(step({ lines }), null); assert.equal(s.findings['mabel#1 has no card'].says, 'mabel#1 has no card'); assert.equal(s.agreedAt, now);
   assert.equal(step({ error: 'x' }), null); assert.equal(step({ error: 'x' }), null);
   assert.match(step({ error: 'x' }), /failed 3 times/); assert.equal(step({ error: 'x' }), null);
-  assert.match(step({ lines: [] }), /agree again/); assert.equal(step({ lines: [] }), null);
+  assert.equal(step({ lines: [] }), 'Card sync is working again.'); assert.equal(step({ lines: [] }), null);
 });
 
 test('the check notices a pass that stopped running, is failing, or left something out of step', () => {
@@ -607,15 +607,14 @@ test('a card closed by hand is looked at once it has settled, stays a finding un
   w.board.comments = async () => { throw new Error('read again'); }; assert.deepEqual((await look(after.state)).found, [], 'and it is not read again');
 });
 
-test('each person is told once, Marley once more a day later, and it never says agree while a finding stands', () => {
+test('a finding wakes nobody, new, a day old or come back, keeps the time it was first seen, and it never says agree while one stands', () => {
   let s = null; const f = [{ key: 'quiet A', says: 'A is quiet', tell: 'Keel' }, { key: 'owner B', says: 'B has no owner', tell: 'Marley' }];
   const at = (h, x) => { const r = nextStatus(s, { now: hoursAgo(-h), ...x }); s = r.status; return r.post; };
-  assert.match(at(0, { found: f }), /@Keel\n- A is quiet\n\n@Marley\n- B has no owner/); assert.equal(s.agreedAt, null); assert.match(checkStatus(s, NOW), /Out of step/);
-  assert.equal(at(1, { found: [{ ...f[0], says: 'A is still quiet' }, f[1]] }), null, 'new words for the same thing are not news'); assert.equal(at(23, { found: f }), null);
-  const three = [...f, { key: 'blocked C', says: 'C is blocked', tell: 'Mack' }]; assert.match(at(23, { found: three }), /:\n\n@Mack\n- C is blocked$/, 'only the new one is named'); assert.equal(at(23, { found: three }), null);
-  assert.equal(at(24, { found: f }), '@Marley still there a day later:\n- A is quiet', 'what Marley already heard is not repeated'); assert.equal(at(25, { found: f }), null);
-  assert.equal(at(26, { error: 'x' }), null); assert.equal(at(27, { found: f }), null, 'a failed pass forgets nothing');
-  assert.equal(at(28, { found: [f[1]] }), null); assert.match(at(29, { found: [] }), /agree again/); assert.match(at(30, { found: f }), /@Keel/, 'and one that comes back is told again');
+  assert.equal(at(0, { found: f }), null); assert.equal(s.agreedAt, null); assert.match(checkStatus(s, NOW), /Out of step/);
+  assert.equal(at(1, { found: [{ ...f[0], says: 'A is still quiet' }, f[1]] }), null); assert.deepEqual(s.findings['quiet A'], { since: hoursAgo(0), says: 'A is still quiet', tell: 'Keel', told: false }, 'new words for the same thing keep its time');
+  const three = [...f, { key: 'blocked C', says: 'C is blocked', tell: 'Mack' }]; assert.equal(at(23, { found: three }), null); assert.equal(at(25, { found: three }), null, 'nor a day later');
+  assert.equal(at(26, { error: 'x' }), null); assert.equal(at(27, { found: f }), null); assert.equal(s.findings['quiet A'].since, hoursAgo(0), 'a failed pass forgets nothing');
+  assert.equal(at(28, { found: [f[1]] }), null); assert.equal(at(29, { found: [] }), null); assert.equal(s.agreedAt, hoursAgo(-29)); assert.equal(at(30, { found: f }), null); assert.equal(s.findings['quiet A'].since, hoursAgo(-30), 'one that comes back is new');
 });
 
 // GH-506: a PR's builder hears once how its tests ended.
@@ -685,4 +684,48 @@ test('if Buzz or GitHub is down the builder is told next pass, once; without --a
 test('what builders were told is kept with the pass, and a failed pass keeps it', () => {
   const now = '2026-12-28T15:00:00.000Z', { status, post } = nextStatus(null, { now, testsTold: { x: 'y' } }); assert.equal(post, null);
   assert.deepEqual([status.testsTold, nextStatus(status, { now, error: 'x' }).status.testsTold, nextStatus(status, { now, error: 'x', testsTold: {} }).status.testsTold], [{ x: 'y' }, { x: 'y' }, {}]);
+});
+
+// One job for GH-443, GH-524 and GH-435: Buzz wakes an agent only when what its card waited for has happened.
+test('only a wait that really ended is said in Buzz, once; everything else is kept for the daily list with who it is for and since when', () => {
+  let s = null; const at = (h, x) => { const r = nextStatus(s, { now: hoursAgo(-h), ...x }); s = JSON.parse(JSON.stringify(r.status)); return r.post; };
+  const quiet = { key: 'quiet A', says: 'A is quiet', tell: 'Keel' }, late = { key: 'ended B', says: 'B, nothing has happened', tell: 'Mack' }, done = { ...late, says: 'B was waiting for C, which is done', happened: true };
+  assert.equal(at(0, { found: [quiet, late] }), null); assert.equal(at(48, { found: [quiet, late] }), null, 'not a day later either');
+  assert.deepEqual(s.findings['quiet A'], { since: hoursAgo(0), says: 'A is quiet', tell: 'Keel', told: false });
+  assert.equal(at(49, { found: [quiet, done] }), 'What your card waited for has happened:\n\n@Mack\n- B was waiting for C, which is done', 'though its time had passed first'); assert.equal(s.findings['ended B'].since, hoursAgo(0));
+  assert.equal(at(50, { found: [quiet, done] }), null); assert.equal(at(51, { found: [] }), null, 'all clear wakes nobody');
+  s = { findings: { 'ended B': { since: hoursAgo(9), late: true } } }; assert.equal(at(0, { found: [done] }), null, 'told by the version before this one, so not told again');
+});
+test('a failing check speaks on the third failure and when it works again, and forgets nothing it found', () => {
+  let s = null; const f = [{ key: 'quiet A', says: 'A is quiet', tell: 'Keel' }], at = x => { const r = nextStatus(s, { now: hoursAgo(0), ...x }); s = r.status; return r.post; };
+  at({ found: f }); assert.deepEqual([at({ error: 'x' }), at({ error: 'x' })], [null, null]); assert.match(at({ error: 'x' }), /failed 3 times/); assert.equal(at({ error: 'x' }), null); assert.equal(s.findings['quiet A'].says, 'A is quiet');
+  assert.equal(at({ found: [...f, { key: 'ended B', says: 'B can go on', tell: 'Mack', happened: true }] }), 'Card sync is working again.\n\nWhat your card waited for has happened:\n\n@Mack\n- B can go on'); assert.equal(at({ found: f }), null);
+});
+test('a question for Warwick whose cards are all finished is found; one with a card still open, on no card, or on a card this key cannot see is not', async () => {
+  const cards = [kept('A', { status: 'done' }), kept('B', { status: 'cancelled' }), kept('D')], on = { 'q1-long-id': ['A', 'B'], q2: ['A', 'D'], q3: [], q4: ['A', 'hidden'] };
+  const w = office({ cards }); w.board.questions = async () => Object.keys(on).map(id => ({ id, requestedByAgentId: 'mack' })); w.board.questionCards = async id => on[id].map(x => ({ id: x }));
+  assert.deepEqual(await deadQuestions(w.board, cards), [{ id: 'q1-long-', by: 'mack', cards: ['A', 'B'] }]);
+  const r = await w.report(), f = r.found.find(x => x.check === 'question'); assert.deepEqual([f.key, f.tell], ['question q1-long-', 'Mack']); assert.match(f.says, /still open for Warwick, but A and B are finished/); assert.doesNotMatch(reportText(r), /couldn't be listed/);
+  w.board.questions = async () => { throw new Error('board GET /x: HTTP 403'); }; const no = await w.report(); assert.equal(no.found.length, 0); assert.match(reportText(no), /Questions for Warwick couldn't be listed/, 'not looked at never reads as none');
+  w.board.questions = async () => { throw new Error('board GET /x: HTTP 500'); }; await assert.rejects(w.report(), /HTTP 500/);
+});
+test('the report names the card numbers its key cannot read, and a board that is down is a failure, not a hidden card', async () => {
+  const cards = [kept('STA-5'), kept('STA-2')], asked = [], at = code => ({ card: async id => { asked.push(id); if (id === 'STA-3') return {}; throw new Error(`board GET /issues/${id}: HTTP ${code}`); } });
+  assert.deepEqual(await unreadable(at(403), cards), ['STA-1', 'STA-4']); assert.deepEqual(asked, ['STA-4', 'STA-3', 'STA-1']); assert.deepEqual(await unreadable(at(404), []), []);
+  await assert.rejects(unreadable(at(502), cards), /HTTP 502/);
+  assert.match(reportText({ found: [], compared: {}, offBoard: [], unreadable: ['STA-1', 'STA-4'] }), /can't read, so nothing here is about them: STA-1, STA-4/);
+});
+test('a release that is live with its milestone still open is found, and one not live yet, closed, or no release is not', async () => {
+  const m = (title, description, x = {}) => ({ title, description, state: 'open', open_issues: 2, ...x }), w = office({ cards: [kept('A')] });
+  w.github.milestones = () => [m('Release 4: Ponds', 'Live: 2026-12-20, abc'), m('Release 5: Gates', 'Purpose: gates'), m('Release 3: Sheds', 'Live: 2026-12-01, abc', { state: 'closed' }), m('Tidying', 'Live: 2026-12-01, abc')];
+  const f = (await w.report()).found; assert.deepEqual(f.map(x => [x.key, x.tell]), [['release Release 4: Ponds', 'Marley']]); assert.match(f[0].says, /is live, but its milestone is still open with 2 open issues/);
+});
+test('merged work parked for three days is found whatever it waits for: Warwick, a numbered release or an agent', async () => {
+  const at = async (on, why, merged) => (await office({ cards: [kept('A', { ...parkedAt, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [{ number: 5, title: 'GH-1: x', body: '', head: { ref: 'gh-1-x' }, merged_at: hoursAgo(merged) }] }, comments: { A: [says(`Waiting on ${on} until 31 December 2026, 12:00Z: ${why}`)] }, activity: { A: [moved('in_progress', 'backlog', hoursAgo(20))] } }).report()).found.map(f => f.key);
+  for (const w of [['Warwick', 'one press'], ['Mack', 'it goes out in Release 4'], ['Mack', 'a review']]) { assert.deepEqual(await at(...w, 73), ['merged A'], w.join()); assert.deepEqual(await at(...w, 71), [], w.join()); }
+});
+test('the report says old closed tools apart from what there is to put right, and the list of them outlives a pass that did not look', () => {
+  const f = (check, n) => Array.from({ length: n }, (_, i) => ({ key: `${check} ${i}`, check, says: `${check} ${i}` })), end = found => reportText({ found, compared: {}, offBoard: [] }).split('\n').at(-1);
+  assert.equal(end([...f('quiet', 1), ...f('unseen', 3)]), '1 to put right. 3 closed tools, skills and guards have not been seen in use.'); assert.equal(end(f('unseen', 2)), 'GitHub and the board agree. 2 closed tools, skills and guards have not been seen in use.'); assert.equal(end(f('quiet', 2)), '2 to put right.'); assert.equal(end([]), 'GitHub and the board agree.');
+  const unseen = { at: hoursAgo(1), cards: ['A'] }, one = nextStatus(null, { now: hoursAgo(0), unseen }); assert.equal(one.post, null); for (const x of [{}, { error: 'x' }]) assert.deepEqual(nextStatus(one.status, { now: hoursAgo(0), ...x }).status.unseen, unseen);
 });

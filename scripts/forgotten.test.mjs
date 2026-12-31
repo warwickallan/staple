@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { HOW_CARRIED, asksIn, carriedOut, main, quotesOf, readChat, readDecisions, recorded, report, speakAs, stoppedCards, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
+import { HOW_CARRIED, asksIn, carriedOut, main, quotedIn, quotesOf, readChat, readDecisions, recorded, report, speakAs, stoppedCards, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
 
 const NOW = Date.now(), HOUR = 3_600_000, DAY = 24 * HOUR;
 const ago = (ms) => new Date(NOW - ms).toISOString();
@@ -65,10 +65,10 @@ test("a blocked card says who it waits on in its holder's comment too, by board-
   const card = { id: 'g', identifier: 'STA-8', title: 'Pond', status: 'blocked', assigneeAgentId: 'h', updatedAt: ago(HOUR), blockedTransitionAt: ago(2 * HOUR), unblockDescriptor: null };
   const list = async (m) => report({ chats: [], unread: [], now: NOW, hours: 24, board: await stoppedCards([card], { now: NOW, comments: async () => m }) }).text;
   const said = (o = {}) => ({ authorAgentId: 'h', createdAt: ago(HOUR), body: 'Unblock owner: Fern. Waiting on Warwick: which day?', ...o });
-  assert.match(await list([said()]), /STA-8 Pond \| waits on WARWICK: which day\?/);
-  assert.match(await list([said({ body: 'Unblock owner: Moss. Waiting on Moss: the liner' })]), /STA-8 Pond \| waits on an agent: Waiting on Moss: the liner/);
+  assert.match(await list([said()]), /STA-8 Pond \| since \d{4}-\d\d-\d\d \d\d:\d\dZ \| waits on WARWICK: which day\?/);
+  assert.match(await list([said({ body: 'Unblock owner: Moss. Waiting on Moss: the liner' })]), /STA-8 Pond \| since [^|]+ \| waits on an agent: Waiting on Moss: the liner/);
   assert.match(await list([said(), said({ body: 'Unblock owner: Fern. Waiting on Warwick: how deep?' })]), /WARWICK: how deep\?/, 'the last one said');
-  for (const m of [[], [said({ authorAgentId: 'x' })], [said({ deletedAt: ago(0) })], [said({ createdAt: ago(9 * HOUR) })]]) assert.match(await list(m), /STA-8 Pond \| who it waits on is not filled in/);
+  for (const m of [[], [said({ authorAgentId: 'x' })], [said({ deletedAt: ago(0) })], [said({ createdAt: ago(9 * HOUR) })]]) assert.match(await list(m), /STA-8 Pond \| since [^|]+ \| who it waits on is not filled in/);
 });
 
 // GH-524, point 5.
@@ -249,7 +249,7 @@ test('the list goes to the one folder, the screen shows counts, and private word
   assert.match(text, /Travers: \(private chat, words left out\)/);
   assert.match(text, /Warwick typed in the last 24 hours: 5\. A card was named after 1, 1 were only a few words, and 3 are listed/);
   assert.ok(text.indexOf('NOT here: the Hermes agents, GPT') < text.indexOf('## '), 'what it cannot see is said before the list');
-  assert.match(text, /STA-2 Gate \| waits on WARWICK: Pick a colour\n- STA-4 Fence \| waits on WARWICK: high or low\n- STA-1 Shed \| waits on an agent: More nails\n- STA-5 Path \| who it waits on is not filled in: read the card/);
+  assert.match(text, /STA-1 Shed \| since [^|]+ \| waits on an agent: More nails\n- STA-2 Gate \| since [^|]+ \| waits on WARWICK: Pick a colour\n- STA-4 Fence \| since [^|]+ \| waits on WARWICK: high or low\n- STA-5 Path \| since [^|]+ \| who it waits on is not filled in: read the card/);
   assert.match(text, /STA-7 \(private\) \(last moved/);
   assert.match(text, /- Moss: \d\d:\d\dZ STA-3/);
   assert.doesNotMatch(text, /Zebra|Secret|CAP questions|move the bins/);
@@ -290,4 +290,37 @@ test("the list shows unrecorded words, hides a private card's, and says so in Bu
   await assert.rejects(go(['--tell', '../Fern']), /usage/); await assert.rejects(go(['--tell', 'Fern'], { post: () => { throw new Error('Buzz: down'); } }), /Buzz: down/);
   const last = join(out, 'sync.json'); writeFileSync(last, JSON.stringify({ waits: [{ card: 'STA-9', on: 'Moss', set: ago(DAY), until: ago(-DAY) }] })); await go([], { sync: last }); assert.match(text(), /- STA-9 waits on Moss, looked at again/);
   mkdirSync(join(out, 'empty')); assert.throws(() => readDecisions(join(out, 'empty')), /is empty/);
+});
+
+test('the daily list shows what the board check found by who it is for, how old its pass is, and says plainly when it failed or has no list', async (t) => {
+  const { root, out, key, decisions } = world(t), sync = join(out, 'sync.json'), said = [], f = (tell, says, since) => ({ tell, says, since, told: false });
+  const go = async (status) => { if (status) writeFileSync(sync, JSON.stringify(status)); const code = await main(['--key', key], { root, out, decisions, sync, now: NOW, env: {}, fetchImpl: board, say: (s) => said.push(s) }); return [code, readFileSync(join(out, readdirSync(out).find(x => x.endsWith('.md'))), 'utf8'), said.at(-1)]; };
+  const findings = { a: f('Moss', 'STA-4 is quiet', '2026-12-20T09:00:00Z'), b: f('Fern', 'STA-5 has no owner', '2026-12-20T10:00:00Z'), c: f('Fern', 'STA-1 waits on nobody', '2026-12-19T10:00:00Z') }, at = '2026-12-20T11:00:00Z';
+  let [code, text, counts] = await go({ at, findings }); assert.equal(code, 0); assert.match(counts, /3 things the board check found\./); assert.doesNotMatch(counts, /undefined|STA-/);
+  assert.match(text, /## What the board check found, by who it is for\n- Fern: STA-1 waits on nobody \(since 2026-12-19 10:00Z\)\n- Fern: STA-5 has no owner \(since 2026-12-20 10:00Z\)\n- Moss: STA-4 is quiet \(since 2026-12-20 09:00Z\)\n\(From its pass at 2026-12-20 11:00Z\.\)/);
+  [, text, counts] = await go({ at, error: 'HTTP 502', findings }); assert.match(text, /ITS LAST PASS FAILED, so this may be old: HTTP 502/); assert.match(counts, /WHAT THE BOARD CHECK FOUND IS NOT KNOWN/);
+  for (const old of [{ at }, { at, findings: { a: { since: at, late: false } } }]) { [, text] = await go(old); assert.match(text, /## What the board check found\nNOT known/, 'kept by an older version, which wrote no words'); }
+});
+test('the list says in one line how many closed tools were never seen in use and which, and says so when that is not known', () => {
+  const at = unseen => /never seen in use\n([^#]*)\n\n##/.exec(report({ chats: [], unread: [], board: null, unseen, now: NOW, hours: 24 }).text)[1];
+  assert.equal(at({ at: '2026-12-20T06:00:00Z', cards: ['STA-4', 'STA-2'] }), '2, with nothing on the card that says where it was seen in use (looked at 2026-12-20 06:00Z): STA-4, STA-2'); assert.equal(at({ at: '2026-12-20T06:00:00Z', cards: [] }), 'None.'); assert.match(at(null), /^NOT known/);
+});
+test("words given as Warwick's own are told from a quote that only stands near the name", () => {
+  const Q = 'paint the shed door green', R = 'and leave the gate open', at = text => quotedIn(text).map(q => q.said);
+  for (const yes of [`Warwick, Fern's chat, 29 Dec 2026, 12:23Z: "${Q}"`, `**Asked for by Warwick, 11 Dec 2026:** "${Q}"`, `Warwick's words, Fern's chat: "${Q}"`, `Warwick asked for it ("${Q}")`, `Warwick through GPT, 30 Dec: "${Q}"`, `**Warwick said:**\n\n> ${Q}`, `Warwick told me in my chat: "${Q}"`]) assert.deepEqual(at(yes), [true], yes);
+  for (const no of [`I asked Warwick at 10:54: "${Q}"`, `Warwick's chat box now reads "${Q}"`, `Warwick can leave the page | \`ask.js\`: "${Q}"`, `a rebuild keeping Warwick's decisions: "${Q}"`, `if Warwick wants, so "${Q}"`]) assert.deepEqual(at(no), [false], no);
+  assert.deepEqual(at(`the line \`Warwick, Fern's chat: "${Q}"\` is an example`), [false]); assert.deepEqual(at(`Warwick told Fern in "the long pond chat", 29 Dec 2026: "${Q}"`), [false, true], 'after the name of a chat');
+  assert.deepEqual(at(`Warwick, Fern's chat: "yes" to the pond, then "${Q}"`), [true], 'after a short answer'); assert.deepEqual(at(`To replace what quotes Warwick, on the page itself\n\n> ${Q}`), []);
+  assert.deepEqual(at(`Warwick, Fern's chat: "${Q}" and "${R}"`), [true, true]); assert.deepEqual(at(`Warwick, Fern's chat: "${Q}". The page now says "${R}"`), [true, false]);
+});
+test('an order on several cards is one line, and a question or a passing quote is counted with its card, never dropped', async () => {
+  const w = words => ({ createdAt: ago(HOUR), body: words }), said = { a: [w('Warwick, 09:00Z: "paint the shed door green"'), w('Warwick, 09:01Z: "where are you up to with the pond?"')], b: [w('Warwick, 09:00Z: "Paint the shed door GREEN!"'), w('Warwick, 09:02Z: "can you look at the pond today?"')], c: [w('It sits by Warwick\'s gate "push it hard to open"')], d: [w('Warwick, 09:03Z: "a very private order here"')] };
+  const card = (id, o) => ({ id, identifier: `STA-${id}`, title: id, createdAt: ago(9 * DAY), updatedAt: ago(HOUR), description: '', ...o });
+  const orders = await unrecorded([card('a'), card('b'), card('c'), card('d', { visibility: 'private' })], { since: NOW - DAY, comments: async c => said[c.id], decisions: [] });
+  assert.match(report({ chats: [], unread: [], board: null, orders, now: NOW, hours: 24 }).text, /not in the decisions list\n- STA-a, STA-b: "paint the shed door green"\n- STA-b: "can you look at the pond today\?"\n- STA-d: \(private, words left out\)\n\(2 more are questions, or quoted in passing: STA-a, STA-c\)\n/);
+});
+test('blocked cards are listed the longest first, each with since when, and a long reason is cut short', () => {
+  const c = (n, h, action) => ({ identifier: `STA-${n}`, title: `Bed ${n}`, status: 'blocked', blockedTransitionAt: h === null ? null : new Date(Date.parse('2026-12-20T12:00:00Z') - h * HOUR).toISOString(), unblockDescriptor: { owner: { agentId: 'x' }, action } });
+  const text = report({ chats: [], unread: [], now: NOW, hours: 24, board: { still: [], theirs: [], blocked: [c(1, 1, 'Waiting on Fern: a hose'), c(2, 50, 'Waiting on Warwick: which day?'), c(3, null, `Waiting on Moss: ${'word '.repeat(60)}`)] } }).text;
+  assert.match(text, /## Blocked, the longest first\n- STA-3 Bed 3 \| since a time the board does not say \| waits on an agent: Waiting on Moss: (?:word )+w?o?r?d?…\n- STA-2 Bed 2 \| since 2026-12-18 10:00Z \| waits on WARWICK: which day\?\n- STA-1 Bed 1 \| since 2026-12-20 11:00Z \| waits on an agent: Waiting on Fern: a hose/);
 });
