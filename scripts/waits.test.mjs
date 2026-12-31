@@ -109,12 +109,13 @@ test('a first pass that has kept no list of who was told leaves what the holder 
   const { status } = nextStatus(null, { now: ago(0), endedTold: [key] }); assert.deepEqual(nextStatus(status, { now: ago(0), error: 'x' }).status.endedTold, [key]);
 });
 
-test('an agent who writes on the card does not end the wait by itself: it stands until its time, or until the holder writes another', async () => {
+test('an agent who writes on the card has answered, so the wait ends then, whatever its date says; the holder of the card does not end it', async () => {
   const w = office({ cards: [kept('A'), kept('B')], comments: { A: [said('@Keel an old note', 5, { authorAgentId: 'pax' }), said(PAX)], B: [said('Waiting on Keel until 30 December, 18:00Z: x', 1, { authorAgentId: 'marley' }), on(0.5, 'half done')] } });
   assert.deepEqual(await w.keys(at(1)), []); assert.deepEqual(datedWaits((await w.look(at(1))).closer), [{ card: 'A', on: 'Pax', set: ago(1), until: '2026-12-30T18:00:00.000Z' }, { card: 'B', on: 'Keel', set: ago(1), until: '2026-12-30T18:00:00.000Z' }]);
-  w.comments.A.push(on(2, 'Tuesday.', 'pax')); assert.deepEqual((await w.look(at(3))).waits, []); assert.deepEqual(datedWaits((await w.look(at(3))).closer).map(x => x.card), ['A', 'B']);
-  assert.match((await w.look(at(30))).waits[0].says, /^A .*18:00Z, and Pax has written on it since\./); w.comments.A.at(-1).deletedAt = ago(0); assert.match((await w.look(at(30))).waits[0].says, /and nothing has happened/, 'a comment taken away answers nothing');
-  w.comments.A.push(on(4, 'Waiting on Mack until 1 January, 18:00Z: a visit')); assert.deepEqual(datedWaits((await w.look(at(5))).closer).map(x => [x.card, x.on]), [['A', 'Mack'], ['B', 'Keel']]);
+  w.comments.A.push(on(2, 'Tuesday.', 'pax')); assert.deepEqual((await w.look(at(3))).waits.map(f => [f.tell, f.says]), [['Keel', 'A (in progress, Keel) was waiting for Pax, who has written on it since. Carry on with it, or say what it waits for now']]);
+  assert.deepEqual(datedWaits((await w.look(at(3))).closer).map(x => x.card), ['B']);
+  w.comments.A.push(on(4, 'Thanks, Tuesday it is.')); assert.deepEqual(await w.keys(at(5)), []);
+  w.comments.A.at(-2).deletedAt = ago(0); assert.deepEqual(await w.keys(at(5)), []); assert.equal(datedWaits((await w.look(at(5))).closer).length, 2, 'a comment taken away answers nothing');
 });
 
 test('the waits the daily list reads hold only those with a time, and a failed pass keeps the last ones', () => {
@@ -300,11 +301,19 @@ test('a time that passes wakes nobody, and when the thing really finishes after 
   Object.assign(w.cards[1], { status: 'done', completedAt: new Date(at(61)).toISOString() });
   assert.deepEqual(await w.pass(at(62)), ['What your card waited for has happened:\n\n@Keel\n- A (in progress, Keel) was waiting for STA-9, which is done. Carry on with it, or say what it waits for now']); assert.deepEqual(await w.pass(at(63)), []);
 });
-test('an agent who answers rings the holder by name and ends nothing by itself; once the time passes the list says they wrote', async () => {
-  const w = office({ cards: [kept('A')], comments: { A: [said(PAX)] } }); await w.pass();
-  w.comments.A.push(on(2, '@Keel Tuesday.', 'pax')); w.cards[0].updatedAt = new Date(at(2)).toISOString();
-  assert.deepEqual(await w.pass(at(3)), ['@Keel\n- Pax wrote to you on A']); assert.deepEqual(await w.keys(at(3)), []);
-  const [f] = (await w.look(at(30))).waits; assert.match(f.says, /looked at again on 30 December 2026, 18:00Z, and Pax has written on it since/); assert.doesNotMatch(f.says, /nothing has happened/); assert.deepEqual(await w.pass(at(30)), []);
+test('when the agent waited on writes, the holder is told once: with an @ by that ring alone, without one by the wait ending', async () => {
+  const start = async () => { const w = office({ cards: [kept('A')], comments: { A: [said(PAX)] } }); await w.pass(); return w; }, write = (w, h, body, by = 'pax') => { w.comments.A.push(on(h, body, by)); w.cards[0].updatedAt = new Date(at(h)).toISOString(); };
+  const ended = 'What your card waited for has happened:\n\n@Keel\n- A (in progress, Keel) was waiting for Pax, who has written on it since. Carry on with it, or say what it waits for now', ring = '@Keel\n- Pax wrote to you on A';
+  const bare = await start(); write(bare, 2, 'Tuesday.'); assert.deepEqual(await bare.pass(at(3)), [ended]); assert.deepEqual([await bare.pass(at(4)), await bare.pass(at(60))], [[], []]);
+  write(bare, 61, 'And bring boots.'); assert.deepEqual(await bare.pass(at(62)), [], 'a second remark is not news'); write(bare, 63, '@Keel and a hat'); assert.deepEqual(await bare.pass(at(64)), [ring], 'a new call by name still is');
+  const named = await start(); write(named, 2, '@Keel Tuesday.'); assert.deepEqual(await named.pass(at(3)), [ring]); assert.deepEqual([await named.pass(at(4)), await named.pass(at(60))], [[], []]); assert.equal((await named.look(at(4))).waits[0].key, 'ended A Pax 2026-12-30T18:00:00.000Z', 'and it is on the list until it is picked up');
+  const both = await start(); write(both, 2, '@Mack Tuesday.'); assert.deepEqual((await both.pass(at(3))).sort(), ['@Mack\n- Pax wrote to you on A', ended].sort(), 'calling somebody else by name does not count');
+  const other = await start(); write(other, 2, 'Lunch.', 'mack'); assert.deepEqual(await other.pass(at(3)), [], 'nor does anybody else writing');
+});
+test('a wait on two agents ends when both have written, and the holder is told once', async () => {
+  const w = office({ cards: [kept('A')], comments: { A: [said('Waiting on Pax and Mack until 30 December, 18:00Z: which day?')] } }), write = (h, body, by) => { w.comments.A.push(on(h, body, by)); w.cards[0].updatedAt = new Date(at(h)).toISOString(); }; await w.pass();
+  write(2, '@Keel Tuesday.', 'pax'); assert.deepEqual(await w.pass(at(3)), ['@Keel\n- Pax wrote to you on A']); write(4, 'Fine by me.', 'mack'); assert.match((await w.pass(at(5))).join(), /^What your card waited for has happened:\n\n@Keel\n- A \(in progress, Keel\) was waiting for Pax, who has written on it since, and Mack, who has written on it since\./); assert.deepEqual(await w.pass(at(6)), []);
+  w.comments.A.pop(); assert.match((await w.look(at(30))).waits[0].says, /looked at again on 30 December 2026, 18:00Z, and Pax has written on it since/, 'with one still silent when the time passes, it says who wrote');
 });
 test('a new wait does not carry an earlier one whose time has passed, whoever writes it', async () => {
   for (const me of ['keel', 'marley']) { const d = desk({ me, comments: [said('Waiting on STA-2 until 28 December, 18:00Z: the key', 30)] }), r = await d.wait('STA-1', { on: 'Mack' }); assert.equal(d.writes[0][2].body.split('\n').length, 1, me); assert.match(r.text, /Its wait on STA-2 has ended: it was to be looked at again on 28 December/); }
