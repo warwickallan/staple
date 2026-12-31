@@ -539,7 +539,13 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
 }
 
 /** Format one brief as plain text, quoting all card/GitHub text safely with a single top data warning. */
-const asQuoted = lines => (lines ?? []).map(l => (l.quote === undefined ? l : `   ${quoteText(l.quote, { maxLines: 1, maxChars: l.max, maxLineChars: l.max })}`));
+const asQuoted = lines => (lines ?? []).map(l => {
+  if (l.quote === undefined) return l;
+  const quoted = quoteText(l.quote, { maxLines: 1, maxChars: l.max, maxLineChars: l.max });
+  // Keep decision provenance on the same line when the quoted words or title have been shortened.
+  const withSuffix = l.suffix ? quoted.replace(/^[^\n]*/, line => `${line} ${quoteText(l.suffix, { unlimited: true }).slice(2)}`) : quoted;
+  return `   ${withSuffix}`;
+});
 
 /** `short`: this many of the nearest decisions on a line each, in place of the whole of part 7. */
 export function formatBriefText(brief, { omitLastComment = false, short = null, known = ALREADY_KNOWN_LINES.all, rulings = MAX_RULINGS, recent = MAX_RECENT } = {}) {
