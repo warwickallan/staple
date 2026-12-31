@@ -52,6 +52,9 @@ export const RULES = Object.freeze({
   // before `from`. The plan is Warwick's own GPT's too, so checks get a weekly share of it: at most maxChecksAWeek asks in any
   // seven days, and none once the plan's week is stopAtPlanUsed percent gone, whoever used it.
   next: Object.freeze({ checker: 'Codex', from: '2026-12-26T21:26:00Z', maxChecksAWeek: 10, stopAtPlanUsed: 60, readingHours: 26 }),
+  // GH-567, Warwick, 29 Dec 2026: Rook takes over at the cutoff below and does the checking Elon and Kimbal did.
+  // Rook shares Codex's weekly share of the GPT plan. A new verdict by Elon or Kimbal from `from` no longer counts.
+  rook: Object.freeze({ checker: 'Rook', from: '2026-12-31T04:00:00Z' }),
 });
 export const clock = { now: () => Date.now() };   // tests set it, so none of them depends on today's date
 const relieved = (repo, who, at) => !rulesFor(repo).checkers && agentsNamed(who).join() === RULES.relief.checker
@@ -101,7 +104,7 @@ export const REPOS = Object.freeze({
   // GH-343: CAP, run as MABEL is, with its own checkers (in the order asked) and its own room for asks and verdicts.
   // `never`: those agents' verdicts are passed over, whoever posts them, and so are the builder's own. CAP material is outside
   // the Grok seats (GH-370), so a checker of the builder's own provider is asked, for a fresh check, unless the risk is high.
-  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok', 'codex', 'booboo', 'beauty']), base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
+  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok', 'codex', 'booboo', 'beauty', 'rook']), base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues) and have their cards on our board.
@@ -518,9 +521,21 @@ export function prProblems({ pr, files, issue, siblings, comments = [], repo = R
 // Gravity") leaves it unclear whose check it is, so it doesn't count (GH-262).
 // GH-343: a verdict by an agent who never checks this repo, or who built this PR (GH-370): that agent's name, else null.
 // It is passed over, so its FAIL doesn't stand either.
-const passedOver = (repo, who, poster, pr) => {
+const grokSeat = who => {
+  const words = String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? [];
+  return ['elon', 'kimbal', 'grok'].find(n => words.includes(n)) ?? null;
+};
+// GH-567: from the cutoff a new verdict by Elon, Kimbal or Grok no longer counts. Earlier verdicts still count.
+const grokEnded = (who, at) => {
+  const seat = grokSeat(who);
+  if (!seat) return null;
+  const when = Date.parse(at ?? '') || clock.now();
+  return when >= Date.parse(RULES.rook.from) ? seat : null;
+};
+const passedOver = (repo, who, poster, pr, at) => {
   const { never } = rulesFor(repo), words = String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? [];
-  return never ? [...never, ...buildersOf(pr)].find(n => n === poster || words.includes(n)) ?? null : null;
+  const barred = never ? [...never, ...buildersOf(pr)].find(n => n === poster || words.includes(n)) ?? null : null;
+  return barred ?? grokEnded(who, at);
 };
 // The agents who built a PR. Antigravity is the program Carbon works in, so on its own that name means Carbon.
 const buildersOf = pr => { const built = builtBy(pr), named = agentsNamed(built); return named.length ? named : /\bantigravity\b/i.test(built) ? ['carbon'] : []; };
@@ -554,12 +569,12 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     const v = parseVerdict(c, head);
     if (!v) continue;
     const who = whoOf(c.body), poster = agentOf(c.user.login);
-    const barred = passedOver(repo, who, poster, pr);
+    const barred = passedOver(repo, who, poster, pr, c.created_at);
     if (barred) { over = barred; continue; }
     verdicts.push({ ...v, at, given: c.created_at, body: c.body, poster, who, blocks: stated(c.body, 'Blocks') });
   }
   const last = verdicts.at(-1);
-  if (!last) return [over ? `no checker's verdict yet: ${named(over)}'s doesn't count on ${repo}${rulesFor(repo).never.includes(over) ? '' : ', because it built this'}` : 'no checker\'s verdict yet'];
+  if (!last) return [over ? `no checker's verdict yet: ${named(over)}'s doesn't count on ${repo}${(rulesFor(repo).never ?? []).includes(over) || grokSeat(over) ? '' : ', because it built this'}` : 'no checker\'s verdict yet'];
   const built = traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim(), builder = family(built), checker = family(last.who);
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
   if (agentsNamed(last.who).length > 1) return [`the verdict names ${agentsNamed(last.who).join(' and ')}: a verdict, relayed or not, names only the checking agent, e.g. "(Gravity, at \`<sha>\`)"`];
@@ -833,16 +848,20 @@ function parseMismatchesArgs(args) {
 // The agents who check, in the order they're asked (AGENTS.md names Gravity and Veritas; Carbon is the spare).
 export const CHECKERS = Object.freeze(['Gravity', 'Veritas', 'Carbon']);
 export const checkersFor = repo => rulesFor(repo).checkers ?? CHECKERS;
-// Who `ready` may ask: from RULES.next.from, Codex too, last. It has no GitHub account of its own, so Marley copies
-// its verdict to the PR. A repo that names its own checkers (CAP) keeps them.
+// Who `ready` may ask: from RULES.next.from, Codex too; from RULES.rook.from, Rook as well, last. Neither has its
+// verdict counted from its own GitHub account here, so Marley copies it to the PR. A repo that names its own checkers (CAP) keeps them.
 const nextIn = repo => !rulesFor(repo).checkers && clock.now() >= Date.parse(RULES.next.from);
-const askable = repo => (nextIn(repo) ? [...checkersFor(repo), RULES.next.checker] : checkersFor(repo));
+const rookIn = repo => !rulesFor(repo).checkers && clock.now() >= Date.parse(RULES.rook.from);
+const askable = repo => [...checkersFor(repo), ...(nextIn(repo) ? [RULES.next.checker] : []), ...(rookIn(repo) ? [RULES.rook.checker] : [])];
 const isNext = name => String(name ?? '').toLowerCase() === RULES.next.checker.toLowerCase();
+const isRook = name => String(name ?? '').toLowerCase() === RULES.rook.checker.toLowerCase();
+const isShare = name => isNext(name) || isRook(name);
 
 /** Why Codex can't take another check now, or null. asked: its asks in the last seven days. reading: its plan's usage file. */
 export function nextFull({ asked, reading, now = clock.now() }) {
   const N = RULES.next, week = reading?.windows?.find(w => ['seven_day', 'weekly', 'week'].includes(w.kind));
-  if (asked >= N.maxChecksAWeek) return `${N.checker} has had ${asked} checks in the last seven days, and ${N.maxChecksAWeek} is its weekly limit`;
+  const who = now >= Date.parse(RULES.rook.from) ? `${RULES.rook.checker} and ${N.checker}` : N.checker;
+  if (asked >= N.maxChecksAWeek) return `${who} ${who.includes(' and ') ? 'have' : 'has'} had ${asked} checks in the last seven days, and ${N.maxChecksAWeek} is ${who.includes(' and ') ? 'their' : 'its'} weekly limit`;
   if (typeof week?.usedPercent !== 'number' || !(now - Date.parse(reading.fetchedAt) < N.readingHours * 3_600_000)) return `there is no reading of ${N.checker}'s plan from the last ${N.readingHours} hours, so it can't be told how much is left`;
   if (Date.parse(week.resetsAt) <= now) return null;   // the week it describes is over
   return week.usedPercent >= N.stopAtPlanUsed ? `${Math.round(week.usedPercent)}% of ${N.checker}'s plan is used this week, and checks stop at ${N.stopAtPlanUsed}%` : null;
@@ -853,8 +872,8 @@ export const roomFor = repo => rulesFor(repo).room ?? 'staple';
 const verdictRoom = repo => rulesFor(repo).verdictRoom ?? 'staple';
 const named = who => `${who[0].toUpperCase()}${who.slice(1)}`;
 const hasGitHub = name => TRUSTED.has(`${name.toLowerCase()}-wa[bot]`);
-const verdictsOn = ({ pr, comments = [], repo = REPO }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login) })).filter(x => x.v)
-  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: whoOf(x.body) })).filter(x => !passedOver(repo, x.who, x.poster, pr));
+const verdictsOn = ({ pr, comments = [], repo = REPO }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login), given: c.created_at })).filter(x => x.v)
+  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: whoOf(x.body), given: x.given })).filter(x => !passedOver(repo, x.who, x.poster, pr, x.given));
 const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
 // GH-506: the agent the "Built by" line names first, as Buzz knows them, or null when it names none: "Stark (Claude); pushed by
 // Marley" is Stark. A model's or a company's name isn't an agent's, and Antigravity on its own is Carbon, as in buildersOf.
@@ -877,7 +896,7 @@ export function whoMayCheck(x, checkers = checkersFor(x.repo ?? REPO)) {
   const builder = family(builtBy(x.pr)), failed = standingFail(x), recheck = Boolean(failed);
   const own = Boolean(rulesFor(x.repo ?? REPO).checkers), now = new Date(clock.now()).toISOString(), same = name => family(name) === builder;
   const pass = name => ({ created_at: now, user: { login: hasGitHub(name) ? `${name.toLowerCase()}-wa[bot]` : 'marley-wa[bot]' }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : same(name) ? ', fresh' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
-  const can = checkers.filter(n => builder && (own || !same(n) || relieved(x.repo ?? REPO, n, now)) && !passedOver(x.repo ?? REPO, n, null, x.pr) && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
+  const can = checkers.filter(n => builder && (own || !same(n) || relieved(x.repo ?? REPO, n, now)) && !passedOver(x.repo ?? REPO, n, null, x.pr, now) && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
   const before = recheck ? agentsNamed(failed.who)[0] : null;   // whoever failed it knows the blocker: ask them first
   return can.sort((a, b) => (b.toLowerCase() === before) - (a.toLowerCase() === before));
 }
@@ -909,10 +928,11 @@ export function readyPlan({ problems = [], ci, to = null, checkers, full = () =>
   let can = whoMayCheck(x, checkers ?? askable(repo));
   const own = rulesFor(repo).checkers && (checkers ?? checkersFor(repo));
   if (isNext(to) && !rulesFor(repo).checkers && !nextIn(repo)) return { refuse: [`${RULES.next.checker} starts checking on ${RULES.next.from.slice(0, 10)}, not before; ask ${can.join(' or ') || 'Marley'}`] };
-  // Its share of the plan is looked at only when it would be the one asked.
-  const why = can.some(isNext) && (to ? isNext(to) : isNext(can[0])) ? full() : null;
+  if (isRook(to) && !rulesFor(repo).checkers && !rookIn(repo)) return { refuse: [`${RULES.rook.checker} starts checking on ${RULES.rook.from.slice(0, 16).replace('T', ' ') + ' UTC'}, not before; ask ${can.join(' or ') || 'Marley'}`] };
+  // Its share of the plan is looked at only when it would be the one asked. Rook and Codex share that one share.
+  const why = can.some(isShare) && (to ? isShare(to) : isShare(can[0])) ? full(to ?? can[0]) : null;
   if (why) {
-    can = can.filter(n => !isNext(n));
+    can = can.filter(n => !isShare(n));
     if (to || !can.length) return { refuse: [`${why}. ${can.length ? `The next free checker is ${can[0]}: --to ${can[0]}` : 'No other checker may check this one, so ask Marley'}`] };
   }
   if (!can.length && own) return { ask: ['Marley'], nobody: `Nobody may check this: it is ${risk} risk and built by ${family(builtBy(pr))}, and the checkers for ${repo} are ${own.map(n => `${n} (${family(n)}${buildersOf(pr).includes(n.toLowerCase()) ? ', the builder' : ''})`).join(' and ')}. Marley decides who does.`, risk, room: roomFor(repo), recheck: false, confirm: null, needs: open };
@@ -938,7 +958,7 @@ export function askText({ name, pr, repo = REPO, risk, recheck, confirm, nobody 
       : recheck ? ['This is a RE-CHECK of a FAIL: rule on the fix, and name this commit in the verdict.']
       : family(name) === family(builtBy(pr)) && !nobody ? ['You and the builder have the same provider: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
     ...(nobody || rulesFor(repo).ci ? [] : ['This repo has no CI: put your own test run on a "Ran:" line.']),
-    ...(isNext(name) && !nobody ? [`You have no GitHub account here, so give your verdict in #${verdictRoom(repo)} and Marley copies it to the PR. Name yourself as "${RULES.next.checker}".`] : []),
+    ...(isShare(name) && !nobody ? [`You have no GitHub account here, so give your verdict in #${verdictRoom(repo)} and Marley copies it to the PR. Name yourself as "${name}".`] : []),
     ...(rulesFor(repo).verdictRoom && !nobody ? [`Give your verdict in #${verdictRoom(repo)} only${hasGitHub(name) ? ', and on the PR' : '. Your own GitHub account isn\'t counted, so Marley copies it to the PR'}.`] : []),
     `Brief: node scripts/programme.mjs brief ${repo === REPO ? '' : `${repo}#`}${pr.number}`].join('\n');
 }
@@ -983,6 +1003,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
 
 export function rulesText() {
   const R = RULES;
+  const rookFrom = R.rook.from.slice(0, 16).replace('T', ' ') + ' UTC';
   return `STAPLE: HOW WORK IS PLANNED, CHECKED AND RELEASED (printed from the checks themselves)
 
 1. PLAN. Every open issue has one type (${TYPES.map(t => t.slice(5)).join(', ')}) and one risk (${RISKS.map(t => t.slice(5)).join(', ')}).
@@ -1003,18 +1024,21 @@ export function rulesText() {
    that the builder didn't start or post. It gets only "programme.mjs brief <PR>"
    and the code, and lists what it ran on a "Ran:" line.
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
-   Until ${R.relief.until.slice(0, 16).replace('T', ' ')}Z, while Gemini is short, a fresh Veritas chat may check any risk, whoever built it, except on
-   CAP (Warwick, 24 Dec 2026). Ask with "--to Veritas" once Gravity is out.
-   From ${R.next.from.slice(0, 10)}, ${R.next.checker} (GPT) may check when Gemini's allowance is out, and from 2027-01-05 it takes over
-   Grok's checks (Warwick, 26 Dec 2026). Booboo and Beauty are its two seats: they answer on their own cards, by name.
-   Ask with "--to ${R.next.checker}". It shares its plan with Warwick's own GPT, so it takes at most ${R.next.maxChecksAWeek} checks in any seven days
-   and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. It never checks CAP.
+   From ${R.next.from.slice(0, 10)}, ${R.next.checker} (GPT) may check when Gemini's allowance is out (Warwick, 26 Dec 2026).
+   Booboo and Beauty are its two seats: they answer on their own cards, by name. Ask with "--to ${R.next.checker}".
+   From ${rookFrom}, ${R.rook.checker} (GPT) takes over the checks Elon and Kimbal did (Warwick, 29 Dec 2026).
+   Ask with "--to ${R.rook.checker}". Before the cutoff, Rook is refused and told when it starts. A plain "ready" still asks Gravity first.
+   Rook never checks CAP, nor a PR that Rook or any other GPT or Codex seat built.
+   Rook and Codex share one weekly share of the GPT plan: at most ${R.next.maxChecksAWeek} checks in any seven days
+   and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. Codex never checks CAP.
+   From ${rookFrom} a new verdict by Elon or Kimbal no longer counts; one given before the cutoff still does.
+   PRs checked while the Veritas cover ran are still judged as they were.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
    own instructions, not here. A fresh one says "fresh", before or after the commit: Marley asks the usual checker to start a new chat, never a
    one-off run. The board check tells the builder when the tests end. "programme.mjs ready <PR> --as <you>" then asks a checker
    whose verdict will count (#mabel for MABEL, #cap for CAP, else #staple), once a commit, who @mentions Marley and the builder with the verdict.
    CAP is checked by ${checkersFor('FusionOSv2/cap').join(', or by ')} if ${checkersFor('FusionOSv2/cap')[0]} built it, in a fresh chat when the builder is Gemini too. The builder,
-   Veritas and the Grok seats (Kimbal, Elon) never check it: their verdicts there don't count. When nobody may, as at high risk
+   Veritas, the Grok seats (Kimbal, Elon), Codex and Rook never check it: their verdicts there don't count. When nobody may, as at high risk
    for a Gemini build, "ready" asks Marley who does. Its verdicts go to #cap, not #staple.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
@@ -1385,11 +1409,13 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     if (bad) return say(['usage: ready <PR> --as <you> [--to <checker>] [--dry]']);
     const x = judgePr(g, n, gh, ghFor), ci = ciOn(g, x.pr.head.sha);
     let b = null;
-    const full = () => {
-      const N = RULES.next, start = `@${N.checker} ready to check: `, since = Math.floor(clock.now() / 1000) - 7 * 86400;
+    const full = who => {
+      const N = RULES.next, starts = [`@${N.checker} ready to check:`, ...(rookIn(x.repo) ? [`@${RULES.rook.checker} ready to check:`] : [])], since = Math.floor(clock.now() / 1000) - 7 * 86400;
       b ??= chat();
-      const asks = [...new Set([...new Set(Object.keys(REPOS).filter(r => !rulesFor(r).checkers).map(roomFor))].flatMap(room => b.find(room, since, start).messages).filter(m => m.startsWith(start)))];
-      return asks.some(m => m.startsWith(askStart(N.checker, x.pr))) ? null : nextFull({ asked: asks.length, reading: plan() });   // asked already: nothing more is used
+      const rooms = [...new Set(Object.keys(REPOS).filter(r => !rulesFor(r).checkers).map(roomFor))];
+      const asks = [...new Set(starts.flatMap(start => rooms.flatMap(room => b.find(room, since, start).messages).filter(m => m.startsWith(start))))];
+      const askedName = isRook(who) ? RULES.rook.checker : RULES.next.checker;
+      return asks.some(m => m.startsWith(askStart(askedName, x.pr))) ? null : nextFull({ asked: asks.length, reading: plan() });   // asked already: nothing more is used
     };
     const p = readyPlan({ ...x, ci, to, full, compare: compareTo(g, x.pr) });
     if (p.refuse) return say(p.refuse);
