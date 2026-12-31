@@ -159,8 +159,10 @@ test('a day with nothing written and no wait is put to the holder, in progress, 
 test('STA-468: a recorded approval decision after the wait was written ends it and its holder is told once', async () => {
   const yes = (h, extra = {}) => ({ status: 'approved', decidedByUserId: 'w', decidedAt: new Date(at(h)).toISOString(), ...extra }), open = { status: 'pending' };
   const blocked = a => office({ cards: [kept('A', { status: 'blocked', updatedAt: ago(1) })], comments: { A: [said('Unblock owner: Warwick. Waiting on Warwick: which day?')] }, approvals: { A: a } });
-  for (const a of [[yes(1)], [yes(1, { status: 'rejected' })]]) {
-    const w = blocked(a), [post] = await w.pass(at(2)); assert.match(post, /@Keel\n- A \(blocked, Keel\) was waiting for Warwick, and the board records a decision on its approval\. Read the decision there\./); assert.doesNotMatch(post, /no open question|Ask it there|@Warwick/);
+  for (const [a, outcome] of [[[yes(1)], 'a yes on the approval'], [[yes(1, { status: 'rejected' })], 'a no on the approval'], [[yes(1), yes(1, { status: 'rejected' })], 'both a yes and a no on its approvals']]) {
+    const w = blocked(a), [post] = await w.pass(at(2));
+    assert.ok(post.includes(`@Keel\n- A (blocked, Keel) was waiting for Warwick, and the board records ${outcome}. Read the decision there. Don't ask again.`));
+    assert.doesNotMatch(post, /no open question|Ask it there|@Warwick|Staple App/);
     assert.deepEqual(await w.pass(at(3)), []); w.comments.A.push(on(4, 'Read it, carrying on.')); assert.deepEqual((await w.look(at(5))).waits.filter(f => f.check === 'ended'), []);
   }
   for (const [why, a, want] of [['another question is still open', [yes(1), open], []], ['answered before the wait was written', [yes(-5)], ['asked A']], ['taken back by its asker', [yes(1, { status: 'cancelled', decidedByUserId: null })], ['asked A']], ['settled by an agent', [yes(1, { decidedByUserId: null })], ['asked A']]]) assert.deepEqual((await blocked(a).keys(at(2))).map(k => k[0]), want, why);

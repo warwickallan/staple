@@ -27,11 +27,13 @@ test('the asker gets the answer word for word on the next pass, again every 15 m
   w.list = []; await w.pass(T0 + 40 * MIN); assert.equal(w.posts.length, 2); assert.deepEqual(w.notes.told, {});
 });
 
-test('a structured answer remains deliverable without a display name', () => {
-  const recorded = messageFor(answered({ answer: { words, by: null, at: iso(T0), choice: null } }));
-  assert.match(recorded, /the board recorded an answer/);
-  assert.ok(recorded.includes(`\n${words}\n`));
-  assert.doesNotMatch(recorded, /Warwick/);
+test('structured answers preserve their words without inferring an app or a person', () => {
+  for (const words of ['Yes', 'No']) {
+    const recorded = messageFor(answered({ answer: { words, by: null, at: iso(T0), choice: null } }));
+    assert.match(recorded, /the board recorded an answer/);
+    assert.ok(recorded.includes(`\n${words}\n`));
+    assert.doesNotMatch(recorded, /Warwick|Staple App/);
+  }
 });
 
 test('an hour without acting raises one alarm to Marley, and --check fails until it is done', async () => {

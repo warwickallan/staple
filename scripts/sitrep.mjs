@@ -26,8 +26,8 @@ const HOUR = 3_600_000, PAGE = 1000, CAP_CARD = 'A CAP card';
 const USAGE = 'usage: sitrep.mjs --as <you> (or --key <your board key file>) [--since <date and time>] [--cockpit <its folder>]';
 /** CAP keeps to a number and a link on the board, and Commercial has its own board, so neither repo is read here. Said in the answer. */
 const UNREAD_REPOS = ['FusionOSv2/cap', 'FusionOSv2/commercial'];
-/** An asker can report that the question no longer needs an answer. */
-const SETTLED = /^[\s*_]*(?:no longer needed[\s*_]*:|overtaken[\s*_]*[:,.])[\s*_]*/i;
+/** An asker can report that their question was answered elsewhere or is no longer needed. */
+const SETTLED = /^[\s*_]*(?:(?:already answered|no longer needed)[\s*_]*:|overtaken[\s*_]*[:,.])[\s*_]*/i;
 /** Read straight from the repo, so a merge puts it in use. Everything else outside the app (JARVIS, Honey Badger) is installed by hand. */
 const FROM_REPO = /^(?:scripts|docs|skills|\.github)\/|\.md$|\.test\.[cm]?[jt]sx?$/;
 /** Commercial has its own board. An agent with a seat there keeps that key here, in its own folder. */
@@ -40,6 +40,11 @@ const flat = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const clip = (s, n = 220) => { const t = flat(s); return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t; };
 const clock = (t, how) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', ...how }).format(new Date(t)).replace(',', '');
 const when = (t) => clock(t, { day: 'numeric', month: 'short' });
+const askerNoteFacts = (note, name, quiet) => [
+  `marked settled in a note by ${name ?? 'the asker'}`,
+  quiet ? null : `"${clip(note.body)}"`,
+  when(note.createdAt),
+];
 const day = (t) => clock(t, { year: 'numeric', month: 'short', day: 'numeric', hour: undefined, minute: undefined });
 const list = (v, what) => { if (!Array.isArray(v)) throw new Error(`${what} gave no list`); return v; };
 
@@ -76,7 +81,7 @@ export function boardGet({ url, token, fetchImpl = fetch }) {
   };
 }
 
-/** The question's own notes: settled by whoever asked it, or not. A note after that one, from anybody, puts it back with Warwick, unless it says the same. */
+/** An asker note can settle the waiting list entry only. A later note reopens that entry unless it also marks it settled. */
 export function settledBy(askerId, notes) {
   const said = notes.filter(n => !n.deletedAt && flat(n.body)).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)), last = said[0];
   if (!last) return { note: null, settled: false };
@@ -111,7 +116,7 @@ export async function commercialQuestions({ get, prefix, origin }) {
     let notes;
     try { notes = list(await get(`/approvals/${encodeURIComponent(a.id)}/comments`), 'the board'); } catch { owed.push({ ...line, facts: [...line.facts, 'its later notes couldn\'t be read'] }); return; }
     const { note, settled: over } = settledBy(a.requestedByAgentId, notes);
-    if (over) settled.push({ ...line, facts: [cards[0]?.identifier, `called off by ${names.get(note.authorAgentId) ?? 'the asker'} in a note`, when(note.createdAt)] });
+    if (over) settled.push({ ...line, facts: [cards[0]?.identifier, ...askerNoteFacts(note, names.get(note.authorAgentId), quiet)] });
     else owed.push(note ? { ...line, facts: [...line.facts, `has a later note, ${when(note.createdAt)}: look`] } : line);
   }));
   for (const q of list(asked?.questions, 'the board').filter(q => q.state === 'open')) {
@@ -173,7 +178,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
   })();
   reviews.catch(() => {});
 
-  const answered = { title: 'Answered on the board or called off by the asker', lines: [], unknown: [] };
+  const answered = { title: 'Answered on the board or marked settled by the asker', lines: [], unknown: [] };
   const owed = await part('Waiting on Warwick', async (unknown) => {
     const { items: listed, notRead } = await waiting, { nameOf } = await common;
     const theirs = commercial && await commercialQuestions(commercial).catch((e) => ({ failed: e.message }));
@@ -197,7 +202,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
         // A yes can still need Warwick's own hands. While its card is blocked on Warwick it stays owed; only a no leaves nothing to do.
         const yes = named.filter(a => byPerson(a) && a.status === 'approved').sort((a, b) => Date.parse(b.decidedAt) - Date.parse(a.decidedAt))[0];
         if (yes && named.every(byPerson)) {
-          base.facts.push(`the board records an approval, ${when(yes.decidedAt)}, and the card still waits on Warwick`);
+          base.facts.push(`the board records a yes (approved), ${when(yes.decidedAt)}, and the card still waits on Warwick`);
           if (quiet) return base;
           if (i.why) base.facts.push(`the card says: "${clip(i.why)}"`);
           try {
@@ -206,20 +211,20 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
           } catch { base.facts.push('what was said since couldn\'t be read'); }
           return base;
         }
-        if (named.length && named.every(byPerson)) { answered.lines.push({ text: base.text, link: i.link, facts: [i.card, ...named.map(a => `${a.status} on the board, ${when(a.decidedAt)}`), 'the card still says it waits on Warwick'] }); return null; }
-        if (named.length && named.every(a => asked.has(a.id))) return { ...base, into: named.map(a => a.id), words: `${i.card} is blocked on this`, alone: 'the asker called off the question it names, and the card still waits on Warwick' };
+        if (named.length && named.every(byPerson)) { answered.lines.push({ text: base.text, link: i.link, facts: [i.card, ...named.map(a => `the board records a no (rejected), ${when(a.decidedAt)}`), 'the card still says it waits on Warwick'] }); return null; }
+        if (named.length && named.every(a => asked.has(a.id))) return { ...base, into: named.map(a => a.id), words: `${i.card} is blocked on this`, alone: 'the asker marked the question it names as settled, and the card still waits on Warwick' };
         // On the same card it is most likely the same ask, so it shares that line, with its own words kept in case it isn't.
         const cards = [i.card, ...(i.also ?? []).map(a => a.card)], beside = [...asked.values()].find(a => on.some(o => o.id === a.id)) ?? [...asked.values()].find(a => a.card && cards.includes(a.card));
-        const later = on.filter(a => byPerson(a) && Date.parse(a.decidedAt) > Date.parse(i.since));
-        if (later.length) base.facts.push(`a question on this card was answered ${when(later.at(-1).decidedAt)}: look`);
-        return beside && !quiet ? { ...base, into: [beside.id], words: `also waiting, from ${cards.join(' and ')}: "${clip(text)}"${later.length ? ` (${base.facts.at(-1)})` : ''} (${i.link})` } : base;
+        const later = on.filter(a => byPerson(a) && approvalDecisionAt(a) > Date.parse(i.since)).sort((a, b) => approvalDecisionAt(b) - approvalDecisionAt(a))[0];
+        if (later) base.facts.push(`the board records a ${later.status === 'approved' ? 'yes' : 'no'} on a question on this card, ${when(later.decidedAt)}: look`);
+        return beside && !quiet ? { ...base, into: [beside.id], words: `also waiting, from ${cards.join(' and ')}: "${clip(text)}"${later ? ` (${base.facts.at(-1)})` : ''} (${i.link})` } : base;
       }
       if (i.kind !== 'approval') return base;
       base.id = i.id;
       let asker, notes;
       try { [asker, notes] = await Promise.all([get(`/approvals/${encodeURIComponent(i.id)}`), get(`/approvals/${encodeURIComponent(i.id)}/comments`)]); list(notes, 'the board'); } catch { return { ...base, facts: [...base.facts, 'its later notes couldn\'t be read'] }; }
       const { note, settled } = settledBy(asker?.requestedByAgentId, notes);
-      if (settled) { answered.lines.push({ ...base, facts: [i.card, `called off by ${nameOf(note.authorAgentId) ?? 'the asker'} in a note`, when(note.createdAt)] }); return null; }
+      if (settled) { answered.lines.push({ ...base, facts: [i.card, ...askerNoteFacts(note, nameOf(note.authorAgentId), quiet)] }); return null; }
       return note ? { ...base, facts: [...base.facts, `has a later note, ${when(note.createdAt)}: look`] } : base;
     }));
     // Only into a question still owed: beside one that is answered, a card keeps its own line.
