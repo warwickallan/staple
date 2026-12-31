@@ -123,6 +123,9 @@ test('only a yes from Warwick, GPT or Crumpet for this exact commit counts', () 
 test('parsers', () => {
   assert.equal(doneWhen('**Done when**\n1. a\n   - sub\n2. b\n## Notes\n- c'), 2);
   assert.equal(doneWhen('## Acceptance / proof\nprose only'), 0);
+  assert.equal(doneWhen('## Finished when\n1. a\n2. b\n3. c\n4. d'), 4);
+  assert.equal(doneWhen('**Done means**\n1. a\n2. b'), 2);
+  assert.equal(doneWhen('## Finish line\n1. a'), 1);
   assert.equal(doneWhen('text'), null);
   assert.equal(releaseOf({ title: 'Sprint 5' }), null);
   has(releaseProblems(ms({ title: 'Sprint 5' }), []), /not named/);
@@ -2219,4 +2222,18 @@ test('a PR for a skill, hook or guard, or a tool its own words leave off, is ref
   assert.match(at('Triggered by name only during the trial.', ['scripts/x.mjs'], tool)[0], /left off \("by name only"\)/); assert.match(at('It is switched off for now.', ['scripts/x.mjs'], tool)[0], /switched off for now/);
   assert.deepEqual([at('It runs on each pass.', ['scripts/x.mjs'], tool), at('It is switched off for now.', ['app/x.ts']), at('Built.', ['docs/guard-notes.md', 'scripts/guard.test.mjs'])], [[], [], []]);
   assert.match(readyPlan({ pr: { state: 'open', body: 'Built.' }, files: ['skills/a/SKILL.md'], issue: { labels: [] }, comments: [], ci: { status: 'PASS', runs: [] } }).refuse.join(), /who switches it on/);
+});
+
+test('GH-568: dispatchText and briefText include points under ## Finished when and **Done means**', () => {
+  const finished = issue({ body: 'Why it matters.\n\n## Finished when\n1. the first finished point holds\n2. the second finished point holds\n', title: 'Finished heading' });
+  const means = issue({ body: 'Why it matters.\n\n**Done means**\n1. the first means point holds\n2. the second means point holds\n', title: 'Means heading' });
+  for (const [card, points] of [[finished, ['1. the first finished point holds', '2. the second finished point holds']], [means, ['1. the first means point holds', '2. the second means point holds']]]) {
+    const dispatched = dispatchText({ issue: card, merged: [] });
+    const brief = briefText({ pr: pr(), files: ['scripts/programme.mjs'], issue: card });
+    for (const point of points) {
+      assert.match(dispatched, new RegExp(point.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      assert.match(brief, new RegExp(point.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    }
+    assert.doesNotMatch(dispatched, /Done when:\n  \(none\)/);
+  }
 });

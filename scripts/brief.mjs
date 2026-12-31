@@ -19,6 +19,7 @@ import { pathToFileURL } from 'node:url';
 import { ALREADY_KNOWN_LINES, KNOWN_LIMITS, allOpenAbove, alreadyKnownAbout, knownLines, shortKnown } from './brief-known.mjs';
 import { DEFAULT_AGENT_ROOT, DEFAULT_BOARD, ownKey, parseBoardUrl, readToken } from './board-read.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
+import { FINISH_HEADING_ALT, isFinishHeadingTitle } from './finish-headings.mjs';
 import { closingTexts, leftOff, live, saysOff, SAY_WHO, switchedOnBy } from './closing-rule.mjs';
 import { endOf, movedAt, readOn, readWaits, readWhen, sayWhen, waitsOf } from './waits.mjs';
 
@@ -77,11 +78,11 @@ function classifyHeading(line) {
   const h = /^\s*(#{1,6})\s+(.+?)\s*$/.exec(line);
   const b = !h && /^\s*\*\*(.+?)\*\*\s*[:.]?\s*$/.exec(line);
   const ib = !h && !b && /^\s*\*\*([^*\n]+?)[:.]\*\*\s*(.+)$/.exec(line);
-  const ip = !h && !b && !ib && /^\s*(Outcome|Done when|Finish line|Acceptance criteria|Limits|Boundaries)\s*:\s*(.+)$/i.exec(line);
+  const ip = !h && !b && !ib && new RegExp(`^\\s*(Outcome|${FINISH_HEADING_ALT}|Limits|Boundaries)\\s*:\\s*(.+)$`, 'i').exec(line);
   if (!h && !b && !ib && !ip) return null;
   const title = (h ? h[2] : b ? b[1] : ib ? ib[1] : ip[1]).replace(/[:*`.]/g, '').trim().toLowerCase();
   const key = /^outcome\b/.test(title) ? 'outcome'
-    : /^(done when|acceptance criteria|acceptance|finish line)\b/.test(title) ? 'doneWhen'
+    : isFinishHeadingTitle(title) ? 'doneWhen'
     : /^(limits|boundaries)\b/.test(title) ? 'limits'
     : h ? 'other' : null;
   return key ? { key, depth: h ? h[1].length : 2, isMarkdownHeading: Boolean(h), inlineText: ib ? ib[2] : ip ? ip[2] : null } : null;
@@ -122,7 +123,7 @@ export function parseSections(markdown) {
   for (const raw of String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n')) {
     if (/^\s*```/.test(raw)) { inFence = !inFence; if (active) buckets[active].push(raw); continue; }
     if (inFence) { if (active) buckets[active].push(raw); continue; }
-    const idx = raw.search(/\s+\*\*(?:Outcome|Done when|Finish line|Acceptance criteria|Limits|Boundaries)[:.]\*\*\s+/i);
+    const idx = raw.search(new RegExp(`\\s+\\*\\*(?:Outcome|${FINISH_HEADING_ALT}|Limits|Boundaries)[:.]\\*\\*\\s+`, 'i'));
     for (const line of (idx > 0 ? [raw.slice(0, idx), raw.slice(idx).trimStart()] : [raw])) {
       const header = classifyHeading(line);
       if (header) {
@@ -272,8 +273,9 @@ export function pointsFor(description, issueBody, { unread = false } = {}) {
   return { points: own.length ? own : its, own: own.length > 0, differ, closes: unread ? null : its.length > 0 && !differ };
 }
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
-/** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by a title that names a skill, hook or guard, because a label gets forgotten. With no issue, "tool" and "script" in the title count too. */
-export const isToolWork = ({ issue, title }) => (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
+/** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by a title that names a skill, hook or guard, because a label gets forgotten. With no issue, "tool" and "script" in the title count too.
+ *  A title that asks a question is answered, not put into use (STA-471), unless its issue has the label. */
+export const isToolWork = ({ issue, title }) => (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') || !/\?\s*$/.test(title ?? '') && (issue ? /\b(?:skill|guard|hook)s?\b/i : /\b(?:tool|skill|guard|hook|script)s?\b/i).test(title ?? '');
 /** GH-443: does a line say where it was seen in use? "In use: <where, and what was seen>", held to the same rules as any proof. A quoted line never counts. */
 export const seenInUse = comments => comments.some(c => !c.deletedAt && String(c.body ?? '').split(/\r?\n/).some(l => { const m = /^[\s*_-]*in use\s*[*_]*:[*_]*\s*(\S.*)$/i.exec(l); return m && !validateProof(m[1]); }));
 /** GH-526: the note `finish` left on a card, as { by, at, same }: who ran it, and whether these are the points it proved. Null when it was never

@@ -1956,6 +1956,7 @@ test('a tool, skill or guard is not finished until a line on its card says where
   assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
   const own = await noPoints(t, { title: 'A bank skill' }); assert.equal((await own.finish({ proof: `In use: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
   assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [{ name: 'type:skill' }] }, title: 'Resume skill' }), isToolWork({ issue: { labels: [] }, title: 'A page for tools' }), isToolWork({ title: 'Garden page' })], [true, true, false, false], 'by its label, or by a title that names a skill, hook or guard');
+  assert.deepEqual([isToolWork({ title: 'Can Codex enforce the cache guard?' }), isToolWork({ title: 'Why did the guard refuse? Fix it' }), isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'Can the guard do this?' })], [false, true, true], 'a question is answered, not put into use, unless its issue says it is a tool');
 });
 
 test('a finish that says something is still off is refused until an open card, or a reason, is named for it', async (t) => {
@@ -2138,6 +2139,93 @@ test('GH-435: what could not be read or was never written is said, not guessed',
   assert.match((await runBrief('CARD-OFF', noComments.cfg)).text, /PUT OFF[^\n]*\nI couldn't read the comments, so I can't give their words\./);
   const silent = await putOffWorld(t, { comments: [{ id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-20T09:00:00.000Z', body: 'Hours before.' }] });
   assert.match((await runBrief('CARD-OFF', silent.cfg)).text, /PUT OFF[^\n]*\nNothing was written on the card with it\./);
+});
+
+// GH-568: "Finished when" and "Done means" are finish headings, like "Done when".
+const FOUR = ['The first point holds.', 'The second point holds.', 'The third point holds.', 'The fourth point holds.'];
+const fourPoints = FOUR.map((t, i) => `${i + 1}. ${t}`).join('\n');
+const NEW_HEADINGS = ['Finished when', 'Done means'];
+const headingForms = heading => [
+  `## ${heading}\n${fourPoints}`,
+  `## ${heading}:\n${fourPoints}`,
+  `**${heading}**\n${fourPoints}`,
+  `**${heading}:**\n${fourPoints}`,
+];
+
+test('GH-568: Finished when and Done means count as the finish line in every form the other headings use', () => {
+  for (const heading of NEW_HEADINGS) {
+    for (const md of headingForms(heading)) {
+      const parsed = parseSections(md);
+      assert.equal(parsed.finishPoints.length, 4, md);
+      assert.deepEqual(parsed.finishPoints.map(p => p.text), FOUR);
+      assert.equal(parsed.finishPoints.length, countProgrammeDoneWhen(md), md);
+    }
+    const colon = parseSections(`${heading}: ${FOUR[0]}`);
+    assert.equal(colon.finishPoints.length, 0);
+    assert.equal(colon.doneWhen, FOUR[0]);
+    const mid = parseSections(`Ready to ship. **${heading}.** The retry succeeds.`);
+    assert.equal(mid.finishPoints.length, 0);
+    assert.equal(mid.doneWhen, 'The retry succeeds.');
+  }
+  assert.equal(countProgrammeDoneWhen(`## Done when\n${fourPoints}`), 4);
+  assert.equal(countProgrammeDoneWhen(`## Finished when\n${fourPoints}`), 4);
+  assert.equal(countProgrammeDoneWhen(`**Done means**\n${fourPoints}`), 4);
+});
+
+test('GH-568: a test card with four points under each new heading shows all four, and finish refuses without proof', async (t) => {
+  for (const heading of NEW_HEADINGS) {
+    const mock = makeMockPlatform({
+      issues: {
+        'CARD-H': {
+          id: 'uuid-h', identifier: 'CARD-H', companyId: 'comp-a', projectId: 'proj-1',
+          title: 'Heading card', status: 'in_progress', assigneeAgentId: 'agent-1',
+          updatedAt: '2026-12-30T02:00:00.000Z', blockedBy: [],
+          description: `## Outcome\nThe heading is read.\n\n**${heading}**\n${fourPoints}`,
+        },
+      },
+      comments: {
+        'uuid-h': [
+          { id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-30T02:10:00.000Z', body: `Proof #1: opened https://example.com/1 and saw ${FOUR[0]}\nProof #2: opened https://example.com/2 and saw ${FOUR[1]}\nProof #3: opened https://example.com/3 and saw ${FOUR[2]}` },
+        ],
+      },
+    });
+    const cfg = await mock.start();
+    t.after(() => mock.stop());
+    const brief = await runBrief('CARD-H', cfg);
+    assert.equal(brief.brief.finishedWhen.points.length, 4, heading);
+    for (const point of FOUR) assert.match(brief.text, new RegExp(point.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    const finish = await runFinish('CARD-H', cfg);
+    assert.equal(finish.ok, false, heading);
+    assert.match(finish.text, /missing proof for point\(s\): #4/);
+    assert.equal(mock.state.issues['CARD-H'].status, 'in_progress');
+  }
+});
+
+test('GH-568: a sentence that only mentions the words is the finish line, with no separate points', async (t) => {
+  const sentence = 'Finished when a failed delivery is retried';
+  for (const description of [`## Finished when\n${sentence}`, `## Done means\n${sentence}`, `## Done when\n${sentence}`, `Done means: ${sentence}`]) {
+    const parsed = parseSections(description);
+    assert.equal(parsed.finishPoints.length, 0, description);
+    assert.equal(parsed.doneWhen, sentence, description);
+    const mock = makeMockPlatform({
+      issues: {
+        'CARD-SNT': {
+          id: 'uuid-snt', identifier: 'CARD-SNT', companyId: 'comp-a', projectId: 'proj-1',
+          title: 'Sentence card', status: 'in_progress', assigneeAgentId: 'agent-1',
+          updatedAt: '2026-12-30T02:00:00.000Z', blockedBy: [], description,
+        },
+      },
+    });
+    const cfg = await mock.start();
+    t.after(() => mock.stop());
+    const brief = await runBrief('CARD-SNT', cfg);
+    assert.equal(brief.brief.finishedWhen.status, 'ok', description);
+    assert.equal(brief.brief.finishedWhen.points.length, 0, description);
+    assert.equal(brief.brief.finishedWhen.rawText, sentence, description);
+    assert.match(brief.text, /Finished when a failed delivery is retried/);
+    assert.doesNotMatch(brief.text, /This card has no finish line yet/);
+    assert.doesNotMatch(brief.text, /4\. Finished when:\n   1\./);
+  }
 });
 
 test('GH-435: the newest move counts, a deleted comment does not, and a person is never named', () => {

@@ -68,6 +68,43 @@ def summarize_for_speech(
     return spoken_head, remaining
 
 
+_NOT_AN_END_RE = re.compile(r"(?:^|[\s(])(?:\d+|[A-Za-z]|e\.g|i\.e|mr|mrs|ms|dr|st|vs|approx)\.$", re.IGNORECASE)
+
+
+_BRAIN_NAME_RE = re.compile(r"^\s*(?:\*\*(?:Claude|Gemini):\*\*|(?:Claude|Gemini):)\s*", re.IGNORECASE)
+
+
+def first_sentence(text: str, *, min_len: int = 20, max_chars: int = 240) -> str:
+    """The start of an answer still being written, once it's a whole sentence with more behind it. Otherwise ""."""
+    body = _BRAIN_NAME_RE.sub("", text or "")
+    for m in re.finditer(r"[.!?][*_`\"')\]]*(?=\s+\S)", body):
+        if _NOT_AN_END_RE.search(body[:m.start() + 1]):
+            continue
+        said = _clean_for_speech(body[:m.end()])
+        if len(said) >= min_len:
+            return said if len(said) <= max_chars else ""
+    return ""
+
+
+def next_sentences(text: str, said: str) -> str:
+    """The rest of what a long answer says aloud, once enough is written to know it. "Shall I go on?" waits for the end."""
+    spoken, remaining = summarize_for_speech(_BRAIN_NAME_RE.sub("", text or ""), follow_up_prompt="")
+    return spoken[len(said):].strip() if remaining and spoken.startswith(said) else ""
+
+
+def speech_after(text: str, said: str) -> tuple[str, str]:
+    """summarize_for_speech without the start that has been said already. An answer that begins otherwise is said whole."""
+    spoken, remaining = summarize_for_speech(text)
+    said = _clean_for_speech(said)
+    if not said or not _clean_for_speech(text).startswith(said):
+        return spoken, remaining
+    if spoken.startswith(said):
+        spoken = spoken[len(said):].strip()
+    else:
+        spoken = "Shall I go on?" if remaining else ""
+    return (spoken if any(c.isalnum() for c in spoken) else ""), remaining
+
+
 def split_ready_sentences(buf: str, *, min_len: int = 12) -> tuple[list[str], str]:
     """Split complete spoken chunks out of *buf* while keeping the trailing partial sentence."""
     parts = [p for p in _SENTENCE_BREAK_RE.split(buf) if p is not None]

@@ -419,6 +419,12 @@
   .msg-text { font-size: 16px; line-height: 1.55; }
   .src-pill { background: none; border-radius: var(--radius-sm); font-weight: 500; font-size: 12.5px; }
   .thread-note { background: none; border: 0; }
+  .msg-crumpet { border-left-color: var(--listen); }
+  .msg-crumpet .msg-who { color: var(--listen); }
+  .crumpet-switch { align-self: flex-start; min-height: 44px; padding: 8px 14px; border-color: var(--line-strong); }
+  .crumpet-switch::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 1px solid currentColor; }
+  .crumpet-switch[aria-checked="true"] { border-color: var(--listen); background: var(--listen-soft); color: var(--ink); }
+  .crumpet-switch[aria-checked="true"]::before { background: var(--listen); border-color: var(--listen); }
   #voiceNote { flex-shrink: 0; align-self: center; font-size: 13.5px; color: var(--ink); }
   button#voiceNote { min-height: 44px; padding: 8px 18px; }
   .talk-btn { border-radius: var(--radius); background: var(--accent); font-family: var(--font-display); font-weight: 600; font-size: 16px; min-height: 46px; min-width: 84px; }
@@ -547,6 +553,7 @@
       <div class="live-transcript" id="liveTranscript" hidden>
         <span id="liveSpeechText">Listening…</span>
       </div>
+      <button class="quiet-pill crumpet-switch" id="btnCrumpet" type="button" role="switch" aria-checked="false" hidden>Talk to Crumpet: off</button>
       <div class="dock-row">
         <button class="talk-btn" id="btnTalkStop" type="button">Talk</button>
         <form class="type-form" id="typeForm">
@@ -633,6 +640,7 @@
     step: "",         // what JARVIS is doing, until it answers
     mediaRecorder: null,
     audioAbort: null,
+    aside: null,      // the "let me check" line, while it may still be sounding
     audioCtx: null,
     activeAudioSources: [],
     link: (/^\?open=(talk|new)$/.exec(location.search || "") || [])[1] || "",   // a home-screen link still to be acted on. Nothing else in the address counts
@@ -641,6 +649,10 @@
     loaded: false,
     leaving: false,   // on the way to sign in
     talkFirst: false, // opened to talk: Talk is made obvious until he does something
+    crumpet: null,    // the switch: { on, waiting }. Nothing when this screen has no Crumpet
+    crumpetLines: null, // its lines still to be said, while one is being said
+    crumpetMine: null,  // his last words to it, as shown
+    crumpetAsk: null,   // { page, have }: this page's name for itself once it has asked, and the last line it got
     voiceNote: null,  // why the last answer wasn't heard, and what to play if it can still be
   };
 
@@ -1020,7 +1032,7 @@
       const txt = String((payload && payload.text) || "").trim();
       if (txt) {
         // Catching up: this page may already show the question it was waiting on.
-        const said = app.messages.filter((m) => m.role !== "note");
+        const said = app.messages.filter((m) => m.role !== "note" && !m.crumpet);
         const waiting = said.length && said[said.length - 1].streaming ? said[said.length - 2] : said[said.length - 1];
         if (payload.replay && waiting && waiting.role === "user" && waiting.text === txt) return;
         app.messages.push({ role: "user", text: txt });
@@ -1044,6 +1056,48 @@
       if (app.voiceState !== "thinking" || app.stoppedTurn || app.stopAsked) return;
       app.step = payload.failed ? payload.text : `${payload.text}…`;
       render();
+      return;
+    }
+    if (evtType === "jarvis.aside") {   // a look-up takes a while, so JARVIS says so instead of leaving a silence
+      if (app.voiceState === "thinking" && !app.stoppedTurn && !app.stopAsked) speakReply(payload.text, { full: true, aside: true, start: Boolean(payload.start), said: payload.said });
+      return;
+    }
+    if (evtType === "crumpet.state") {
+      const was = app.crumpet || {};
+      const busy = was.waiting || app.crumpetLines;
+      app.crumpet = payload.gone ? null : { on: Boolean(payload.on), waiting: Boolean(payload.waiting), held: Boolean(payload.held) };
+      if (busy && (payload.stopped || !payload.on)) hushCrumpet(Boolean(payload.stopped));
+      if (payload.note) app.messages.push({ role: "note", text: String(payload.note) });
+      if (app.crumpet && app.crumpet.waiting) crumpetThinks();
+      else if (was.waiting && app.voiceState === "thinking") app.voiceState = "idle";
+      render();
+      return;
+    }
+    if (evtType === "crumpet.said") {   // on another device
+      app.messages.push({ role: "user", text: String(payload.text || ""), crumpet: true });
+      render();
+      return;
+    }
+    if (evtType === "crumpet.missed") {   // Crumpet never collected them: only the page they were said on is told
+      if (!app.crumpetAsk) return;   // it has been told
+      const mine = app.crumpetMine, talking = app.voiceState === "listening";
+      keepCrumpetAsk(null);
+      app.messages = app.messages.filter((m) => m !== mine);
+      if (app.crumpet) app.crumpet.waiting = false;
+      if (app.voiceState === "thinking") app.voiceState = "idle";
+      giveBack(mine ? mine.text : String(payload.text || ""), "Crumpet didn't pick that up.", !talking && "Crumpet didn't pick that up. Your words are in the box.");
+      if (talking) { app.voiceState = "listening"; render(); }   // shown, not said over him
+      return;
+    }
+    if (evtType === "crumpet.reply") {
+      if (!app.crumpet || !(app.crumpet.waiting || payload.late)) return;   // on its way when Stop was pressed
+      if (payload.n) {
+        if (!app.crumpetAsk || payload.n <= app.crumpetAsk.have) return;   // stopped, or it has that one
+        keepCrumpetAsk({ ...app.crumpetAsk, have: payload.n });
+      }
+      app.messages.push({ role: "assistant", text: String(payload.text || ""), crumpet: true });
+      render();
+      if (payload.speak && !(payload.late && app.voiceState === "listening")) sayCrumpet(String(payload.text || ""));
       return;
     }
     if (evtType === "turn.stopped") {   // Stop was accepted after being pressed on another open page
@@ -1132,7 +1186,7 @@
         const by = brainOf(last.text) || (modelStr.includes("gemini") ? "Gemini" : modelStr.includes("claude") ? "Claude" : "");
         if (by) last.brain = app.brain = by;
       }
-      const asked = app.messages.filter((m) => m.role === "user").pop();
+      const asked = app.messages.filter((m) => m.role === "user" && !m.crumpet).pop();
       if (app.pendingSubmission && asked && asked.text === app.pendingSubmission.text) app.pendingSubmission = null;   // answered: the same words again are a new message
       render();
       // A stopped answer still ends with message.complete: that must not be read out.
@@ -1189,7 +1243,7 @@
       const th = data.thread || {};
       if (th.session_id) app.dbSessionId = th.session_id;
       if (Array.isArray(th.messages) && th.messages.length) {
-        const cur = app.messages.filter((m) => m.role !== "note");
+        const cur = app.messages.filter((m) => m.role !== "note" && !m.crumpet);   // Crumpet's part is never in the saved chat
         const lastUser = (list) => (list.filter((m) => m.role === "user").pop() || {}).text;
         const answered = th.messages[th.messages.length - 1].role === "assistant" && lastUser(th.messages) === lastUser(cur);
         if (moved || answered || th.messages.filter((m) => m.role !== "note").length > cur.length) {
@@ -1285,6 +1339,7 @@
 
       app.ws = ws;
       app.everConnected = true;
+      if (crumpetAsked()) rpcCall(ws, "crumpet.here", app.crumpetAsk).catch(() => {});   // an answer may have come while this page was away
       app.reconnectDelayMs = 800;
       if (app.reconnectTimer) {
         clearTimeout(app.reconnectTimer);
@@ -1913,34 +1968,55 @@
     return ctx.state === "running";
   }
 
-  async function speakReply(text, { msgRef = null, full = false } = {}) {
+  // An aside is said while JARVIS is still working, so it leaves the state alone, and says nothing on the screen if it fails.
+  // An answer lets an aside that can already be heard finish, and drops one that can't.
+  // With `start` the aside is the beginning of the answer itself: the answer always waits for it, then says only the rest.
+  // `ended` is called once the line is over, however it ended: finished, failed, or cut off by Stop or something newer.
+  async function speakReply(text, { msgRef = null, full = false, aside = false, start = false, said = text, ended = null } = {}) {
     text = answerText(text).replace(/\*\*/g, "");
-    if (!text) return;
-    stopAudioNodes();
-    if (app.audioAbort) {
-      app.audioAbort.abort();
-      app.audioAbort = null;
+    if (!text) return ended && ended();
+    const before = (!aside || start) && app.aside && (app.aside.start ? start || !full : app.aside.until) && !app.aside.abort.signal.aborted ? app.aside : null;
+    app.aside = null;
+    if (!before) {
+      stopAudioNodes();
+      if (app.audioAbort) app.audioAbort.abort();
     }
     const abort = new AbortController();
     app.audioAbort = abort;
-    app.voiceState = "speaking";
-    render();
+    if (ended) abort.signal.addEventListener("abort", ended);
+    if (before) abort.signal.addEventListener("abort", () => before.abort.abort());   // Stop ends both
+    let allRead = () => {};
+    const line = aside ? (app.aside = { abort, start, said, whole: false, until: 0, read: new Promise((r) => { allRead = r; }) }) : null;
+    if (!aside) {
+      app.voiceState = "speaking";
+      render();
+    }
     const chat = app.freshChats;
     const after = lastSaid();
     let heard = 0;   // seconds of sound so far
+    let left = 0;   // pieces of this line still to play
+    let allIn = false;   // no more of this line is on its way
     let ending = null;   // what to say once the sound that did arrive has been played
     const finish = (note) => {
+      if (aside) return;
+      if (ended) ended();
       if (abort.signal.aborted || (app.voiceState !== "speaking" && app.voiceState !== "idle")) return;   // something newer is going on
       if (note && chat === app.freshChats && after === lastSaid()) app.voiceNote = { ...note, after };
       app.voiceState = "idle";
       render();
+    };
+    const begun = before && before.start ? before : null;   // the first sentence, said while the rest was being written
+    const settle = () => {   // with no sound of its own left to wait for, the first sentence may still be playing
+      const wait = begun && app.audioCtx ? (begun.until - app.audioCtx.currentTime) * 1000 : 0;
+      if (wait > 0) setTimeout(() => finish(ending), wait);
+      else finish(ending);
     };
 
     try {
       const res = await fetch("/jarvis-api/voice/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, full }),
+        body: JSON.stringify({ text, full, ...(begun && !start ? { said: begun.said } : {}) }),
         signal: abort.signal,
       });
       if (res.status === 401) return finish();   // signed out: that isn't the voice, and the page is on its way to sign in
@@ -1953,8 +2029,7 @@
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) {
-        app.voiceState = "idle";
-        render();
+        finish();
         return;
       }
       if (!app.audioCtx) app.audioCtx = new AudioCtx({ sampleRate: 24000 });
@@ -1964,13 +2039,24 @@
         return;
       }
 
+      if (before) {
+        await Promise.race([before.read, new Promise((r) => setTimeout(r, begun ? 30000 : 2000))]);
+        if (abort.signal.aborted) return;
+        if (begun && !begun.whole) {   // it wasn't heard properly, so say the answer from the top
+          if (start) return;   // the finished answer does that
+          abort.abort();
+          return speakReply(text, { msgRef, full });
+        }
+        before.abort.abort();   // no more of it: what has arrived still plays
+      }
       const reader = res.body.getReader();
       let leftover = new Uint8Array(0);
-      let nextTime = app.audioCtx.currentTime + 0.03;
+      let nextTime = Math.max(app.audioCtx.currentTime + 0.03, before ? before.until + 0.15 : 0);
 
       while (true) {
         const { value, done } = await reader.read();
         if (done || abort.signal.aborted) break;
+        if (aside && !heard && app.voiceState !== "thinking" && !(start && app.voiceState === "speaking")) break;   // too late to be worth saying
         if (!value || !value.length) continue;
         // The server passes on whatever the voice service sends, so its error page arrives here looking like sound.
         if (!heard && value.length > 15 && value.every((b) => b > 8 && b < 127)) throw new Error("words, not sound");
@@ -1996,22 +2082,32 @@
         const startAt = Math.max(app.audioCtx.currentTime, nextTime);
         src.start(startAt);
         nextTime = startAt + buf.duration;
+        if (line) line.until = nextTime;
+        if (start && !heard) render();
+        left += 1;
         app.activeAudioSources.push(src);
         heard += buf.duration;
         src.onended = () => {
           app.activeAudioSources = app.activeAudioSources.filter((s) => s !== src);
-          if (!app.activeAudioSources.length && app.voiceState === "speaking") finish(ending);
+          left -= 1;
+          if (!left && (ended ? allIn : app.voiceState === "speaking")) finish(ending);
         };
       }
+      allIn = true;
       // If the voice fails part-way the server still ends the sound neatly, so go by length. Speech runs at about 15
       // characters a second; over 35 means a good part is missing. A cut nearer the end than that can't be told.
       const due = Math.min(Number(res.headers.get("X-Jarvis-Spoken-Chars")) || 0, (text.match(/[a-z0-9]/gi) || []).length) / 35;
-      const nothingToSay = !/[\p{L}\p{N}]/u.test(text);
-      if (heard ? heard < due : !nothingToSay) ending = { say: heard ? VOICE_CUT : VOICE_OFF };
-      if (!app.activeAudioSources.length) finish(ending);
+      const nothingToSay = begun && res.headers.get("X-Jarvis-Spoken-Chars") === "0" || !/[\p{L}\p{N}]/u.test(text);
+      if (heard ? heard < due : !nothingToSay) ending = { say: heard || begun ? VOICE_CUT : VOICE_OFF };
+      if (line) line.whole = heard > 0 && !ending;
+      if (!left) settle();
     } catch {
-      ending = { say: heard ? VOICE_CUT : VOICE_OFF };
-      if (!app.activeAudioSources.length) finish(ending);
+      allIn = true;
+      if (begun) await begun.read;
+      ending = { say: heard || (begun && begun.whole) ? VOICE_CUT : VOICE_OFF };
+      if (!left) settle();
+    } finally {
+      allRead();
     }
   }
 
@@ -2026,7 +2122,105 @@
     render();
   }
 
+  // Talk to Crumpet: while the switch is on, his words go to Crumpet and never to JARVIS. The server keeps the switch.
+  const toCrumpet = () => Boolean(app.crumpet && app.crumpet.on);
+
+  // A phone can drop the page's connection, or the page itself, during the wait. The name is what the answer finds it by.
+  function keepCrumpetAsk(ask) {
+    app.crumpetAsk = ask;
+    try { sessionStorage.setItem("crumpetAsk", JSON.stringify(ask)); } catch {}
+  }
+
+  function crumpetAsked() {
+    try { app.crumpetAsk = app.crumpetAsk || JSON.parse(sessionStorage.getItem("crumpetAsk")); } catch {}
+    return app.crumpetAsk;
+  }
+
+  function crumpetThinks() {   // unless a line of its is still being said, or he is talking
+    if (!app.crumpetLines && app.voiceState !== "listening") app.voiceState = "thinking";
+  }
+
+  function hushCrumpet(stopped) {
+    app.crumpetLines = null;
+    keepCrumpetAsk(null);
+    if (app.crumpet) app.crumpet.waiting = false;
+    if (app.audioAbort) app.audioAbort.abort();
+    app.audioAbort = null;
+    stopAudioNodes();
+    if (app.voiceState === "listening") return;
+    app.voiceState = openAnswer() ? "thinking" : stopped ? "interrupted" : "idle";
+    if (stopped) app.messages.push({ role: "note", text: "Stopped" });
+  }
+
+  async function sayCrumpet(text) {   // one line after another
+    if (app.crumpetLines) { app.crumpetLines.push(text); return; }
+    const lines = app.crumpetLines = [text];
+    while (lines.length && app.crumpetLines === lines) await new Promise((r) => speakReply(lines.shift(), { full: true, ended: r }));
+    if (app.crumpetLines !== lines) return;   // stopped
+    app.crumpetLines = null;
+    if (app.crumpet && app.crumpet.waiting) crumpetThinks();   // it has more to say
+    render();
+  }
+
+  function giveBack(text, why, spoken) {   // spoken: what he hears, if anything
+    app.refusal = why;
+    $("typeInput").value = [text, $("typeInput").value].filter(Boolean).join(" ");
+    if (app.voiceState === "listening") app.voiceState = "idle";
+    render();
+    if (spoken) speakReply(spoken, { full: true });   // he may not be looking
+  }
+
+  async function askCrumpet(text, spoken) {
+    if (app.audioAbort) app.audioAbort.abort();
+    stopAudioNodes();
+    app.crumpetLines = app.aside = null;
+    if (app.viewing) backToCurrent();   // an older chat is JARVIS's, so it isn't carried on
+    app.refusal = "";
+    const mine = { role: "user", text, crumpet: true };
+    app.messages.push(mine);
+    const earlier = { waiting: app.crumpet.waiting, ask: app.crumpetAsk, mine: app.crumpetMine };
+    app.crumpetMine = mine;
+    app.crumpet.waiting = true;
+    keepCrumpetAsk({ page: newClientId(), have: 0 });
+    app.voiceState = "thinking";
+    render();
+    try {
+      await rpcCall(await ensureWs(), "crumpet.ask", { text, page: app.crumpetAsk.page });
+      // An answer can take a while, so he hears that it went. Not if anything has happened since: an answer, Stop or newer words.
+      if (app.messages[app.messages.length - 1] === mine && app.voiceState === "thinking") speakReply(app.crumpet && app.crumpet.held ? "Crumpet isn't picking up just now. I'll hold that for a few minutes." : "I've passed that to Crumpet.", { full: true, aside: true });
+    } catch (err) {
+      app.messages = app.messages.filter((m) => m !== mine);
+      const still = Boolean(app.crumpet && app.crumpet.on && earlier.waiting);   // only these words were refused: earlier ones still wait
+      if (app.crumpet) app.crumpet.waiting = still;
+      keepCrumpetAsk(earlier.ask);
+      app.crumpetMine = earlier.mine;
+      if (app.voiceState === "thinking" && !still) app.voiceState = "idle";
+      giveBack(text, `Not sent. ${(err && err.message) || err}`, spoken && "That didn't go to Crumpet. Your words are in the box.");
+    }
+  }
+
+  $("btnCrumpet").onclick = async () => {
+    app.refusal = "";
+    try {
+      await rpcCall(await ensureWs(), "crumpet.switch", { on: !toCrumpet() });
+    } catch (err) {
+      app.refusal = String((err && err.message) || err);
+    }
+    render();
+  };
+
   async function stopSpeechNow() {
+    if (app.crumpetLines || (app.crumpet && app.crumpet.waiting)) {   // only Crumpet's part: JARVIS isn't told
+      hushCrumpet(true);
+      render();
+      try {
+        await rpcCall(app.ws, "crumpet.stop");
+      } catch (err) {
+        app.refusal = `Could not tell Crumpet to stop: ${(err && err.message) || err}`;
+        render();
+      }
+      return;
+    }
     const prevState = app.voiceState;
     stopAudioNodes();
     if (app.audioAbort) {
@@ -2076,6 +2270,11 @@
     wakeVoice();
     app.voiceNote = null;
     app.talkFirst = false;
+    if (opts.crumpet !== undefined && opts.crumpet !== toCrumpet()) {
+      giveBack(text, `Not sent. The Crumpet switch went ${toCrumpet() ? "on" : "off"} while you were talking.`);
+      return;
+    }
+    if (toCrumpet()) return askCrumpet(text, opts.crumpet !== undefined);
     if (app.link !== "talk" && (app.link || app.linkTry) && !(await takeUpLink())) {   // said for the new chat he asked for, so not put in the old one
       $("typeInput").value = [text, $("typeInput").value].filter(Boolean).join(" ");
       if (app.voiceState === "listening") app.voiceState = "idle";
@@ -2260,17 +2459,28 @@
     const captions = {
       idle: "Ready · tap Talk or type below",
       listening: "Listening… speak naturally",
-      thinking: app.step || (answerText((openAnswer() || {}).text, true) ? "Answering…" : "Thinking…"),
+      thinking: app.step || (app.aside && app.aside.start && app.audioCtx && app.aside.until > app.audioCtx.currentTime ? "Speaking…" : answerText((openAnswer() || {}).text, true) ? "Answering…" : "Thinking…"),
       speaking: `Speaking · ${app.voice}`,
       interrupted: "Stopped · waiting for you",
     };
+    const crumpet = toCrumpet();
+    if (crumpet) {
+      captions.idle = "Ready for Crumpet · tap Talk or type below";
+      captions.listening = "Listening for Crumpet… speak naturally";
+      captions.interrupted = "Stopped · still switched to Crumpet";
+      if (app.crumpet.waiting) captions.thinking = app.crumpet.held ? "Holding that for Crumpet…" : "Waiting for Crumpet…";
+    }
+    if (app.crumpetLines) captions.speaking = "Speaking for Crumpet";
+    $("btnCrumpet").hidden = !app.crumpet;
+    $("btnCrumpet").setAttribute("aria-checked", String(crumpet));
+    $("btnCrumpet").textContent = `Talk to Crumpet: ${crumpet ? "on" : "off"}`;
     const busy = app.voiceState === "thinking" || app.voiceState === "speaking";
     clock.late = app.voiceState === "idle" && clock.running && ask("down");
     if (clock.late) captions.idle = captions.interrupted;   // until the points have risen again
     $("presenceLabel").textContent = (app.viewing && busy ? "Current chat: " : "") + (captions[app.voiceState] || captions.idle);
     $("chatBar").hidden = !app.viewing;
     if (app.viewing) $("chatBarText").textContent = app.viewing.ready ? `${app.viewing.title} · ${chatDate(app.viewing.at)}` : "Older chat";
-    $("typeInput").placeholder = app.viewing ? "Carry on this chat…" : "Message JARVIS…";
+    $("typeInput").placeholder = crumpet ? "Message Crumpet…" : app.viewing ? "Carry on this chat…" : "Message JARVIS…";
     $("presenceBrainLabel").textContent = `${app.brain} answering`;
 
     const talkBtn = $("btnTalkStop");
@@ -2334,6 +2544,9 @@
       el.className = `msg ${m.role === "user" ? "msg-user" : "msg-jarvis"}`;
       if (m.role === "user") {
         el.innerHTML = `<div class="msg-text">${esc(m.text)}</div>`;
+      } else if (m.crumpet) {
+        el.className += " msg-crumpet";
+        el.innerHTML = `<div class="msg-who">Crumpet</div><div class="msg-text">${esc(m.text)}</div>`;
       } else {
         if (!m.streaming && saysNothing(m)) continue;
         const pills = (m.sources || []).map((cid) => `<button class="src-pill" type="button" data-card-id="${esc(cid)}">${esc(cid)}</button>`).join("");
@@ -2470,8 +2683,14 @@
           <div style="font-size:12px;color:var(--ink-soft);">Honesty is fixed and cannot be adjusted. Serious mode drops humour to 0 automatically.</div>
         </div>
       `;
-      $("pickClaude").onclick = () => { sendChatText("/model claude"); app.drawer = null; render(); };
-      $("pickGemini").onclick = () => { sendChatText("/model gemini"); app.drawer = null; render(); };
+      const pick = (name) => () => {
+        if (toCrumpet()) app.refusal = "Switch Crumpet off first, then change JARVIS's brain.";
+        else sendChatText(`/model ${name}`);
+        app.drawer = null;
+        render();
+      };
+      $("pickClaude").onclick = pick("claude");
+      $("pickGemini").onclick = pick("gemini");
       body.querySelectorAll("[data-dial]").forEach((inp) => {
         inp.onchange = async () => {
           const dial = inp.dataset.dial;
@@ -2689,6 +2908,7 @@
       render();
     } else {
       wakeVoice();
+      const crumpet = toCrumpet();   // who he is talking to is settled when he starts
       app.voiceState = "listening";
       $("liveSpeechText").textContent = "Listening…";
       render();
@@ -2713,7 +2933,7 @@
               throw new Error(`Speech-to-text failed (HTTP ${res.status}${txt ? `: ${txt.slice(0, 120)}` : ""})`);
             }
             const { transcript } = await res.json();
-            if (transcript) await sendChatText(transcript);
+            if (transcript) await sendChatText(transcript, { crumpet });
             else {
               app.refusal = "Heard nothing clear — try speaking again.";
               app.voiceState = "idle";

@@ -19,6 +19,9 @@ const recoveryActionId = "77777777-7777-4777-8777-777777777777";
 const mockIssueService = vi.hoisted(() => ({
   addComment: vi.fn(),
   assertCheckoutOwner: vi.fn(),
+  createAttachment: vi.fn(),
+  removeComment: vi.fn(),
+  tombstoneComment: vi.fn(),
   create: vi.fn(),
   createChild: vi.fn(),
   decomposeAcceptedPlan: vi.fn(),
@@ -591,6 +594,9 @@ describe("agent issue mutation checkout ownership", () => {
     mockIssueService.getByIdentifier.mockReset();
     mockIssueService.getById.mockReset();
     mockIssueService.getByIdForUpdate.mockReset();
+    mockIssueService.createAttachment.mockReset();
+    mockIssueService.removeComment.mockReset();
+    mockIssueService.tombstoneComment.mockReset();
     mockIssueService.getComment.mockReset();
     mockIssueService.getDependencyReadiness.mockReset();
     mockIssueService.getDependencyReadiness.mockResolvedValue({
@@ -1205,6 +1211,73 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  // STA-539: an idle card is open to every agent, except what can't be brought back.
+  it.each([
+    [
+      "document upsert",
+      (app: express.Express) =>
+        request(app).put(`/api/issues/${issueId}/documents/plan`).send({ format: "markdown", body: "# peer" }),
+    ],
+    ["work product update", (app: express.Express) => request(app).patch("/api/work-products/product-1").send({ title: "Peer" })],
+    [
+      "attachment upload",
+      (app: express.Express) =>
+        request(app)
+          .post(`/api/companies/${companyId}/issues/${issueId}/attachments`)
+          .attach("file", Buffer.from("report"), { filename: "report.txt", contentType: "text/plain" }),
+    ],
+  ])("allows peer agent %s on another agent's idle card", async (_name, sendRequest) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status: "todo" }));
+    mockIssueService.createAttachment.mockResolvedValue({ id: "attachment-2", issueId, companyId });
+    mockWorkProductService.getById.mockResolvedValue({ id: "product-1", issueId, companyId, type: "artifact" });
+
+    const res = await sendRequest(await createApp(peerActor()));
+
+    expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
+  });
+
+  it.each([
+    ["card delete", (app: express.Express) => request(app).delete(`/api/issues/${issueId}`)],
+    ["work product delete", (app: express.Express) => request(app).delete("/api/work-products/product-1")],
+    ["attachment delete", (app: express.Express) => request(app).delete("/api/attachments/attachment-1")],
+  ])("keeps %s on an idle card to its assignee", async (_name, sendRequest) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status: "todo" }));
+
+    const res = await sendRequest(await createApp(peerActor()));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.error).toBe("Agent cannot mutate another agent's issue");
+    expect(mockIssueService.remove).not.toHaveBeenCalled();
+    expect(mockIssueService.removeAttachment).not.toHaveBeenCalled();
+    expect(mockWorkProductService.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(["todo", "in_progress", "done"])("lets an agent remove its own comment on a peer's %s card", async (status) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status }));
+    mockIssueService.getComment.mockResolvedValue({
+      id: "comment-1", issueId, companyId, authorAgentId: peerAgentId, body: "My own words.",
+    });
+    mockIssueService.tombstoneComment.mockResolvedValue({ id: "comment-1", issueId, companyId, body: "" });
+
+    const res = await request(await createApp(peerActor())).delete(`/api/issues/${issueId}/comments/comment-1`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockIssueService.tombstoneComment).toHaveBeenCalledWith("comment-1", expect.anything(), expect.anything());
+  });
+
+  it.each(["todo", "in_progress"])("still refuses to remove another agent's comment on a peer's %s card", async (status) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status }));
+    mockIssueService.getComment.mockResolvedValue({
+      id: "comment-1", issueId, companyId, authorAgentId: ownerAgentId, body: "Not yours.",
+    });
+
+    const res = await request(await createApp(peerActor())).delete(`/api/issues/${issueId}/comments/comment-1`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(status === "todo" ? 403 : 409);
+    expect(mockIssueService.tombstoneComment).not.toHaveBeenCalled();
+    expect(mockIssueService.removeComment).not.toHaveBeenCalled();
+  });
+
   it("denies cross-company agents before comment authorization is evaluated", async () => {
     const res = await request(await createApp(peerActor({ companyId: "99999999-9999-4999-8999-999999999999" })))
       .post(`/api/issues/${issueId}/comments`)
@@ -1237,6 +1310,107 @@ describe("agent issue mutation checkout ownership", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(401);
     expect(res.body.error).toBe("Agent run id required");
     expect(mockStorageService.putFile).not.toHaveBeenCalled();
+  });
+
+  // GH-585: a `process` seat works in its own chat and never has a run to show, so
+  // it attaches proof wherever it may comment. Every other seat keeps the run lock.
+  describe("attaching a file without a run", () => {
+    function seat(agentId: string, options: { adapterType?: string; granted?: boolean } = {}) {
+      const { adapterType = "process", granted = true } = options;
+      mockAgentService.getById.mockImplementation(async (id: string) =>
+        makeAgent(id, { adapterType: id === agentId ? adapterType : "claude_local" }));
+      const decide = mockAccessService.decide.getMockImplementation()!;
+      mockAccessService.decide.mockImplementation(async (input: { action: string }) =>
+        input.action === "tasks:write_without_run" && granted
+          ? { allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Granted.",
+              grant: { permissionKey: "tasks:write_without_run" } }
+          : decide(input));
+      mockIssueService.createAttachment.mockResolvedValue({ id: "attachment-2", issueId, companyId });
+      return { type: "agent", agentId, companyId, source: "agent_key" };
+    }
+    const attach = async (actor: Record<string, unknown>, company = companyId) =>
+      request(await createApp(actor))
+        .post(`/api/companies/${company}/issues/${issueId}/attachments`)
+        .attach("file", Buffer.from("proof"), { filename: "proof.txt", contentType: "text/plain" });
+    const statuses = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"];
+
+    it.each(statuses)("lets a process seat attach to its own %s card", async (status) => {
+      const actor = seat(ownerAgentId);
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status }));
+
+      const res = await attach(actor);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(mockIssueService.createAttachment).toHaveBeenCalledWith(
+        expect.objectContaining({ issueId, createdByAgentId: ownerAgentId, createdByRunId: null }),
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it.each(statuses)("lets a process seat attach to a peer's %s card", async (status) => {
+      const actor = seat(peerAgentId);
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status, checkoutRunId: ownerRunId, executionRunId: ownerRunId }));
+
+      const res = await attach(actor);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(mockIssueService.createAttachment).toHaveBeenCalledWith(
+        expect.objectContaining({ issueId, createdByAgentId: peerAgentId, createdByRunId: null }),
+      );
+      expect(mockIssueService.assertCheckoutOwner).not.toHaveBeenCalled();
+    });
+
+    it("keeps the run lock for a seat that Paperclip runs, even with the grant", async () => {
+      const peer = await attach(seat(peerAgentId, { adapterType: "claude_local" }));
+      expect(peer.status, JSON.stringify(peer.body)).toBe(409);
+      expect(peer.body.details.code).toBe("issue_write_assignee_run_lock");
+
+      const owner = await attach(seat(ownerAgentId, { adapterType: "claude_local" }));
+      expect(owner.status, JSON.stringify(owner.body)).toBe(401);
+      expect(mockStorageService.putFile).not.toHaveBeenCalled();
+    });
+
+    it("keeps the run lock for a process seat that may not comment without a run, or that names a run", async () => {
+      const ungranted = await attach(seat(peerAgentId, { granted: false }));
+      expect(ungranted.status, JSON.stringify(ungranted.body)).toBe(409);
+
+      const withRun = await attach({ ...seat(peerAgentId), runId: "66666666-6666-4666-8666-666666666666" });
+      expect(withRun.status, JSON.stringify(withRun.body)).toBe(409);
+      expect(mockStorageService.putFile).not.toHaveBeenCalled();
+    });
+
+    it.each(["issue:read", "issue:comment"])("refuses a process seat when %s is denied", async (denied) => {
+      const actor = seat(peerAgentId);
+      const decide = mockAccessService.decide.getMockImplementation()!;
+      mockAccessService.decide.mockImplementation(async (input: { action: string }) =>
+        input.action === denied
+          ? { allowed: false, action: denied, reason: "deny_issue_private", explanation: "Private." }
+          : decide(input));
+
+      const res = await attach(actor);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(denied === "issue:read" ? 404 : 403);
+      expect(mockStorageService.putFile).not.toHaveBeenCalled();
+    });
+
+    it("refuses a process seat in another company", async () => {
+      const actor = { ...seat(peerAgentId), companyId: "99999999-9999-4999-8999-999999999999" };
+
+      const res = await attach(actor);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockStorageService.putFile).not.toHaveBeenCalled();
+    });
+
+    it("still refuses to let a process seat delete a file on a peer's card", async () => {
+      const actor = seat(peerAgentId);
+      for (const [status, expected] of [["todo", 403], ["in_progress", 409]] as const) {
+        mockIssueService.getById.mockResolvedValue(makeIssue({ status }));
+        const res = await request(await createApp(actor)).delete("/api/attachments/attachment-1");
+        expect(res.status, JSON.stringify(res.body)).toBe(expected);
+      }
+      expect(mockIssueService.removeAttachment).not.toHaveBeenCalled();
+    });
   });
 
   it("allows the checked-out owner with the matching run id to patch and update documents", async () => {
