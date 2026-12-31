@@ -65,13 +65,13 @@ test('every page is looked at where it is kept, a repo on its main branch, and o
   const dir = mkdtempSync(join(tmpdir(), 'needs-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const vault = join(dir, 'vault'), agents = join(dir, 'agents'), put = (file, text) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text); };
   const bad = "Planting needs Warwick's yes.";
-  for (const f of ['Home.md', 'Agents/Fern/contract.md', 'Agents/Veritas/contract.md', 'Skills/dig/SKILL.md', 'Projects/Staple/Pond/Pond.md', 'Projects/Staple/CAP/CAP.md', 'Projects/Commercial/Commercial.md']) put(join(vault, f), bad);
+  for (const f of ['Home.md', 'Agents/Fern/contract.md', 'Agents/Veritas/contract.md', 'Skills/dig/SKILL.md', 'Skills/cap-safe-handoff/SKILL.md', 'Skills/constructor/SKILL.md', 'Projects/Staple/Pond/Pond.md', 'Projects/Staple/CAP/CAP.md', 'Projects/Commercial/Commercial.md']) put(join(vault, f), bad);
   put(join(vault, 'Agents/Fern/contract.md.bak-1'), bad); for (const n of ['Fern', 'Veritas', 'Stranger']) put(join(agents, n, 'CLAUDE.md'), bad);
   const calls = [], b64 = s => Buffer.from(s).toString('base64');
   const github = args => { calls.push(args[1]); if (args[1].includes('g/down')) throw new Error('HTTP 404\nmore'); return JSON.stringify(args[1].includes('/trees/') ? { tree: [{ path: 'AGENTS.md' }, { path: 'docs/other.md' }] } : { content: b64(`${bad}\n## Limits\n${bad}`) }); };
   const r = lookThrough({ vault, agents, github, notes: new Set(), repos: { 'g/up': 'Moss', 'g/down': 'Ivy' } }), at = r.needs.map(x => `${x.where.replace(dir.replaceAll('\\', '/'), '')}:${x.line} ${x.owner}`);
-  assert.deepEqual(at.sort(), ['/agents/Fern/CLAUDE.md:1 Fern', '/vault/Agents/Fern/contract.md:1 Fern', '/vault/Agents/Veritas/contract.md:1 Veritas', '/vault/Home.md:1 Marley', '/vault/Projects/Staple/Pond/Pond.md:1 Marley', '/vault/Skills/dig/SKILL.md:1 Silas', 'g/up AGENTS.md:1 Moss']);
-  assert.deepEqual([r.unread, r.pages], [[{ where: 'g/down', why: 'HTTP 404' }], 7]);
+  assert.deepEqual(at.sort(), ['/agents/Fern/CLAUDE.md:1 Fern', '/vault/Agents/Fern/contract.md:1 Fern', '/vault/Agents/Veritas/contract.md:1 Veritas', '/vault/Home.md:1 Marley', '/vault/Projects/Staple/Pond/Pond.md:1 Marley', '/vault/Skills/cap-safe-handoff/SKILL.md:1 Travers', '/vault/Skills/constructor/SKILL.md:1 Silas', '/vault/Skills/dig/SKILL.md:1 Silas', 'g/up AGENTS.md:1 Moss']);
+  assert.deepEqual([r.unread, r.pages], [[{ where: 'g/down', why: 'HTTP 404' }], 9]);
   put(join(vault, 'Home.md'), 'These paths are on the Beast.\nRead C:/Garden/none/plan.md.');
   const far = lookThrough({ vault, agents, github, notes: new Set(), repos: {} });
   assert.deepEqual([far.dead, far.elsewhere.map(x => [x.line, x.owner, x.path, x.elsewhere])], [[], [[2, 'Marley', 'C:/Garden/none/plan.md', 'Beast']]]);
