@@ -50,11 +50,11 @@ export const RULES = Object.freeze({
   relief: Object.freeze({ checker: 'veritas', from: '2026-12-24T14:45:00Z', until: '2026-12-27T10:40:00Z' }),
   // STA-353, Warwick, 26 Dec 2026: "Grok can be replaced by Codex/Gpt on pro 100 sub when the Grok sub ends." Later that
   // day, sooner: "If Gemini runs out you may use beauty and booboo on sensible model." Those two are Codex. Nothing changes
-  // before `from`. The plan is Warwick's own GPT's too, so checks get a weekly share of it: at most maxChecksAWeek asks in any
-  // seven days, and none once the plan's week is stopAtPlanUsed percent gone, whoever used it.
-  next: Object.freeze({ checker: 'Codex', from: '2026-12-26T21:26:00Z', maxChecksAWeek: 10, stopAtPlanUsed: 60, readingHours: 26 }),
+  // before `from`. The plan is GPT's own too, so checks stop once its week is stopAtPlanUsed percent gone, whoever used it. There is no
+  // limit on how many before that (Warwick, 1 Jan 2027: "I would rather my subs run out a day early than finished the week with a shit load to spare I have paid for").
+  next: Object.freeze({ checker: 'Codex', from: '2026-12-26T21:26:00Z', stopAtPlanUsed: 90, readingHours: 26 }),
   // GH-567, Warwick, 29 Dec 2026: Rook takes over at the cutoff below and does the checking Elon and Kimbal did.
-  // Rook shares Codex's weekly share of the GPT plan. A new verdict by Elon or Kimbal from `from` no longer counts.
+  // Rook is on the GPT plan too, so the same stop holds for both. A new verdict by Elon or Kimbal from `from` no longer counts.
   rook: Object.freeze({ checker: 'Rook', from: '2026-12-31T04:00:00Z' }),
 });
 export const clock = { now: () => Date.now() };   // tests set it, so none of them depends on today's date
@@ -547,7 +547,7 @@ const routeText = ({ route, why }) => ({
 // Its release has no commit before the merge, so the sign of a yes is that Warwick asked for it. A warning only: Marley holds the merge.
 export function heldBack({ route }, milestone) {
   const r = milestone && releaseOf(milestone);
-  return route === 'full' && !r?.yes && !r?.wanted ? 'WARNING: this takes the full route and its release has no "Wanted:" or "Yes:" line yet. Once merged, it holds back every ordinary change merged after it until it is live.' : null;
+  return route === 'full' && !r?.yes && !r?.wanted ? 'WARNING: this takes the full route and its release has no "Wanted:" or "Yes:" line yet. Ask once, saying what is in it, and hold the merge until there is a yes. Once merged, it holds back every ordinary change merged after it until it is live.' : null;
 }
 
 export function prProblems({ pr, files, issue, siblings, comments = [], repo = REPO }) {
@@ -691,8 +691,6 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   for (const p of prs.filter(p => p.state === 'open')) out.push(`PR ${p.number} is still open`);
   for (const p of prs.filter(p => p.problems?.length)) out.push(...p.problems.map(x => `PR ${p.number}: ${x}`));
   if (r.hold) out.push(`on hold: ${r.hold}`);
-  // Finished work is no reason for a release (Warwick, 24 Dec 2026). It waits, tested, until Warwick wants it. A recorded yes says so too.
-  if (!r.hotfix && !r.yes && !/^Warwick, .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z: \S/.test(r.wanted ?? '')) out.push("Warwick hasn't asked for this release, so don't ask for a yes. Say once that it's ready, then leave it. When Warwick wants it, add to the milestone: \"Wanted: Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>\"");
   // At most one release a day (Warwick, 19 Dec 2026): each one costs a test run, a review, his yes, and a backup that fills the HP.
   const sameDay = !r.hotfix && earlier.find(e => !e.hotfix && liveAt(e.live)?.slice(0, 10) === today.slice(0, 10));
   if (sameDay) out.push(`one release a day: Release ${sameDay.number} went live today, so this one waits until tomorrow (UTC). Add any other ready work to it meanwhile.`);
@@ -923,11 +921,9 @@ const isNext = name => String(name ?? '').toLowerCase() === RULES.next.checker.t
 const isRook = name => String(name ?? '').toLowerCase() === RULES.rook.checker.toLowerCase();
 const isShare = name => isNext(name) || isRook(name);
 
-/** Why Codex can't take another check now, or null. asked: its asks in the last seven days. reading: its plan's usage file. */
-export function nextFull({ asked, reading, now = clock.now() }) {
+/** Why Codex can't take another check now, or null. reading: its plan's usage file. */
+export function nextFull({ reading, now = clock.now() }) {
   const N = RULES.next, week = reading?.windows?.find(w => ['seven_day', 'weekly', 'week'].includes(w.kind));
-  const who = now >= Date.parse(RULES.rook.from) ? `${RULES.rook.checker} and ${N.checker}` : N.checker;
-  if (asked >= N.maxChecksAWeek) return `${who} ${who.includes(' and ') ? 'have' : 'has'} had ${asked} checks in the last seven days, and ${N.maxChecksAWeek} is ${who.includes(' and ') ? 'their' : 'its'} weekly limit`;
   if (typeof week?.usedPercent !== 'number' || !(now - Date.parse(reading.fetchedAt) < N.readingHours * 3_600_000)) return `there is no reading of ${N.checker}'s plan from the last ${N.readingHours} hours, so it can't be told how much is left`;
   if (Date.parse(week.resetsAt) <= now) return null;   // the week it describes is over
   return week.usedPercent >= N.stopAtPlanUsed ? `${Math.round(week.usedPercent)}% of ${N.checker}'s plan is used this week, and checks stop at ${N.stopAtPlanUsed}%` : null;
@@ -1078,11 +1074,11 @@ export function rulesText() {
    bridge or service needs restarting for it, Mack does that. App work (feature, upgrade, hot fix) is in a release,
    parked, or a decision. Working on live is part of done: an app card can't finish until a line on it says "Seen on live: <where, and what you saw>".
    THE QUICK ROUTE (${quickOn() ? 'ON' : "OFF: Warwick's standing yes starts only when Veritas's pass on a test copy is recorded in this script; until then every change to live goes in a release, with its own yes"}):
-   an ordinary app card goes live when it is merged, in no release, with no "Wanted:" line and no one-a-day limit. The full route, a release,
+   an ordinary app card goes live when it is merged, in no release, with no one-a-day limit. The full route, a release,
    is for the database, permissions and other guarded files, packages, Paperclip's own updates, hot fixes and anything else at high risk.
    "programme.mjs pr <PR>" says which route a change takes and why, from its files, type and risk.
 2. RELEASES hold only app changes. A release is a GitHub milestone named "Release N: name" with a "Purpose:" line,
-   agreed with Warwick. It has no item limit. It goes out only when Warwick wants one, never because work is finished
+   agreed with Warwick. It has no item limit. It goes out only on a yes, never just because work is finished
    (Warwick, 24 Dec 2026), and never more than one a day (hot fixes aside).
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. Dispatch work only through
    "programme.mjs dispatch <issue>" (with --gap "<unmet items>" if PRs have already merged); the builder's brief carries the gap line.
@@ -1100,8 +1096,8 @@ export function rulesText() {
    From ${rookFrom}, ${R.rook.checker} (GPT) takes over the checks Elon and Kimbal did (Warwick, 29 Dec 2026).
    Ask with "--to ${R.rook.checker}". Before the cutoff, Rook is refused and told when it starts. A plain "ready" still asks Gravity first.
    Rook never checks CAP, nor a PR that Rook or any other GPT or Codex seat built.
-   Rook and Codex share one weekly share of the GPT plan: at most ${R.next.maxChecksAWeek} checks in any seven days
-   and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. Codex never checks CAP.
+   Rook and Codex share the GPT plan: neither takes a check once ${R.next.stopAtPlanUsed}% of its week is used, or when there's no reading of it
+   from the last ${R.next.readingHours} hours; "ready" then names the next free checker. Codex never checks CAP.
    From ${rookFrom} a new verdict by Elon or Kimbal no longer counts; one given before the cutoff still does.
    PRs checked while the Veritas cover ran are still judged as they were.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
@@ -1131,7 +1127,8 @@ export function rulesText() {
    Issues live here, except MABEL's, CAP's and Commercial's: in a MABEL PR, "#n" is MABEL's own issue (theirs likewise) and "${REPO}#n" is one here.
    Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
    "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
-7. RELEASE the app only when Warwick wants one, recorded as "Wanted:" on the milestone. Say once that work is ready, then don't ask again.
+7. RELEASE the app only on a yes. Marley asks once, saying what's in it, holds the merge of its full-route changes until then, and doesn't ask
+   again. A yes given before there is a commit to name goes on the milestone as "Wanted: Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>".
    Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
@@ -1505,7 +1502,7 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
       const rooms = [...new Set(Object.keys(REPOS).filter(r => !rulesFor(r).checkers).map(roomFor))];
       const asks = [...new Set(starts.flatMap(start => rooms.flatMap(room => b.find(room, since, start).messages).filter(m => m.startsWith(start))))];
       const askedName = isRook(who) ? RULES.rook.checker : RULES.next.checker;
-      return asks.some(m => m.startsWith(askStart(askedName, x.pr))) ? null : nextFull({ asked: asks.length, reading: plan() });   // asked already: nothing more is used
+      return asks.some(m => m.startsWith(askStart(askedName, x.pr))) ? null : nextFull({ reading: plan() });   // asked already: nothing more is used
     };
     const p = readyPlan({ ...x, ci, to, full, compare: compareTo(g, x.pr) });
     if (p.refuse) return say(p.refuse);
