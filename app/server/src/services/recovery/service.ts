@@ -4328,7 +4328,10 @@ export function recoveryService(
       issue: current,
     });
     const runContext = parseObject(latestRun?.contextSnapshot);
-    const followUp = isAutomaticFollowUp(runContext);
+    // A follow-up the start gate parked for review never ran, so it isn't spent: one repair, then a person. Skipped here,
+    // the sweep starts a full run first, and with the agent's wake-ups off nothing starts and nobody is told (GH-631).
+    const parkedBeforeStart = latestRun?.status === "cancelled" && latestRun.errorCode === CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE;
+    const followUp = isAutomaticFollowUp(runContext) && !parkedBeforeStart;
     const finishedRepair = readNonEmptyString(runContext.retryReason) === ISSUE_DISPOSITION_REPAIR_RETRY_REASON &&
       latestRun?.status === "succeeded" && Boolean(latestRun.finishedAt);
     if (episode) {

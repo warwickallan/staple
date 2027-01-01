@@ -451,29 +451,6 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active")).toMatchObject([{ ownerType: "board" }]);
   });
 
-  // PROBE (not to be kept): what happens today to a parked task, over several passes of both sweeps.
-  it("PROBE a parked task goes round", async () => {
-    const f = await fixture();
-    await endedRun(f, 400, { wakeReason: "issue_commented" });
-    await parkedRun(f, 380);
-    const seen: unknown[] = [];
-    for (let pass = 0; pass < 8; pass += 1) {
-      const stranded = await f.recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
-      const swept = await check(f);
-      const [wake] = await sweepWakes();
-      if (wake) {
-        const at = 370 - pass * 40;
-        await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "issue_continuation_waiting_on_review", createdAt: ago(at), finishedAt: ago(at) })
-          .where(eq(heartbeatRuns.id, wake.id));
-        await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, wake.wakeupRequestId!));
-      }
-      await db.update(activityLog).set({ createdAt: ago(365 - pass * 40) }).where(eq(activityLog.entityId, f.issueId));
-      seen.push([stranded.escalated, stranded.dispositionRepairRequeued, swept.outcome, Boolean(wake)]);
-    }
-    const told = (await db.select().from(issueComments)).filter(comment => comment.authorType === "system").length;
-    expect({ seen, told, actions: (await db.select().from(issueRecoveryActions)).length, status: (await card(f)).status }).toEqual("PROBE");
-  });
-
   it("does not give a follow-up its own comment or failure retry", async () => {
     const f = await fixture();
     const retryQueuedAt = new Date();
