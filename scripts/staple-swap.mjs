@@ -2,8 +2,9 @@
 // STA-562: put a new build on by writing only the files that differ, next to the running version.
 // The new folder is a hard-linked copy of the running one, so it costs almost no disk and the old version is never
 // written to. Anything that needs the full installer (packages, dependencies, migrations) is refused before any change.
-// Test copy only for now: port 3100 is refused until the question on the card is answered.
-//   node staple-swap.mjs swap --artifact <dir> --sha <40 hex> --sources <file> --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] (--key-file <file> | --login-file <file>) [--dry-run]
+// Live: only when programme.mjs may-go-live says yes (it refuses until the route is switched on), with a seat key and a
+// read-only GitHub token; `back` on live needs the owner's yes for that time (--owner-yes "<words, where, when>").
+//   node staple-swap.mjs swap --artifact <dir> --sha <40 hex> --sources <file> --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] (--key-file <file> | --login-file <file>) [--gh-token-stdin] [--dry-run]
 //   node staple-swap.mjs back --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] (--key-file <file> | --login-file <file>)
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -223,12 +224,12 @@ export function isLive({ home, port }, liveHome = '/home/paperclip') {
 
 /** GH-604: ask programme.mjs whether these changes may go on by this route, before anything is touched. Anything but a yes throws. What is running comes from its own
  *  version. Off live it says `--test-copy`, which leaves out only that the route is not switched on yet. Reads GitHub only, through gh-read.mjs, which can't write. */
-export function askMayGoLive({ sha, oldVersion, live }, call = execFileSync) {
+export function askMayGoLive({ sha, oldVersion, live, token }, call = execFileSync) {
   const here = dirname(fileURLToPath(import.meta.url)), running = /\.g([0-9a-f]{12,40})$/.exec(oldVersion)?.[1];
   assert.ok(running, `${oldVersion} does not say which commit is running; nothing changed`);
   const args = [join(here, 'programme.mjs'), 'may-go-live', sha, '--live', running, ...(live === false ? ['--test-copy'] : [])];
   try {
-    return call(process.execPath, args, { cwd: dirname(here), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { STAPLE_GH_READ: `node ${join(here, 'gh-read.mjs')}`, ...process.env } });
+    return call(process.execPath, args, { cwd: dirname(here), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { STAPLE_GH_READ: `node ${join(here, 'gh-read.mjs')}`, ...process.env, ...(token ? { STAPLE_GH_TOKEN: token } : {}) } });
   } catch (error) {
     throw new Error(`programme.mjs did not say these changes may go on by this route, so nothing changed:\n${[error.stdout, error.stderr].filter(Boolean).join('\n').trim() || error.message}`);
   }
@@ -292,16 +293,41 @@ export async function switchOver({ use, start, check, record, previous, target }
 const run = script => execFileSync(script, [], { stdio: 'ignore' });
 const freeBytes = path => { const s = statfsSync(path); return s.bavail * s.bsize; };
 
+/** How long a started version gets to answer. Live's cold start has taken longer than 90 seconds (STA-521); the full installer waits 300. */
+export const startWait = live => (live ? 300 : 90);
+
+/**
+ * What live needs on top of a test copy. Anything missing throws, before anything is read or touched. Returns the
+ * words to print with a `back`, or null.
+ */
+export function liveNeeds({ command, live, home, port, keyFile, token, ownerYes }, liveHome = '/home/paperclip') {
+  if (!live) return null;
+  assert.ok(Number(port) === 3100 && resolve(home) === resolve(liveHome), `this is live by one sign and not by another: live is ${liveHome} on port 3100, so check --home and --port`);
+  assert.ok(keyFile, 'live is tried signed in with an agent seat key: use --key-file');
+  if (command === 'swap') {
+    assert.ok(token, 'live needs a short-lived read-only GitHub token for the rule: give it on stdin with --gh-token-stdin');
+    return null;
+  }
+  assert.ok(ownerYes && ownerYes.trim().length >= 10, 'going back on live puts an older version on and needs the owner\'s yes for this time: --owner-yes "<the words, where, when>"');
+  return ownerYes.trim();
+}
+
 async function main() {
   const { values: o, positionals: [command] } = parseArgs({ allowPositionals: true, options: {
     artifact: { type: 'string' }, sha: { type: 'string' }, sources: { type: 'string' }, home: { type: 'string' }, port: { type: 'string' },
     start: { type: 'string' }, stop: { type: 'string' }, 'key-file': { type: 'string' }, 'login-file': { type: 'string' }, 'plugin-dir': { type: 'string' }, 'dry-run': { type: 'boolean' },
+    'gh-token-stdin': { type: 'boolean' }, 'owner-yes': { type: 'string' },
   } });
   assert.ok(command === 'swap' || command === 'back', 'say swap or back');
   for (const name of ['home', 'port', 'start', 'stop']) assert.ok(o[name], `--${name} is needed`);
   assert.equal(resolve(o.home), process.env.HOME, 'run as the owner of --home');
   const live = isLive(o);
-  assert.ok(/^\d+$/.test(o.port) && !live, 'test copy only: this is live, by its port, its home folder or the port in its settings, and live is not switched on (STA-562)');
+  assert.ok(/^\d+$/.test(o.port), '--port is a number');
+  // Kept here and handed to the rule alone: the start and stop scripts must not inherit it.
+  const token = o['gh-token-stdin'] ? readFileSync(0, 'utf8').split('\n')[0].trim() : process.env.STAPLE_GH_TOKEN;
+  delete process.env.STAPLE_GH_TOKEN;
+  const yes = liveNeeds({ command, live, home: o.home, port: o.port, keyFile: o['key-file'], token, ownerYes: o['owner-yes'] });
+  if (yes) console.log(`going back on live on this yes: ${yes}`);
   assert.ok(Boolean(o['key-file']) !== Boolean(o['login-file']), 'give one of --key-file or --login-file, to try the pages signed in');
   assert.ok(!o['login-file'] || Number(o.port) === 3200, 'a password sign-in is for the test copy on port 3200 only: use --key-file');
   const signedIn = async () => answersSignedIn(`http://127.0.0.1:${o.port}`,
@@ -327,7 +353,7 @@ async function main() {
     assert.ok(o.artifact && o.sha && o.sources, '--artifact, --sha and --sources are needed');
     const before = freeBytes(installs);
     plan = planSwap(running, o.artifact, o.sha, readFileSync(o.sources, 'utf8'));
-    console.log(askMayGoLive({ sha: o.sha, oldVersion: plan.oldVersion, live }));
+    console.log(askMayGoLive({ sha: o.sha, oldVersion: plan.oldVersion, live, token }));
     const real = plan.write.filter(entry => !entry.stamp);
     console.log(`${clock()} ${plan.oldVersion} -> ${plan.version}: ${real.length} built files to put in, ${plan.stampOnly} version stamps, ${plan.remove.length} removed, ${plan.same} identical`);
     const libraries = new Set(plan.left.map(path => /^.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(path)?.[1]).filter(name => name && !name.startsWith('@paperclipai/')));
@@ -372,7 +398,7 @@ async function main() {
     throw new Error(`data backup failed, so nothing was switched and the old version was started again: ${error.message}`);
   }
   try {
-    const seen = await switchOver({ use, record, previous: running, target, start: () => run(o.start), check: async () => `${await healthy(o.port, versionOf(target), 90)}; ${await checkedAfter(command, signedIn)}` });
+    const seen = await switchOver({ use, record, previous: running, target, start: () => run(o.start), check: async () => `${await healthy(o.port, versionOf(target), startWait(live))}; ${await checkedAfter(command, signedIn)}` });
     console.log(`${clock()} OK: ${versionOf(target)} is running (${seen}); down for ${((Date.now() - down) / 1000).toFixed(1)}s; previous version kept at ${running}`);
   } catch (error) {
     console.error(`${clock()} FAILED: ${error.message}. Going back to ${versionOf(running)}.`);
@@ -380,7 +406,7 @@ async function main() {
     try { run(o.stop); } catch (stopError) { console.error(`stop failed, going back anyway: ${stopError.message}`); }
     use(running);
     run(o.start);
-    const seen = await healthy(o.port, versionOf(running), 90).catch(() => null);
+    const seen = await healthy(o.port, versionOf(running), startWait(live)).catch(() => null);
     throw new Error(seen ? `the new version did not work; the old one is running again (${seen})`
       : `the new version did not work AND the old one has not answered. A person is needed. Data backup: ${backup}`);
   }
