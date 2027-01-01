@@ -14,16 +14,21 @@ const OWN_END = /\b(?:check(?:er|s)?|review|merges?|merged|tests?|CI|verdict|PAS
 // "when it is switched off", "can be turned off": what a thing does, not how it was left.
 const LISTS = /\b(?:what|which|items?|cards?|things?)\b[^.;:]*$/i;   // "what waits on Warwick" is a list's name
 const IF = /\b(?:when|if|while|whether|unless|even|with|can|could|be|being|was|were|once|test(?:s|ed)?|refuses?|refused)\b[^.;:]*$/i;
+// GH-620: "Through the same code, not live:" says how a thing was tried, not that it is off. Only as a whole sentence or heading, and never with "yet" or a word for how it was left.
+const HOW_TRIED = /^\W*(?:(?:I |we )?(?:tested|tried|checked|proved|ran|run|seen|saw)\b[^,;:.]{0,60}\s)?(?:through|using|with|on|against)\s+(?:the|a|an|our|my)\s+(?:same code|(?:test|practice|made-up)\s+(?:copy|board|cards?|data))\s*,\s*not (?:on )?live(?=\s*(?:[:.!)]|$))/i;
+// "Left off, all 5 that should be": a list's result, not a switch.
+const LEFT_OUT = /^\W*left off, (?:all|both|every|each)\b[^.;:]*\bshould(?: be)?\b/i;
 const ANSWER = /^[\s*_-]*switched on by\s*[*_]*:[*_]*\s*(\S.*)$/i, CARD = /\b[A-Z][A-Z0-9]{1,5}-\d+\b/g;
 
 /** What a piece of text says is still off, sentence by sentence, with the cards that sentence's line names. Quoted lines and code don't count. */
 export function saysOff(text) {
   const plain = String(text ?? '').replace(/```[\s\S]*?(?:```|$)/g, ' ').replace(/`[^`\n]*`/g, ' ').replace(/^\s*>.*$/gm, ' ').replace(/[’]/g, "'").replace(/\*\*/g, '').replace(/"[^"\n]*"/g, ' ');
-  return plain.split(/\r?\n/).filter(l => !ANSWER.test(l)).flatMap(line => line.split(/(?<=[.;!?])\s+|\s+\|\s+/).flatMap(s => {
+  return plain.split(/\r?\n/).filter(l => !ANSWER.test(l)).flatMap(line => line.split(/(?<=[.;!?])\s+|\s+\|\s+/).flatMap(whole => {
+    const s = whole.replace(HOW_TRIED, '').replace(LEFT_OUT, '');
     const hit = [OFF, NOT_ON, GO_LIVE, WAITS].map(re => re.exec(s)).find(Boolean);
     const before = hit ? s.slice(0, hit.index) : '', waits = hit && WAITS.test(hit[0]);
     if (!hit || IF.test(before) || (waits && (LISTS.test(before) || OWN_END.test(s)))) return [];
-    return [{ says: s.trim().slice(0, 160), cards: line.match(CARD) ?? [], ...(waits && { waits: true }) }];
+    return [{ says: whole.trim().slice(0, 160), cards: line.match(CARD) ?? [], ...(waits && { waits: true }) }];
   }));
 }
 /** The newest "Switched on by:" line: { cards } it names, or { none: true } with a reason given; null with no such line. */
