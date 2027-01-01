@@ -3,8 +3,8 @@
 // The new folder is a hard-linked copy of the running one, so it costs almost no disk and the old version is never
 // written to. Anything that needs the full installer (packages, dependencies, migrations) is refused before any change.
 // Test copy only for now: port 3100 is refused until the question on the card is answered.
-//   node staple-swap.mjs swap --artifact <dir> --sha <40 hex> --sources <file> --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] [--dry-run]
-//   node staple-swap.mjs back --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>]
+//   node staple-swap.mjs swap --artifact <dir> --sha <40 hex> --sources <file> --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] (--key-file <file> | --login-file <file>) [--dry-run]
+//   node staple-swap.mjs back --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] (--key-file <file> | --login-file <file>)
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -13,7 +13,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
-import { checkInstanceEnv, resolveBackupPaths, verifyArtifact } from './staple-test-install.mjs';
+import { boardAuthHeaders, checkInstanceEnv, resolveBackupPaths, verifyArtifact } from './staple-test-install.mjs';
 
 /** Files in an npm tarball, as a Map of path inside the package to { data, mode }. Anything but plain files is refused. */
 export function readTar(buffer) {
@@ -212,6 +212,49 @@ async function healthy(port, version, seconds) {
 }
 
 /**
+ * Good health is not enough: a build can answer health and fail every page. This asks real things, as the full
+ * installer does: signed out is refused, and signed in can list cards.
+ */
+export async function answersSignedIn(base, headers, fetchImpl = fetch) {
+  const get = (path, sent) => fetchImpl(`${base}${path}`, { headers: sent, signal: AbortSignal.timeout(10000) });
+  const out = await get('/api/companies');
+  assert.ok(out.status === 401 || out.status === 403, `signed out, /api/companies answered HTTP ${out.status} instead of refusing`);
+  const list = await get('/api/companies', headers);
+  let company;
+  if (list.status === 403) {   // an agent seat key cannot list companies; it can read itself
+    const me = await get('/api/agents/me', headers);
+    assert.ok(me.ok, `signed in, /api/agents/me answered HTTP ${me.status}`);
+    company = (await me.json()).companyId;
+  } else {
+    assert.ok(list.ok, `signed in, /api/companies answered HTTP ${list.status}`);
+    company = (await list.json())[0]?.id;
+  }
+  assert.ok(company, 'no company to read cards from');
+  const cards = await get(`/api/companies/${company}/issues?limit=1`, headers);
+  assert.ok(cards.ok, `signed in, the card list answered HTTP ${cards.status}`);
+  assert.ok(Array.isArray(await cards.json()), 'the card list is not a list');
+  return 'signed out refused, signed in can list cards';
+}
+
+/**
+ * Before anything is stopped. A `swap` stops here on a bad key or login. `back` never does: a version that is down or
+ * failing is the reason to go back.
+ */
+export async function checkedBefore(command, signedIn) {
+  const unwell = await signedIn().then(() => null, error => error.message);
+  assert.ok(command === 'back' || !unwell, `the signed-in check does not pass on the version running now, so nothing was switched: ${unwell}`);
+  return unwell;
+}
+
+/** After the switch. A failure undoes a `swap`. After `back` it is said, never undone: that would put the broken one on again. */
+export async function checkedAfter(command, signedIn) {
+  return signedIn().catch(error => {
+    if (command !== 'back') throw error;
+    return `NOT shown working signed in: ${error.message}`;
+  });
+}
+
+/**
  * Switch to `target` and remember where `back` goes, but only once the new version has answered: a switch that fails
  * must leave the earlier record as it was, or `back` refuses afterwards.
  */
@@ -229,12 +272,16 @@ const freeBytes = path => { const s = statfsSync(path); return s.bavail * s.bsiz
 async function main() {
   const { values: o, positionals: [command] } = parseArgs({ allowPositionals: true, options: {
     artifact: { type: 'string' }, sha: { type: 'string' }, sources: { type: 'string' }, home: { type: 'string' }, port: { type: 'string' },
-    start: { type: 'string' }, stop: { type: 'string' }, 'plugin-dir': { type: 'string' }, 'dry-run': { type: 'boolean' },
+    start: { type: 'string' }, stop: { type: 'string' }, 'key-file': { type: 'string' }, 'login-file': { type: 'string' }, 'plugin-dir': { type: 'string' }, 'dry-run': { type: 'boolean' },
   } });
   assert.ok(command === 'swap' || command === 'back', 'say swap or back');
   for (const name of ['home', 'port', 'start', 'stop']) assert.ok(o[name], `--${name} is needed`);
   assert.equal(resolve(o.home), process.env.HOME, 'run as the owner of --home');
   assert.ok(/^\d+$/.test(o.port) && Number(o.port) !== 3100, 'test copy only: live (port 3100) is not switched on (STA-562)');
+  assert.ok(Boolean(o['key-file']) !== Boolean(o['login-file']), 'give one of --key-file or --login-file, to try the pages signed in');
+  assert.ok(!o['login-file'] || Number(o.port) === 3200, 'a password sign-in is for the test copy on port 3200 only: use --key-file');
+  const signedIn = async () => answersSignedIn(`http://127.0.0.1:${o.port}`,
+    await boardAuthHeaders(o['key-file'] ?? o['login-file'], fetch, undefined, o['key-file'] ? 'key' : 'login'));
   const began = Date.now();
   const clock = () => `${((Date.now() - began) / 1000).toFixed(1)}s`;
   const installs = join(o.home, 'installs');
@@ -281,8 +328,16 @@ async function main() {
     assert.ok(existsSync(target), 'the previous version is gone');
   }
 
+  // Asked of the running version first.
+  const unwell = await checkedBefore(command, signedIn);
+  if (unwell) console.log(`${clock()} the version running now fails the signed-in check (${unwell}); going back`);
+
   const down = Date.now();
-  run(o.stop);
+  // A crashed board can make the stop script fail; that must not stop `back`.
+  try { run(o.stop); } catch (error) {
+    if (command !== 'back') throw error;
+    console.error(`stop failed, going back anyway: ${error.message}`);
+  }
   let backup;
   try {
     backup = backupData(o.home, o.sha ?? 'back');
@@ -292,7 +347,7 @@ async function main() {
     throw new Error(`data backup failed, so nothing was switched and the old version was started again: ${error.message}`);
   }
   try {
-    const seen = await switchOver({ use, record, previous: running, target, start: () => run(o.start), check: () => healthy(o.port, versionOf(target), 90) });
+    const seen = await switchOver({ use, record, previous: running, target, start: () => run(o.start), check: async () => `${await healthy(o.port, versionOf(target), 90)}; ${await checkedAfter(command, signedIn)}` });
     console.log(`${clock()} OK: ${versionOf(target)} is running (${seen}); down for ${((Date.now() - down) / 1000).toFixed(1)}s; previous version kept at ${running}`);
   } catch (error) {
     console.error(`${clock()} FAILED: ${error.message}. Going back to ${versionOf(running)}.`);
