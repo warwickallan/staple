@@ -132,7 +132,8 @@ test('jarvis sitrep: only public repos are read, the private ones are named as n
 
 test('jarvis sitrep: what can\'t be read is unknown, never nothing', async () => {
   const no = new Error('the board didn\'t answer'), dead = await told({ over: { '/agents/me': no, '/health': no }, copy: { merges: async () => { throw new Error('it is down'); } }, issue: async () => { throw new Error('GitHub\'s hourly limit is used up'); } });
-  assert.doesNotMatch(dead.text, /- None\./); assert.equal(dead.text.match(/- UNKNOWN: /g).length, 10); assert.match(dead.text, /hourly limit/);
+  assert.doesNotMatch(dead.text, /- None\./); assert.equal(dead.text.match(/- UNKNOWN: /g).length, 11);
+  assert.match(dead.text, /PROVED WHEN WARWICK NEXT USES IT\n- UNKNOWN:/); assert.match(dead.text, /hourly limit/);
   const half = await told({ copy: { merges: async (r) => { if (r === STAPLE) throw new Error('it is down'); return []; } } });
   assert.match(half.text, /NOT KNOWN: staple: it is down, so what merged there is unknown/);
 });
