@@ -842,10 +842,12 @@ export async function neverSeen({ board, cards, agents, issuesByRepo }) {
   }
   return found;
 }
-/** GH-614: cards closed before anyone was told about missing proof, which still have a finish point with none, and who holds each. Only for the daily list. */
+/** When brief.mjs first asked for proof lines (PR 436). A card closed before it was never asked for one. */
+const PROOF_ASKED = Date.parse('2026-12-25T14:14:34Z');
+/** GH-614: cards closed since proof lines began, but before anyone was told about missing ones, which still have a finish point with none, and who holds each. Only for the daily list. */
 export async function neverProved({ board, cards, agents, issuesByRepo, until }) {
   const found = [];
-  for (const c of cards.filter(x => x.status === 'done' && !(Date.parse(x.completedAt ?? '') >= Date.parse(until)))) if ((await missingOn({ board, issuesByRepo }, c, await board.comments(c.id)))?.length) found.push({ card: c.identifier, by: agents.find(a => a.id === c.assigneeAgentId)?.name ?? LEAD });
+  for (const c of cards.filter(x => x.status === 'done' && !(Date.parse(x.completedAt ?? '') < PROOF_ASKED) && !(Date.parse(x.completedAt ?? '') >= Date.parse(until)))) if ((await missingOn({ board, issuesByRepo }, c, await board.comments(c.id)))?.length) found.push({ card: c.identifier, by: agents.find(a => a.id === c.assigneeAgentId)?.name ?? 'no owner' });
   return found;
 }
 
