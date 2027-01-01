@@ -14,11 +14,15 @@ const SCOPE = new RegExp(`^${SUBJECT}, commit ([0-9a-f]{40}), (?:with Release \\
 const BOARD_SCOPE = new RegExp(`^${SUBJECT}, commit ([0-9a-f]{40}), goes on the live Staple board\\.(?:\\r?\\n|$)`);
 const ELSEWHERE = /^Already answered in (?:decision |the milestone Yes: line from (?:GPT|Crumpet)\b)/;
 const MILESTONE_YES = /^(GPT|Crumpet), (.+), (\d{4}-\d{2}-\d{2} \d{2}:\d{2}Z), for ([0-9a-f]{40})$/;
-const CONDITION = /\b(?:only|except|unless|provided|subject to|once|when|if|until|after|before|pending|not yet|tomorrow)\b/i;
+const CONDITION = /\b(?:only|except|unless|provided|subject to|once|when|if|until|after|before|pending|not yet|tomorrow|but|though|wait|till|later|not (?:tonight|today|now))\b/i;
 const RELEASE_STOP = /\b(?:(?:hold|stop|pause|defer|postpone|cancel|withdraw|revoke)\b[^.\n]*\b(?:release|hot fix|go live)|(?:not|never|don['’]t)\s+(?:go live|release|deploy))\b/i;
 const ABOUT_ASKING = /\b(?:approval links?|approv(?:e|ed) (?:something twice|it twice)|ask(?:ing)? (?:Warwick )?again|answer twice)\b/i;
 const refuse = reason => ({ reason });
 const sameRelease = (m, release) => m?.[1].toLowerCase() === (release.hotfix ? 'hot fix' : 'release') && Number(m[2]) === release.number;
+/** However it is written: "Release 14", "Release #14", "Releases 13 and 14", or only the commit. */
+const names = (text, release, sha) => text.toLowerCase().includes(sha)
+  || [...text.matchAll(/\b(?:releases?|hot ?fix(?:es)?)\s*(?:number\s*|no\.?\s*)?((?:#?\d+(?:\s*(?:,|and|or|&|to)\s*)?)+)/gi)]
+    .some(m => m[1].match(/\d+/g).map(Number).includes(release.number));
 const quote = words => JSON.stringify(hideKeys([words]).texts[0].slice(0, 240));
 
 export function releaseQuestion(release, sha) {
@@ -51,12 +55,11 @@ function milestoneYes(release, sha) {
   return { source: `the milestone Yes: line from ${who} at ${when}`, at };
 }
 
-function decisionScope(note, release) {
+function decisionScope(note, release, sha) {
   const body = `${note.words ?? ''}\n${note.covers ?? ''}`;
-  const subjects = `${note.question ?? ''}\n${body}`.matchAll(new RegExp(`\\b${SUBJECT}\\b`, 'gi'));
-  if (![...subjects].some(m => sameRelease(m, release))) return null;
+  if (!names(`${note.question ?? ''}\n${body}`, release, sha)) return null;
   if (note.kind === 'go live' || RELEASE_STOP.test(body)) return 'release';
-  if (ABOUT_ASKING.test(body)) return null;
+  if (ABOUT_ASKING.test(body) && !names(body, release, sha)) return null;
   return 'unclear';
 }
 
@@ -85,9 +88,9 @@ function chooseApproval(notes, release, sha, appYes, legacyYes, appRefusals) {
     return !Number.isFinite(at) || (DAY.test(n.date) ? at + 86_400_000 > newestYes : at >= newestYes);
   };
   const appNo = appRefusals.find(couldBeAtOrAfter);
-  if (appNo) return { reason: `the Staple App question ${appNo.id} was answered no`, blocks: true };
+  if (appNo) return { reason: `the Staple App question ${appNo.id} was answered no or passed back`, blocks: true };
   for (const note of active.filter(couldBeAtOrAfter)) {
-    const scope = decisionScope(note, release);
+    const scope = decisionScope(note, release, sha);
     if (scope === 'release' && note.answer === 'no') {
       const timing = Date.parse(note.date) >= newestYes ? '' : ' and does not say which came last';
       return { reason: `decision ${note.id} records a refusal for this release${timing}`, blocks: true };
@@ -136,6 +139,11 @@ export async function checkReleaseApproval(release, sha, { board, company, reque
     const result = judge(oldAnswer, asked);
     if (result?.answer !== 'rejected') return refuse('the board changed an earlier refusal while checking this release');
     appRefusals.push({ id: asked.id, date: oldAnswer.decidedAt });
+  }
+  // A later no counts whoever asked and however the question was worded.
+  for (const a of listed.filter(a => a.companyId === company && a.id !== latest?.id && ['rejected', 'revision_requested'].includes(a.status))) {
+    const words = `${a.payload?.title ?? ''}\n${(a.payload?.summary ?? '').split('\n')[0]}`;
+    if (names(words, release, sha)) appRefusals.push({ id: a.id, date: a.decidedAt });
   }
   const decision = chooseApproval(await decisions(), release, sha, appYes, milestoneYes(release, sha), appRefusals);
   if (decision.blocks) return refuse(decision.reason);

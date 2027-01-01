@@ -133,6 +133,55 @@ test('GH-619: a conditional decision is quoted and refused', async () => {
   assert.match((await fixture([question({ decisionNote: 'Decided via paired phone: test handset' })]).run()).source, /Staple App/);
 });
 
+test('GH-619: later App refusals count beyond the exact approval question', async t => {
+  for (const [name, fields] of [
+    ['asked by another seat', { requestedByAgentId: 'another-seat' }],
+    ['worded differently', { payload: { kind: 'release', title: 'Hold Release #13?', summary: 'Keep this off the live board.' } }],
+    ['about another commit of this release', { payload: releaseQuestion(release, old) }],
+    ['about the commit only', { payload: { kind: 'release', title: 'Hold this candidate?', summary: sha } }],
+    ['passed back on an older question', { status: 'revision_requested', createdAt: earlier }],
+  ]) {
+    await t.test(name, async () => {
+      const refusal = question({ id: 'later-refusal', status: 'rejected', createdAt: approvedAt, decidedAt: later, ...fields });
+      const yes = question({ createdAt: '2026-12-31T23:50:00.000Z' });
+      const candidate = fixture([yes, refusal], [note()]);
+      assert.match((await candidate.run()).reason, /later-refusal was answered no or passed back/);
+      assert.deepEqual(candidate.takenBack, []);
+      const earlierRefusal = { ...refusal, decidedAt: '2026-12-31T23:55:00.000Z' };
+      assert.match((await fixture([yes, earlierRefusal], [note()]).run()).source, /Warwick/);
+    });
+  }
+});
+
+test('GH-619: later register refusals count with different release references', async t => {
+  for (const [name, fields, expected] of [
+    ['the second release in a list', { question: 'May Releases 12 and 13 go live?' }, /records a refusal/],
+    ['a number with a hash', { question: 'May Release #13 go live?' }, /records a refusal/],
+    ['the commit only', { question: `May ${sha} go live?` }, /records a refusal/],
+    ['a direction to stop asking that names the release', {
+      kind: 'direction', question: 'Should this go live?', words: 'No to Release 13, and don’t ask again.',
+    }, /names this release but does not give a clear answer/],
+  ]) {
+    await t.test(name, async () => {
+      const laterNo = note({ id: 'later-register-refusal', answer: 'no', state: 'stands', date: later, covers: 'Keep this off live.', ...fields });
+      const candidate = fixture([question()], [laterNo]);
+      const result = await candidate.run();
+      assert.match(result.reason, /later-register-refusal/);
+      assert.match(result.reason, expected);
+      assert.deepEqual(candidate.takenBack, []);
+    });
+  }
+});
+
+test('GH-619: chat yes with a wait or a negated time is quoted and refused', async t => {
+  for (const words of ['Yes but wait till tonight', 'Yes, not tonight though']) {
+    await t.test(words, async () => {
+      const result = await fixture([question()], [note({ date: later, words })]).run();
+      assert.equal(result.reason, `decision ${note().id} contains words somebody must read: ${JSON.stringify(words)}`);
+    });
+  }
+});
+
 test('GH-619: the existing board client takes back the matching open question and leaves unrelated ones alone', async () => {
   const live = question({ status: 'pending' });
   const unrelated = question({ id: 'unrelated', status: 'pending', payload: releaseQuestion(release, old) });
