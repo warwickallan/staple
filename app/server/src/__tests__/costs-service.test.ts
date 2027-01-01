@@ -293,6 +293,24 @@ describe("cost routes", () => {
     expect(parseCostLimit({ limit: "25" })).toBe(25);
   });
 
+  it("gives what is left of the paid plans to a signed-in person in the company, and refuses an agent and an outsider", async () => {
+    const path = "/api/companies/company-1/costs/paid-plans";
+    vi.stubEnv("STAPLE_USAGE_DIR", "no-such-folder");
+    try {
+      const person = { type: "board", userId: "board-user", source: "session", isInstanceAdmin: false };
+      const seen = await request(createAppWithActor({ ...person, companyIds: ["company-1"] })).get(path);
+      expect(seen.status).toBe(200);
+      expect(seen.body.map((plan: any) => [plan.name, plan.remainingPercent])).toEqual([["Claude", null], ["OpenAI", null], ["Gemini", null], ["Grok", null]]);
+      const outsider = await request(createAppWithActor({ ...person, companyIds: ["company-2"] })).get(path);
+      expect(outsider.status).toBe(403);
+      const agent = await request(createAppWithActor({ type: "agent", agentId: "agent-1", companyId: "company-1", runId: "run-1" })).get(path);
+      expect(agent.status).toBe(403);
+      expect(agent.body).toMatchObject({ code: "board_access_required" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("rejects company budget updates for board users outside the company", async () => {
     const app = createAppWithActor({
       type: "board",

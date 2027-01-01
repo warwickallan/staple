@@ -12,6 +12,27 @@ export interface QuotaWindow {
   detail?: string | null;
 }
 
+/** What is left of one paid plan, from the figures saved on the server's own machine. */
+export interface PaidPlanUsage {
+  /** provider slug, e.g. "anthropic" */
+  provider: string;
+  /** the plan's name for people, e.g. "Claude" */
+  name: string;
+  /** percent still to use before the reset (0-100), null when there is no figure */
+  remainingPercent: number | null;
+  /** iso timestamp when the plan resets */
+  resetsAt: string | null;
+  /** iso timestamp when the figure was read from the provider */
+  checkedAt: string | null;
+  /** iso timestamp when the plan runs out at the last day's pace, null when it lasts until the reset or that is not known */
+  runsOutAt: string | null;
+  /** percent that will be left over at the reset at the last day's pace, null when it runs out first or that is not known */
+  leftAtResetPercent: number | null;
+  /** iso timestamps: when the reset date last moved before it was due, and the date it had until then */
+  resetMovedAt: string | null;
+  resetMovedFrom: string | null;
+}
+
 /** result for one provider from the quota-windows endpoint */
 export interface ProviderQuotaResult {
   /** provider slug, e.g. "anthropic", "openai" */

@@ -12,6 +12,7 @@ import type {
   FinanceByBiller,
   FinanceByKind,
   FinanceEvent,
+  PaidPlanUsage,
   ProviderQuotaResult,
 } from "@paperclipai/shared";
 import { api } from "./client";
@@ -54,6 +55,8 @@ export const costsApi = {
     api.get<FinanceEvent[]>(`/companies/${companyId}/costs/finance-events${dateParamsWithLimit(from, to, limit)}`),
   windowSpend: (companyId: string) =>
     api.get<CostWindowSpendRow[]>(`/companies/${companyId}/costs/window-spend`),
+  paidPlans: (companyId: string) =>
+    api.get<PaidPlanUsage[]>(`/companies/${companyId}/costs/paid-plans`),
   quotaWindows: (companyId: string) =>
     api.get<ProviderQuotaResult[]>(`/companies/${companyId}/costs/quota-windows`),
 };

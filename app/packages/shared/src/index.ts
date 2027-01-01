@@ -1852,6 +1852,7 @@ export type {
   ConnectionMethodDef,
   FieldDef,
   OAuthRedirectConstraints,
+  PaidPlanUsage,
   QuotaWindow,
   ProviderQuotaResult,
 } from "./types/index.js";
