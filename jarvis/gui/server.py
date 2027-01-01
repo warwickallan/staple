@@ -908,7 +908,7 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                     live_fallback_keys.add((role, unwrapped, ts))
         items: list[dict[str, Any]] = []   # in the order they were said; Hermes may keep the opening ones live too
         just_moved = False
-        line_at = 0   # just after the last message JARVIS only has a summary of
+        in_full: list[bool] = []   # for each item: does JARVIS still have it in full, or only a summary of it?
         seen_msg_keys: set[tuple[Any, ...]] = set()
         seen_tool_keys: set[tuple[Any, ...]] = set()
         pending_brain_sources: list[dict[str, str]] = []
@@ -940,8 +940,6 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 continue
             seen_msg_keys.add(m_key)
             in_live = (uid_str in live_uids) if uid_str else ((role, txt, ts) in live_fallback_keys or (int(act or 0) == 1 and int(cmp or 0) == 0))
-            if not in_live:
-                line_at = len(items) + 1
             if role == "user" and txt.startswith(MODEL_MARKER):   # Hermes's note to the brain, not something Warwick said
                 just_moved = True
                 continue
@@ -951,10 +949,12 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 if asked.get("role") == "user" and asked["text"] == txt:
                     if failed:
                         items.pop()
-                        line_at = min(line_at, len(items))
+                        in_full.pop()
+                    in_full[-1] = in_full[-1] or in_live   # either asking will do
                     just_moved, turn_answer = False, None
                     continue
             just_moved = False
+            in_full.append(in_live)
             if role == "user":
                 pending_brain_sources = []
                 pending_brain_names = []
@@ -976,7 +976,8 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                     item["stopped"] = True
                 turn_answer = item
             items.append(item)
-        if line_at:
+        if False in in_full:   # just after the last message shown that JARVIS only has a summary of
+            line_at = len(in_full) - in_full[::-1].index(False)
             items.insert(line_at, {"role": "note", "kind": "shorten", "text": _SHORTEN_DIVIDER_TEXT})
         if len(items) > limit:
             items = items[-limit:]
