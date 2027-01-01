@@ -177,6 +177,7 @@ function backupData(home, sha) {
   const members = ['.env', 'config.json', 'secrets', databaseDir.slice(instance.length + 1), 'data/storage'].filter(path => existsSync(join(instance, path)));
   const folder = join(home, 'backups');
   mkdirSync(folder, { recursive: true, mode: 0o700 });
+  chmodSync(folder, 0o700);   // the archive is private from the moment tar creates it
   const file = join(folder, `staple-swap-${sha}-${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}.tgz`);
   execFileSync('tar', ['-czf', file, '-C', instance, '--', ...members], { stdio: ['ignore', 'ignore', 'pipe'] });
   chmodSync(file, 0o600);
@@ -204,6 +205,18 @@ async function healthy(port, version, seconds) {
     await new Promise(done => setTimeout(done, 1000));
   }
   throw new Error(`health check did not pass within ${seconds} seconds (last: ${seen})`);
+}
+
+/**
+ * Switch to `target` and remember where `back` goes, but only once the new version has answered: a switch that fails
+ * must leave the earlier record as it was, or `back` refuses afterwards.
+ */
+export async function switchOver({ use, start, check, record, previous, target }) {
+  use(target);
+  start();
+  const seen = await check();
+  writeFileSync(record, `${JSON.stringify({ previous, now: target, at: new Date().toISOString() })}\n`, { mode: 0o600 });
+  return seen;
 }
 
 const run = script => execFileSync(script, [], { stdio: 'ignore' });
@@ -275,10 +288,7 @@ async function main() {
     throw new Error(`data backup failed, so nothing was switched and the old version was started again: ${error.message}`);
   }
   try {
-    use(target);
-    writeFileSync(record, `${JSON.stringify({ previous: running, now: target, at: new Date().toISOString() })}\n`, { mode: 0o600 });
-    run(o.start);
-    const seen = await healthy(o.port, versionOf(target), 90);
+    const seen = await switchOver({ use, record, previous: running, target, start: () => run(o.start), check: () => healthy(o.port, versionOf(target), 90) });
     console.log(`${clock()} OK: ${versionOf(target)} is running (${seen}); down for ${((Date.now() - down) / 1000).toFixed(1)}s; previous version kept at ${running}`);
   } catch (error) {
     console.error(`${clock()} FAILED: ${error.message}. Going back to ${versionOf(running)}.`);
