@@ -49,7 +49,7 @@ test('a PR is refused for each rule it breaks', () => {
     [{ issue: issue({ labels: ['type:tool', 'risk:high', 'ready-to-build'] }) }, /Way back/],
     [{ issue: issue({ labels: ['type:hotfix', 'risk:normal', 'ready-to-build'], milestone: ms() }) }, /sits in/],
   ];
-  for (const [o, re] of broken) has(prProblems(job(o)), re);
+  for (const [o, re] of broken) has(switchedOff(() => prProblems(job(o))), re);
 });
 
 test('the script sets the risk; a label raises it, only Warwick lowers it', () => {
@@ -139,17 +139,20 @@ test('the script says which route a change takes', () => {
   full(at([...SCREEN, 'app/package.json'], { comments: [say('Risk: low', 'warwickallan')] }), /package or lock file/);
 });
 const STANDING = { yes: 'Warwick, Staple App, 2027-01-02 09:00Z: "Yes"', tested: `Veritas, 2027-01-02 10:00Z, for ${SHA}` };
-const switchedOn = f => { const was = { ...quickRoute }; Object.assign(quickRoute, STANDING); try { return f(); } finally { Object.assign(quickRoute, was); } };
+const switched = (to, f) => { const was = { ...quickRoute }; Object.assign(quickRoute, to); try { return f(); } finally { Object.assign(quickRoute, was); } };
+const switchedOn = f => switched(STANDING, f), switchedOff = f => switched({ tested: null }, f);
 const going = (o = {}, m = {}) => quickProblems({ files: SCREEN, merged: [{ number: 5, files: SCREEN, route: 'quick', why: [], ...m }], ...o });
-test('the quick route is off, and while it is every change to live needs a release and its own yes, as before', () => {
-  assert.equal(quickRoute.tested, null, "changing this switches it on: it needs Veritas's pass of both halves on a test copy, and its own check");
-  assert.equal(quickOn({ ...quickRoute, tested: STANDING.tested }), true, "Warwick's yes is recorded, so only that pass is missing");
+test("the quick route is on, by Warwick's yes and Veritas's pass of both halves on a test copy", () => {
+  assert.deepEqual(quickRoute, { yes: "Warwick, Marley's chat, 2027-01-01 00:57Z: Yes", tested: 'Veritas, 2027-01-01 03:58Z, for 19528d8585227f518f5984ecfab28785bc591ec5' });
+  assert.equal(quickOn(), true);
+});
+test('while the quick route is off, every change to live needs a release and its own yes, as before', () => switchedOff(() => {
   assert.equal(quickOn(), false);
   has(going(), /^the quick route is off: /);
   has(prProblems(job({ files: SCREEN, issue: plain() })), /must be feature, upgrade or hotfix work in an open release/);
   has(ready({ merged: [{ number: 5, files: SCREEN, issue: 77, route: 'quick' }] }), /not on the list \(#77\)/);
   assert.match(rulesText(), /THE QUICK ROUTE \(OFF: /);
-});
+}));
 test('a permission change no file shows: the checker is asked about it on app work, and not on tools', () => {
   const asks = files => /does it loosen who can do what\?/.test(briefText({ pr: pr(), files, issue: plain() }));
   assert.equal(asks(SCREEN), true); assert.equal(asks(['scripts/a.mjs']), false);
@@ -658,7 +661,7 @@ test('GH-278: release and may-release both carry the disk refusal (real git, thi
   assert.match(rulesText(), /real free space[\s\S]*plus a 3 GB margin[\s\S]*never counted/);
 });
 
-test('GH-604: may-go-live reads the commits between live and the new one (a real, throwaway git repo)', () => {
+test('GH-604: may-go-live reads the commits between live and the new one (a real, throwaway git repo)', () => switchedOff(() => {
   const dir = mkdtempSync(join(tmpdir(), 'go-live-')), was = process.cwd(), file = 'app/ui/src/a.tsx';
   const git = (...a) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t.local', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8' }).trim();
   const commit = (s, f) => { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), s); git('add', '-A'); git('commit', '-qm', s); return git('rev-parse', 'HEAD'); };
@@ -687,7 +690,7 @@ test('GH-604: may-go-live reads the commits between live and the new one (a real
     assert.match(run(['may-go-live', hidden, '--live', live]).text, /changes a package or lock file: app\/package\.json/, 'what really changed counts, not only what the PRs list');
     for (const bad of [['may-go-live', now], ['may-go-live', now, '--live', live, '--testcopy'], ['may-go-live', now, '--live', live, '--test-copy', 'x'], ['may-go-live', now.slice(0, 8), '--live', live], ['may-go-live', now, '--live', 'abc']]) assert.match(run(bad).text, /usage: may-go-live/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}));
 
 // ---- GH-282: dispatch shows merged PRs and Done-when before handing out work ---------------------------------
 test('GH-282: dispatch allows fresh issues, refuses closed/parked/already-merged without --gap, allows with --gap, and handles brain#N', () => {
