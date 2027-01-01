@@ -117,6 +117,19 @@ test('a board without this yet, or one that refuses, is an error and never "noth
   await assert.rejects(board(200, { companyId: 'co' }).waiting(), /no list/);
 });
 
+test('an ordinary question is marked only when asked for, in one way', () => {
+  const flags = more => ({ card: 'STA-1', question: 'Blue or green?', choice: ['Blue', 'Green'], pick: '1', because: 'It is in the shed.', ...more });
+  assert.equal('ordinary' in questionFrom(flags()), false);
+  assert.equal(questionFrom(flags({ ordinary: 'yes' })).ordinary, true);
+  for (const bad of ['no', 'true', '']) assert.throws(() => questionFrom(flags({ ordinary: bad })), /--ordinary/);
+});
+
+test('the asker is told which screen an answer came through, and nothing extra when it came from the phone', () => {
+  const via = answered(); via.answer.through = "JARVIS's screen";
+  assert.ok(messageFor(via).startsWith("@BeastLLM the board recorded an answer to your question on STA-1 (display name: Warwick), through JARVIS's screen.\n"));
+  assert.ok(messageFor(answered()).startsWith('@BeastLLM the board recorded an answer to your question on STA-1 (display name: Warwick).\n'));
+});
+
 // GH-504: passed back.
 const passed = (over = {}) => q({ state: 'closed', passedBack: true, why: 'wtf you talking about lol', closedAt: iso(T0), ...over });
 const approval = (over = {}) => passed({ id: 'a1', approval: true, card: 'STA-2', question: 'May I switch it on?', ...over });

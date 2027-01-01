@@ -14,6 +14,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { Identity } from "../components/Identity";
 import { approvalLabel, typeIcon, defaultTypeIcon, ApprovalPayloadRenderer } from "../components/ApprovalPayload";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { PairedDeviceSwitch } from "../components/PairedDeviceSwitch";
 import { PassBackButton } from "../components/PassBack";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -246,6 +247,9 @@ export function ApprovalDetail() {
           )}
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
+        {approval.status === "approved" && payload.kind === "phone_pair" && typeof payload.deviceId === "string" && (
+          <PairedDeviceSwitch deviceId={payload.deviceId} />
+        )}
         {linkedIssues && linkedIssues.length > 0 && (
           <div className="pt-2 border-t border-border/60">
             <p className="text-xs text-muted-foreground mb-1.5">Linked Tasks</p>

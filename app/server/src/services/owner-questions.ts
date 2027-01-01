@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { activityLog, agents, authUsers, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import {
   isUuidLike,
@@ -36,6 +36,8 @@ export const askOwnerSchema = z
     pick: z.number().int().min(1).max(4),
     because: z.string().trim().min(8).max(600),
     neededBy: z.string().datetime({ offset: true }).nullable().optional(),
+    /** Can be undone and needs no fingerprint, so an answer screen may save it. Never spending, deleting, a release, or access. */
+    ordinary: z.literal(true).optional(),
     /** Questions like this one that the asker has been shown and still means to ask past. */
     seen: z.array(z.string().guid()).max(50).optional(),
     /** GH-504: the passed-back question this asks again, when the new words are too different to tell. */
@@ -92,6 +94,10 @@ function readRows(db: Db, where: SQL | undefined, order: SQL[], limit: number) {
     .limit(limit);
 }
 
+/** Written with an answer given on an answer screen, so the card and the asker both see where it came from. */
+const throughNote = (screen: string) => `Saved through ${screen}.`;
+const THROUGH = /^Saved through (.+)\.$/s;
+
 const isOwnerQuestion = sql<boolean>`${issueThreadInteractions.payload}->'ownerQuestion' is not null`;
 const cardIsOpen = sql<boolean>`${issues.status} not in ('done', 'cancelled')`;
 const cardClosed = (row: Row) => row.cardStatus === "done" || row.cardStatus === "cancelled";
@@ -146,9 +152,10 @@ function read(row: Row) {
   return { payload, questionId: question?.id ?? "", question: text, because, neededBy, choices, wording, canAnswer, ownWords: question?.allowOther !== false };
 }
 
-function answerOf(row: Row): { choice: string | null; words: string; at: string; by: string | null } | null {
+function answerOf(row: Row): { choice: string | null; words: string; at: string; by: string | null; through: string | null } | null {
   if (row.interaction.status !== "answered" || !row.interaction.resolvedByUserId || !row.interaction.resolvedAt) return null;
-  const given = (row.interaction.result as AskUserQuestionsResult | null)?.answers[0];
+  const result = row.interaction.result as AskUserQuestionsResult | null;
+  const given = result?.answers[0];
   if (!given) return null;
   const choice = shown(row).choices.find((option) => given.optionIds.includes(option.id)) ?? null;
   return {
@@ -156,6 +163,7 @@ function answerOf(row: Row): { choice: string | null; words: string; at: string;
     words: given.otherText ?? choice?.label ?? "",
     at: row.interaction.resolvedAt.toISOString(),
     by: row.answeredBy,
+    through: THROUGH.exec(result?.summaryMarkdown ?? "")?.[1] ?? null,
   };
 }
 
@@ -176,6 +184,10 @@ function stateOf(row: Row): { state: "open" | "answered" | "closed"; why: string
   if (result?.outcome === "issue_closed") return { state: "closed", why: "Its card was finished before anyone answered." };
   return { state: "closed", why: result?.reason ?? "It was closed without an answer." };
 }
+
+/** Marked so by its asker, and on a card anyone on the board may read. A question nobody marked is not ordinary. */
+const isOrdinary = (row: Row) =>
+  row.visibility !== "private" && (row.interaction.payload as AskUserQuestionsPayload).ownerQuestion?.ordinary === true;
 
 const withdrawnByAsker = (row: Row) =>
   row.interaction.resolvedByAgentId !== null && row.interaction.resolvedByAgentId === row.interaction.createdByAgentId;
@@ -206,7 +218,7 @@ export function ownerQuestionService(db: Db) {
   }
 
   const view = (row: Row, acted: Map<string, { at: string; did: string }>) => {
-    const { question, because, neededBy, choices } = shown(row);
+    const { question, because, neededBy, choices, wording } = shown(row);
     const { state, why } = stateOf(row);
     return {
       id: row.interaction.id,
@@ -218,7 +230,10 @@ export function ownerQuestionService(db: Db) {
       question,
       because,
       choices,
+      /** Sent back with an answer, so it only counts against these exact words. */
+      wording,
       neededBy,
+      ordinary: isOrdinary(row),
       askedAt: row.interaction.createdAt.toISOString(),
       state,
       why,
@@ -381,6 +396,7 @@ export function ownerQuestionService(db: Db) {
             ownerQuestion: {
               because: input.because,
               neededBy: input.neededBy ?? null,
+              ...(input.ordinary ? { ordinary: true as const } : {}),
               ...(before
                 ? {
                     passedBack: {
@@ -462,22 +478,31 @@ export function ownerQuestionService(db: Db) {
       return { row, done: false };
     },
 
-    /** One answer, saved once, against exactly the wording the person saw. */
+    /** One answer, saved once, against exactly the wording the person saw. An answer screen, named in `screen`, may save only an ordinary one. */
     async answer(
       companyId: string,
       owner: AuthorizationActor & { userId: string },
       input: { id: string; wording: string; choice?: string; words?: string },
+      screen?: string,
     ) {
       if (!isUuidLike(input.id)) throw badRequest("id must be a valid question id");
       if ((input.choice === undefined) === (input.words === undefined)) throw badRequest("Send one choice, or your own words");
       if (input.words !== undefined && !input.words.trim()) throw badRequest("Your own words can't be empty");
       const [row] = await readRows(
         db,
-        and(eq(issueThreadInteractions.id, input.id), await answerable(companyId, owner, true)),
+        and(
+          eq(issueThreadInteractions.id, input.id),
+          await answerable(companyId, owner, true),
+          // To a screen, a private card's question is one that isn't there: the same reply, from the same reading.
+          screen === undefined ? undefined : ne(issues.visibility, "private"),
+        ),
         [asc(issueThreadInteractions.createdAt)],
         1,
       );
       if (!row) throw notFound("Question not found");
+      if (screen !== undefined && !isOrdinary(row)) {
+        throw forbidden("This one has to be answered in the Staple App, so nothing was saved", { code: "question_not_ordinary" });
+      }
       const now = shown(row);
       const same = now.wording === input.wording;
       const already = answerOf(row);
@@ -501,6 +526,7 @@ export function ownerQuestionService(db: Db) {
               ? { questionId: now.questionId, optionIds: [], otherText: input.words }
               : { questionId: now.questionId, optionIds: [input.choice!] },
           ],
+          ...(screen !== undefined ? { summaryMarkdown: throughNote(screen) } : {}),
         },
         { userId: owner.userId },
       );

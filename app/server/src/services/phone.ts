@@ -160,6 +160,13 @@ function buildBoardUrl(baseUrl: string | null, prefix: string, relativePath: str
   return `${baseUrl.replace(/\/+$/, "")}${path}`;
 }
 
+/**
+ * GH-409: an answer screen is a paired browser whose key can save an answer to an ordinary question and do nothing else.
+ * Neither key column holds a usable key for it, so the feed and decide checks refuse it, in a server older than this one too.
+ */
+const ANSWERS_ONLY = "answers-only";
+const isAnswerScreen = (device: typeof phoneDevices.$inferSelect) => device.decideKey === ANSWERS_ONLY;
+
 export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
   const approvalsSvc = approvalService(db);
   const questionsSvc = ownerQuestionService(db);
@@ -202,7 +209,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
   async function pair(input: {
     deviceName: unknown;
     publicKey: unknown;
-    decideKey: unknown;
+    /** Left out for an answer screen. */
+    decideKey?: unknown;
+    answersOnly?: boolean;
   }): Promise<{
     deviceId: string;
     status: "pending";
@@ -221,11 +230,11 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     if (!feedKey) {
       throw badRequest("publicKey must be a valid base64-encoded EC P-256 SubjectPublicKeyInfo DER key");
     }
-    const decideKey = parseP256PublicKey(input.decideKey);
+    const decideKey = input.answersOnly ? { canonicalBase64: ANSWERS_ONLY, fingerprint: ANSWERS_ONLY, spkiDer: null } : parseP256PublicKey(input.decideKey);
     if (!decideKey) {
       throw badRequest("decideKey must be a valid base64-encoded EC P-256 SubjectPublicKeyInfo DER key");
     }
-    if (Buffer.compare(feedKey.spkiDer, decideKey.spkiDer) === 0) {
+    if (decideKey.spkiDer && Buffer.compare(feedKey.spkiDer, decideKey.spkiDer) === 0) {
       throw badRequest("decideKey must be a different key from publicKey");
     }
 
@@ -255,11 +264,15 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
       status: "pending",
       payload: {
         kind: "phone_pair",
-        title: "Pair this phone?",
-        summary:
-          `Pair "${trimmedName}". Confirm both key fingerprints match the app before approving.\n` +
-          `Phone key: ${feedKey.fingerprint}\n` +
-          `Fingerprint key: ${decideKey.fingerprint}`,
+        title: input.answersOnly ? "Let this screen save your answers?" : "Pair this phone?",
+        summary: input.answersOnly
+          ? `"${trimmedName}" could save the answers you press there, to ordinary questions only. It could never approve anything. ` +
+            `Anyone using that browser while it's open could press for you. Confirm its key matches before approving.\n` +
+            `Screen key: ${feedKey.fingerprint}`
+          : `Pair "${trimmedName}". Confirm both key fingerprints match the app before approving.\n` +
+            `Phone key: ${feedKey.fingerprint}\n` +
+            `Fingerprint key: ${decideKey.fingerprint}`,
+        ...(input.answersOnly ? { answersOnly: true } : {}),
         deviceId,
         deviceName: trimmedName,
         publicKeyFingerprint: feedKey.fingerprint,
@@ -276,7 +289,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
       companyId,
       approvalId: approval.id,
       deviceName: trimmedName,
-      publicKey: feedKey.canonicalBase64,
+      publicKey: input.answersOnly ? `${ANSWERS_ONLY}:${feedKey.canonicalBase64}` : feedKey.canonicalBase64,
       publicKeyFingerprint: feedKey.fingerprint,
       decideKey: decideKey.canonicalBase64,
       decideKeyFingerprint: decideKey.fingerprint,
@@ -302,7 +315,7 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     method: string;
     pathWithQuery: string;
     rawBody: Buffer;
-    keyKind: "feed" | "decide";
+    keyKind: "feed" | "decide" | "answer";
   }): Promise<AuthenticatedPhoneDevice> {
     if (typeof input.deviceId !== "string" || !isUuidLike(input.deviceId.trim())) {
       throw unauthorized("Missing or invalid X-Staple-Device header");
@@ -325,7 +338,12 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
       throw unauthorized("Unknown phone device");
     }
     if (device.revokedAt !== null) {
-      throw forbidden("Phone device has been revoked");
+      throw isAnswerScreen(device)
+        ? forbidden("This screen was switched off on the board, so nothing was saved", { code: "screen_switched_off" })
+        : forbidden("Phone device has been revoked");
+    }
+    if (isAnswerScreen(device) !== (input.keyKind === "answer")) {
+      throw forbidden(isAnswerScreen(device) ? "This screen can only save answers to ordinary questions" : "This is for answer screens only");
     }
     if (!device.approvalId) {
       throw forbidden("Phone device pairing approval is missing");
@@ -370,10 +388,17 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     if (!ownerUserId) {
       throw forbidden("Phone device has no approving user");
     }
+    // A screen also counts only if its request said it was one, and the name on the yes is a person's.
+    if (isAnswerScreen(device) && (asked.answersOnly !== true || ownerUserId === "local-board" || ownerUserId === "board")) {
+      throw forbidden("A person signed in to the board has to approve this screen");
+    }
 
     // Verify strictly against the key designated for this endpoint:
-    // publicKey for /feed, decideKey for /decide.
-    const keyBase64 = input.keyKind === "decide" ? device.decideKey : device.publicKey;
+    // publicKey for /feed, decideKey for /decide, and an answer screen's only key for /screen/answer.
+    const keyBase64 =
+      input.keyKind === "decide" ? device.decideKey
+      : input.keyKind === "answer" ? device.publicKey.slice(ANSWERS_ONLY.length + 1)
+      : device.publicKey;
     const valid = verifyPhoneRequestSignature({
       publicKeyBase64: keyBase64,
       signatureBase64: input.signatureHeader,
@@ -773,7 +798,12 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     answer: { id: string; wording: string; choice?: string; words?: string };
   }) {
     await assertOwnerCanDecide(input.device.companyId, input.ownerUserId);
-    return questionsSvc.answer(input.device.companyId, ownerActor(input.device.companyId, input.ownerUserId), input.answer);
+    return questionsSvc.answer(
+      input.device.companyId,
+      ownerActor(input.device.companyId, input.ownerUserId),
+      input.answer,
+      isAnswerScreen(input.device) ? input.device.deviceName : undefined,
+    );
   }
 
   async function getDeviceById(deviceId: string) {

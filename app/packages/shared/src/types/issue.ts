@@ -1502,6 +1502,7 @@ export interface AskUserQuestionsPayload {
   ownerQuestion?: {
     because: string;
     neededBy?: string | null;
+    ordinary?: true;
     /** The question this one asks again in new words, after it was passed back (GH-504). */
     passedBack?: { id: string; at: string; reason: string | null };
   };

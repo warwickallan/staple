@@ -1470,6 +1470,8 @@ const PUBLIC_OPERATIONS = new Set([
   "GET /api/phone/feed",
   "POST /api/phone/decide",
   "POST /api/phone/answer",
+  "POST /api/phone/screen/pair",
+  "POST /api/phone/screen/answer",
   "POST /api/phone/pass-back",
   "GET /mcp/gateways/{gatewayPublicId}",
   "POST /mcp/gateways/{gatewayPublicId}",
@@ -1555,6 +1557,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
+  "GET /api/phone/device/{deviceId}",
   "DELETE /api/phone/device/{deviceId}",
   "POST /api/issues/{id}/interactions/{interactionId}/dismiss",
   // Cancelling a question is board-only (routes/issues.ts rejects agent actors). Withdraw is not listed here: its
@@ -1774,6 +1777,7 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/join-requests/{requestId}/claim-api-key",
   // Paired-phone API (private network only; feed/decide require ECDSA P-256 device signatures).
   "POST /api/phone/pair",
+  "POST /api/phone/screen/pair",
   "GET /api/phone/feed",
   "POST /api/phone/decide",
   "POST /api/admin/users/{userId}/promote-instance-admin",
@@ -7054,6 +7058,65 @@ registry.registerPath({
   summary: "Withdraw a question to the owner (only the agent who asked)",
   request: { params: z.object({ id: z.string(), questionId: z.string() }), body: jsonBody(withdrawOwnerQuestionSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/phone/screen/pair",
+  tags: ["approvals"],
+  summary: "Ask to let a browser save answers to ordinary questions",
+  description:
+    "Private network only. Registers one EC P-256 key (base64 SPKI DER) and creates a pending board approval showing its fingerprint. Once approved, the key can only call /api/phone/screen/answer.",
+  request: { body: jsonBody(z.object({ screenName: z.string().min(1).max(100), publicKey: z.string().min(1) }).strict()) },
+  responses: {
+    201: r.ok(z.object({ deviceId: z.string(), status: z.literal("pending") })),
+    400: r.badRequest,
+    403: r.forbidden,
+    413: r.payloadTooLarge,
+    415: r.unsupportedMediaType,
+    429: r.tooManyRequests,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/phone/screen/answer",
+  tags: ["approvals"],
+  summary: "Save an answer pressed on an approved answer screen",
+  description:
+    "Private network only. Signed with the screen's own key, in the same way as /api/phone/answer. Takes one of the choices, never free text. A question its asker didn't mark as ordinary is refused with 403, and nothing is saved.",
+  request: {
+    headers: phoneSignatureHeadersSchema,
+    body: jsonBody(
+      z.object({ id: z.string(), wording: z.string().regex(/^[a-f0-9]{64}$/), choice: z.string().min(1).max(160) }).strict(),
+    ),
+  },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    413: r.payloadTooLarge,
+    415: r.unsupportedMediaType,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/phone/device/{deviceId}",
+  tags: ["approvals"],
+  summary: "See whether a paired phone or answer screen is still on",
+  description: "Board-only and private network only.",
+  request: { params: z.object({ deviceId: z.string() }) },
+  responses: {
+    200: r.ok(z.object({ deviceId: z.string(), name: z.string(), lastSeenAt: z.string().nullable(), revokedAt: z.string().nullable() })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
 });
 
 registry.registerPath({
