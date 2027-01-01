@@ -85,6 +85,7 @@ test('GH-604: live is known by its port however it is typed, by its home folder,
     for (const port of ['3100', '03100', 3100]) assert.equal(isLive({ home: copy, port }), true, String(port));
     assert.equal(isLive({ home: live, port: '3200' }), true, "live's own home with the wrong port");
     assert.equal(isLive({ home: '/home/paperclip', port: '3200' }), true);
+    assert.equal(isLive({ home: copy, port: '3200' }, copy), true, "live's home is live whatever its settings say");
     for (const [name, config] of [['none'], ['broken', '{'], ['silent', '{}'], ['empty', '{"server":{"port":null}}']]) assert.equal(isLive({ home: homeOn(root, name, config), port: '3200' }), true, `${name}: not known is not a test copy`);
     const script = fileURLToPath(new URL('./staple-swap.mjs', import.meta.url));
     for (const command of ['swap', 'back']) for (const [home, port, said] of [[live, '3200', /this is live/], [copy, '03100', /this is live/], [copy, '3200', /pc/]]) {

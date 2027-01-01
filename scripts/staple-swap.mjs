@@ -215,9 +215,9 @@ async function healthy(port, version, seconds) {
 
 /** GH-604: is this live? The one answer every check here uses. Any sign of live is enough: its port, its home folder, or the port in that home's own settings.
  *  Settings that can't be read count as live too, so a mistyped port or folder is refused and never taken for a test copy. */
-export function isLive({ home, port }) {
+export function isLive({ home, port }, liveHome = '/home/paperclip') {
   const real = path => { try { return realpathSync(path); } catch { return resolve(path); } };
-  if (Number(port) === 3100 || real(home) === real('/home/paperclip')) return true;
+  if (Number(port) === 3100 || real(home) === real(liveHome)) return true;
   try { const set = Number(JSON.parse(readFileSync(join(home, '.paperclip', 'instances', 'default', 'config.json'), 'utf8')).server.port); return !(set > 0) || set === 3100; } catch { return true; }
 }
 
