@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
-import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, heldBack, inApp, issueProblems, modelFamily, prProblems, liveAt, quickOn, quickProblems, quickRoute, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, heldBack, inApp, issueProblems, modelFamily, prProblems, liveAt, quickOn, quickProblems, quickRoute, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, shipsWords, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, switchOnProblems, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
@@ -102,6 +102,21 @@ test('a release is ready only when finished, tested, on the list and not too soo
   assert.deepEqual(ready({ today: '2026-12-02' }), [], 'no wait between releases');
   has(ready({ milestone: ms({ description: `Purpose: p\nTested: Mack, 2026-12-30 10:00Z, for ${OLD}` }) }), /no pass on the test copy/);
   has(ready({ milestone: ms({ description: `${ms().description}\nOn hold: Warwick, 16 Dec` }) }), /on hold: Warwick/);
+});
+
+// GH-604: skills and agents' instructions are copied into the build as they are, so changing one changes the app.
+test('words that ship in the build are an app change, and an ordinary page is not', () => {
+  const ships = ['app/skills/agentmail/SKILL.md', 'app/server/src/onboarding-assets/ceo/AGENTS.md', 'app/server/src/services/scripts/v9/instructions.md'];
+  const pages = ['app/doc/x.md', 'app/README.md', 'app/skills-releases/paperclip/v0/SKILL.md', 'app/packages/db/README.md', 'app/server/src/modules/README.md', 'app/.agents/skills/a/SKILL.md', 'docs/skills/x.md', 'skills/bank/SKILL.md'];
+  for (const f of ships) {
+    assert.deepEqual([shipsWords(f), inApp(f), wordsOnly([f])], [true, true, false], f);
+    const r = routeOf({ files: [f], issue: feature({ milestone: null }) });
+    assert.equal(r.route, 'full');
+    has(r.why, /^changes a skill or instructions that ship in the build/);
+    has(prProblems({ pr: { title: 't', body: 'b' }, files: [f], issue: null }), /names no issue/);
+  }
+  for (const f of pages) assert.deepEqual([shipsWords(f), inApp(f), wordsOnly([f])], [false, false, true], f);
+  assert.equal(wordsOnly([...pages, ships[0]]), false, 'one that ships is enough');
 });
 
 // GH-604: an ordinary card goes live in no release; the script says which cards are ordinary.

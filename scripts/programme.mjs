@@ -496,8 +496,12 @@ export function releaseProblems(milestone, issues) {
   return [...out, ...issues.flatMap(issueProblems)];
 }
 
-export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f));
-export const inApp = f => f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f);
+// Words that ship: skills, agents' instructions and the like are copied into the build as they are, so changing one changes the app. The list is from
+// what the built packages hold, and the quick install (staple-swap.mjs) uses this same one. Every other page, and each package's own README, is only words.
+const SHIPS = /^app\/(skills|server\/src\/(onboarding-assets|built-ins|services\/scripts)|ui\/public|packages\/((skills|teams)-catalog\/catalog|adapters\/[^/]+\/skills))\/.*\.md$|^app\/packages\/shared\/src\/cliplab\/PROVENANCE\.md$/i;
+export const shipsWords = f => SHIPS.test(f);
+export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f) && !shipsWords(f));
+export const inApp = f => shipsWords(f) || (f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f));
 
 // GH-604: the quick route is OFF until both of these are recorded here, by a PR like any other change to these rules:
 //   yes:    Warwick's standing yes, "Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>"
@@ -516,6 +520,7 @@ function fullReasons(files) {
   const app = files.filter(inApp), why = [], some = (list, what) => { if (list.length) why.push(`${what}: ${list.slice(0, 3).join(', ')}${list.length > 3 ? ` and ${list.length - 3} more` : ''}`); };
   some(app.filter(f => DATABASE.test(f)), 'changes the database');
   some(app.filter(f => PACKAGES.test(f)), 'changes a package or lock file');
+  some(app.filter(shipsWords), "changes a skill or instructions that ship in the build, which the quick install doesn't place");
   some(app.filter(f => !DATABASE.test(f) && GUARDED.some(re => re.test(f))), 'changes a guarded file');
   return why;
 }
