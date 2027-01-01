@@ -247,7 +247,9 @@ describe("write-path membership checks (viewer / inactive)", () => {
       );
 
       expect(res.status).toBe(200);
-      expect(mockGoalService.update).toHaveBeenCalledWith(goalId, { title: "New title" });
+      expect(mockGoalService.update).toHaveBeenCalledWith(goalId, { title: "New title" },
+        // Staple (GH-14): who is changing the goal goes with the change.
+        expect.objectContaining({ actorType: "board" }));
     });
   });
 });

@@ -419,6 +419,38 @@ describe.skipIf(!support.supported)("one automatic follow-up per event wake", ()
     expect((await card(f)).status).toBe("in_progress");
   });
 
+  // GH-631: the start gate cancels a continuation when the task's own summary says to wait for a review. It never ran.
+  const parkedRun = (f: Fixture, minutes: number) => endedRun(f, minutes,
+    { wakeReason: "issue_continuation_needed", retryReason: "issue_continuation_needed" },
+    { status: "cancelled", startedAt: null, errorCode: "issue_continuation_waiting_on_review" });
+
+  it("gives a task parked for a review that nobody was asked for one repair run, then tells a person", async () => {
+    const f = await fixture();
+    await endedRun(f, 60, { wakeReason: "issue_commented" });
+    await parkedRun(f, 40);
+    expect(await f.recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId }))
+      .toMatchObject({ dispositionRepairRequeued: 1, escalated: 0 });
+    const queued = (await db.select().from(heartbeatRuns)).filter(run => run.status === "queued");
+    expect(queued).toMatchObject([{ contextSnapshot: { retryReason: "issue_disposition_repair", dispositionRepairAttempt: 1 } }]);
+    await db.update(heartbeatRuns).set({ status: "succeeded", createdAt: ago(30), startedAt: ago(30), finishedAt: ago(30) })
+      .where(eq(heartbeatRuns.id, queued[0]!.id));
+    await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, queued[0]!.wakeupRequestId!));
+
+    expect(await f.recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId })).toMatchObject({ escalated: 1 });
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active")).toMatchObject([{ ownerType: "board" }]);
+    expect((await db.select().from(issueComments)).filter(comment => comment.authorType === "system")).toHaveLength(1);
+    expect((await db.select().from(heartbeatRuns)).filter(run => run.status === "queued")).toHaveLength(0);
+  });
+
+  it("tells a person at once when a parked task's agent can't be woken", async () => {
+    const f = await fixture();
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } }).where(eq(agents.id, f.agentId));
+    await parkedRun(f, 40);
+    expect(await f.recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId })).toMatchObject({ escalated: 1 });
+    expect(await card(f)).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId });
+    expect((await db.select().from(issueRecoveryActions)).filter(action => action.status === "active")).toMatchObject([{ ownerType: "board" }]);
+  });
+
   it("does not give a follow-up its own comment or failure retry", async () => {
     const f = await fixture();
     const retryQueuedAt = new Date();

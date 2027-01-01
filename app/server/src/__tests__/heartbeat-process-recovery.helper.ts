@@ -1477,6 +1477,30 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     return { companyId, agentId };
   }
 
+  // Staple (GH-9, GH-379): a follow-up that ended without moving its task gets no second follow-up here. The assigned-work
+  // sweep gives the task one more run, and when that one doesn't move it either, stops and tells a person.
+  async function expectOneMoreRunThenPerson(heartbeat: ReturnType<typeof heartbeatService>,
+    input: { companyId: string; agentId: string; issueId: string }) {
+    const { companyId, agentId, issueId } = input;
+    const hourPasses = async () => {
+      await heartbeat.drainActiveRunExecutions();
+      await db.execute(sql`update heartbeat_runs set created_at = created_at - interval '1 hour', updated_at = updated_at - interval '1 hour',
+        started_at = started_at - interval '1 hour', finished_at = finished_at - interval '1 hour' where company_id = ${companyId}`);
+      await db.execute(sql`update activity_log set created_at = created_at - interval '1 hour' where company_id = ${companyId}`);
+    };
+    await hourPasses();
+    const before = new Set((await selectRecoveryRunsByAgent(agentId)).map(run => run.id));
+    const added = async () => (await selectRecoveryRunsByAgent(agentId)).filter(run => !before.has(run.id));
+    expect(await heartbeat.checkAssignedWorkInvariant({ companyId, issueId })).toMatchObject({ outcome: "repaired" });
+    await hourPasses();
+    expect((await added()).map(run => [run.status, run.contextSnapshot?.source])).toEqual([["succeeded", "issue.assigned_work_invariant"]]);
+
+    expect(await heartbeat.checkAssignedWorkInvariant({ companyId, issueId })).toMatchObject({ outcome: "handed_to_person" });
+    expect(await added()).toHaveLength(1);
+    expect(await selectRecoveryIssueById(issueId)).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
+    expect((await selectRecoveryActionsForIssue(issueId)).filter(action => action.status === "active")).toMatchObject([{ ownerType: "board" }]);
+  }
+
   async function expectSourceScopedStrandedRecoveryAction(input: {
     companyId: string;
     agentId: string;
@@ -6391,26 +6415,25 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     it("waits for the provider without a Retry, and offers a working Retry only after the 30-minute ceiling", async () => {
       const { companyId, agentId, issueId } = await seedQueuedIssueRunFixture();
-      const lease = failLeaseAcquisition(5);
+      const lease = failLeaseAcquisition(4);
       try {
         const heartbeat = heartbeatService(db);
         await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
         await promoteLatestScheduledRetry(heartbeat, agentId);
-        await promoteLatestScheduledRetry(heartbeat, agentId);
 
+        // Staple (GH-9): one quick retry, not two, and then the same wait.
         const fastRetriesSpent = await runsFor(agentId);
         expect(fastRetriesSpent.map(run => [run.status, run.errorCode, run.scheduledRetryReason])).toEqual([
           ["failed", "environment_provider_unavailable", null],
           ["failed", "environment_provider_unavailable", "transient_failure"],
-          ["failed", "environment_provider_unavailable", "transient_failure"],
           ["scheduled_retry", null, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON],
         ]);
-        expect(fastRetriesSpent[3]).toMatchObject({ scheduledRetryAttempt: 1 });
-        expect(fastRetriesSpent[3]!.scheduledRetryAt!.getTime() - fastRetriesSpent[3]!.createdAt.getTime())
+        expect(fastRetriesSpent[2]).toMatchObject({ scheduledRetryAttempt: 1 });
+        expect(fastRetriesSpent[2]!.scheduledRetryAt!.getTime() - fastRetriesSpent[2]!.createdAt.getTime())
           .toBeGreaterThanOrEqual(ENVIRONMENT_PROVIDER_WAIT.delaysMs[0] - 1_000);
         const [waiting] = await db.select().from(issues).where(eq(issues.id, issueId));
-        expect(waiting).toMatchObject({ status: "in_progress", executionRunId: fastRetriesSpent[3]!.id });
+        expect(waiting).toMatchObject({ status: "in_progress", executionRunId: fastRetriesSpent[2]!.id });
         expect(await taskInterruptionPresentation(db, waiting!)).toMatchObject({ state: "working", responsibility: "system",
           canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
             message: expect.stringMatching(/^Waiting for .+ to come back\. Paperclip continues this task automatically when it does\.$/) } });
@@ -6430,8 +6453,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
         const exhausted = await runsFor(agentId);
         expect(exhausted.map(run => [run.status, run.errorCode])).toEqual(
-          Array(5).fill(["failed", "environment_provider_unavailable"]));
-        expect(lease.acquisitions.refused).toBe(5);
+          Array(4).fill(["failed", "environment_provider_unavailable"]));
+        expect(lease.acquisitions.refused).toBe(4);
         expect(mockAdapterExecute).not.toHaveBeenCalled();
 
         const blocked = await waitForValue(async () => {
@@ -6442,7 +6465,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         // The blocked task names its cause, its next action, and a Retry.
         const presentation = await taskInterruptionPresentation(db, blocked!);
         expect(presentation).toMatchObject({ state: "failed", responsibility: "system", canRetry: true,
-          observedRunId: exhausted[4]!.id,
+          observedRunId: exhausted[3]!.id,
           providerFailure: { httpStatus: 502, phase: "startup", retryability: "transient" } });
         expect(presentation?.providerFailure?.message).toContain("temporarily unavailable");
         const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
@@ -6503,19 +6526,18 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     it("rests a provider deadline that never clears on a working Retry, never on a board recovery action", async () => {
       const { companyId, agentId, issueId } = await seedQueuedIssueRunFixture();
-      const lease = failLeaseAcquisition(BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS + 2, daytonaAcquisitionDeadline);
+      // Staple (GH-9): one quick retry, then the wait.
+      const lease = failLeaseAcquisition(3, daytonaAcquisitionDeadline);
       try {
         const heartbeat = heartbeatService(db);
         await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
-        for (let attempt = 0; attempt < BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS; attempt += 1) {
-          await promoteLatestScheduledRetry(heartbeat, agentId);
-        }
+        await promoteLatestScheduledRetry(heartbeat, agentId);
         await expireProviderWait(agentId);
         await promoteLatestScheduledRetry(heartbeat, agentId);
         const exhausted = await runsFor(agentId);
         expect(exhausted.map(run => run.errorCode)).toEqual(
-          Array(BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS + 2).fill("environment_provider_unavailable"));
+          Array(3).fill("environment_provider_unavailable"));
         expect(mockAdapterExecute).not.toHaveBeenCalled();
 
         const blocked = await waitForValue(async () => {
@@ -8590,11 +8612,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const result = await heartbeat.reconcileStrandedAssignedIssues();
     expect(result.continuationRequeued).toBe(0);
     expect(result.successfulContinuationObserved).toBe(0);
-    expect(result.escalated).toBe(1);
-    const [action] = await selectRecoveryActionsForIssue(issueId);
-    expect(action).toMatchObject({ kind: "deliberate_wait_without_target", ownerType: "board", attemptCount: 1 });
-    expect(action.evidence).toMatchObject({ latestRunId: runId, sourceMaxAttempts: 1 });
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
+    // Staple (GH-379): not handed over yet; one more run first.
+    expect(result.escalated).toBe(0);
+    await expectOneMoreRunThenPerson(heartbeat, { companyId, agentId, issueId });
   });
 
   it.each([false, "receipt", "launch", "provider", "cleanup"])("converts a continuation parked for review into a dependency wait on its open sub-tasks (dispatch receipt: %s)", async dispatchReceipt => {
@@ -11875,6 +11895,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       reviewRecoveryRun?.contextSnapshot as Record<string, unknown>,
     ).not.toHaveProperty("modelProfile");
 
+    // Staple (GH-9): the reviewer's recovery run is the one follow-up, so the next periodic sweep hands it over.
+    await heartbeat.drainActiveRunExecutions();
+    await heartbeat.reconcileStrandedAssignedIssues();
     const sourceIssue = await waitForValue(async () => {
       const row = await selectRecoveryIssueById(issueId);
       return row?.status === "blocked" ? row : null;
@@ -13055,25 +13078,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     await heartbeat.drainActiveRunExecutions();
 
     expect(planOnlyRunId).not.toBe("");
-    const livenessWakes = await waitForValue(async () => {
-      const rows = await selectRecoveryWakesByAgent(agentId);
-      // Follow-up repairs can already exist. Match this plan-only result,
-      // rather than relying on the database's unordered row order.
-      const matching = rows.filter((row) => row.reason === "issue_disposition_repair"
-        && row.payload?.retryOfRunId === planOnlyRunId);
-      return matching.length > 0 ? matching : null;
-    });
-    expect(livenessWakes).toHaveLength(1);
-    const livenessWake = livenessWakes![0]!;
-    expect(livenessWake?.payload).toMatchObject({
-      issueId,
-      dispositionRepairAttempt: 1,
-    });
-
-    const sourceRunId = (
-      livenessWake?.payload as Record<string, unknown> | null
-    )?.retryOfRunId;
-    expect(sourceRunId).toBe(planOnlyRunId);
+    // Staple (GH-9): the plan-only run was itself the one follow-up after a failure, so it gets no disposition repair.
+    expect((await selectRecoveryWakesByAgent(agentId)).filter((row) => row.reason === "issue_disposition_repair")).toHaveLength(0);
+    const sourceRunId = planOnlyRunId;
     const sourceRun = await db
       .select()
       .from(heartbeatRuns)
@@ -13092,7 +13099,13 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       const source = (await issueService(db).list(companyId)).find((issue) => issue.id === issueId);
       expect(source).toBeDefined();
       expect(source).not.toHaveProperty("productivityReview");
+      // The review is an open sub-task of a person's, so the task is waiting on it.
+      await db.execute(sql`update heartbeat_runs set finished_at = finished_at - interval '1 hour' where company_id = ${companyId}`);
+      expect(await heartbeat.checkAssignedWorkInvariant({ companyId, issueId }))
+        .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "dependency" } });
+      return;
     }
+    await expectOneMoreRunThenPerson(heartbeat, { companyId, agentId, issueId });
   });
 
   it("treats a plan document update as progress and does not enqueue liveness continuation", async () => {
@@ -13264,7 +13277,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   });
 
   it("keeps retrying transient adapter_failed continuation runs before the cap", async () => {
-    const { agentId, issueId, runId } = await seedStrandedIssueFixture({
+    const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
       status: "in_progress",
       runStatus: "failed",
       retryReason: "issue_continuation_needed",
@@ -13274,26 +13287,13 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
-    expect(result.continuationRequeued).toBe(1);
-    expect(result.escalated).toBe(0);
+    // Staple (GH-9): the failed continuation was the one follow-up, so a person is told instead of a further retry.
+    expect(result.continuationRequeued).toBe(0);
+    expect(result.escalated).toBe(1);
     expect(result.issueIds).toEqual([issueId]);
-
-    const issue = await selectRecoveryIssueById(issueId);
-    expect(issue?.status).toBe("in_progress");
-
-    const runs = await selectRecoveryRunsByAgent(agentId);
-    expect(runs).toHaveLength(2);
-    const retryRun = runs.find((row) => row.id !== runId);
-    expect(
-      retryRun?.contextSnapshot as Record<string, unknown> | undefined,
-    ).toMatchObject({
-      issueId,
-      retryReason: "transient_failure",
-    });
-    expect(retryRun).toMatchObject({
-      status: "scheduled_retry",
-      scheduledRetryAttempt: 1,
-    });
+    expect((await selectRecoveryRunsByAgent(agentId)).map((row) => row.id)).toEqual([runId]);
+    await expectSourceScopedStrandedRecoveryAction({ companyId, agentId, issueId, runId, previousStatus: "in_progress",
+      retryReason: "issue_continuation_needed" });
   });
 
   it("escalates after repeated adapter_failed continuation retries with the cause in the comment", async () => {
@@ -15638,7 +15638,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         durable: false,
       },
     };
-    const { companyId, agentId, issueId, runId } =
+    const { companyId, agentId, issueId } =
       await seedStrandedIssueFixture({
         status: "in_progress",
         runStatus: "succeeded",
@@ -15651,24 +15651,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
     expect(result.continuationRequeued).toBe(0);
-    expect(result.escalated).toBe(1);
-    expect(result.issueIds).toEqual([issueId]);
-
-    const issue = await selectRecoveryIssueById(issueId);
-    expect(issue?.status).toBe("blocked");
-
-    await expectSourceScopedStrandedRecoveryAction({
-      companyId,
-      agentId,
-      issueId,
-      runId,
-      previousStatus: "in_progress",
-      kind: "deliberate_wait_without_target", cause: "deliberate_wait_without_target",
-      retryReason: "issue_continuation_needed",
-    });
-
-    const followupRuns = await selectRecoveryRunsByAgent(agentId);
-    expect(followupRuns).toHaveLength(1);
+    // Staple (GH-379): not handed over yet; one more run first.
+    expect(result.escalated).toBe(0);
+    await expectOneMoreRunThenPerson(heartbeat, { companyId, agentId, issueId });
   });
 
   it("preserves a persisted issue monitor as the durable external-wait path", async () => {
@@ -15744,7 +15729,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   });
 
   it("blocks stranded in-progress work after a productive continuation retry was already used", async () => {
-    const { companyId, agentId, issueId, runId } =
+    const { companyId, agentId, issueId } =
       await seedStrandedIssueFixture({
         status: "in_progress",
         runStatus: "succeeded",
@@ -15756,28 +15741,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
     expect(result.continuationRequeued).toBe(0);
-    expect(result.escalated).toBe(1);
-    expect(result.issueIds).toEqual([issueId]);
-
-    const issue = await selectRecoveryIssueById(issueId);
-    expect(issue?.status).toBe("blocked");
-
-    const recoveryAction = await expectSourceScopedStrandedRecoveryAction({
-      companyId,
-      agentId,
-      issueId,
-      runId,
-      previousStatus: "in_progress",
-      kind: "deliberate_wait_without_target", cause: "deliberate_wait_without_target",
-      retryReason: "issue_continuation_needed",
-    });
-
-    const comments = await selectRecoveryCommentsForIssue(issueId);
-    expect(comments).toHaveLength(1);
-    expect(comments[0]?.body).toContain("bounded original-owner disposition repair");
-    expect(comments[0]?.body).toContain("Attempts: 1/1");
-    expect(recoveryAction.evidence).toMatchObject({ sourceAttemptCount: 1, sourceMaxAttempts: 1 });
-    expect(recoveryAction.ownerType).toBe("board");
+    // Staple (GH-379): not handed over yet; one more run first.
+    expect(result.escalated).toBe(0);
+    await expectOneMoreRunThenPerson(heartbeat, { companyId, agentId, issueId });
   });
 
   async function seedNativePassiveBoardResponse(
@@ -17683,7 +17649,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   });
 
   it("allows one productive-terminal recovery after regular continuation recovery made progress", async () => {
-    const { agentId, issueId, runId } = await seedStrandedIssueFixture({
+    const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",
       runStatus: "succeeded",
       retryReason: "issue_continuation_needed",
@@ -17693,24 +17659,10 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
-    expect(result.continuationRequeued).toBe(1);
+    // Staple (GH-9): the continuation was the one follow-up, so the one more run comes from the assigned-work sweep.
+    expect(result.continuationRequeued).toBe(0);
     expect(result.escalated).toBe(0);
-    expect(result.issueIds).toEqual([issueId]);
-
-    const runs = await selectRecoveryRunsByAgent(agentId);
-    const retryRun = runs.find((row) => row.id !== runId);
-    expect(
-      retryRun?.contextSnapshot as Record<string, unknown> | undefined,
-    ).toMatchObject({
-      issueId,
-      taskId: issueId,
-      retryReason: "issue_disposition_repair",
-      retryOfRunId: runId,
-      source: "issue.deliberate_wait_disposition_repair",
-    });
-    expect(
-      retryRun?.contextSnapshot as Record<string, unknown>,
-    ).not.toHaveProperty("modelProfile");
+    await expectOneMoreRunThenPerson(heartbeat, { companyId, agentId, issueId });
   });
 
   it("does not treat a productive terminal run as healthy when in-progress work has no live path", async () => {
@@ -17837,7 +17789,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   );
 
   it("does not replenish exhausted legacy repair from a recent comment", async () => {
-    const { companyId, agentId, issueId, runId } =
+    const { companyId, agentId, issueId } =
       await seedStrandedIssueFixture({
         status: "in_progress",
         runStatus: "succeeded",
@@ -17855,11 +17807,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
-    expect(result.escalated).toBe(1);
+    // Staple (GH-379): not handed over yet; one more run first.
+    expect(result.escalated).toBe(0);
     expect(result.recentProgressExempted).toBe(0);
     expect(result.continuationRequeued).toBe(0);
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
-    expect(await selectRecoveryRunsByAgent(agentId)).toHaveLength(1);
+    await expectOneMoreRunThenPerson(heartbeat, { companyId, agentId, issueId });
   });
 
   it("still escalates stranded-recovery work when the recent comment is older than the exemption window (GGU-809)", async () => {
@@ -17883,12 +17835,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
-    expect(result.escalated).toBe(1);
+    // Staple (GH-379): not handed over yet; one more run first.
+    expect(result.escalated).toBe(0);
     expect(result.recentProgressExempted).toBe(0);
     expect(result.continuationRequeued).toBe(0);
-
-    const issue = await selectRecoveryIssueById(issueId);
-    expect(issue?.status).toBe("blocked");
+    await expectOneMoreRunThenPerson(heartbeat, { companyId, agentId, issueId });
   });
 
   it("does not reconcile user-assigned work through the agent stranded-work recovery path", async () => {
