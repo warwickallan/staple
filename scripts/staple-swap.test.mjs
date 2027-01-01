@@ -5,7 +5,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, readTar, switchOver, words, liveNeeds } from './staple-swap.mjs';
+import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, readTar, switchOver, words, liveNeeds, startWait } from './staple-swap.mjs';
 import { routeOf } from './programme.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
@@ -195,3 +195,12 @@ test('live needs its own key, token and, to go back, the owner\'s yes; a test co
   assert.throws(() => liveNeeds({ ...live, command: 'back' }), /owner's yes/);
   assert.equal(liveNeeds({ ...live, command: 'back', token: '', ownerYes: ' "put it back", Mack chat, 02:00Z ' }), '"put it back", Mack chat, 02:00Z');
 });
+
+test('live gets the 300 seconds the full installer gives it, on the way in and on the way back', () => {
+  assert.equal(startWait(true), 300);
+  assert.equal(startWait(false), 90);
+  const script = readFileSync(new URL('./staple-swap.mjs', import.meta.url), 'utf8');
+  assert.equal(script.match(/healthy\(o\.port, versionOf\((?:target|running)\), startWait\(live\)\)/g)?.length, 2);
+  assert.equal(script.match(/healthy\(o\.port,/g).length, 2, 'no wait for health goes round startWait');
+});
+
