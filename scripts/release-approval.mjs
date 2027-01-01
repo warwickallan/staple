@@ -14,6 +14,7 @@ const SCOPE = new RegExp(`^${SUBJECT}, commit ([0-9a-f]{40}), (?:with Release \\
 const BOARD_SCOPE = new RegExp(`^${SUBJECT}, commit ([0-9a-f]{40}), goes on the live Staple board\\.(?:\\r?\\n|$)`);
 const ELSEWHERE = 'Already answered in decision ';
 const CONDITION = /\b(?:only|except|unless|provided|subject to|once|when|if|until|after|before|pending|not yet|tomorrow)\b/i;
+const RELEASE_STOP = /\b(?:(?:hold|stop|pause|defer|postpone|cancel|withdraw|revoke)\b[^.\n]*\b(?:release|hot fix|go live)|(?:not|never|don['’]t)\s+(?:go live|release|deploy))\b/i;
 const refuse = reason => ({ reason });
 const sameRelease = (m, release) => m?.[1].toLowerCase() === (release.hotfix ? 'hot fix' : 'release') && Number(m[2]) === release.number;
 
@@ -38,8 +39,9 @@ function fromBoard(answer, asked, approvers) {
 }
 
 function namesRelease(note, release) {
-  const subjects = `${note.question ?? ''}\n${note.words ?? ''}\n${note.covers ?? ''}`.matchAll(new RegExp(`\\b${SUBJECT}\\b`, 'gi'));
-  return [...subjects].some(m => sameRelease(m, release));
+  const scope = `${note.words ?? ''}\n${note.covers ?? ''}`;
+  const subjects = `${note.question ?? ''}\n${scope}`.matchAll(new RegExp(`\\b${SUBJECT}\\b`, 'gi'));
+  return [...subjects].some(m => sameRelease(m, release)) && (note.kind === 'go live' || RELEASE_STOP.test(scope));
 }
 
 function uncheckedCondition(note) {

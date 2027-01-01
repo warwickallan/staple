@@ -95,6 +95,9 @@ test('GH-619: a later release refusal overrides a yes from either source', async
   assert.match((await fixture([question()], [note({ ...stop, date: '2026-12-31' })]).run()).reason, /does not say which came last/);
   assert.match((await fixture([question()], [note({ ...stop, date: earlier })]).run()).source, /Staple App/);
   assert.match((await fixture([question()], [note({ ...stop, covers: 'Hold release 12 until further notice.' })]).run()).source, /Staple App/);
+  const duplicateQuestion = note({ ...stop, question: 'Release 13 is waiting on an approval link. Should Warwick open it after saying yes?',
+    words: 'I have already approved it. I am not opening another link.', covers: 'Warwick does not have to approve something twice.' });
+  assert.match((await fixture([], [note(), duplicateQuestion]).run()).source, /decision .*Warwick/);
   assert.match((await fixture([], [note({ date: later }), note({ ...stop, date: earlier })]).run()).source, /decision .*Warwick/);
 });
 
