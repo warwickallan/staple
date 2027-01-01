@@ -151,7 +151,7 @@ describe("durable task Retry admission", () => {
       outcome: "scheduled", run: { id: first.run.id } });
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId)))
       .toHaveLength(1);
-    // Staple (GH-9): a pressed Retry gets one automatic follow-up too, so a failed retry is not retried: a person is told.
+    // Staple (GH-9): a pressed Retry gets one automatic follow-up too, so a failed retry is not retried.
     const later = new Date(f.now.getTime() + 2000);
     const [failedFirst] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed",
       startedAt: later, finishedAt: later, resultJson: f.parent.resultJson }).where(eq(heartbeatRuns.id, first.run.id)).returning();
@@ -164,9 +164,17 @@ describe("durable task Retry admission", () => {
     expect(receipts).toHaveLength(1);
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, receipts[0]!.id));
     await expect(dispatchRun(f.input, failedFirst)).rejects.toThrow("continuation_user_authorization_missing");
+    // The agent is busy, so the next run stays queued here.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.parent.agentId));
+    await db.insert(heartbeatRuns).values({ companyId: f.input.companyId, agentId: f.parent.agentId, status: "running" });
+    // The stranded sweep leaves it to the assigned-work sweep, which gives the task one more run.
     expect(await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.input.companyId, issueId: f.input.issueId }))
-      .toMatchObject({ continuationRequeued: 0, escalated: 1 });
-    expect((await db.select().from(issues).where(eq(issues.id, f.input.issueId)))[0]).toMatchObject({ status: "blocked" });
+      .toMatchObject({ continuationRequeued: 0, escalated: 0 });
+    await db.execute(sql`update heartbeat_runs set created_at = created_at - interval '1 hour', updated_at = updated_at - interval '1 hour',
+      started_at = started_at - interval '1 hour', finished_at = finished_at - interval '1 hour' where company_id = ${f.input.companyId}`);
+    expect(await heartbeat.checkAssignedWorkInvariant({ companyId: f.input.companyId, issueId: f.input.issueId })).toMatchObject({ outcome: "repaired" });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId)))
+      .filter(run => run.contextSnapshot?.source === "issue.assigned_work_invariant")).toMatchObject([{ status: "queued" }]);
   });
   it.each(["wrong_actor", "unadmitted", "wrong_generation", "other_run", "chat_retry", "fresh_workspace", "reassigned", "superseded"] as const)(
     "does not lend Retry authority to an automatic retry after %s", async kind => {

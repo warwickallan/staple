@@ -392,12 +392,17 @@ describe("reconstruction after confirmed native workspace loss", () => {
         resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, retry.run.id));
       await accountRunCost(db, retry.run.id);
       const second = await heartbeat.scheduleBoundedRetry(retry.run.id, { now: new Date(), random: () => 0, delayMs: 0 });
-      // Staple (GH-9): one automatic follow-up, so a failed retry is not retried: a person is told.
+      // Staple (GH-9): one automatic follow-up, so a failed retry is not retried.
       expect(second).toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, retry.run.id))).toHaveLength(0);
+      // The stranded sweep leaves it to the assigned-work sweep, which gives the task one more run.
       expect(await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId }))
-        .toMatchObject({ continuationRequeued: 0, escalated: 1 });
-      expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked" });
+        .toMatchObject({ continuationRequeued: 0, escalated: 0 });
+      await db.execute(sql`update heartbeat_runs set created_at = created_at - interval '1 hour', updated_at = updated_at - interval '1 hour',
+        started_at = started_at - interval '1 hour', finished_at = finished_at - interval '1 hour' where company_id = ${f.companyId}`);
+      expect(await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId })).toMatchObject({ outcome: "repaired" });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+        .filter(run => run.contextSnapshot?.source === "issue.assigned_work_invariant")).toMatchObject([{ status: "queued" }]);
     }
   });
   it.each([false, true])("dispatches the assembled bootstrap retry without overwriting a later block: %s", async blockAfterClaim => {
