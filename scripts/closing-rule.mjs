@@ -74,21 +74,25 @@ export const NOTHING = 'nothing is written on it, on its issue or on its PRs. Sa
 /** A card on another board can't be looked up here, so its number is taken as given. */
 export const live = cards => id => { const c = cards?.find(x => x.identifier === id); return c ? c.status !== 'cancelled' : !cards || !cards.some(x => x.identifier?.split('-')[0] === id.split('-')[0]); };
 
-const MINUTE = 60_000;
+const MINUTE = 60_000, noProof = points => `its finish point${points.length > 1 ? 's' : ''} ${points.join(', ').replace(/, (\d+)$/, ' and $1')} ${points.length > 1 ? 'have' : 'has'} no proof`;
 /** Cards closed by hand, which nothing can stop: each is looked at once, ten minutes after it closed, and one that broke the rule stays a finding until the line is on it
- *  or it is opened again. `before`: { since, seen, open } from the last pass. The first pass notes the time and looks at nothing older. A private card is left out. */
-export async function closedAnyway({ board, cards, seen = () => ({}), elsewhere = () => null, holder = () => null, before = null, now }) {
-  const since = before?.since ?? new Date(now).toISOString(), was = before ?? { seen: {}, open: [] }, state = { since, seen: {}, open: [] }, found = [];
+ *  or it is opened again. `before`: { since, seen, open } from the last pass. The first pass notes the time and looks at nothing older. A private card is left out.
+ *  GH-614: whoever closed a card is told once which of its finish points have no proof, private or not, because that gives only its number. `missing(c, comments)` gives those
+ *  points, and `proofSince` is when that began: a card closed before it tells nobody. */
+export async function closedAnyway({ board, cards, seen = () => ({}), elsewhere = () => null, holder = () => null, missing = () => null, closer = holder, before = null, now }) {
+  const since = before?.since ?? new Date(now).toISOString(), proofSince = before?.proofSince ?? new Date(now).toISOString(), was = before ?? { seen: {}, open: [] }, state = { since, proofSince, seen: {}, open: [] }, found = [];
   for (const c of cards) {
     const closed = Date.parse(c.completedAt ?? ''), again = was.open.includes(c.id);
-    if (c.status !== 'done' || c.visibility === 'private' || !(closed >= Date.parse(since))) continue;
+    if (c.status !== 'done' || !(closed >= Date.parse(since))) continue;
     if (!again && was.seen[c.id] === c.completedAt) { state.seen[c.id] = c.completedAt; continue; }
     if (!again && now - closed < 10 * MINUTE) continue;
-    const comments = await board.comments(c.id), why = whyNotClosed({ card: c, comments, elsewhere: hasWords(comments) ? null : await elsewhere(c), ...seen(c, comments), cards, closedAt: closed });
+    const comments = await board.comments(c.id), points = closed >= Date.parse(proofSince) ? await missing(c, comments) : null;
+    const why = c.visibility === 'private' ? null : whyNotClosed({ card: c, comments, elsewhere: hasWords(comments) ? null : await elsewhere(c), ...seen(c, comments), cards, closedAt: closed });
     state.seen[c.id] = c.completedAt;
-    if (why === null) continue;
+    if (why === null && !points?.length) continue;
     state.open.push(c.id);
-    found.push({ key: `off ${c.identifier}`, check: 'off', tell: holder(c) ?? 'Marley', says: `${c.identifier} is closed, but ${why}. Or open it again` });
+    if (points?.length) found.push({ key: `proof ${c.identifier}`, check: 'proof', happened: true, tell: await closer(c) ?? 'Marley', says: `${c.identifier} is closed, but ${noProof(points)}. Write "Proof ${points[0]}: <what you opened or ran, what you saw, and a link>" on it, or open it again` });
+    if (why !== null) found.push({ key: `off ${c.identifier}`, check: 'off', tell: holder(c) ?? 'Marley', says: `${c.identifier} is closed, but ${why}. Or open it again` });
   }
   return { state, found };
 }

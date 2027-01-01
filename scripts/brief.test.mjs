@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { unproved } from './brief.mjs';
 import { join } from 'node:path';
 import {
   addLogLine,
@@ -2472,4 +2474,14 @@ test('GH-435: when a brief is too long, what the card is for goes before a finis
   const w = await knownWorld(t, { description }, new Error('no reply')), go = maxChars => runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7', maxChars }), whole = await go(20_000);
   let r = whole, max = whole.text.length; while (!r.trimmed.includes('why')) r = await go(max -= 20);
   assert.equal(r.overLimit, false); assert.ok(r.text.length <= max); assert.match(r.text, /Title:\n> [\s\S]*\[cut to fit: the company aim, the project and the outcome\. [\s\S]*end-12\.[\s\S]*Never the pond\./); assert.doesNotMatch(r.text, /1\. Company aim/); assert.match(whole.text, /1\. Company aim/);
+});
+
+test('GH-614: it gives the numbers of the finish points with no proof, none once finish accepted these points, and null when there are no points', () => {
+  const description = '## Done when\n1. The pond is dug.\n2. It holds water.', proof = { body: 'Proof 1: opened https://example.com/pond and saw it dug' }, note = (m, more = {}) => ({ authorAgentId: 'a', body: `Finish check passed: 2 of 2 (points ${m})`, ...more });
+  const mark = createHash('sha256').update('1. The pond is dug.\n2. It holds water.').digest('hex').slice(0, 12);
+  assert.deepEqual(unproved({ description, comments: [] }), [1, 2]); assert.deepEqual(unproved({ description, comments: proof }), [2], 'one comment by itself reads the same');
+  assert.deepEqual(unproved({ description, comments: [{ ...proof, deletedAt: '2026-12-20' }] }), [1, 2], 'a deleted proof is no proof');
+  assert.deepEqual(unproved({ description, comments: [note(mark)] }), []); assert.deepEqual(unproved({ description, comments: [note('0123456789ab')] }), [1, 2], 'accepted for other points');
+  assert.deepEqual(unproved({ description, comments: [note(mark, { authorAgentId: null })] }), [1, 2]);
+  assert.deepEqual(unproved({ description: 'a card', issueBody: description, comments: [proof] }), [2], "its issue's points count"); assert.equal(unproved({ description: '', comments: [proof] }), null);
 });

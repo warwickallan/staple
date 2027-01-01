@@ -292,6 +292,13 @@ export function pointsFor(description, issueBody, { unread = false } = {}) {
   return { points: own.length ? own : its, own: own.length > 0, differ, closes: unread ? null : its.length > 0 && !differ };
 }
 const FINISHED_NOTE = /^Finish check passed: .*\(points ([0-9a-f]{12})\)/;
+/** GH-614: the numbers of a card's finish points that no proof holds for, as `finish` reads them: none left when `finish` accepted these very points. Null when no finish points are known. */
+export function unproved({ description, issueBody, comments }) {
+  const { points } = pointsFor(description, issueBody), said = [comments ?? []].flat().filter(c => !c.deletedAt), passed = said.filter(c => c.authorAgentId).map(c => FINISHED_NOTE.exec(c.body)?.[1]).filter(Boolean);
+  if (points.length ? passed.includes(pointsMark(points)) : passed.length) return [];
+  const proofs = extractPointProofs(said, points);
+  return points.length ? points.filter(p => !proofs.get(p.number).valid.length).map(p => p.number) : null;
+}
 /** GH-443: is this card for a tool, skill or guard? By its issue's own label, or by a title that names a skill, hook or guard, because a label gets forgotten. With no issue, "tool" and "script" in the title count too.
  *  A question in the title (STA-471) only counts if the issue has the tool label.
  *  STA-515: a card with no GitHub issue whose own limits say "Looking only", or that is marked as research, built nothing, so it is not asked for an "In use:" line. */

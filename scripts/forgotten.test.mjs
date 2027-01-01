@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { HOW_CARRIED, asksIn, carriedOut, main, quotedIn, quotesOf, readChat, readDecisions, recorded, report, speakAs, stoppedCards, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
+import { HOW_CARRIED, asksIn, carriedOut, main, quotedIn, quotesOf, readChat, readDecisions, recorded, report, speakAs, stoppedCards, toTell, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
 
 const NOW = Date.now(), HOUR = 3_600_000, DAY = 24 * HOUR;
 const ago = (ms) => new Date(NOW - ms).toISOString();
@@ -158,13 +158,51 @@ test('a yes to one job is listed under whoever asked when its card is parked, dr
   const old = [c(1, 'in_progress', { updatedAt: ago(5) })], quiet = { 'STA-1': [says(N, 3)] };
   assert.deepEqual(await why([note(N, 'STA-1')], old, quiet), ['Fern STA-1 has had nothing on it for 3 days']);
   assert.deepEqual(await why([note(N, 'STA-1')], old, quiet, { waits: [{ card: 'STA-1', on: 'Moss', until: ago(-1) }] }), [], 'it says what it waits for');
-  // Finished, not a yes to one job, replaced since, or with nothing to do: there is no job to lose.
-  assert.deepEqual(await go([note(N, 'STA-50'), note('a', null, { answer: 'no' }), note('b', null, { lasts: 'standing' }), note('c', 'none, it was a look'), note('d', null), note('e', 'STA-50', { replaces: 'd' })], []), { found: [], unlinked: [] });
+  // Carried out, a no, replaced since, or with nothing to do: there is no job to lose.
+  const over = { 'STA-50': [says(`Carried out: ${N} | dug`), says('Carried out: e | dug')] };
+  assert.deepEqual(await go([note(N, 'STA-50'), note('a', null, { answer: 'no' }), note('b', null, { lasts: 'standing' }), note('c', 'none, it was a look'), note('d', null), note('e', 'STA-50', { replaces: 'd' })], [], over), { found: [], unlinked: [] });
   assert.deepEqual((await go([note(N, null)], [])).unlinked, [N]);
   // One answered in the app belongs to whoever asked there, and its card names it by the question's id, or by holding the question itself.
   const app = [note(N, 'STA-1, STA-2', { chat: 'the Staple App', proof: `answered in the Staple App: approval ${AP}` })], approvals = [{ id: AP, requestedByAgentId: 'm' }];
   assert.deepEqual(await why(app, [c(1, 'todo'), c(2, 'todo')], { 'STA-1': [says('approval 0a1b2c3d')] }, { approvals }), ["Moss STA-2 doesn't mention the yes, so whoever has it may not know"]);
   assert.deepEqual(await why(app, [c(1, 'todo'), c(2, 'todo')], { 'STA-1': [says('approval 0a1b2c3d')] }, { approvals, cardsOf: async () => [{ id: 'c2' }] }), []);
+});
+test('GH-614: a yes whose card closed without saying it was carried out is listed, and so is a standing yes that asks for something', async () => {
+  const now = Date.parse('2026-12-20T12:00:00Z'), N = '2026-12-18-dig-pond', POINTS = '## Done when\n1. The pond is dug.\n2. It holds water.', CLOSED = '2026-12-20T10:00:00.000Z';
+  const note = (card, lasts = 'once', asked = 'Shall Moss dig the pond?', more = '') => ({ id: N, text: `---\ndate: 2026-12-18T09:00:00Z\nchat: Fern\nanswer: yes\nlasts: ${lasts}\n${card === null ? '' : `card: ${card}\n`}replaces:\nproof: c1 m1\n---\n\n## What was asked\n${asked}\n${more}` });
+  const go = (n, status, bodies = [], description = POINTS) => yesesAdrift({ notes: [n], cards: [{ id: 'c1', identifier: 'STA-1', status, description, updatedAt: '2026-12-20T11:00:00Z', completedAt: status === 'done' ? CLOSED : null }], agents: [{ id: 'f', name: 'Fern' }], now, comments: async () => bodies.map(body => ({ body, createdAt: '2026-12-20T09:00:00Z' })) });
+  const WHY = ['Fern STA-1 closed without saying the yes was carried out'], why = async (...x) => (await go(...x)).found.map(f => `${f.by} ${f.card} ${f.why}`);
+  const one = 'Proof 1: opened https://example.com/pond and saw the pond dug', two = 'Proof 2: opened https://example.com/water and saw it full';
+  for (const lasts of ['once', 'standing']) {
+    const n = note('STA-1', lasts);
+    assert.deepEqual(await why(n, 'done', ['All done, nothing left.']), WHY, lasts);
+    assert.deepEqual(await why(n, 'done', [one, two]), WHY, 'proved, but it never names the yes');
+    assert.deepEqual(await why(n, 'done', [`The yes: ${N}`, one]), WHY, 'it names the yes, with a point not proved');
+    assert.deepEqual(await why(n, 'done', [`The yes: ${N}`], ''), WHY, 'it names the yes, and has no points to prove');
+    assert.deepEqual(await why(n, 'done', [`The yes: ${N}`, one, two]), []);
+    assert.deepEqual(await why(n, 'done', [`Carried out: ${N} | dug on 19 December`]), []);
+    assert.deepEqual(await why(n, 'backlog', [`The yes: ${N}`]), ['Fern STA-1 is parked'], lasts);
+    assert.deepEqual(await why(n, 'todo', [`The yes: ${N}`]), []);
+  }
+  assert.equal((await go(note('STA-1'), 'done')).found[0].closed, CLOSED, 'so an older one can be listed and not told');
+  // A standing yes with no card: one that asks for something is listed under who asked, one that only gives leave or settles a choice isn't.
+  for (const q of ['Shall Moss dig the pond each spring?', 'Put a pond in the garden?', '(Unprompted.) Keep the pond full?']) assert.deepEqual((await go(note(null, 'standing', q), 'todo')).loose, [{ note: N, by: 'Fern' }], q);
+  for (const q of ['May agents use the pond?', '(Unprompted.) Who may use the pond?']) assert.deepEqual(await go(note(null, 'standing', q), 'todo'), { found: [], unlinked: [] }, q);
+  assert.deepEqual(await go(note('none, it only gives leave', 'standing'), 'todo'), { found: [], unlinked: [] });
+  const text = report({ chats: [], unread: [], board: null, boardError: 'off', now, hours: 24, yeses: { found: [], unlinked: [], loose: [{ note: 'b', by: 'Moss' }, { note: 'a', by: 'Fern' }, { note: 'c', by: 'Moss' }] }, unproven: { at: CLOSED, cards: [{ card: 'STA-7', by: 'Moss' }, { card: 'STA-8', by: 'Fern' }] } }).text;
+  assert.match(text, /3 standing yeses ask for something and name no card.*Fern: a; Moss: b, c\)/); assert.match(text, /no proof for a finish point\n2, closed before anybody was told \(looked at 2026-12-20 10:00Z\): Fern: STA-8; Moss: STA-7/);
+  assert.match(report({ chats: [], unread: [], board: null, boardError: 'off', now, hours: 24 }).text, /no proof for a finish point\nNOT known/);
+  assert.deepEqual(toTell([{ card: 'a' }, { card: 'b', closed: '2026-12-20T09:59:00Z' }, { card: 'c', closed: CLOSED }], CLOSED).map(y => y.card), ['a', 'c'], 'one closed before the check began telling is only listed');
+  assert.deepEqual(toTell([{ card: 'a' }, { card: 'c', closed: CLOSED }], undefined).map(y => y.card), ['a'], 'nor one when that time is not known');
+});
+test('GH-614: the morning notice rings nobody about a yes whose card closed before this began, and the list still shows it', async (t) => {
+  const { root, out, key, decisions, rules } = world(t), sync = join(out, 'sync.json'), began = ago(2 * DAY), posts = [], shut = (n, d, x = {}) => ({ id: `d${n}`, identifier: `STA-${n}`, title: 'Pond', status: 'done', description: '', updatedAt: ago(HOUR), completedAt: ago(d * DAY), ...x });
+  const all = [shut(81, 3), shut(82, 1), shut(83, 3, { status: 'cancelled', completedAt: null, cancelledAt: ago(3 * DAY) })];
+  for (const [n, lasts] of [[81, 'once'], [82, 'once'], [83, 'standing'], [81, 'standing']]) writeFileSync(join(decisions, `2026-12-01-pond-${n}-${lasts}.md`), `---\ndate: 2026-12-01T09:00:00Z\nchat: Fern\nanswer: yes\nlasts: ${lasts}\ncard: STA-${n}\nreplaces:\nproof: c1 m1\n---\n`);
+  const go = async (off) => { posts.length = 0; writeFileSync(sync, JSON.stringify({ off })); await main(['--key', key, '--tell', 'Fern'], { root, out, decisions, rules, sync, now: NOW, env: {}, say: () => {}, post: s => posts.push(s), fetchImpl: async url => ({ ...await board(url), text: async () => JSON.stringify(/agents\/me/.test(url) ? { companyId: 'c' } : all) }) }); return readFileSync(join(out, readdirSync(out).find(f => f.endsWith('.md'))), 'utf8'); };
+  const text = await go({ proofSince: began }); for (const s of ['STA-81 closed without', 'STA-82 closed without', 'STA-83 was cancelled']) assert.ok(text.includes(s), s);
+  assert.equal(posts.length, 2); assert.match(posts[1], /STA-82 closed without/); assert.doesNotMatch(posts.join(), /STA-8[13]/);
+  for (const off of [undefined, {}]) { assert.ok((await go(off)).includes('STA-82 closed without')); assert.equal(posts.length, 1, 'when that time is not known, nobody is rung'); assert.doesNotMatch(posts[0], /STA-8/); }
 });
 test('GH-569: a line on its card saying it was carried out takes that one yes off, whatever happened to the card', async () => {
   const now = Date.parse('2026-12-20T12:00:00Z'), AP = '0a1b2c3d-1111-4222-8333-444455556666', N = '2026-12-18-dig-pond', M = '2026-12-18-dig-pond-again';
