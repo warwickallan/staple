@@ -708,7 +708,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const localServiceSupervisor = await vi.importActual<
       typeof import("../services/local-service-supervisor.js")
     >("../services/local-service-supervisor.js");
-    mockTerminateLocalService.mockImplementation(
+    // A Stop test that ends early leaves its gated one-shot queued. Drop it, or
+    // every later Stop test waits on the gate of the test before it (GH-636).
+    mockTerminateLocalService.mockReset().mockImplementation(
       localServiceSupervisor.terminateLocalService,
     );
     mockAdapterExecute.mockImplementation(async () => ({
@@ -10323,11 +10325,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         .where(eq(agents.id, agentId));
       const heartbeat = heartbeatService(db);
       await heartbeat.resumeQueuedRuns();
-      const running = await waitForValue(async () =>
-        runningProcesses.get(runId),
-      );
-      expect(running?.child.pid).toBeTruthy();
+      // The process says when it is up: a cold first start can take over three seconds.
       await ready;
+      expect(runningProcesses.get(runId)?.child.pid).toBeTruthy();
       const cancellation = heartbeat
         .cancelRun(runId, "Stopped by test operator")
         .then(
