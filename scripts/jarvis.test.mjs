@@ -3944,7 +3944,7 @@ test('jarvis gui: #393 looking at an older chat leaves the current one running, 
   assert.equal(page.fetched.some((u) => u.includes('/chats')), false);   // the list is only read when it's asked for
   assert.equal(page.$('chatBar').hidden, true);
   await page.list();
-  assert.deepEqual(page.rows().map((r) => r.textContent.replace(/,? \d\d:\d\d$/, '').replace(/^(.*) \w{3},? (\d)/, '$1 $2')), ['Today Current chat · 20 Dec', 'Garden 19 Dec', 'Chat with no title 18 Dec']);
+  assert.deepEqual(page.rows().map((r) => r.textContent.replace(/,? \d\d:\d\d$/, '').replace(/ \d{4}$/, '').replace(/^(.*) \w{3},? (\d)/, '$1 $2')), ['Today Current chat · 20 Dec', 'Garden 19 Dec', 'Chat with no title 18 Dec']);
 
   page.event('message.start');
   const sent = page.calls.length;
