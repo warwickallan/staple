@@ -56,9 +56,7 @@ function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
 }
 
 function isSignedInBoardSession(actor: Request["actor"]): boolean {
-  if (actor.type !== "board" || actor.keyId) return false;
-  // Not the built-in local board: that is anyone at the machine, and nobody signed in.
-  return actor.source === "session" || actor.source === "cloud_tenant";
+  return isSignedInBoardPerson(actor);
 }
 
 /**
@@ -200,7 +198,7 @@ export async function cancelApprovalAndNotify(input: {
   const svc = approvalService(db);
   const existing = await svc.getById(input.approvalId);
   if (!existing) throw notFound("Approval not found");
-  if (!input.byAgent && input.actor && isAskAPersonApproval(existing) && !isSignedInBoardPerson(input.actor)) {
+  if (!input.byAgent && input.actor && isAskAPersonApproval(existing) && !isSignedInBoardSession(input.actor)) {
     throw forbidden(ASK_A_PERSON_ANSWER_FORBIDDEN);
   }
   if (existing.type === "hire_agent") {
@@ -477,7 +475,7 @@ export function approvalRoutes(
       res.status(404).json({ error: "Approval not found" });
       return null;
     }
-    if (isAskAPersonApproval(existing) && !isSignedInBoardPerson(req.actor)) {
+    if (isAskAPersonApproval(existing) && !isSignedInBoardSession(req.actor)) {
       res.status(403).json({ error: ASK_A_PERSON_ANSWER_FORBIDDEN });
       return null;
     }
@@ -798,7 +796,7 @@ export function approvalRoutes(
       res.status(404).json({ error: "Approval not found" });
       return;
     }
-    if (isAskAPersonApproval(existing) && !isSignedInBoardPerson(req.actor)) {
+    if (isAskAPersonApproval(existing) && !isSignedInBoardSession(req.actor)) {
       res.status(403).json({ error: ASK_A_PERSON_ANSWER_FORBIDDEN });
       return;
     }
@@ -817,7 +815,7 @@ export function approvalRoutes(
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!existing) return;
     if (!(await assertApprovalMutationAllowedByRunContext(req, res, existing.companyId))) return;
-    if (isAskAPersonApproval(existing) && !isSignedInBoardPerson(req.actor)) {
+    if (isAskAPersonApproval(existing) && !isSignedInBoardSession(req.actor)) {
       res.status(403).json({ error: ASK_A_PERSON_ANSWER_FORBIDDEN });
       return;
     }

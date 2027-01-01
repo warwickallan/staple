@@ -53,6 +53,7 @@ export function isAskAPersonApproval(approval: {
   if (approval.type !== "request_board_approval") return false;
   const payload = approval.payload;
   if (!payload || typeof payload !== "object") return false;
+  if (payload.kind === "ask_a_person") return true;
   if (payload.kind !== undefined && payload.kind !== null) return false;
   return (
     typeof payload.requestId === "string" &&

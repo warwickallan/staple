@@ -70,7 +70,7 @@ type AskAPersonModule = {
   questionFor: (
     q: { command: string; description: string; requestId: string; agent: string; card: string; limit: number },
     until: number,
-  ) => { title: string; summary: string; requestId: string };
+  ) => { kind: string; title: string; summary: string; requestId: string };
   readRequest: (raw: unknown) => {
     command: string;
     description: string;
@@ -98,7 +98,10 @@ describe("GH-623 ask-a-person predicate and signed-in person check", () => {
       Date.parse("2027-01-01T18:00:00Z"),
     );
 
+    expect(payload.kind).toBe("ask_a_person");
     expect(isAskAPersonApproval({ type: "request_board_approval", payload })).toBe(true);
+    const { kind: _omittedKind, ...unmarkedLegacyPayload } = payload;
+    expect(isAskAPersonApproval({ type: "request_board_approval", payload: unmarkedLegacyPayload })).toBe(true);
     expect(
       isAskAPersonApproval({
         type: "request_board_approval",

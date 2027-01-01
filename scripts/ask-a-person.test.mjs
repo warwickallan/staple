@@ -41,6 +41,7 @@ test('the question shows the whole command, the reason and the limit, on its own
   const { w } = await answer([[10_000, x => x.decide('approved', person)]]);
   const a = w.approvals[0];
   assert.equal(w.approvals.length, 1); assert.equal(a.type, 'request_board_approval'); assert.deepEqual(a.issueIds, ['c1']);
+  assert.equal(a.payload.kind, 'ask_a_person');
   assert.equal(a.payload.title, 'May Test Agent run this command once?');
   for (const part of ['```\nrm -r /srv/old\n```', '```\ndeletes a folder\n```', '1 January at 14:00 UTC', 'Request req-1']) assert.ok(a.payload.summary.includes(part), part);
 });
@@ -82,7 +83,7 @@ test('another question, a changed question and a status nobody knows are not a y
     const w = world(); w.board.approval = async () => ({ ...w.approvals[0], status: 'approved', ...person, decidedAt: iso(w.now), [k]: v });
     assert.equal((await w.run()).answer, 'no_answer', k);
   }
-  for (const k of ['title', 'summary', 'requestId']) {
+  for (const k of ['kind', 'title', 'summary', 'requestId']) {
     const { w, out } = await answer([[9_000, x => { x.approvals[0].payload[k] = 'something else'; }], [19_000, x => x.decide('approved', person)]]);
     assert.equal(out.answer, 'no_answer', k); assert.match(out.reason, /changed/); assert.equal(w.approvals[0].status, 'cancelled');
   }

@@ -10,7 +10,7 @@
 //
 // One file with no packages, so it can be installed away from the agent that asks. Whoever can change this file, the board's address, the
 // key file or Node's own settings can make a yes: set all of them where the agent can't reach, never from what the agent sends.
-// It can't tell a person's press from a call made with that person's own board key, because the board saves both the same way.
+// The board refuses any answer to a question marked ask_a_person unless a signed-in person gave it (#623).
 import { readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
@@ -99,6 +99,7 @@ export function questionFor(q, until) {
   const { texts: [command, why], count } = hideKeys([showAll(q.command), showAll(q.description)]);
   const by = new Date(until).toLocaleString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
   return {
+    kind: 'ask_a_person',
     title: `May ${q.agent} run this command once?`,
     summary: [
       fenced(command),
@@ -122,7 +123,7 @@ const byAPerson = a => typeof a.decidedByUserId === 'string' && !['', 'board', '
 export function judge(now, asked) {
   const no = reason => ({ answer: 'no_answer', reason });
   if (now?.id !== asked.id || now.type !== asked.type || now.companyId !== asked.companyId || now.requestedByAgentId !== asked.requestedByAgentId) return no('the board gave back a different question');
-  if (['title', 'summary', 'requestId'].some(k => now.payload?.[k] !== asked.payload[k])) return no('the question was changed after it was asked');
+  if (['kind', 'title', 'summary', 'requestId'].some(k => now.payload?.[k] !== asked.payload[k])) return no('the question was changed after it was asked');
   const said = typeof now.decisionNote === 'string' ? now.decisionNote.trim() : '';
   switch (now.status) {
     case 'pending': return null;
@@ -171,7 +172,7 @@ export async function askAPerson(raw, { board, now = Date.now, sleep = wait, sto
   let asked;
   try {
     asked = await board.ask(me.companyId, { type: 'request_board_approval', payload, issueIds: [card.id] });
-    if (!asked?.id || asked.status !== 'pending' || asked.type !== 'request_board_approval' || asked.companyId !== me.companyId || asked.requestedByAgentId !== me.id || asked.payload?.requestId !== q.requestId) throw new Error('the board did not take the question as it was sent');
+    if (!asked?.id || asked.status !== 'pending' || asked.type !== 'request_board_approval' || asked.companyId !== me.companyId || asked.requestedByAgentId !== me.id || asked.payload?.kind !== 'ask_a_person' || asked.payload?.requestId !== q.requestId) throw new Error('the board did not take the question as it was sent');
   } catch (error) {
     // The board may have taken it although the reply was lost. Nobody would be listening for that answer, so it comes off the list.
     const { reply } = await keepTrying(() => board.waiting(me.companyId));
