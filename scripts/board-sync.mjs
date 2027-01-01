@@ -34,7 +34,7 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, releaseOf, roomFor, standingFail } from './programme.mjs';
 import { approvalDecisionAt, listCards, parseBoardUrl, readToken } from './board-read.mjs';
-import { acceptedFinish, extractPointProofs, isToolWork, parseSections, pointsFor, seenInUse } from './brief.mjs';
+import { acceptedFinish, extractPointProofs, isToolWork, notSeen, parseSections, pointsFor, seenInUse } from './brief.mjs';
 import { logClosings } from './closed-log.mjs';
 import { NOTHING, closedAnyway, hasWords, saysStaysOpen, whyNotClosed } from './closing-rule.mjs';
 import { endOf, movedAt, namedIn, sayWhen, waitsOf } from './waits.mjs';
@@ -167,7 +167,7 @@ export async function notInUse({ board, github: gh = null, issuesByRepo, cards, 
   const notes = {}, held = new Set();
   for (const a of planAll({ issuesByRepo, cards, repos }).actions.filter(x => x.type === 'finish' && x.status === 'done')) {
     const issue = issuesByRepo[a.repo].find(i => i.number === a.number && !i.pull_request);
-    const card = cards.find(c => c.id === a.card), comments = await board.comments(a.card), why = whyNotClosed({ card, unused: isToolWork({ issue, title: card?.title, description: card?.description, labels: card?.labels }) && !seenInUse(comments), comments, cards, elsewhere: gh && !hasWords(comments) ? wordsElsewhere({ github: gh, repo: a.repo, number: a.number }) : null });
+    const card = cards.find(c => c.id === a.card), comments = await board.comments(a.card), why = whyNotClosed({ card, ...notSeen({ issue, repo: a.repo, title: card?.title, description: card?.description, labels: card?.labels }, comments), comments, cards, elsewhere: gh && !hasWords(comments) ? wordsElsewhere({ github: gh, repo: a.repo, number: a.number }) : null });
     // With nothing written anywhere there is nothing to hold it for: it closes, and is reported after.
     if (why === null || why === NOTHING) continue;
     held.add(a.card); notes[refOf(a.repo, a.number)] = `Left open: ${why}`;
@@ -825,7 +825,7 @@ const issueIn = issuesByRepo => c => { const h = homeOf(c.description); return h
 /** closedAnyway, with what only this script knows: a card's issue and who holds it. */
 export const handClosed = ({ board, github: gh = null, cards, agents, issuesByRepo, before, now }) => closedAnyway({ board, cards, before, now, holder: c => agents.find(a => a.id === c.assigneeAgentId)?.name ?? null,
   elsewhere: c => { const h = homeOf(c.description); return !gh ? null : h ? wordsElsewhere({ github: gh, ...h }) : []; },
-  unused: (c, comments) => isToolWork({ issue: issueIn(issuesByRepo)(c), title: c.title, description: c.description, labels: c.labels }) && !seenInUse(comments) });
+  seen: (c, comments) => notSeen({ issue: issueIn(issuesByRepo)(c), repo: homeOf(c.description)?.repo, title: c.title, description: c.description, labels: c.labels }, comments) });
 
 /** Every closed card for a tool, skill or guard with no line that says where it was seen in use, however long ago it closed. The report lists each, and the daily list has
  *  one line with them all. A pass tells nobody about old ones. A private card is left out. */

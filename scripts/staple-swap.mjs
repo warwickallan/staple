@@ -10,9 +10,10 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
+import { shipsWords } from './programme.mjs';
 import { boardAuthHeaders, checkInstanceEnv, resolveBackupPaths, verifyArtifact } from './staple-test-install.mjs';
 
 /** Files in an npm tarball, as a Map of path inside the package to { data, mode }. Anything but plain files is refused. */
@@ -76,6 +77,7 @@ export function builtFrom(list, oldVersion, sha) {
   const built = new Set();
   let screens = false;
   for (const path of paths) {
+    assert.ok(!shipsWords(path), `${path} is words that ship in the build, which this tool does not place: use the full installer`);
     if (!path.startsWith('app/') || /\.(test|spec)\.[cm]?[jt]sx?$|\.md$|^app\/staple-tests\.txt$/.test(path)) continue;
     const server = /^app\/server\/src\/(.+)\.tsx?$/.exec(path);
     if (server && !/(^|\/)(migrations|__tests__)\//.test(path)) {
@@ -211,6 +213,27 @@ async function healthy(port, version, seconds) {
   throw new Error(`health check did not pass within ${seconds} seconds (last: ${seen})`);
 }
 
+/** GH-604: is this live? The one answer every check here uses. Any sign of live is enough: its port, its home folder, or the port in that home's own settings.
+ *  Settings that can't be read count as live too, so a mistyped port or folder is refused and never taken for a test copy. */
+export function isLive({ home, port }, liveHome = '/home/paperclip') {
+  const real = path => { try { return realpathSync(path); } catch { return resolve(path); } };
+  if (Number(port) === 3100 || real(home) === real(liveHome)) return true;
+  try { const set = Number(JSON.parse(readFileSync(join(home, '.paperclip', 'instances', 'default', 'config.json'), 'utf8')).server.port); return !(set > 0) || set === 3100; } catch { return true; }
+}
+
+/** GH-604: ask programme.mjs whether these changes may go on by this route, before anything is touched. Anything but a yes throws. What is running comes from its own
+ *  version. Off live it says `--test-copy`, which leaves out only that the route is not switched on yet. Reads GitHub only, through gh-read.mjs, which can't write. */
+export function askMayGoLive({ sha, oldVersion, live }, call = execFileSync) {
+  const here = dirname(fileURLToPath(import.meta.url)), running = /\.g([0-9a-f]{12,40})$/.exec(oldVersion)?.[1];
+  assert.ok(running, `${oldVersion} does not say which commit is running; nothing changed`);
+  const args = [join(here, 'programme.mjs'), 'may-go-live', sha, '--live', running, ...(live === false ? ['--test-copy'] : [])];
+  try {
+    return call(process.execPath, args, { cwd: dirname(here), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { STAPLE_GH_READ: `node ${join(here, 'gh-read.mjs')}`, ...process.env } });
+  } catch (error) {
+    throw new Error(`programme.mjs did not say these changes may go on by this route, so nothing changed:\n${[error.stdout, error.stderr].filter(Boolean).join('\n').trim() || error.message}`);
+  }
+}
+
 /**
  * Good health is not enough: a build can answer health and fail every page. This asks real things, as the full
  * installer does: signed out is refused, and signed in can list cards.
@@ -277,7 +300,8 @@ async function main() {
   assert.ok(command === 'swap' || command === 'back', 'say swap or back');
   for (const name of ['home', 'port', 'start', 'stop']) assert.ok(o[name], `--${name} is needed`);
   assert.equal(resolve(o.home), process.env.HOME, 'run as the owner of --home');
-  assert.ok(/^\d+$/.test(o.port) && Number(o.port) !== 3100, 'test copy only: live (port 3100) is not switched on (STA-562)');
+  const live = isLive(o);
+  assert.ok(/^\d+$/.test(o.port) && !live, 'test copy only: this is live, by its port, its home folder or the port in its settings, and live is not switched on (STA-562)');
   assert.ok(Boolean(o['key-file']) !== Boolean(o['login-file']), 'give one of --key-file or --login-file, to try the pages signed in');
   assert.ok(!o['login-file'] || Number(o.port) === 3200, 'a password sign-in is for the test copy on port 3200 only: use --key-file');
   const signedIn = async () => answersSignedIn(`http://127.0.0.1:${o.port}`,
@@ -303,6 +327,7 @@ async function main() {
     assert.ok(o.artifact && o.sha && o.sources, '--artifact, --sha and --sources are needed');
     const before = freeBytes(installs);
     plan = planSwap(running, o.artifact, o.sha, readFileSync(o.sources, 'utf8'));
+    console.log(askMayGoLive({ sha: o.sha, oldVersion: plan.oldVersion, live }));
     const real = plan.write.filter(entry => !entry.stamp);
     console.log(`${clock()} ${plan.oldVersion} -> ${plan.version}: ${real.length} built files to put in, ${plan.stampOnly} version stamps, ${plan.remove.length} removed, ${plan.same} identical`);
     const libraries = new Set(plan.left.map(path => /^.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(path)?.[1]).filter(name => name && !name.startsWith('@paperclipai/')));

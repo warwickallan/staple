@@ -116,9 +116,9 @@ export async function sync(config, { fetcher = fetch, env = process.env, log = c
     } else if (action.type === 'update') {
       // The same closing rule as everywhere else (GH-443): a merge closes an issue without asking whether what it built is on.
       if (action.status === 'done') {
-        const [{ whyNotClosed }, { isToolWork, seenInUse }] = await Promise.all([import('./closing-rule.mjs'), import('./brief.mjs')]);
+        const [{ whyNotClosed }, { notSeen }] = await Promise.all([import('./closing-rule.mjs'), import('./brief.mjs')]);
         const { body: comments } = await json(fetcher, new URL(`/api/issues/${encodeURIComponent(action.card)}/comments`, base), { headers: pcHeaders });
-        const its = cards.find(c => c.id === action.card), why = whyNotClosed({ card: its, unused: isToolWork({ issue: github.find(i => i.number === action.number), title: its?.title }) && !seenInUse(comments), comments, cards });
+        const its = cards.find(c => c.id === action.card), why = whyNotClosed({ card: its, ...notSeen({ issue: github.find(i => i.number === action.number), repo: opts.repo, title: its?.title }, comments), comments, cards });
         if (why !== null) { log(JSON.stringify({ type: 'left-open', number: action.number, card: action.card, why })); continue; }
       }
       // An agent key needs a heartbeat run to change a card it doesn't own; report it and carry on.

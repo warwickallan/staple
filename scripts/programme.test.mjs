@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
-import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, readyProblems, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, heldBack, inApp, issueProblems, modelFamily, prProblems, liveAt, quickOn, quickProblems, quickRoute, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, shipsWords, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, switchOnProblems, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
@@ -103,6 +103,86 @@ test('a release is ready only when finished, tested, on the list and not too soo
   has(ready({ milestone: ms({ description: `Purpose: p\nTested: Mack, 2026-12-30 10:00Z, for ${OLD}` }) }), /no pass on the test copy/);
   has(ready({ milestone: ms({ description: `${ms().description}\nOn hold: Warwick, 16 Dec` }) }), /on hold: Warwick/);
 });
+
+// GH-604: skills and agents' instructions are copied into the build as they are, so changing one changes the app.
+test('words that ship in the build are an app change, and an ordinary page is not', () => {
+  const ships = ['app/skills/agentmail/SKILL.md', 'app/server/src/onboarding-assets/ceo/AGENTS.md', 'app/server/src/services/scripts/v9/instructions.md', 'app/server/src/built-ins/agents/summarizer/routines/a.md', 'app/packages/skills-catalog/catalog/bundled/a/SKILL.md', 'app/packages/adapters/hermes/skills/a/SKILL.md', 'app/ui/public/fonts/LICENSE.md', 'app/packages/shared/src/cliplab/PROVENANCE.md'];
+  const pages = ['app/doc/x.md', 'app/README.md', 'app/skills-releases/paperclip/v0/SKILL.md', 'app/packages/db/README.md', 'app/packages/teams-catalog/catalog/a/TEAM.md', 'app/server/src/modules/README.md', 'app/.agents/skills/a/SKILL.md', 'docs/skills/x.md', 'skills/bank/SKILL.md'];
+  for (const f of ships) {
+    assert.deepEqual([shipsWords(f), inApp(f), wordsOnly([f])], [true, true, false], f);
+    const r = routeOf({ files: [f], issue: feature({ milestone: null }) });
+    assert.equal(r.route, 'full');
+    has(r.why, /^changes a skill or instructions that ship in the build/);
+    has(prProblems({ pr: { title: 't', body: 'b' }, files: [f], issue: null }), /names no issue/);
+  }
+  for (const f of pages) assert.deepEqual([shipsWords(f), inApp(f), wordsOnly([f])], [false, false, true], f);
+  assert.equal(wordsOnly([...pages, ships[0]]), false, 'one that ships is enough');
+  assert.equal(routeOf({ files: ['app/server/src/services/a.ts', ships[0]], issue: feature({ milestone: null }) }).route, 'full', 'a server file beside it changes nothing');
+});
+
+// GH-604: an ordinary card goes live in no release; the script says which cards are ordinary.
+const SCREEN = ['app/ui/src/components/IssueRow.tsx', 'app/server/src/services/issue-display-status.ts'];
+const plain = (o = {}) => feature({ milestone: null, ...o });
+test('the script says which route a change takes', () => {
+  const at = (files, o = {}) => routeOf({ files, issue: plain(), ...o });
+  assert.deepEqual(at(SCREEN), { route: 'quick', why: [] });
+  assert.deepEqual(at([...SCREEN, 'app/doc/agent-permission-defaults.md', 'app/server/src/__tests__/issues.test.ts', 'scripts/board-sync.mjs', 'jarvis/gui/package.json']), { route: 'quick', why: [] }, 'pages, tests and tools are not in the app');
+  for (const f of [['scripts/a.mjs'], ['app/doc/x.md'], ['app/server/src/x.test.ts'], []]) assert.equal(at(f).route, 'merge');
+  assert.equal(at(SCREEN, { repo: 'FusionOSv2/staple-app' }).route, 'merge', 'other repos have no releases');
+  const full = (x, why) => { assert.equal(x.route, 'full'); has(x.why, why); };
+  for (const f of ['app/packages/db/src/schema/issues.ts', 'app/packages/plugins/x/migrations/001.ts', 'app/server/src/seed.sql']) full(at([...SCREEN, f]), /^changes the database: /);
+  for (const f of ['app/server/src/services/permissions.ts', 'app/server/src/routes/auth.ts', 'app/server/src/secrets/provider.ts', 'app/ui/src/pages/login.tsx', 'app/server/src/boardSession.ts']) full(at([...SCREEN, f]), /^changes a guarded file: /);
+  for (const f of ['app/package.json', 'app/server/package.json', 'app/pnpm-lock.yaml', 'app/pnpm-workspace.yaml', 'app/.npmrc', 'app/.nvmrc', 'app/patches/x.patch']) full(at([...SCREEN, f]), /^changes a package or lock file: /);
+  for (const labels of [['type:feature', 'risk:high'], ['type:upgrade', 'risk:normal'], ['type:hotfix', 'risk:normal']]) full(at(SCREEN, { issue: plain({ labels }) }), /^high risk$/);
+  full(at([...SCREEN, '.github/workflows/a.yml']), /^high risk$/);
+  full(at(SCREEN, { issue: null }), /names no issue/);
+  full(at([...SCREEN, 'app/package.json'], { comments: [say('Risk: low', 'warwickallan')] }), /package or lock file/);
+});
+const STANDING = { yes: 'Warwick, Staple App, 2027-01-02 09:00Z: "Yes"', tested: `Veritas, 2027-01-02 10:00Z, for ${SHA}` };
+const switchedOn = f => { const was = { ...quickRoute }; Object.assign(quickRoute, STANDING); try { return f(); } finally { Object.assign(quickRoute, was); } };
+const going = (o = {}, m = {}) => quickProblems({ files: SCREEN, merged: [{ number: 5, files: SCREEN, route: 'quick', why: [], ...m }], ...o });
+test('the quick route is off, and while it is every change to live needs a release and its own yes, as before', () => {
+  assert.equal(quickRoute.tested, null, "changing this switches it on: it needs Veritas's pass of both halves on a test copy, and its own check");
+  assert.equal(quickOn({ ...quickRoute, tested: STANDING.tested }), true, "Warwick's yes is recorded, so only that pass is missing");
+  assert.equal(quickOn(), false);
+  has(going(), /^the quick route is off: /);
+  has(prProblems(job({ files: SCREEN, issue: plain() })), /must be feature, upgrade or hotfix work in an open release/);
+  has(ready({ merged: [{ number: 5, files: SCREEN, issue: 77, route: 'quick' }] }), /not on the list \(#77\)/);
+  assert.match(rulesText(), /THE QUICK ROUTE \(OFF: /);
+});
+test('a permission change no file shows: the checker is asked about it on app work, and not on tools', () => {
+  const asks = files => /does it loosen who can do what\?/.test(briefText({ pr: pr(), files, issue: plain() }));
+  assert.equal(asks(SCREEN), true); assert.equal(asks(['scripts/a.mjs']), false);
+});
+test('a full change is warned about until its release shows that Warwick wants it', () => {
+  const full = { route: 'full' }, rel = description => ({ title: 'Release 9: x', state: 'open', description: `Purpose: x\n${description}` });
+  for (const m of [null, undefined, rel('')]) assert.match(heldBack(full, m), /^WARNING: .*holds back every ordinary change/);
+  for (const m of [rel('Wanted: Warwick, chat, 2027-01-02 09:00Z: go'), rel(`Yes: Warwick, chat, 2027-01-02 09:00Z, for ${SHA}`)]) assert.equal(heldBack(full, m), null);
+  for (const route of ['quick', 'merge']) assert.equal(heldBack({ route }, null), null);
+});
+test('only both records switch the quick route on', () => {
+  assert.equal(quickOn(STANDING), true);
+  for (const half of [{ ...STANDING, yes: null }, { ...STANDING, tested: null }, { ...STANDING, yes: 'Marley, chat, 2027-01-02 09:00Z: yes' }, { ...STANDING, yes: 'Warwick, chat, 2027-01-02 09:00Z' }, { ...STANDING, tested: 'Keel, 2027-01-02 10:00Z, for ' + SHA }, { ...STANDING, tested: 'Veritas, 2027-01-02 10:00Z' }]) assert.equal(quickOn(half), false);
+});
+test('once on, an ordinary app card needs no release, and may still sit in one', () => switchedOn(() => {
+  assert.deepEqual(going(), []);
+  assert.deepEqual(prProblems(job({ files: SCREEN, issue: plain() })), []);
+  assert.deepEqual(prProblems(job({ files: SCREEN, issue: feature(), siblings: [feature()] })), []);
+  has(prProblems(job({ files: SCREEN })), /changes the app, so #9 can't be tool work/);
+  for (const x of [{ files: ['app/pnpm-lock.yaml'], issue: plain() }, { files: SCREEN, issue: plain({ labels: ['type:feature', 'risk:high', 'ready-to-build'] }) }]) has(prProblems(job(x)), /in an open release/);
+  has(prProblems(job({ files: SCREEN, issue: plain({ labels: ['type:feature', 'risk:normal'] }) })), /not marked ready-to-build/);
+  assert.deepEqual(ready({ merged: [{ number: 5, files: SCREEN, issue: 77, route: 'quick' }] }), [], 'a release carries ordinary cards merged before it');
+  has(ready({ merged: [{ number: 5, files: ['app/pnpm-lock.yaml'], issue: 77, route: 'full' }] }), /not on the list \(#77\)/);
+  assert.match(rulesText(), /THE QUICK ROUTE \(ON\)/);
+}));
+test('even when on, the quick route refuses what it cannot vouch for', () => switchedOn(() => {
+  const change = { number: 6, files: ['app/pnpm-lock.yaml'], route: 'full', why: ['changes a package or lock file: app/pnpm-lock.yaml'] };
+  has(quickProblems({ merged: [change, { number: 5, files: SCREEN, route: 'quick' }] }), /^PR 6 takes the full route .*so it goes first/);
+  has(going({ files: [...SCREEN, 'app/package.json'] }), /^changes a package or lock file/);
+  has(going({ loose: ['commit "x" came from no PR'] }), /came from no PR/);
+  has(going({}, { problems: ['no checker'] }), /^PR 5: no checker$/);
+  has(quickProblems({ merged: [{ number: 7, files: ['scripts/a.mjs'], route: 'merge' }] }), /nothing in the app has changed/);
+}));
 
 test('a hot fix is one issue and does not wait, but still needs testing and a yes', () => {
   const milestone = ms({ title: 'Hot fix 1: Name' }), hot = issue({ state: 'closed', milestone, labels: ['type:hotfix', 'risk:normal'] });
@@ -576,6 +656,37 @@ test('GH-278: release and may-release both carry the disk refusal (real git, thi
     assert.doesNotMatch(run(args, () => []).text, /GB free on/, 'enough room: no disk line');
   }
   assert.match(rulesText(), /real free space[\s\S]*plus a 3 GB margin[\s\S]*never counted/);
+});
+
+test('GH-604: may-go-live reads the commits between live and the new one (a real, throwaway git repo)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'go-live-')), was = process.cwd(), file = 'app/ui/src/a.tsx';
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t.local', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8' }).trim();
+  const commit = (s, f) => { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), s); git('add', '-A'); git('commit', '-qm', s); return git('rev-parse', 'HEAD'); };
+  try {
+    git('init', '-q');
+    const live = commit('start', 'README.md'), tool = commit('A tool (#4)', 'scripts/a.mjs'), now = commit('A card (#5)', file);
+    const pr = (n, at) => ({ number: n, title: `GH-9: Card ${n}`, body: 'Built by: Keel', changed_files: 1, head: { sha: SHA }, merge_commit_sha: at, created_at: '2026-12-30T00:00:00Z' });
+    const fake = (five = now) => ({ repo: REPO, write: () => { throw new Error('no writes'); },
+      get: p => ({ 'pulls/4': pr(4, tool), 'pulls/5': pr(5, five), 'issues/9': plain() })[p] ?? null,
+      list: p => (p.endsWith('/files') ? [{ filename: p.includes('/5/') ? file : 'scripts/a.mjs' }] : p.startsWith('commits/') ? [{ name: 'package', conclusion: 'success' }] : []) });
+    const run = (args, gh = fake()) => { const logs = [], real = console.log; console.log = m => logs.push(String(m)); process.chdir(dir); try { return { code: main(args, gh), text: logs.join('\n') }; } finally { console.log = real; process.chdir(was); } };
+    const x = run(['may-go-live', now, '--live', live]);
+    assert.equal(x.code, 1);
+    assert.match(x.text, /GH-9: Card 5 \(PR 5, quick\)/);
+    assert.match(x.text, /^ {2}- PR 5: /m, 'nobody has checked it');
+    assert.match(x.text, /^ {2}- PR 5: the gate is /m, 'nor is its gate green');
+    assert.match(x.text, /the quick route is off/);
+    assert.doesNotMatch(switchedOn(() => run(['may-go-live', now, '--live', live])).text, /PR 4|route is off|not the one GitHub merged|no package/, 'tool work in between is no part of it');
+    assert.match(run(['may-go-live', now, '--live', live], fake(OLD)).text, /PR 5: this commit is not the one GitHub merged/);
+    for (const args of [['may-go-live', live, '--live', now], ['may-go-live', now, '--live', OLD]]) assert.match(run(args).text, /isn't known here as an earlier one .* It takes the full route/);
+    const copy = run(['may-go-live', now, '--live', live.slice(0, 12), '--test-copy']);
+    assert.equal(copy.code, 1); assert.match(copy.text, /PR 5: the gate is /, 'on a test copy everything else still holds');
+    assert.doesNotMatch(copy.text, /route is off/);
+    assert.match(run(['may-go-live', now, '--live', live.slice(0, 12)]).text, /the quick route is off/, 'the short commit is the same question');
+    const hidden = commit('Another tool (#4)', 'app/package.json');
+    assert.match(run(['may-go-live', hidden, '--live', live]).text, /changes a package or lock file: app\/package\.json/, 'what really changed counts, not only what the PRs list');
+    for (const bad of [['may-go-live', now], ['may-go-live', now, '--live', live, '--testcopy'], ['may-go-live', now, '--live', live, '--test-copy', 'x'], ['may-go-live', now.slice(0, 8), '--live', live], ['may-go-live', now, '--live', 'abc']]) assert.match(run(bad).text, /usage: may-go-live/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // ---- GH-282: dispatch shows merged PRs and Done-when before handing out work ---------------------------------

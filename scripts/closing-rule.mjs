@@ -59,9 +59,11 @@ export function closingTexts(comments, closedAt = Infinity, near = 600_000) {
 }
 export const SAY_WHO = 'Write on it "Switched on by: <the card that does it>", or "Switched on by: nobody needed, <why>"';
 /** Why a card can't close, or shouldn't have, or null when it may. The same rule as `brief.mjs finish`, for whatever closes a card without it.
- *  `elsewhere`: what its issue and PRs say, for a card with nothing on it. `unused`: it is for a tool, skill or guard, and no line on it says where that was seen in use. */
-export function whyNotClosed({ card, unused = false, comments, cards = null, closedAt, elsewhere = null }) {
+ *  `elsewhere`: what its issue and PRs say, for a card with nothing on it. `unused`: it is for a tool, skill or guard, and no line on it says where that was seen in use.
+ *  `notOnLive` (GH-604): it changes the app, and no line on it says what was seen working on live. */
+export function whyNotClosed({ card, unused = false, notOnLive = false, comments, cards = null, closedAt, elsewhere = null }) {
   if (unused) return 'it is a tool, skill or guard, and nothing on the card says where it was seen in use. Write on it "In use: <where, and what you saw>", with something that can be opened';
+  if (notOnLive) return 'it changes the app, and nothing on the card says what was seen working on live. Write on it "Seen on live: <where, and what you saw>", with something that can be opened';
   // One card in three has nothing written on it: what was done is on its issue and its PRs, so those are read instead.
   const own = closingTexts(comments, Infinity, Infinity), empty = !own.length && elsewhere !== null;
   if (empty && !elsewhere.length) return NOTHING;
@@ -75,14 +77,14 @@ export const live = cards => id => { const c = cards?.find(x => x.identifier ===
 const MINUTE = 60_000;
 /** Cards closed by hand, which nothing can stop: each is looked at once, ten minutes after it closed, and one that broke the rule stays a finding until the line is on it
  *  or it is opened again. `before`: { since, seen, open } from the last pass. The first pass notes the time and looks at nothing older. A private card is left out. */
-export async function closedAnyway({ board, cards, unused = () => false, elsewhere = () => null, holder = () => null, before = null, now }) {
+export async function closedAnyway({ board, cards, seen = () => ({}), elsewhere = () => null, holder = () => null, before = null, now }) {
   const since = before?.since ?? new Date(now).toISOString(), was = before ?? { seen: {}, open: [] }, state = { since, seen: {}, open: [] }, found = [];
   for (const c of cards) {
     const closed = Date.parse(c.completedAt ?? ''), again = was.open.includes(c.id);
     if (c.status !== 'done' || c.visibility === 'private' || !(closed >= Date.parse(since))) continue;
     if (!again && was.seen[c.id] === c.completedAt) { state.seen[c.id] = c.completedAt; continue; }
     if (!again && now - closed < 10 * MINUTE) continue;
-    const comments = await board.comments(c.id), why = whyNotClosed({ card: c, comments, elsewhere: hasWords(comments) ? null : await elsewhere(c), unused: unused(c, comments), cards, closedAt: closed });
+    const comments = await board.comments(c.id), why = whyNotClosed({ card: c, comments, elsewhere: hasWords(comments) ? null : await elsewhere(c), ...seen(c, comments), cards, closedAt: closed });
     state.seen[c.id] = c.completedAt;
     if (why === null) continue;
     state.open.push(c.id);
