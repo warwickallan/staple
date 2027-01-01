@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildNext, builtFrom, onlyVersionDiffers, readTar } from './staple-swap.mjs';
+import { buildNext, builtFrom, onlyVersionDiffers, readTar, switchOver, words } from './staple-swap.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
 const SHA = `222222222222${'2'.repeat(28)}`;
@@ -69,4 +69,25 @@ test('the running version is never written to', { skip: process.platform === 'wi
     assert.equal(existsSync(join(next, 'd', 'gone.js')), false);
     assert.throws(() => buildNext(old, join(root, 'n2'), { write: [{ path: '../x', data: Buffer.from(''), mode: 0o644 }], remove: [] }), /leaves the new folder/);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a switch that fails leaves the way back from the one before it', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'swap-'));
+  try {
+    const record = join(root, 'swap-previous.json');
+    let running = 'one';
+    const go = (target, check) => switchOver({ use: dir => { running = dir; }, start: () => {}, check, record, previous: running, target });
+    await go('two', async () => 'ok');
+    await assert.rejects(go('three', async () => { throw new Error('no answer'); }), /no answer/);
+    const saved = JSON.parse(readFileSync(record, 'utf8'));
+    assert.deepEqual([saved.previous, saved.now], ['one', 'two']);   // the caller puts 'two' back, and back then goes to 'one'
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('shipped words are told apart from readme files and libraries', () => {
+  assert.equal(words('skills/paperclip/SKILL.md'), true);
+  assert.equal(words('dist/onboarding-assets/default/AGENTS.md'), true);
+  assert.equal(words('README.md'), false);
+  assert.equal(words('node_modules/x/docs.md'), false);
+  assert.equal(words('dist/a.js'), false);
 });
