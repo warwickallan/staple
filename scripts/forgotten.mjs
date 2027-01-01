@@ -12,8 +12,9 @@
 // It lists board approval decisions that no note in the decisions list names, however old. It never writes the note:
 // whoever asked does, with `decisions.mjs add`.
 //
-// A yes to one job, and the card that does the job, must point at each other: the note has a line "card: STA-12", or "card: none, <why>", and the card has the note's name
-// or its approval's id on it. A yes whose card is parked, dropped, quiet or silent about it is listed under whoever asked, and --tell names the card to them, with no words.
+// A yes that names a card, for one job or standing (GH-614), and that card must point at each other: the note has a line "card: STA-12", or "card: none, <why>", and the card has the note's name
+// or its approval's id on it. A yes whose card is parked, dropped, quiet or silent about it, or closed without saying it was carried out, is listed under whoever asked, and --tell names the card to them,
+// with no words. A standing yes with no card line (none was asked for before 29 Dec 2026) goes on one line, by who asked, unless its question only asks for leave or a choice. What closed before the board check began telling people of missing proof is only listed.
 // Once the job is done, a line on that card takes that yes off the list, whatever happens to the card (GH-569): "Carried out: <the note's name> | <what was done, and when>".
 // Open cards whose work has all merged, with nothing said since, come from the board check's last pass. Nothing here closes or changes a card.
 //
@@ -35,6 +36,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from './ask-warwick.mjs';
 import { approvalDecisionAt, listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { STAPLE_ROOM, holderSays } from './board-sync.mjs';
+import { unproved } from './brief.mjs';
 import { adviceFor, idleSkills, lookThrough } from './needs-warwick.mjs';
 import { buzz } from './programme.mjs';
 
@@ -215,35 +217,46 @@ export function carriedOut(text, { note, approval = null }) {
     return said === note.toLowerCase() || (/^[0-9a-f][0-9a-f-]{7,35}$/.test(said) && Boolean(approval?.toLowerCase().startsWith(said)));
   });
 }
-/** Each yes to one job that could be lost, under whoever asked, and how many notes don't say which card does the job. `whole(c)` gives a card with its full text, `cardsOf` the cards
+/** A standing yes to "May we…?" permits something, and one to "Who…?" or "How…?" settles it: neither leaves a job behind. */
+const ONLY_PERMITS = /^(?:may|can|could|might|is|are|who|what|which|where|when|why|how)\b/i;
+/** Each yes that could be lost, under whoever asked: one to one job, or a standing one that names the card that does it (GH-614). With them comes the notes that don't say which card does the job: `unlinked` for one job, `loose` for standing ones that ask for something. `whole(c)` gives a card with its full text, `cardsOf` the cards
  *  a question is on: the board shows the question there, so that card names it already. A card on another board can't be looked up here. */
 export async function yesesAdrift({ notes, cards, approvals = [], agents = [], comments, whole = c => c, cardsOf = () => [], waits = null, now }) {
   const field = (n, k) => new RegExp(`^${k}:[ \\t]*(.*?)[ \\t]*$`, 'm').exec(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(n.text)?.[1].replace(/\r/g, '') ?? '')?.[1] ?? '';
-  const replaced = new Set(notes.map(n => field(n, 'replaces')).filter(Boolean)), boards = new Set(cards.map(c => c.identifier.split('-')[0])), found = [], unlinked = [];
+  const replaced = new Set(notes.map(n => field(n, 'replaces')).filter(Boolean)), boards = new Set(cards.map(c => c.identifier.split('-')[0])), found = [], unlinked = [], loose = [];
   for (const n of notes) {
-    if (field(n, 'lasts') !== 'once' || field(n, 'answer') !== 'yes' || replaced.has(n.id)) continue;
+    const standing = field(n, 'lasts') === 'standing';
+    if ((!standing && field(n, 'lasts') !== 'once') || field(n, 'answer') !== 'yes' || replaced.has(n.id)) continue;
     const line = field(n, 'card'), id = /approval ([0-9a-f-]{36})/i.exec(field(n, 'proof'))?.[1].toLowerCase(), asked = approvals.find(a => a.id.toLowerCase() === id);
-    if (!line) { unlinked.push(n.id); continue; }
     const by = agents.find(a => a.id === asked?.requestedByAgentId || a.name.toLowerCase() === field(n, 'chat').toLowerCase())?.name ?? 'Marley';
-    const say = (card, why) => found.push({ note: n.id, at: Date.parse(field(n, 'date')), by, card, why });
+    if (!line) {
+      const question = (/^## What was asked\r?\n+(.+)/m.exec(n.text)?.[1] ?? '').replace(/^\([^)]*\)\s*/, '').trim();
+      if (!standing) unlinked.push(n.id); else if (question && !ONLY_PERMITS.test(question)) loose.push({ note: n.id, by });
+      continue;
+    }
+    const say = (card, why, closed = null) => found.push({ note: n.id, at: Date.parse(field(n, 'date')), by, card, why, ...(standing && { standing }), ...(closed && { closed }) });
     for (const name of /^none\b/i.test(line) ? [] : line.match(/\b[A-Z][A-Z0-9]{1,5}-\d+\b/g) ?? []) {
       const c = cards.find(x => x.identifier === name);
       if (!c) { if (boards.has(name.split('-')[0])) say(name, "isn't on the board"); continue; }
-      if (c.status === 'done') continue;
       const said = [await comments(c)].flat().filter(m => !m.deletedAt), about = (await whole(c)).description;
       if ([about, ...said.map(m => m.body)].some(x => carriedOut(x, { note: n.id, approval: id }))) continue;
       if (c.status === 'cancelled') { say(name, 'was cancelled'); continue; }
-      const wait = waits?.find(w => w.card === name && Date.parse(w.until) > now), moved = Math.max(Date.parse(c.updatedAt), ...said.map(m => Date.parse(m.createdAt)));
-      if (c.status === 'backlog') say(name, wait ? `is parked, waiting on ${wait.on}` : 'is parked');
-      else if (c.status !== 'blocked' && !wait && now - moved >= STILL_DAYS * DAY) say(name, `has had nothing on it for ${Math.floor((now - moved) / DAY)} days`);
       const text = [about, ...said.map(m => m.body)].join('\n').toLowerCase();
       // Warwick's own words on the card tie it to the yes as well. A few words, or a pressed button's, could be about anything.
       const words = plain((/^## Warwick's words\r?\n((?:>.*(?:\r?\n|$))+)/m.exec(n.text)?.[1] ?? '').replace(/^>/gm, '')), quoted = words.split(' ').length >= 4 && !/\bpressed\b/.test(words) && ` ${plain(text)} `.includes(` ${words} `);
-      if (!quoted && !text.includes(n.id.toLowerCase()) && !(id && (text.includes(id.slice(0, 8)) || (await cardsOf({ id })).some(x => x.id === c.id)))) say(name, "doesn't mention the yes, so whoever has it may not know");
+      const tied = quoted || text.includes(n.id.toLowerCase()) || Boolean(id && (text.includes(id.slice(0, 8)) || (await cardsOf({ id })).some(x => x.id === c.id)));
+      // GH-614: a closed card says the yes was carried out with that line, or by naming the yes and proving every one of its finish points.
+      if (c.status === 'done') { if (!tied || unproved({ description: about, comments: said })?.length !== 0) say(name, 'closed without saying the yes was carried out', c.completedAt ?? c.updatedAt); continue; }
+      const wait = waits?.find(w => w.card === name && Date.parse(w.until) > now), moved = Math.max(Date.parse(c.updatedAt), ...said.map(m => Date.parse(m.createdAt)));
+      if (c.status === 'backlog') say(name, wait ? `is parked, waiting on ${wait.on}` : 'is parked');
+      else if (c.status !== 'blocked' && !wait && now - moved >= STILL_DAYS * DAY) say(name, `has had nothing on it for ${Math.floor((now - moved) / DAY)} days`);
+      if (!tied) say(name, "doesn't mention the yes, so whoever has it may not know");
     }
   }
-  return { found: found.sort((a, b) => a.by.localeCompare(b.by) || a.at - b.at), unlinked };
+  return { found: found.sort((a, b) => a.by.localeCompare(b.by) || a.at - b.at), unlinked, ...(loose.length && { loose }) };
 }
+/** The yeses whose askers are told. One whose card closed before the board check began telling people (`from`), or when that isn't known, is only listed (GH-614). */
+export const toTell = (found, from) => found.filter(y => !y.closed || Date.parse(y.closed) >= Date.parse(from));
 /** Every note in the decisions list, whole. An empty list is a fault, never "nothing recorded". */
 export function readDecisions(dir) {
   const files = readdirSync(dir).filter(f => /^\d{4}-\d{2}-\d{2}.*\.md$/.test(f));
@@ -257,7 +270,7 @@ const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 const trim = (s) => s.length > NEAR ? `${s.slice(0, NEAR)}…` : s;
 const clip = (s) => s.length > SHOWN ? `${s.slice(0, SHOWN)}… (${s.length} characters in all)` : s;
 
-export function report({ chats, unread, board, boardError, orders = null, ordersError = 'it was not asked for', answers = null, answersError = ordersError, yeses = null, yesesError = ordersError, merged = null, waits = null, check = null, unseen = null, pages = null, pagesError = 'it was not asked for', skills = null, skillsError = 'it was not asked for', now, hours }) {
+export function report({ chats, unread, board, boardError, orders = null, ordersError = 'it was not asked for', answers = null, answersError = ordersError, yeses = null, yesesError = ordersError, merged = null, waits = null, check = null, unseen = null, unproven = null, pages = null, pagesError = 'it was not asked for', skills = null, skillsError = 'it was not asked for', now, hours }) {
   const missed = chats.flatMap(c => c.asks.filter(a => !a.card && enough(a.words)).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
   const all = chats.flatMap(c => c.asks), short = all.filter(a => !a.card && !enough(a.words)).length, named = all.filter(a => a.card).length;
   const several = chats.flatMap(c => c.asks.filter(a => a.cards?.size === 1 && a.wants > 1).map(a => ({ ...a, chat: c }))).sort((a, b) => a.at - b.at);
@@ -278,8 +291,8 @@ export function report({ chats, unread, board, boardError, orders = null, orders
       : ['', '## Unverified card quotes attributed to Warwick and not in the decisions list', `NOT checked: ${ordersError}`]),
     ...(answers ? part('Answered, but in no decision note (whoever asked records it: decisions.mjs add <file> --approval <id>)', answers.map(a => `- ${time(a.at)}, ${a.yes ? 'yes' : 'no'}, ${a.cards.join(', ') || 'on no card'}${a.by ? `, asked by ${a.by}` : ''}, approval ${a.id}: ${a.title === null ? '(words left out: private, or its card could not be told)' : clip(a.title)}`), 'None.')
       : ['', '## Answered, but in no decision note', `NOT checked: ${answersError}`]),
-    ...(yeses ? part('A yes to one job that could be lost, by who asked', [...yeses.found.map(y => `- ${y.by}: ${y.card} ${y.why}. The yes: ${y.note}`), ...(yeses.unlinked.length ? [`(${yeses.unlinked.length} more don't say which card does the job: ${yeses.unlinked.join(', ')})`] : []), ...(yeses.found.length ? [HOW_CARRIED] : [])], 'None.')
-      : ['', '## A yes to one job that could be lost', `NOT checked: ${yesesError}`]),
+    ...(yeses ? part('A yes that could be lost, by who asked', [...yeses.found.map(y => `- ${y.by}: ${y.card} ${y.why}. The yes: ${y.note}`), ...(yeses.unlinked.length ? [`(${yeses.unlinked.length} more don't say which card does the job: ${yeses.unlinked.join(', ')})`] : []), ...(yeses.loose ? [`(${yeses.loose.length} standing yeses ask for something and name no card, so nothing shows whether anyone did it: put the job's card on the note's card line. ${[...new Set(yeses.loose.map(y => y.by))].sort().map(by => `${by}: ${yeses.loose.filter(y => y.by === by).map(y => y.note).join(', ')}`).join('; ')})`] : []), ...(yeses.found.length ? [HOW_CARRIED] : [])], 'None.')
+      : ['', '## A yes that could be lost', `NOT checked: ${yesesError}`]),
     ...(merged ? part('All its work has merged, and nothing said since: close it, or say what is left', merged.map(m => `- ${m.card} (${m.status.replace('_', ' ')}, ${m.holder ?? 'nobody on it'}), merged ${time(Date.parse(m.merged))}`), 'None.')
       : ['', '## All its work has merged, and nothing said since', "NOT known: the board check's last pass has no list of them."]),
     ...(waits ? part('Waits set more than a day ahead', waits.filter(w => Date.parse(w.until) - Date.parse(w.set) > DAY + 60_000).sort((a, b) => a.until.localeCompare(b.until)).map(w => `- ${w.card} waits on ${w.on}, looked at again ${time(Date.parse(w.until))}, set ${time(Date.parse(w.set))}`), 'None.')
@@ -288,6 +301,8 @@ export function report({ chats, unread, board, boardError, orders = null, orders
       : ['', '## What the board check found', "NOT known: the board check's last pass has no list."]),
     ...(unseen ? part('Closed tools, skills and guards never seen in use', unseen.cards.length ? [`${unseen.cards.length}, with nothing on the card that says where it was seen in use (looked at ${time(Date.parse(unseen.at))}): ${unseen.cards.join(', ')}`] : [], 'None.')
       : ['', '## Closed tools, skills and guards never seen in use', "NOT known: the board check's last pass has no list of them."]),
+    ...(unproven ? part('Older cards, closed with no proof for a finish point', unproven.cards.length ? [`${unproven.cards.length}, closed before anybody was told (looked at ${time(Date.parse(unproven.at))}): ${unproven.cards.join(', ')}`] : [], 'None.')
+      : ['', '## Older cards, closed with no proof for a finish point', "NOT known: the board check's last pass has no list of them."]),
     ...(pages ? [
       ...part("Says something needs Warwick, with no source beside it (each line ends with what its owner does)", pages.needs.map(x => `- ${x.where}:${x.line} (${x.owner}): ${PRIVATE.test(x.owner) ? '(words left out)' : clip(x.says)} To do: ${adviceFor(x)}.`), 'None.'),
       ...part('Points to a file that is gone or retired', pages.dead.map(x => `- ${x.where}:${x.line} (${x.owner}): ${x.path} ${x.why}`), 'None.'),
@@ -318,10 +333,10 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
   if (words.length || !(hours > 0 && hours <= 24 * 14) || (flags.tell !== undefined && !/^[A-Za-z][A-Za-z0-9-]*$/.test(flags.tell))) throw new Error('usage: forgotten.mjs --key <your board key file> [--hours 24] [--tell <your own name>]');
   const file = join(out, 'settings.json'), settings = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
   const { chats, unread } = await readChats({ root, since: now - hours * 3_600_000, names: settings.names });
-  let board = null, boardError = null, orders = null, ordersError = null, answers = null, answersError = null, yeses = null, yesesError = null, waits = null, merged = null, check = null, unseen = null;
+  let board = null, boardError = null, orders = null, ordersError = null, answers = null, answersError = null, yeses = null, yesesError = null, waits = null, merged = null, check = null, unseen = null, unproven = null, toldFrom = null;
   try {
     const last = JSON.parse(readFileSync(sync, 'utf8')), found = Object.values(last.findings ?? {});
-    ({ waits = null, mergedOpen: merged = null, unseen = null } = last);
+    ({ waits = null, mergedOpen: merged = null, unseen = null, unproven = null } = last); toldFrom = last.off?.proofSince;
     if (last.findings && found.every(f => f.says)) check = { at: last.at, error: last.error, found: found.sort((a, b) => a.tell.localeCompare(b.tell) || a.since.localeCompare(b.since)) };
   } catch { /* the list says they aren't known */ }
   try {
@@ -348,17 +363,18 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
   if (look) try { pages = look(new Set(readNotes(decisions).map(n => n.id))); } catch (e) { pagesError = e.message; }
   let skills = null, skillsError;
   if (idle) try { skills = await idle(now); } catch (e) { skillsError = e.message; }
-  const r = report({ chats, unread, board, boardError, pages, pagesError, skills, skillsError, check, unseen, orders, waits, ordersError, answers, answersError, yeses, yesesError, merged, now, hours });
+  const r = report({ chats, unread, board, boardError, pages, pagesError, skills, skillsError, check, unseen, unproven, orders, waits, ordersError, answers, answersError, yeses, yesesError, merged, now, hours });
   mkdirSync(out, { recursive: true });
   const to = join(out, `${new Date(now).toISOString().slice(0, 16).replace(':', '')}.md`);
   writeFileSync(to, r.text);
-  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${check && !check.error ? `${check.found.length} things the board check found.` : 'WHAT THE BOARD CHECK FOUND IS NOT KNOWN.'} ${unseen ? `${unseen.cards.length} closed tools never seen in use.` : 'TOOLS NEVER SEEN IN USE ARE NOT KNOWN.'} ${orders ? `${orders.lost.filter(o => o.order).length} unverified card quotes attributed to Warwick.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses to one job that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES TO ONE JOB WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.elsewhere?.length ? ` ${pages.elsewhere.length} pointers to another machine not checked.` : ''}${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${skills ? `${skills.idle.length} skills nobody seems to use.${skills.unread.length ? ` ${skills.unread.map(u => u.kind).join(' AND ')} CHATS NOT ALL READ FOR SKILLS.` : ''} ` : idle ? 'SKILLS WERE NOT CHECKED. ' : ''}${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
+  const counts = `${r.missed} of ${r.asked} messages with no card named, ${r.several} that look like more than one ask. ${check && !check.error ? `${check.found.length} things the board check found.` : 'WHAT THE BOARD CHECK FOUND IS NOT KNOWN.'} ${unseen ? `${unseen.cards.length} closed tools never seen in use.` : 'TOOLS NEVER SEEN IN USE ARE NOT KNOWN.'} ${orders ? `${orders.lost.filter(o => o.order).length} unverified card quotes attributed to Warwick.` : 'THE DECISIONS LIST WAS NOT CHECKED.'} ${answers ? `${answers.length} answered questions in no decision note.` : 'ANSWERED QUESTIONS WERE NOT CHECKED.'} ${yeses ? `${new Set(yeses.found.map(y => y.note)).size} yeses that could be lost, ${yeses.unlinked.length} with no card named.` : 'YESES WERE NOT CHECKED.'} ${merged ? `${merged.length} open cards whose work has all merged.` : 'MERGED WORK IS NOT KNOWN.'} ${pages ? `${pages.needs.length} lines say something needs Warwick with no source, ${pages.dead.length} point to a file that is gone or retired.${pages.elsewhere?.length ? ` ${pages.elsewhere.length} pointers to another machine not checked.` : ''}${pages.unread.length ? ` ${pages.unread.length} RULES OR NOTES NOT READ.` : ''}` : look ? 'THE RULES AND NOTES WERE NOT CHECKED.' : ''} ${skills ? `${skills.idle.length} skills nobody seems to use.${skills.unread.length ? ` ${skills.unread.map(u => u.kind).join(' AND ')} CHATS NOT ALL READ FOR SKILLS.` : ''} ` : idle ? 'SKILLS WERE NOT CHECKED. ' : ''}${board ? `${board.still.length} cards still, ${board.blocked.length} blocked, ${board.theirs.length} waiting on a person.` : 'THE BOARD WAS NOT READ.'}${unread.length ? ` ${unread.length} CHATS NOT READ.` : ''} The list: ${to}`;
   say(counts);
   if (flags.tell) {
     const send = post ?? (text => buzz(speakAs(flags.tell, env)).say(STAPLE_ROOM, text));
     send(`@Marley the daily list of what may have been forgotten is ready. ${counts}`);
     // Whoever asked hears which card and which yes, by its time. The words stay in the list.
-    if (yeses?.found.length) send(`The decisions list records a yes for these jobs. Check the source on the decision note and update the card:\n\n${[...new Set(yeses.found.map(y => y.by))].map(by => `@${by}\n${yeses.found.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (recorded ${time(y.at)})`).join('\n')}`).join('\n\n')}\n\n${HOW_CARRIED}`);
+    const tell = toTell(yeses?.found ?? [], toldFrom);
+    if (tell.length) send(`The decisions list records a yes for these. Check the source on the decision note and update the card:\n\n${[...new Set(tell.map(y => y.by))].map(by => `@${by}\n${tell.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (recorded ${time(y.at)})`).join('\n')}`).join('\n\n')}\n\n${HOW_CARRIED}`);
   }
   return board && orders && answers && yeses && !unread.length && (!look || (pages && !pages.unread.length)) && (!idle || (skills && !skills.unread.length)) ? 0 : 1;
 }

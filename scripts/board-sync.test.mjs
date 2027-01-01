@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closedAnyhow, handClosed, mergedOpen, CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, deadQuestions, issueOfBranch, homeOf, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, unreadable, wantsCard } from './board-sync.mjs';
+import { closedAnyhow, handClosed, mergedOpen, CHECKING, aheadAt, audit, beingChecked, boardClient, branchReader, checkStatus, deadQuestions, issueOfBranch, homeOf, neverProved, nextStatus, outOfStep, ownerFor, pass, planAll, report, reportText, staysAsleep, takeLock, tellBuilders, unreadable, wantsCard } from './board-sync.mjs';
 
 const S = 'warwickallan/staple', M = 'FusionOSv2/mabel', C = 'FusionOSv2/cap', repos = [S, M, C];
 const link = (repo, n) => `https://github.com/${repo}/issues/${n}`;
@@ -610,7 +610,7 @@ test('a card closed by hand is looked at once it has settled, stays a finding un
   const done = (id, h, x = {}) => kept(id, { status: 'done', completedAt: hoursAgo(h), description: link(S, 1), ...x }), tool = issue(1, { labels: [{ name: 'type:tool' }] });
   const w = office({ cards: [done('A', 1), done('B', 0.1), done('C', 9), done('D', 1, { visibility: 'private' }), done('E', 1, { description: '', title: 'Garden' }), done('F', 1, { description: '', title: 'Pond' })], issues: { [S]: [tool] }, comments: { A: [says('Closing: merged.', { createdAt: hoursAgo(1) })], D: [says('Not live yet.')], E: [says('Not live yet.', { createdAt: hoursAgo(1) })] } });
   const look = (before, now = NOW) => handClosed({ board: w.board, github: w.github, cards: w.cards, agents: w.agents, issuesByRepo: w.issues, before, now });
-  const first = await look(null); assert.deepEqual([first.found, first.state], [[], { since: hoursAgo(0), seen: {}, open: [] }]);
+  const first = await look(null); assert.deepEqual([first.found, first.state], [[], { since: hoursAgo(0), proofSince: hoursAgo(0), seen: {}, open: [] }]);
   const r = await look({ since: hoursAgo(5), seen: {}, open: [] });
   assert.deepEqual(r.found.map(f => [f.key, f.tell]), [['off A', 'Keel'], ['off E', 'Keel'], ['off F', 'Keel']], 'B has only just closed, C is older, D is private');
   assert.match(r.found[0].says, /A is closed, but it is a tool, skill or guard/); assert.match(r.found[1].says, /still off/); assert.match(r.found[2].says, /nothing is written on it, on its issue or on its PRs/);
@@ -618,6 +618,30 @@ test('a card closed by hand is looked at once it has settled, stays a finding un
   w.board.comments = async id => ({ A: [says('In use: ran it on card STA-4 and saw it bank')], E: [says('Not live yet.', { createdAt: hoursAgo(1) }), says('Switched on by: nobody needed, it is live now', { createdAt: hoursAgo(-3) })], F: { body: 'Seen on the page.', createdAt: hoursAgo(-1) } }[id]);
   const after = await look(r.state); assert.deepEqual(after.found, [], 'one comment by itself reads the same as a list of one'); assert.deepEqual(after.state.open, []);
   w.board.comments = async () => { throw new Error('read again'); }; assert.deepEqual((await look(after.state)).found, [], 'and it is not read again');
+});
+
+test('GH-614: whoever closed a card is told once which finish points have no proof, and it stays a finding until they have it or it is open again', async () => {
+  const POINTS = '## Done when\n1. The pond is dug.\n2. It holds water.\n3. It has a fence.', proof = n => `Proof ${n}: opened https://example.com/${n} and saw it there`, body = `${link(S, 1)}\n${POINTS}`;
+  const done = (id, h, x = {}) => kept(id, { status: 'done', completedAt: hoursAgo(h), description: body, ...x }), said = [says(proof(2), { createdAt: hoursAgo(1) })];
+  const shut = (by, h = 1) => ({ ...moved('in_progress', 'done', hoursAgo(h)), actorId: by }), MOSS = { id: 'moss', name: 'Moss' };
+  const w = office({ cards: [done('A', 1), done('B', 1), done('C', 9), done('D', 1, { visibility: 'private' }), done('E', 0.1), done('F', 1, { description: link(S, 1) }), done('G', 1, { description: 'cut', descriptionTruncated: true })], issues: { [S]: [issue(1)] },
+    comments: { A: said, B: [1, 2, 3].map(n => says(proof(n), { createdAt: hoursAgo(1) })), C: said, D: said, E: said, F: said, G: said }, activity: { A: [shut('keel-long-ago', 5), shut('moss')], D: [shut('a person')] } });
+  const activity = w.board.activity, whole = w.board.card; w.board.activity = async id => await activity(id) ?? []; w.board.card = async id => (id === 'G' ? { id, description: body } : whole(id));
+  const look = (before, extra = {}) => handClosed({ board: w.board, github: w.github, cards: w.cards, agents: [...w.agents, MOSS], issuesByRepo: w.issues, before, now: NOW, ...extra });
+  const r = await look({ since: hoursAgo(20), proofSince: hoursAgo(5), seen: {}, open: [] }), proofs = r.found.filter(f => f.check === 'proof');
+  assert.deepEqual(proofs.map(f => [f.key, f.tell]), [['proof A', 'Moss'], ['proof D', 'Keel'], ['proof G', 'Keel']], 'B is proved, C closed before this began, E has only just closed, F has no points');
+  assert.match(proofs[0].says, /^A is closed, but its finish points 1 and 3 have no proof\. Write "Proof 1: /); assert.deepEqual(r.found.filter(f => f.key.endsWith(' D')).map(f => f.key), ['proof D'], 'a private card gives its number and nothing else');
+  // Told once, under its own heading; never again while it stands.
+  const s = nextStatus(null, { now: hoursAgo(0), found: proofs }); assert.match(s.post, /^You closed these with no proof:\n\n@Moss\n- A is closed/); assert.equal(nextStatus(s.status, { now: hoursAgo(-1), found: proofs }).post, null);
+  assert.ok(!/waited for/.test(s.post)); assert.match(nextStatus(null, { now: hoursAgo(0), found: [...proofs, { key: 'x', check: 'ended', happened: true, tell: 'Keel', says: 'It came' }] }).post, /^What your card waited for has happened:\n\n@Keel\n- It came\n\nYou closed these/);
+  assert.deepEqual((await look(r.state)).found.filter(f => f.check === 'proof').length, 3, 'still there');
+  const comments = w.board.comments; w.board.comments = async id => (id === 'A' ? [1, 2, 3].map(n => says(proof(n))) : comments(id)); w.cards.find(c => c.id === 'D').status = 'todo';
+  assert.deepEqual((await look(r.state)).found.filter(f => f.check === 'proof').map(f => f.key), ['proof G'], 'the proof, or opening it again, takes it off');
+  // A state saved before this began has no proofSince: nothing closed so far is told.
+  const old = await look({ since: hoursAgo(20), seen: {}, open: [] }); assert.deepEqual(old.found.filter(f => f.check === 'proof'), []); assert.equal(old.state.proofSince, hoursAgo(0));
+  w.board.comments = comments; w.cards.find(c => c.id === 'D').status = 'done';
+  assert.deepEqual(await neverProved({ board: w.board, cards: w.cards, issuesByRepo: w.issues, until: hoursAgo(5) }), ['C'], 'the older ones are only listed');
+  const kept1 = nextStatus({ unproven: { at: 'x', cards: ['C'] } }, { now: hoursAgo(0) }).status; assert.deepEqual(kept1.unproven, { at: 'x', cards: ['C'] });
 });
 
 test('a finding wakes nobody, new, a day old or come back, keeps the time it was first seen, and it never says agree while one stands', () => {

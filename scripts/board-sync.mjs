@@ -34,7 +34,7 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, releaseOf, roomFor, standingFail } from './programme.mjs';
 import { approvalDecisionAt, listCards, parseBoardUrl, readToken } from './board-read.mjs';
-import { acceptedFinish, extractPointProofs, isToolWork, notSeen, parseSections, pointsFor, seenInUse } from './brief.mjs';
+import { acceptedFinish, extractPointProofs, isToolWork, notSeen, parseSections, pointsFor, seenInUse, unproved } from './brief.mjs';
 import { logClosings } from './closed-log.mjs';
 import { NOTHING, closedAnyway, hasWords, saysStaysOpen, whyNotClosed } from './closing-rule.mjs';
 import { endOf, movedAt, namedIn, sayWhen, waitsOf } from './waits.mjs';
@@ -647,7 +647,7 @@ export async function putRight({ board, cards, projects, agents, issuesByRepo = 
   return { fixed, refused: no };
 }
 
-const CHECKS = { issue: 'Issues and cards that disagree', title: 'Cards with an old title', owner: 'Open cards with no owner', project: 'Open cards in no project, or the wrong one', parked: 'Parked, without saying why or what brings it back', merged: 'Not started, or parked, but work for it has merged', off: 'Closed, but something is still off, or not seen in use', unseen: 'Closed tools, skills and guards with no line that says where they were seen in use', stays: 'Issues that closed, but were to stay open', ended: 'Waits that have ended', asked: 'Waiting on Warwick, with no question in the Staple App', lost: 'Waiting on a name nobody knows', quiet: 'Nothing written for a day, and no wait given', blocked: 'Blocked, without saying on whom', proven: 'Finished, but not closed', state: 'Projects in the wrong state', lead: 'Projects with no lead', goal: 'Projects with no goal', question: 'Questions for Warwick whose cards are all finished', release: 'Releases that are live with their milestone still open' };
+const CHECKS = { issue: 'Issues and cards that disagree', title: 'Cards with an old title', owner: 'Open cards with no owner', project: 'Open cards in no project, or the wrong one', parked: 'Parked, without saying why or what brings it back', merged: 'Not started, or parked, but work for it has merged', off: 'Closed, but something is still off, or not seen in use', proof: 'Closed, with no proof for a finish point', unseen: 'Closed tools, skills and guards with no line that says where they were seen in use', stays: 'Issues that closed, but were to stay open', ended: 'Waits that have ended', asked: 'Waiting on Warwick, with no question in the Staple App', lost: 'Waiting on a name nobody knows', quiet: 'Nothing written for a day, and no wait given', blocked: 'Blocked, without saying on whom', proven: 'Finished, but not closed', state: 'Projects in the wrong state', lead: 'Projects with no lead', goal: 'Projects with no goal', question: 'Questions for Warwick whose cards are all finished', release: 'Releases that are live with their milestone still open' };
 export function reportText({ found, compared: n, offBoard, unreadable: hidden = [], unasked = false }) {
   const lines = [`Compared ${n.cards} cards (${n.live} open), ${n.issues} issues (${n.open} open) and ${n.projects} projects.`];
   for (const [check, title] of Object.entries(CHECKS)) { const f = found.filter(x => x.check === check); lines.push('', `${title}: ${f.length || 'none'}`, ...f.map(x => `- ${x.says}`)); }
@@ -659,12 +659,12 @@ export function reportText({ found, compared: n, offBoard, unreadable: hidden = 
   return [...lines, '', `${right ? `${right} to put right.` : 'GitHub and the board agree.'}${old ? ` ${old} closed tools, skills and guards have not been seen in use.` : ''}`].join('\n');
 }
 
-/** Wakes an agent in Buzz only when what its card waited for has really happened, once. Everything else found is kept for the daily list (Warwick, 31 Dec 2026:
+/** Wakes an agent in Buzz only when what its card waited for has really happened, or it closed a card with no proof (GH-614), once. Everything else found is kept for the daily list (Warwick, 31 Dec 2026:
  *  "The whole point of buzz is to wake agents as required"). Also speaks on the third failure in a row, and when it works again. */
-export function nextStatus(before, { now, error = null, lines = [], found = lines.map(l => ({ key: l, says: l, tell: LEAD })), made = [], finished: done = [], closed = [], moved = [], labelled = [], fixed = [], refused, left, onMain, testsTold, waitsTold, namesRead, waits: waitsNow, mergedOpen: mergedNow, logs, off, stays, unseen, endedTold }) {
+export function nextStatus(before, { now, error = null, lines = [], found = lines.map(l => ({ key: l, says: l, tell: LEAD })), made = [], finished: done = [], closed = [], moved = [], labelled = [], fixed = [], refused, left, onMain, testsTold, waitsTold, namesRead, waits: waitsNow, mergedOpen: mergedNow, logs, off, stays, unseen, unproven, endedTold }) {
   const failures = error ? (before?.failures ?? 0) + 1 : 0, was = before?.findings ?? {}, failing = before?.told === 'failing';
   const status = { at: now, agreedAt: !error && !found.length ? now : before?.agreedAt ?? null, failures, error, outOfStep: error ? before?.outOfStep ?? [] : found.map(f => f.says).sort(), findings: error ? was : {}, made, finished: done, closed, moved, labelled, fixed,
-    refused: refused ?? before?.refused ?? {}, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], testsTold: testsTold ?? before?.testsTold, waitsTold: waitsTold ?? before?.waitsTold, namesRead: namesRead ?? before?.namesRead, waits: waitsNow ?? before?.waits, mergedOpen: mergedNow ?? before?.mergedOpen, logs: logs ?? before?.logs, stays: stays ?? before?.stays, off: off ?? before?.off, unseen: unseen ?? before?.unseen, endedTold: endedTold ?? before?.endedTold, told: error && (failing || failures >= 3) ? 'failing' : '' };
+    refused: refused ?? before?.refused ?? {}, left: left ?? before?.left ?? [], onMain: onMain ?? before?.onMain ?? [], testsTold: testsTold ?? before?.testsTold, waitsTold: waitsTold ?? before?.waitsTold, namesRead: namesRead ?? before?.namesRead, waits: waitsNow ?? before?.waits, mergedOpen: mergedNow ?? before?.mergedOpen, logs: logs ?? before?.logs, stays: stays ?? before?.stays, off: off ?? before?.off, unseen: unseen ?? before?.unseen, unproven: unproven ?? before?.unproven, endedTold: endedTold ?? before?.endedTold, told: error && (failing || failures >= 3) ? 'failing' : '' };
   if (error) return { status, post: status.told && !failing ? `Card sync has failed ${failures} times in a row, so the board may be behind GitHub. ${error}` : null };
   const news = [], parts = [];
   for (const f of found) {
@@ -673,7 +673,8 @@ export function nextStatus(before, { now, error = null, lines = [], found = line
     status.findings[f.key] = { since: old?.since ?? now, says: f.says, tell: f.tell, told: Boolean(f.happened || heard) };
   }
   if (failing) parts.push('Card sync is working again.');
-  if (news.length) parts.push('What your card waited for has happened:', ...[...new Set(news.map(f => f.tell))].map(who => `@${who}\n${news.filter(f => f.tell === who).map(f => `- ${f.says}`).join('\n')}`));
+  for (const [head, list] of [['What your card waited for has happened:', news.filter(f => f.check !== 'proof')], ['You closed these with no proof:', news.filter(f => f.check === 'proof')]])
+    if (list.length) parts.push(head, ...[...new Set(list.map(f => f.tell))].map(who => `@${who}\n${list.filter(f => f.tell === who).map(f => `- ${f.says}`).join('\n')}`));
   return { status, post: parts.join('\n\n') || null };
 }
 
@@ -822,8 +823,12 @@ export function checkStatus(status, now = Date.now()) {
 }
 
 const issueIn = issuesByRepo => c => { const h = homeOf(c.description); return h ? issuesByRepo[h.repo]?.find(i => i.number === h.number) ?? null : null; };
-/** closedAnyway, with what only this script knows: a card's issue and who holds it. */
+/** The finish points of a closed card with no proof. The card is read whole first, because the list cuts long ones short. */
+const missingOn = async ({ board, issuesByRepo }, c, comments) => unproved({ description: c.descriptionTruncated ? (await board.card(c.id)).description : c.description, issueBody: issueIn(issuesByRepo)(c)?.body, comments });
+/** closedAnyway, with what only this script knows: a card's issue, who holds it and which agent closed it. One that a person closed, or nobody the board names, goes to its holder. */
 export const handClosed = ({ board, github: gh = null, cards, agents, issuesByRepo, before, now }) => closedAnyway({ board, cards, before, now, holder: c => agents.find(a => a.id === c.assigneeAgentId)?.name ?? null,
+  missing: (c, comments) => missingOn({ board, issuesByRepo }, c, comments),
+  closer: async c => { const by = (await board.activity(c.id)).filter(a => a.details?.status === 'done').sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]?.actorId; return agents.find(a => a.id === by)?.name ?? agents.find(a => a.id === c.assigneeAgentId)?.name ?? null; },
   elsewhere: c => { const h = homeOf(c.description); return !gh ? null : h ? wordsElsewhere({ github: gh, ...h }) : []; },
   seen: (c, comments) => notSeen({ issue: issueIn(issuesByRepo)(c), repo: homeOf(c.description)?.repo, title: c.title, description: c.description, labels: c.labels }, comments) });
 
@@ -835,6 +840,12 @@ export async function neverSeen({ board, cards, agents, issuesByRepo }) {
     if (seenInUse([await board.comments(c.id)].flat())) continue;
     found.push({ key: `unseen ${c.identifier}`, check: 'unseen', tell: agents.find(a => a.id === c.assigneeAgentId)?.name ?? LEAD, says: `${c.identifier} closed${c.completedAt ? ` on ${c.completedAt.slice(0, 10)}` : ''}, and nothing on it says where it was seen in use` });
   }
+  return found;
+}
+/** GH-614: cards closed before anyone was told about missing proof, which still have a finish point with none. Only for the daily list. */
+export async function neverProved({ board, cards, issuesByRepo, until }) {
+  const found = [];
+  for (const c of cards.filter(x => x.status === 'done' && !(Date.parse(x.completedAt ?? '') >= Date.parse(until)))) if ((await missingOn({ board, issuesByRepo }, c, await board.comments(c.id)))?.length) found.push(c.identifier);
   return found;
 }
 
@@ -895,6 +906,9 @@ async function main(argv) {
     if (!result.error && !(Date.parse(now) - Date.parse(before?.unseen?.at) < UNSEEN_EVERY)) try {
       result.unseen = { at: now, cards: (await neverSeen({ board, ...result })).map(f => f.key.replace('unseen ', '')).filter(id => !result.found.some(x => x.key === `off ${id}`)) };
     } catch (e) { console.log(`Couldn't look for closed tools nobody has seen in use: ${String(e.message).split('\n')[0].slice(0, 160)}`); }
+    if (result.off && !(Date.parse(now) - Date.parse(before?.unproven?.at) < UNSEEN_EVERY)) try {
+      result.unproven = { at: now, cards: await neverProved({ board, ...result, until: result.off.proofSince }) };
+    } catch (e) { console.log(`Couldn't look for older cards closed with no proof: ${String(e.message).split('\n')[0].slice(0, 160)}`); }
     // Its own step too: a log that can't be written is one more thing to report, and holds up nothing else.
     if (!result.error) try {
       const issueOf = issueIn(result.issuesByRepo);
