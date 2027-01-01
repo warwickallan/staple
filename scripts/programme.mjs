@@ -18,7 +18,7 @@
 //   node scripts/programme.mjs may-go-live <sha> --live <sha> [--test-copy]   may this go live by the quick route, in no release? Refuses while that route is off
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
 //
-// GitHub is the only record: a milestone is a release, its issues are the list. Nothing is kept in a file or a memory.
+// A GitHub milestone is a release and its issues are the list. The original yes stays in the Staple App or the decisions list.
 // Reads use `gh`, or STAPLE_GH_READ (scripts/gh-read.mjs: read-only, for live, which has no gh). Writes need STAPLE_GH, an agent's own identity, e.g. STAPLE_GH="node <path>/gh-as.mjs Marley gh",
 // so this never acts as Warwick. `ready` needs only the caller's name: `--as <you>`, or the one
 // STAPLE_GH already holds. From it come the GitHub identity and the Buzz identity file in the caller's own folder. For a
@@ -36,6 +36,7 @@ import { DEFAULT_USAGE_DIR } from './usage-dir.mjs';
 import { saysOff } from './closing-rule.mjs';
 import { formatLeftovers, leftoverMergedWorktrees, tidyMergedWorktree } from './finished-worktree.mjs';
 import { FINISH_HEADING_ALT, isProgrammeFinishHeading } from './finish-headings.mjs';
+import { readReleaseApproval, releaseQuestion } from './release-approval.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -676,7 +677,7 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
 // The date and time a release went live, wherever it sits on its "Live:" line ("Live: 2026-12-19 15:00Z" or "Live: Mack, 2026-12-19 15:00Z, for ...").
 export const liveAt = live => /\d{4}-\d{2}-\d{2} \d{2}:\d{2}Z/.exec(live ?? '')?.[0].replace(' ', 'T') ?? null;
 
-export function readyProblems({ milestone, issues, prs, merged, earlier, sha, today, builders = [] }) {
+export function readyProblems({ milestone, issues, prs, merged, earlier, sha, today, builders = [], checkingApproval = false }) {
   const r = releaseOf(milestone), out = releaseProblems(milestone, issues);
   if (!r) return out;
   if (!r.hotfix) {
@@ -692,7 +693,7 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   for (const p of prs.filter(p => p.problems?.length)) out.push(...p.problems.map(x => `PR ${p.number}: ${x}`));
   if (r.hold) out.push(`on hold: ${r.hold}`);
   // Finished work is no reason for a release (Warwick, 24 Dec 2026). It waits, tested, until Warwick wants it. A recorded yes says so too.
-  if (!r.hotfix && !r.yes && !/^Warwick, .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z: \S/.test(r.wanted ?? '')) out.push("Warwick hasn't asked for this release, so don't ask for a yes. Say once that it's ready, then leave it. When Warwick wants it, add to the milestone: \"Wanted: Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>\"");
+  if (!checkingApproval && !r.hotfix && !r.yes && !/^Warwick, .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z: \S/.test(r.wanted ?? '')) out.push("Warwick hasn't asked for this release, so don't ask for a yes. Say once that it's ready, then leave it. When Warwick wants it, add to the milestone: \"Wanted: Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>\"");
   // At most one release a day (Warwick, 19 Dec 2026): each one costs a test run, a review, his yes, and a backup that fills the HP.
   const sameDay = !r.hotfix && earlier.find(e => !e.hotfix && liveAt(e.live)?.slice(0, 10) === today.slice(0, 10));
   if (sameDay) out.push(`one release a day: Release ${sameDay.number} went live today, so this one waits until tomorrow (UTC). Add any other ready work to it meanwhile.`);
@@ -702,13 +703,6 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   for (const p of merged.filter(p => p.files.some(inApp) && !(p.route === 'quick' && quickOn()) && !listed.has(p.issue))) out.push(`PR ${p.number} changes the app but is not on the list${p.issue ? ` (#${p.issue})` : ''}`);
   if (!/^[0-9a-f]{40}$/.test(sha)) out.push('give the full 40-character commit');
   return out;
-}
-
-export function yesProblems(release, sha) {
-  if (release.commit !== sha) return [`"${release.title}" names commit ${release.commit ?? '(none)'}, not ${sha}`];
-  const yes = /^(Warwick|GPT|Crumpet), .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for ([0-9a-f]{40})$/.exec(release.yes ?? '');
-  if (!yes) return ['no go-live yes recorded. After one is given directly, add to the milestone: "Yes: <Warwick|GPT|Crumpet>, <where>, <YYYY-MM-DD HH:MMZ>, for <full commit>"'];
-  return yes[2] === sha ? [] : ['the yes was for a different commit'];
 }
 
 // May these merged PRs go live by the quick route? merged: [{number, files, route, why, comments, problems}] between live and sha, oldest
@@ -1135,7 +1129,8 @@ export function rulesText() {
    Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
-   prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
+   prints the request. It needs a direct yes from Warwick, GPT or Crumpet for that release and commit.
+   "programme.mjs may-release <commit>" reads the original answer in the Staple App or the decisions list.
    Both it and the live installer refuse when the real free space on the WSL disk's drive is less than a release needs
    (the live install, a copy of the live instance and a backup, measured, else ${DISK.releaseGb} GB) plus a ${DISK.marginGb} GB margin,
    and list what Mack's keep-list would remove, and what a clean-up must never remove because live reads it to start. Space reusable inside WSL is shown, never counted. They only read:
@@ -1349,20 +1344,20 @@ function judgeQuick(gh, live, sha, { testCopy = false, run = exec } = {}) {
   return { merged: merged.filter(m => m.files.some(inApp)), problems };
 }
 
-function judgeRelease(gh, milestone, sha, run = exec) {
+function judgeRelease(gh, milestone, sha, checkingApproval) {
   const r = releaseOf(milestone), all = gh.list('milestones?state=all');
   const earlier = all.filter(m => m.number !== milestone.number).map(releaseOf).filter(Boolean);
   const base = earlier.filter(e => liveAt(e.live) && e.commit).sort((a, b) => Date.parse(liveAt(b.live)) - Date.parse(liveAt(a.live)))[0];
   if (!base) throw new Error('no earlier release has "Live:" and "Commit:" lines, so what is new can\'t be worked out');
   const issues = issuesIn(gh, milestone), listed = new Set(issues.map(i => i.number));
-  const { loose, merged } = between(gh, base.commit, sha, run);
+  const { loose, merged } = between(gh, base.commit, sha, exec);
   const prs = [
     ...recentPrs(gh).filter(p => p.state === 'open' && listed.has(issueOfPr(p))).map(p => ({ number: p.number, state: 'open' })),
     ...merged.filter(m => m.full.pr.created_at >= RULES.start).map(m => ({ number: m.number, state: 'merged', problems: checked(gh, m.full) })),
   ];
   const gate = gh.list(`commits/${sha}/check-runs`);
   const builders = releaseBuilders(merged);
-  const problems = [...loose, ...readyProblems({ milestone, issues, prs, merged, earlier, sha, builders, today: new Date().toISOString() })];
+  const problems = [...loose, ...readyProblems({ milestone, issues, prs, merged, earlier, sha, builders, checkingApproval, today: new Date().toISOString() })];
   if (!gate.some(c => /package/.test(c.name) && c.conclusion === 'success')) problems.push('no package has been built from this commit');
   return { r, base, issues, merged, problems };
 }
@@ -1393,7 +1388,7 @@ function readyArgs(rest) {
 // GitHub says 404 for a repo that doesn't exist yet or that this login can't open. Any other failure isn't this.
 const cantOpen = e => /HTTP 404|Not Found/i.test(`${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`);
 
-export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = null, plan = readPlan, lastPass = lastBoardPass) {
+export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = null, plan = readPlan, lastPass = lastBoardPass, approval = readReleaseApproval) {
   const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
@@ -1561,17 +1556,27 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   }
   if ((command === 'release' && a && b) || (command === 'may-release' && a)) {
     const sha = command === 'release' ? b : a, open = gh.list('milestones?state=open');
-    const milestone = open.find(m => { const r = releaseOf(m); return r && (command === 'release' ? m.title.startsWith(/^\d+$/.test(a) ? `Release ${a}:` : `${a}:`) : r.commit === sha); });
+    if (!/^[0-9a-f]{40}$/.test(sha)) return say(['give the full 40-character commit']);
+    const matches = open.filter(m => { const r = releaseOf(m); return r && (command === 'release' ? m.title.startsWith(/^\d+$/.test(a) ? `Release ${a}:` : `${a}:`) : r.commit === sha); });
+    if (matches.length > 1) return say([`more than one open release names commit ${sha}`]);
+    const [milestone] = matches;
     if (!milestone) return say([`no open release ${command === 'release' ? `"${a}"` : `names commit ${sha}`}`]);
     // GH-278: a release never starts when the HP is too short of disk to survive it. Reads only; deletes nothing.
-    const x = judgeRelease(gh, milestone, sha), problems = [...x.problems, ...disk()];
-    if (command === 'may-release') return say([...problems, ...yesProblems(x.r, sha)], `${x.r.title}: ready, with a yes from ${x.r.yes}`);
+    const x = judgeRelease(gh, milestone, sha, command === 'may-release'), problems = [...x.problems, ...disk()];
+    if (command === 'may-release') {
+      if (problems.length) return say(problems);
+      return approval(x.r, sha).then(({ source, reason }) => say(reason ? [reason] : [], `${x.r.title}: ready, with a yes from ${source}`));
+    }
     console.log(`${x.r.title}\n${x.r.purpose}\nCommit ${sha}, replacing ${x.base.title}\n\nIn it:`);
     for (const i of x.issues) console.log(`  - ${i.title} (#${i.number})`);
     const beside = x.merged.filter(m => quickOn() && m.route === 'quick' && !x.issues.some(i => i.number === m.issue));
     if (beside.length) console.log(`\nOrdinary cards merged since that release:\n${beside.map(m => `  - ${m.title} (PR ${m.number})`).join('\n')}`);
     const other = x.merged.filter(m => !beside.includes(m) && !x.issues.some(i => i.number === m.issue));
     if (other.length) console.log(`\nAlso merged since, not in the app:\n${other.map(m => `  - ${m.title} (PR ${m.number})`).join('\n')}`);
+    if (!problems.length) {
+      const question = releaseQuestion(x.r, sha);
+      console.log(`\nStaple App question (${question.kind})\n${question.title}\n${question.summary}`);
+    }
     console.log('');
     return say(problems, 'READY to ask for the go-live yes.');
   }
@@ -1580,5 +1585,5 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { process.exitCode = main(process.argv.slice(2)); } catch (e) { console.error(`REFUSED: could not check (${String(e.stderr || e.message).trim().slice(0, 400)})`); process.exitCode = 2; }
+  try { process.exitCode = await main(process.argv.slice(2)); } catch (e) { console.error(`REFUSED: could not check (${String(e.stderr || e.message).trim().slice(0, 400)})`); process.exitCode = 2; }
 }

@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
-import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, heldBack, inApp, issueProblems, modelFamily, prProblems, liveAt, quickOn, quickProblems, quickRoute, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, shipsWords, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, heldBack, inApp, issueProblems, modelFamily, prProblems, liveAt, quickOn, quickProblems, quickRoute, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, shipsWords, wordsOnly } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, switchOnProblems, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
@@ -192,15 +192,6 @@ test('a hot fix is one issue and does not wait, but still needs testing and a ye
   assert.deepEqual(ready({ milestone, issues: [hot], today: '2026-12-02' }), []);
   has(ready({ milestone, issues: [hot, hot] }), /the most is 1/);
   has(ready({ milestone: { ...milestone, description: 'Purpose: p' }, issues: [hot] }), /test copy/);
-});
-
-test('only a yes from Warwick, GPT or Crumpet for this exact commit counts', () => {
-  const y = yes => yesProblems(releaseOf(ms({ description: `Purpose: p\r\nCommit: ${SHA}\r\n${yes}` })), SHA);
-  assert.deepEqual(y(`Yes: Warwick, Marley's chat, 2026-12-30 10:00Z, for ${SHA}`), []);
-  has(y(''), /no go-live yes/);
-  has(y(`Yes: Marley, chat, 2026-12-30 10:00Z, for ${SHA}`), /no go-live yes/);
-  has(y(`Yes: GPT, chat, 2026-12-30 10:00Z, for ${OLD}`), /different commit/);
-  has(yesProblems(releaseOf(ms({ description: `Commit: ${OLD}` })), SHA), /names commit/);
 });
 
 test('parsers', () => {
@@ -644,20 +635,42 @@ test('GH-278 5: the real script in bash: an unreadable folder and a failed du co
   } finally { rmSync(R, { recursive: true, force: true }); }
 });
 
-test('GH-278: release and may-release both carry the disk refusal (real git, this repo\'s own HEAD)', () => {
+test('release and may-release check disk; only an original approval can authorize the release (real git)', async () => {
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const rel = ms({ number: 2, title: 'Release 6: Next', description: `Purpose: p\nCommit: ${head}\nTested: Mack, 2026-12-30 10:00Z, for ${head}\nReviewed: Gravity, 2026-12-30 11:00Z, for ${head}\nYes: Warwick, chat, 2026-12-30 12:00Z, for ${head}` });
   const old = ms({ number: 1, state: 'closed', title: 'Release 5: Old', description: `Purpose: p\nCommit: ${head}\nLive: 2026-12-18 10:00Z` });
   const gh = { repo: REPO, get: () => null, write: () => { throw new Error('no writes'); },
     list: p => (p.startsWith('milestones?state=open') ? [rel] : p.startsWith('milestones') ? [old, rel] : p.startsWith('commits/') ? [{ name: 'package', conclusion: 'success' }] : []) };
   const short = () => diskCheck({}, machine().deps);
-  const run = (args, disk) => { const logs = [], real = console.log; console.log = m => logs.push(String(m)); try { return { code: main(args, gh, undefined, disk), text: logs.join('\n') }; } finally { console.log = real; } };
+  let approvalChecks = 0;
+  const run = async (args, disk, approval = async () => ({ reason: 'the original answer is missing' })) => {
+    const logs = [], real = console.log;
+    console.log = m => logs.push(String(m));
+    try {
+      const code = await main(args, gh, undefined, disk, undefined, undefined, null, undefined, undefined, (release, sha) => {
+        approvalChecks++;
+        assert.equal(release.number, 6);
+        assert.equal(sha, head);
+        return approval();
+      });
+      return { code, text: logs.join('\n') };
+    } finally { console.log = real; }
+  };
   for (const args of [['may-release', head], ['release', '6', head]]) {
-    const refused = run(args, short);
+    const refused = await run(args, short);
     assert.equal(refused.code, 1, refused.text);
     assert.match(refused.text, /only 4\.7 GB free on D:/);
-    assert.doesNotMatch(run(args, () => []).text, /GB free on/, 'enough room: no disk line');
   }
+  assert.equal(approvalChecks, 0);
+  const refused = await run(['may-release', head], () => []);
+  assert.equal(refused.code, 1);
+  assert.match(refused.text, /original answer is missing/);
+  const allowed = await run(['may-release', head], () => [], async () => ({ source: 'Staple App approval release-answer from Warwick' }));
+  assert.equal(allowed.code, 0);
+  assert.match(allowed.text, /Staple App approval release-answer from Warwick/);
+  const question = await run(['release', '6', head], () => []);
+  assert.match(question.text, new RegExp(`May Release 6 go live\\?\\nRelease 6, commit ${head}, goes on the live Staple board\\.`));
+  assert.equal(approvalChecks, 2);
   assert.match(rulesText(), /real free space[\s\S]*plus a 3 GB margin[\s\S]*never counted/);
 });
 
@@ -2288,7 +2301,7 @@ test('a label counts in bold or plain, and an empty one never does', () => {
   for (const l of looks('Blocks')) { has(brain(`${l}leak: x`, 'FAIL'), /checker failed it: leak: x/, l); has(brain(l, 'FAIL'), /none of the allowed reasons/); }
   for (const l of looks('Risk')) assert.equal(riskOf({ files: ['scripts/programme.mjs'], issue: issue(), comments: [say(`${l}low`, 'warwickallan')] }), 'low', l);
   const at = `Warwick, Marley's chat, 2026-12-30 10:00Z, for ${SHA}`;
-  for (const l of looks('Yes')) { assert.deepEqual(yesProblems(releaseOf(ms({ description: `**Commit:** ${SHA}\n${l}${at}` })), SHA), [], l); has(yesProblems(releaseOf(ms({ description: `Commit: ${SHA}\n${l}` })), SHA), /no go-live yes/); }
+  for (const l of looks('Yes')) assert.equal(releaseOf(ms({ description: `**Commit:** ${SHA}\n${l}${at}` })).yes, at, l);
 });
 
 test('what stays: a FAIL, the builder\'s own provider, high risk, an old commit and no verdict still stop a merge', () => {

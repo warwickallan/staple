@@ -122,7 +122,7 @@ const byAPerson = a => typeof a.decidedByUserId === 'string' && !['', 'board', '
 export function judge(now, asked) {
   const no = reason => ({ answer: 'no_answer', reason });
   if (now?.id !== asked.id || now.type !== asked.type || now.companyId !== asked.companyId || now.requestedByAgentId !== asked.requestedByAgentId) return no('the board gave back a different question');
-  if (['title', 'summary', 'requestId'].some(k => now.payload?.[k] !== asked.payload[k])) return no('the question was changed after it was asked');
+  if (['kind', 'title', 'summary', 'requestId'].some(k => now.payload?.[k] !== asked.payload[k])) return no('the question was changed after it was asked');
   const said = typeof now.decisionNote === 'string' ? now.decisionNote.trim() : '';
   switch (now.status) {
     case 'pending': return null;
@@ -147,6 +147,7 @@ export function client({ base, token, fetchImpl = fetch }) {
     me: () => call('GET', '/agents/me'),
     card: id => call('GET', `/issues/${at(id)}`),
     ask: (company, body) => call('POST', `/companies/${at(company)}/approvals`, body),
+    approvals: company => call('GET', `/companies/${at(company)}/approvals`),
     waiting: company => call('GET', `/companies/${at(company)}/approvals?status=pending`),
     approval: id => call('GET', `/approvals/${at(id)}`),
     withdraw: (id, reason) => call('POST', `/approvals/${at(id)}/cancel`, { reason }),
@@ -218,7 +219,13 @@ export function settings(env, readFile = readFileSync) {
   if (!(url.protocol === 'https:' || (url.protocol === 'http:' && here)) || url.username || url.password || url.search || url.hash) throw new Error('STAPLE_URL must be a plain https address, or http on this machine');
   if (!env.STAPLE_ASK_KEY_FILE) throw new Error('STAPLE_ASK_KEY_FILE must name the seat\'s key file');
   let token;
-  try { token = readFile(env.STAPLE_ASK_KEY_FILE, 'utf8').trim(); if (token.startsWith('{')) token = JSON.parse(token).token; } catch { token = null; }   // never say what the file holds
+  try {
+    token = readFile(env.STAPLE_ASK_KEY_FILE, 'utf8').trim();
+    if (token.startsWith('{')) {
+      const key = JSON.parse(token);
+      token = key.token ?? key.key ?? key.apiKey;
+    }
+  } catch { token = null; }   // never say what the file holds
   if (typeof token !== 'string' || !/^\S+$/.test(token)) throw new Error('the seat\'s key file could not be read, or holds no single key');
   return { base: url.toString().replace(/\/+$/, ''), token };
 }

@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import test from 'node:test';
+import { client } from './ask-a-person.mjs';
+import { checkReleaseApproval, releaseQuestion } from './release-approval.mjs';
+
+const sha = 'a'.repeat(40), old = 'b'.repeat(40);
+const release = { number: 13, commit: sha, hotfix: false };
+const company = 'staple', requester = 'marley';
+const approvers = new Map([['warwick-user', 'Warwick'], ['gpt-user', 'GPT'], ['crumpet-user', 'Crumpet']]);
+const approvedAt = '2026-12-31T23:57:41.373Z';
+const question = (over = {}) => ({
+  id: 'release-question', type: 'request_board_approval', companyId: company, requestedByAgentId: requester,
+  createdAt: '2026-12-31T23:22:01.123Z', decidedAt: approvedAt, status: 'approved', decidedByUserId: 'warwick-user',
+  payload: releaseQuestion(release, sha), ...over,
+});
+const note = (over = {}) => ({
+  id: '2026-12-31-release-13', kind: 'go live', state: 'for that one time', answer: 'yes', date: approvedAt,
+  covers: `Release 13, commit ${sha}, goes on the live board.`, proof: '12345678-1234-1234-1234-123456789abc abcdefab-abcd-abcd-abcd-abcdefabcdef', ...over,
+});
+
+function fixture(rows, notes = [], overrides = {}) {
+  const takenBack = [], byId = new Map(rows.map(a => [a.id, a]));
+  const board = {
+    approvals: async id => { assert.equal(id, company); return [...byId.values()]; },
+    approval: async id => byId.get(id),
+    withdraw: async (id, reason) => {
+      takenBack.push({ id, reason });
+      const withdrawn = { ...byId.get(id), status: 'cancelled', decisionNote: reason };
+      byId.set(id, withdrawn);
+      return withdrawn;
+    },
+    ...overrides,
+  };
+  return { takenBack, run: () => checkReleaseApproval(release, sha, { board, company, requester, approvers, decisions: async () => notes }) };
+}
+
+test('GH-619: the running approval reader identifies each eligible Staple App answer', async () => {
+  for (const [id, name] of approvers) {
+    const { run, takenBack } = fixture([question({ decidedByUserId: id })]);
+    assert.deepEqual(await run(), { source: `Staple App approval release-question from ${name}` });
+    assert.deepEqual(takenBack, []);
+  }
+});
+
+test('GH-619: each non-approval has a plain refusal', async () => {
+  for (const [fields, expected] of [
+    [{ decidedByUserId: 'board' }, /signed-in person/],
+    [{ decidedByUserId: requester }, /did not come from Warwick, GPT or Crumpet/],
+    [{ decidedByUserId: 'other-human' }, /did not come from Warwick, GPT or Crumpet/],
+    [{ decidedAt: '2026-12-30T23:57:41.373Z' }, /signed-in person/],
+    [{ status: 'cancelled' }, /withdrawn/],
+    [{ status: 'revision_requested' }, /passed back/],
+    [{ status: 'rejected' }, /answered no/],
+    [{ status: 'pending' }, /waiting/],
+    [{ payload: releaseQuestion(release, old) }, /different commit/],
+    [{ payload: releaseQuestion({ ...release, number: 12 }, sha) }, /different release/],
+    [{ payload: releaseQuestion({ ...release, hotfix: true }, sha) }, /different release/],
+  ]) {
+    const { run, takenBack } = fixture([question(fields)]);
+    assert.match((await run()).reason, expected);
+    assert.deepEqual(takenBack, []);
+  }
+  const { run } = fixture([question()], [], { approval: async () => question({ payload: releaseQuestion(release, old) }) });
+  assert.match((await run()).reason, /changed after it was asked/);
+});
+
+test('GH-619: a verified, exact decision is sufficient and identifies its note', async () => {
+  const { run } = fixture([], [note()]);
+  assert.deepEqual(await run(), { source: `decision ${note().id} (Warwick)` });
+  const recorded = note({ proof: 'recorded by GPT from ChatGPT, not read in the chat: comment abcdefab-abcd-abcd-abcd-abcdefabcdef' });
+  assert.match((await fixture([], [recorded]).run()).source, /Warwick, recorded by GPT/);
+  for (const [fields, expected] of [
+    [{ answer: 'no' }, /records a refusal/],
+    [{ proof: 'quoted by an agent' }, /no verified direct yes/],
+    [{ proof: 'answered in the Staple App: approval release-question' }, /no verified direct yes/],
+    [{ state: 'replaced by 2027-01-01-revoked' }, /no go-live yes/],
+    [{ covers: `Release 13, commit ${old}, goes on the live board.` }, /different commit/],
+    [{ covers: `Release 12, commit ${sha}, goes on the live board.` }, /different release/],
+    [{ covers: `Release 13, commit ${sha}, never goes on the live board.` }, /no go-live yes/],
+    [{ covers: `Putting an older version back after Release 13, commit ${sha}, goes on the live board.` }, /no go-live yes/],
+  ]) assert.match((await fixture([], [note(fields)]).run()).reason, expected);
+});
+
+test('GH-619: the existing board client takes back the matching open question and leaves unrelated ones alone', async () => {
+  const live = question({ status: 'pending' });
+  const unrelated = question({ id: 'unrelated', status: 'pending', payload: releaseQuestion(release, old) });
+  let current = live;
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    assert.equal(req.headers.authorization, 'Bearer fixture-key');
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/companies/staple/approvals') return res.end(JSON.stringify([current, unrelated]));
+    if (req.url === '/api/approvals/release-question') return res.end(JSON.stringify(current));
+    if (req.method === 'POST' && req.url === '/api/approvals/release-question/cancel') {
+      let body = '';
+      for await (const part of req) body += part;
+      current = { ...live, status: 'cancelled', decisionNote: JSON.parse(body).reason };
+      return res.end(JSON.stringify(current));
+    }
+    res.writeHead(404).end('{}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const board = client({ base: `http://127.0.0.1:${server.address().port}`, token: 'fixture-key' });
+    const options = { board, company, requester, approvers, decisions: async () => [note()] };
+    for (let n = 0; n < 2; n++) assert.match((await checkReleaseApproval(release, sha, options)).source, /decision .*Warwick/);
+    assert.equal(current.decisionNote, `Already answered in decision ${note().id} (Warwick).`);
+    assert.deepEqual(requests.filter(r => r.startsWith('POST')), ['POST /api/approvals/release-question/cancel']);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('GH-619: an unsuccessful withdrawal or concurrent pass-back refuses the release', async () => {
+  const pending = question({ status: 'pending' });
+  const denied = fixture([pending], [note()], { withdraw: async () => { throw Object.assign(new Error('the board answered HTTP 403'), { status: 403 }); } });
+  assert.match((await denied.run()).reason, /open .* could not be withdrawn/);
+  let readings = 0;
+  const race = fixture([pending], [note()], {
+    approval: async () => ++readings === 1 ? pending : { ...pending, status: 'revision_requested' },
+    withdraw: async () => { throw Object.assign(new Error('already answered'), { status: 409 }); },
+  });
+  assert.match((await race.run()).reason, /passed back/);
+});

@@ -197,7 +197,8 @@ if [[ $target == live ]]; then
   else
     echo "GitHub route for the release check: read-only (scripts/gh-read.mjs, GET only), with no token: GitHub allows 60 reads an hour, so this may run out."
   fi
-  STAPLE_GH_TOKEN=$gh_token "${gh_read[@]}" node "$repo_root/scripts/programme.mjs" may-release "$requested_sha" || { gh_token=; echo 'The programme check refused this release; nothing changed.' >&2; exit 2; }
+  STAPLE_GH_TOKEN=$gh_token STAPLE_RELEASE_BOARD_KEY_FILE=${STAPLE_RELEASE_BOARD_KEY_FILE:-$login_flag} \
+    "${gh_read[@]}" node "$repo_root/scripts/programme.mjs" may-release "$requested_sha" || { gh_token=; echo 'The programme check refused this release; nothing changed.' >&2; exit 2; }
   gh_token=
 fi
 
