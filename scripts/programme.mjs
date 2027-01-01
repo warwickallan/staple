@@ -528,9 +528,16 @@ export function routeOf({ files, issue, comments = [], repo = REPO }) {
 }
 const routeText = ({ route, why }) => ({
   merge: 'Route: in use when it merges. Nothing in the app changes.',
-  quick: `Route: quick. An ordinary card: live when it is merged, with no release.${quickOn() ? '' : ' That route is still off, so for now it goes in a release like the rest.'}`,
+  quick: `Route: quick. An ordinary card: live when it is merged, with no release.${quickOn() ? '' : ' That route is still off, so for now it goes in a release like the rest.'}\nNo file here shows a permission change, and a risk:high label is the only other sign of one. If this loosens who can do what, label its issue risk:high.`,
   full: `Route: full. It needs a release (${why.join('; ')}).`,
 })[route];
+
+// An install takes everything up to one commit, so a full change that is merged but not live holds back every ordinary one merged after it.
+// Its release has no commit before the merge, so the sign of a yes is that Warwick asked for it. A warning only: Marley holds the merge.
+export function heldBack({ route }, milestone) {
+  const r = milestone && releaseOf(milestone);
+  return route === 'full' && !r?.yes && !r?.wanted ? 'WARNING: this takes the full route and its release has no "Wanted:" or "Yes:" line yet. Once merged, it holds back every ordinary change merged after it until it is live.' : null;
+}
 
 export function prProblems({ pr, files, issue, siblings, comments = [], repo = REPO }) {
   if (wordsOnly(files)) return [];
@@ -1041,6 +1048,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
     ...(risks.length ? ['', 'Look hardest at:', ...risks] : []),
     '', `Files changed (${files.length}):`, ...files.slice(0, 40).map(f => `  ${f}`), ...(files.length > 40 ? ['  ...'] : []),
+    ...(repo === REPO && files.some(inApp) ? ['', "Ask of this change: does it loosen who can do what? A file list can't show that. If it does and the risk above isn't high, it must be: say so first, and its issue gets risk:high."] : []),
     '', 'Run the tests that prove each point and the suites for these files. List what ran, and what you couldn\'t run, on a "Ran:" line.', ...noCi,
     `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
     'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check. If you also ask for a test, you can confirm both in the same chat.',
@@ -1504,7 +1512,9 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   }
   if ((command === 'pr' || command === 'merge') && target) {
     const x = judgePr(g, n, gh, ghFor);
-    if (command === 'pr' && x.repo === REPO) console.log(routeText(routeOf(x)));
+    const way = x.repo === REPO ? routeOf(x) : null, held = way && heldBack(way, x.issue?.milestone);
+    if (command === 'pr' && way) console.log(routeText(way));
+    if (held) console.log(held);
     if (command === 'pr') return say(x.problems, `${name} follows the programme.`);
     const ci = ciOn(g, x.pr.head.sha);
     const problems = [...x.problems, ...checked(g, x), ...ciProblems(x.repo, ci)];

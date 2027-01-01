@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
-import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, quickOn, quickProblems, quickRoute, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, heldBack, inApp, issueProblems, modelFamily, prProblems, liveAt, quickOn, quickProblems, quickRoute, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, switchOnProblems, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
@@ -133,6 +133,16 @@ test('the quick route is off, and while it is every change to live needs a relea
   has(prProblems(job({ files: SCREEN, issue: plain() })), /must be feature, upgrade or hotfix work in an open release/);
   has(ready({ merged: [{ number: 5, files: SCREEN, issue: 77, route: 'quick' }] }), /not on the list \(#77\)/);
   assert.match(rulesText(), /THE QUICK ROUTE \(OFF: /);
+});
+test('a permission change no file shows: the checker is asked about it on app work, and not on tools', () => {
+  const asks = files => /does it loosen who can do what\?/.test(briefText({ pr: pr(), files, issue: plain() }));
+  assert.equal(asks(SCREEN), true); assert.equal(asks(['scripts/a.mjs']), false);
+});
+test('a full change is warned about until its release shows that Warwick wants it', () => {
+  const full = { route: 'full' }, rel = description => ({ title: 'Release 9: x', state: 'open', description: `Purpose: x\n${description}` });
+  for (const m of [null, undefined, rel('')]) assert.match(heldBack(full, m), /^WARNING: .*holds back every ordinary change/);
+  for (const m of [rel('Wanted: Warwick, chat, 2027-01-02 09:00Z: go'), rel(`Yes: Warwick, chat, 2027-01-02 09:00Z, for ${SHA}`)]) assert.equal(heldBack(full, m), null);
+  for (const route of ['quick', 'merge']) assert.equal(heldBack({ route }, null), null);
 });
 test('only both records switch the quick route on', () => {
   assert.equal(quickOn(STANDING), true);
