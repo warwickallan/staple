@@ -14,6 +14,7 @@ vi.mock("../api/costs", () => ({
 vi.mock("../api/budgets", () => ({ budgetsApi: new Proxy({}, { get: () => () => new Promise(() => {}) }) }));
 vi.mock("../api/subscriptions", () => ({ subscriptionsApi: new Proxy({}, { get: () => () => new Promise(() => {}) }) }));
 vi.mock("../context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1", selectedCompany: { id: "company-1", name: "Acme" } }) }));
+vi.mock("../context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
 vi.mock("../context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
 vi.mock("@/lib/router", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/router")>(),
