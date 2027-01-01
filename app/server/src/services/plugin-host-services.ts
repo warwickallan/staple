@@ -49,6 +49,7 @@ import { documentService } from "./documents.js";
 import { heartbeatService } from "./heartbeat.js";
 import { budgetService } from "./budgets.js";
 import { issueApprovalService } from "./issue-approvals.js";
+import { ASK_A_PERSON_ANSWER_FORBIDDEN, isAskAPersonApproval } from "../lib/approval-words.js";
 import { approvalService } from "./approvals.js";
 import { getStorageService } from "../storage/index.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
@@ -2996,6 +2997,9 @@ export function buildHostServices(
         // #241: pairing a phone needs a signed-in board session; a plugin acting for a user can't approve one.
         if (params.action === "approve" && existing.payload?.kind === "phone_pair") {
           throw new Error("Phone pairing approvals must be approved from a signed-in board session");
+        }
+        if (isAskAPersonApproval(existing)) {
+          throw new Error(ASK_A_PERSON_ANSWER_FORBIDDEN);
         }
         // Deciding an approval is a board-user action (the web app's approval
         // decision routes are board-only). Re-verify active membership at apply

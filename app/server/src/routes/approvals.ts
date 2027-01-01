@@ -11,7 +11,14 @@ import {
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound, unprocessable } from "../errors.js";
-import { formatApprovalDetail, formatApprovalTitle, passedBackNote } from "../lib/approval-words.js";
+import {
+  ASK_A_PERSON_ANSWER_FORBIDDEN,
+  formatApprovalDetail,
+  formatApprovalTitle,
+  isAskAPersonApproval,
+  isSignedInBoardPerson,
+  passedBackNote,
+} from "../lib/approval-words.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
@@ -181,7 +188,7 @@ export async function cancelApprovalAndNotify(input: {
   /** Who the card was for, read before the cancel (PAP-749 plan §6). Omitted: read here. */
   handledFor?: AttentionHandledFor | null;
 } & (
-  | { userId: string; byAgent?: undefined }
+  | { userId: string; actor?: Request["actor"]; byAgent?: undefined }
   /** GH-504: the agent who asked takes its own request back. Callers check that it is the one who asked. */
   | { userId?: undefined; byAgent: { agentId: string; runId?: string | null; agentApiKeyId?: string | null } }
 )) {
@@ -193,6 +200,9 @@ export async function cancelApprovalAndNotify(input: {
   const svc = approvalService(db);
   const existing = await svc.getById(input.approvalId);
   if (!existing) throw notFound("Approval not found");
+  if (!input.byAgent && input.actor && isAskAPersonApproval(existing) && !isSignedInBoardPerson(input.actor)) {
+    throw forbidden(ASK_A_PERSON_ANSWER_FORBIDDEN);
+  }
   if (existing.type === "hire_agent") {
     // Cancelling a hire would leave the pending agent with no decision.
     throw unprocessable("Reject this hire request instead of withdrawing it.", { code: "approval_cancel_unsupported" });
@@ -453,6 +463,27 @@ export function approvalRoutes(
     return approval;
   }
 
+  async function requireApprovalForDecision(req: Request, res: any, id: string) {
+    if (req.actor.type === "agent") {
+      const existing = await svc.getById(id);
+      if (existing && hasCompanyAccess(req, existing.companyId) && isAskAPersonApproval(existing)) {
+        res.status(403).json({ error: ASK_A_PERSON_ANSWER_FORBIDDEN });
+        return null;
+      }
+    }
+    assertBoard(req);
+    const existing = await requireApprovalAccess(req, id);
+    if (!existing) {
+      res.status(404).json({ error: "Approval not found" });
+      return null;
+    }
+    if (isAskAPersonApproval(existing) && !isSignedInBoardPerson(req.actor)) {
+      res.status(403).json({ error: ASK_A_PERSON_ANSWER_FORBIDDEN });
+      return null;
+    }
+    return existing;
+  }
+
   async function assertApprovalAccessAllowed(req: Request, res: any, companyId: string) {
     const decision = await access.decide({
       actor: req.actor,
@@ -576,13 +607,9 @@ export function approvalRoutes(
   });
 
   router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
-    const existing = await requireApprovalAccess(req, id);
-    if (!existing) {
-      res.status(404).json({ error: "Approval not found" });
-      return;
-    }
+    const existing = await requireApprovalForDecision(req, res, id);
+    if (!existing) return;
     if (existing.payload?.kind === "phone_pair" && !isSignedInBoardSession(req.actor)) {
       res.status(403).json({
         error: "Phone pairing approvals must be approved from a signed-in board session",
@@ -702,12 +729,8 @@ export function approvalRoutes(
   });
 
   router.post("/approvals/:id/reject", validate(resolveApprovalSchema), async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
-    if (!(await requireApprovalAccess(req, id))) {
-      res.status(404).json({ error: "Approval not found" });
-      return;
-    }
+    if (!(await requireApprovalForDecision(req, res, id))) return;
     const decidedByUserId = req.actor.userId ?? "board";
     const handledFor = await approvalHandledFor(id, req.actor.userId);
     const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
@@ -741,12 +764,8 @@ export function approvalRoutes(
     "/approvals/:id/request-revision",
     validate(requestApprovalRevisionSchema),
     async (req, res) => {
-      assertBoard(req);
       const id = req.params.id as string;
-      if (!(await requireApprovalAccess(req, id))) {
-        res.status(404).json({ error: "Approval not found" });
-        return;
-      }
+      if (!(await requireApprovalForDecision(req, res, id))) return;
       const approval = await passBackApprovalAndNotify({
         db, heartbeat, approvalId: id, userId: req.actor.userId ?? "board", reason: req.body.decisionNote,
       });
@@ -774,8 +793,13 @@ export function approvalRoutes(
       return;
     }
     assertBoard(req);
-    if (!(await requireApprovalAccess(req, id))) {
+    const existing = await requireApprovalAccess(req, id);
+    if (!existing) {
       res.status(404).json({ error: "Approval not found" });
+      return;
+    }
+    if (isAskAPersonApproval(existing) && !isSignedInBoardPerson(req.actor)) {
+      res.status(403).json({ error: ASK_A_PERSON_ANSWER_FORBIDDEN });
       return;
     }
     if (!req.actor.userId) {
@@ -783,7 +807,7 @@ export function approvalRoutes(
       return;
     }
     const { approval } = await cancelApprovalAndNotify({
-      db, heartbeat, approvalId: id, userId: req.actor.userId, reason: req.body.reason,
+      db, heartbeat, approvalId: id, userId: req.actor.userId, actor: req.actor, reason: req.body.reason,
     });
     res.json(redactApprovalPayload(approval));
   });
@@ -793,6 +817,10 @@ export function approvalRoutes(
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!existing) return;
     if (!(await assertApprovalMutationAllowedByRunContext(req, res, existing.companyId))) return;
+    if (isAskAPersonApproval(existing) && !isSignedInBoardPerson(req.actor)) {
+      res.status(403).json({ error: ASK_A_PERSON_ANSWER_FORBIDDEN });
+      return;
+    }
 
     if (req.actor.type === "agent" && req.actor.agentId !== existing.requestedByAgentId) {
       res.status(403).json({ error: "Only requesting agent can resubmit this approval" });

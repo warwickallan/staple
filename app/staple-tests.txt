@@ -182,3 +182,6 @@ server/src/__tests__/heartbeat-running-followup.test.ts
 
 # Cards owned by process agents show as In progress (GH-555).
 server/src/__tests__/issue-display-status.test.ts
+
+# Only a signed-in person can answer a question put to a person (GH-623).
+server/src/__tests__/ask-a-person-authz.test.ts
