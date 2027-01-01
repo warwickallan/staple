@@ -49,7 +49,7 @@ export function PaidPlansPanel({ plans, failed = false }: { plans: PaidPlanUsage
               <p className="text-sm">{planOutlook(plan, now)}</p>
               {plan.remainingPercent !== null ? (
                 <p className="text-xs text-muted-foreground">
-                  {isOld(plan, now) ? <span className="font-medium text-destructive">Old figure. </span> : null}
+                  {isOld(plan, now) ? <span className="font-medium text-destructive">Out of date. </span> : null}
                   {plan.checkedAt ? `Checked ${relativeTime(plan.checkedAt)}.` : "It isn't known when this was checked."}
                   {plan.resetMovedAt && plan.resetMovedFrom ? ` The reset date last moved on ${when(plan.resetMovedAt)}; before that it was ${when(plan.resetMovedFrom)}.` : null}
                 </p>

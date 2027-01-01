@@ -35,8 +35,8 @@ it("shows each plan with what is left, its age and when its reset moved", () => 
   const page = show([plan({ resetMovedAt: from(-14), resetMovedFrom: from(100) }), plan({ provider: "xai", name: "Grok", remainingPercent: 13, checkedAt: from(-5) }), plan({ provider: "google", name: "Gemini", remainingPercent: null })]);
   const text = (name: string) => page.querySelector(`[aria-label="${name}"]`)!.textContent!;
   expect(text("Claude")).toMatch(/38% left.*resets .*28% goes to waste.*Checked 30m ago\. The reset date last moved on .+; before that it was .+\./);
-  expect(text("Claude")).not.toContain("Old figure");
-  expect(text("Grok")).toMatch(/13% left.*too old to say.*Old figure\. Checked 5h ago\.$/);
+  expect(text("Claude")).not.toContain("Out of date");
+  expect(text("Grok")).toMatch(/13% left.*too old to say.*Out of date\. Checked 5h ago\.$/);
   expect(text("Gemini")).toBe("GeminiNo figure for this plan yet.");
   expect(page.querySelectorAll('[role="progressbar"]')).toHaveLength(2);
   expect(page.querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow")).toBe("62");
