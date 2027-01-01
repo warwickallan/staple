@@ -1,5 +1,7 @@
 # STAPLE (Antigravity Engineering Lead Workspace)
 
+> **History, from 9 and 10 December 2026: don't work from this page or the papers beside it.** The roles, ports, allowance split and limits here have been replaced. The rules now are in [`../AGENTS.md`](../AGENTS.md).
+
 **Role:** Carbon (`Orchestrator (Carbon)`) — Founding Engineering Lead for **STAPLE**, operating in Google Antigravity with quota-balanced `Hydrogen` (~30%) and `Neon` (~60%) builders, 1-pass `Codex` cross-family verifier, and `Hermes` + `Beast` RTX 3090 ops/inference.
 
 ## Hard Boundaries
