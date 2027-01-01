@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildNext, builtFrom, onlyVersionDiffers, readTar, switchOver, words, answersSignedIn } from './staple-swap.mjs';
+import { buildNext, builtFrom, onlyVersionDiffers, readTar, switchOver, words, answersSignedIn, checkedBefore, checkedAfter } from './staple-swap.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
 const SHA = `222222222222${'2'.repeat(28)}`;
@@ -105,3 +105,15 @@ test('a build with good health whose pages fail is not OK', async () => {
   assert.match(await answersSignedIn('http://x', {}, fake(seat)), /list cards/);
   await assert.rejects(answersSignedIn('http://x', {}, async () => ({ status: 200, ok: true, json: async () => [] })), /instead of refusing/);
 });
+
+test('back goes ahead when the board is down or its card calls fail; swap does not', async () => {
+  for (const why of ['fetch failed', 'signed in, the card list answered HTTP 500']) {
+    const broken = async () => { throw new Error(why); };
+    assert.equal(await checkedBefore('back', broken), why);
+    await assert.rejects(checkedBefore('swap', broken), /nothing was switched/);
+    await assert.rejects(checkedAfter('swap', broken), new RegExp(why));
+    assert.match(await checkedAfter('back', broken), /NOT shown working/);
+  }
+  assert.equal(await checkedBefore('swap', async () => 'fine'), null);
+});
+

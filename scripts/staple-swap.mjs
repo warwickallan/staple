@@ -237,6 +237,24 @@ export async function answersSignedIn(base, headers, fetchImpl = fetch) {
 }
 
 /**
+ * Before anything is stopped. A `swap` stops here on a bad key or login. `back` never does: a version that is down or
+ * failing is the reason to go back.
+ */
+export async function checkedBefore(command, signedIn) {
+  const unwell = await signedIn().then(() => null, error => error.message);
+  assert.ok(command === 'back' || !unwell, `the signed-in check does not pass on the version running now, so nothing was switched: ${unwell}`);
+  return unwell;
+}
+
+/** After the switch. A failure undoes a `swap`. After `back` it is said, never undone: that would put the broken one on again. */
+export async function checkedAfter(command, signedIn) {
+  return signedIn().catch(error => {
+    if (command !== 'back') throw error;
+    return `NOT shown working signed in: ${error.message}`;
+  });
+}
+
+/**
  * Switch to `target` and remember where `back` goes, but only once the new version has answered: a switch that fails
  * must leave the earlier record as it was, or `back` refuses afterwards.
  */
@@ -310,11 +328,16 @@ async function main() {
     assert.ok(existsSync(target), 'the previous version is gone');
   }
 
-  // Asked of the running version first: a bad key or login must stop here, not after the switch.
-  await signedIn().catch(error => { throw new Error(`the signed-in check does not pass on the version running now, so nothing was switched: ${error.message}`); });
+  // Asked of the running version first.
+  const unwell = await checkedBefore(command, signedIn);
+  if (unwell) console.log(`${clock()} the version running now fails the signed-in check (${unwell}); going back`);
 
   const down = Date.now();
-  run(o.stop);
+  // A crashed board can make the stop script fail; that must not stop `back`.
+  try { run(o.stop); } catch (error) {
+    if (command !== 'back') throw error;
+    console.error(`stop failed, going back anyway: ${error.message}`);
+  }
   let backup;
   try {
     backup = backupData(o.home, o.sha ?? 'back');
@@ -324,7 +347,7 @@ async function main() {
     throw new Error(`data backup failed, so nothing was switched and the old version was started again: ${error.message}`);
   }
   try {
-    const seen = await switchOver({ use, record, previous: running, target, start: () => run(o.start), check: async () => `${await healthy(o.port, versionOf(target), 90)}; ${await signedIn()}` });
+    const seen = await switchOver({ use, record, previous: running, target, start: () => run(o.start), check: async () => `${await healthy(o.port, versionOf(target), 90)}; ${await checkedAfter(command, signedIn)}` });
     console.log(`${clock()} OK: ${versionOf(target)} is running (${seen}); down for ${((Date.now() - down) / 1000).toFixed(1)}s; previous version kept at ${running}`);
   } catch (error) {
     console.error(`${clock()} FAILED: ${error.message}. Going back to ${versionOf(running)}.`);
