@@ -26,3 +26,7 @@ test('a wait is over once somebody writes after it; "not live" is not', () => {
   assert.equal(why('Not stuck, waiting on one answer from Moss.', 'Closing, on a yes from Moss.'), null);
   assert.match(why('Built. Not live yet.', 'Closing.'), /still off/); assert.match(why('Built.', 'This waits on Moss.'), /still off/);
 });
+test('GH-620: a line that only says how something was tried is not taken for one that is off, and one that says it is off still is', () => {
+  for (const no of ['Through the same code, not live:', '- **Through the same code, not live:**', 'Tested on a practice board, not live.', 'We ran all of it against the test copy, not on live.', '- **Left off, all 5 that should be:** carried out; named and fully proved.']) assert.deepEqual(saysOff(no), [], no);
+  for (const yes of ['Staged and backed up, not live.', 'Through the same code, not live yet.', 'Built on the same code, not live.', 'Merged on the same code, not live.', 'It is on the practice board, not live.', 'Through the same code, not live until Moss installs it.', 'Finished and merged, not live.', 'Tested on the test copy, not live: it is switched off.', 'Left off, and somebody should turn it on.', 'Left off until Moss is back.', 'It goes through the same code, and is not live.', 'Left off, all 5 that should be, and the pump is switched off.']) assert.equal(saysOff(yes).length, 1, yes);
+});
