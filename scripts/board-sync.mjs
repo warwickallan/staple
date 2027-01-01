@@ -842,10 +842,10 @@ export async function neverSeen({ board, cards, agents, issuesByRepo }) {
   }
   return found;
 }
-/** GH-614: cards closed before anyone was told about missing proof, which still have a finish point with none. Only for the daily list. */
-export async function neverProved({ board, cards, issuesByRepo, until }) {
+/** GH-614: cards closed before anyone was told about missing proof, which still have a finish point with none, and who holds each. Only for the daily list. */
+export async function neverProved({ board, cards, agents, issuesByRepo, until }) {
   const found = [];
-  for (const c of cards.filter(x => x.status === 'done' && !(Date.parse(x.completedAt ?? '') >= Date.parse(until)))) if ((await missingOn({ board, issuesByRepo }, c, await board.comments(c.id)))?.length) found.push(c.identifier);
+  for (const c of cards.filter(x => x.status === 'done' && !(Date.parse(x.completedAt ?? '') >= Date.parse(until)))) if ((await missingOn({ board, issuesByRepo }, c, await board.comments(c.id)))?.length) found.push({ card: c.identifier, by: agents.find(a => a.id === c.assigneeAgentId)?.name ?? LEAD });
   return found;
 }
 

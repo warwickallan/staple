@@ -640,7 +640,7 @@ test('GH-614: whoever closed a card is told once which finish points have no pro
   // A state saved before this began has no proofSince: nothing closed so far is told.
   const old = await look({ since: hoursAgo(20), seen: {}, open: [] }); assert.deepEqual(old.found.filter(f => f.check === 'proof'), []); assert.equal(old.state.proofSince, hoursAgo(0));
   w.board.comments = comments; w.cards.find(c => c.id === 'D').status = 'done';
-  assert.deepEqual(await neverProved({ board: w.board, cards: w.cards, issuesByRepo: w.issues, until: hoursAgo(5) }), ['C'], 'the older ones are only listed');
+  assert.deepEqual(await neverProved({ board: w.board, cards: [...w.cards, done('H', 9, { assigneeAgentId: null })], agents: w.agents, issuesByRepo: w.issues, until: hoursAgo(5) }), [{ card: 'C', by: 'Keel' }, { card: 'H', by: 'Marley' }], 'the older ones are only listed');
   const kept1 = nextStatus({ unproven: { at: 'x', cards: ['C'] } }, { now: hoursAgo(0) }).status; assert.deepEqual(kept1.unproven, { at: 'x', cards: ['C'] });
 });
 

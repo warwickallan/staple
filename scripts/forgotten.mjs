@@ -240,7 +240,7 @@ export async function yesesAdrift({ notes, cards, approvals = [], agents = [], c
       if (!c) { if (boards.has(name.split('-')[0])) say(name, "isn't on the board"); continue; }
       const said = [await comments(c)].flat().filter(m => !m.deletedAt), about = (await whole(c)).description;
       if ([about, ...said.map(m => m.body)].some(x => carriedOut(x, { note: n.id, approval: id }))) continue;
-      if (c.status === 'cancelled') { say(name, 'was cancelled'); continue; }
+      if (c.status === 'cancelled') { say(name, 'was cancelled', standing ? c.cancelledAt ?? c.updatedAt : null); continue; }
       const text = [about, ...said.map(m => m.body)].join('\n').toLowerCase();
       // Warwick's own words on the card tie it to the yes as well. A few words, or a pressed button's, could be about anything.
       const words = plain((/^## Warwick's words\r?\n((?:>.*(?:\r?\n|$))+)/m.exec(n.text)?.[1] ?? '').replace(/^>/gm, '')), quoted = words.split(' ').length >= 4 && !/\bpressed\b/.test(words) && ` ${plain(text)} `.includes(` ${words} `);
@@ -282,6 +282,7 @@ export function report({ chats, unread, board, boardError, orders = null, orders
   const passing = orders?.lost.filter(o => !o.order) ?? [];
   const hides = (c) => c.visibility === 'private' || PRIVATE.test(c.title);
   const card = (c, more = '') => `- ${c.identifier} ${hides(c) ? '(private)' : c.title}${more}`;
+  const byOwner = (list, key) => [...new Set(list.map(x => x.by))].sort().map(by => `${by}: ${list.filter(x => x.by === by).map(x => x[key]).join(', ')}`).join('; ');
   const part = (title, list, none) => ['', `## ${title}`, ...(list.length ? list : [none])];
   const text = [
     `# Possibly forgotten, ${time(now)}`, '', `Messages Warwick typed in the last ${hours} hours: ${all.length}. A card was named after ${named}, ${short} were only a few words, and ${missed.length} are listed.`, '', 'This sees only the Claude chats kept on this PC. Anything Warwick asked elsewhere is NOT here: the Hermes agents, GPT, or a chat on another machine.',
@@ -291,7 +292,7 @@ export function report({ chats, unread, board, boardError, orders = null, orders
       : ['', '## Unverified card quotes attributed to Warwick and not in the decisions list', `NOT checked: ${ordersError}`]),
     ...(answers ? part('Answered, but in no decision note (whoever asked records it: decisions.mjs add <file> --approval <id>)', answers.map(a => `- ${time(a.at)}, ${a.yes ? 'yes' : 'no'}, ${a.cards.join(', ') || 'on no card'}${a.by ? `, asked by ${a.by}` : ''}, approval ${a.id}: ${a.title === null ? '(words left out: private, or its card could not be told)' : clip(a.title)}`), 'None.')
       : ['', '## Answered, but in no decision note', `NOT checked: ${answersError}`]),
-    ...(yeses ? part('A yes that could be lost, by who asked', [...yeses.found.map(y => `- ${y.by}: ${y.card} ${y.why}. The yes: ${y.note}`), ...(yeses.unlinked.length ? [`(${yeses.unlinked.length} more don't say which card does the job: ${yeses.unlinked.join(', ')})`] : []), ...(yeses.loose ? [`(${yeses.loose.length} standing yeses ask for something and name no card, so nothing shows whether anyone did it: put the job's card on the note's card line. ${[...new Set(yeses.loose.map(y => y.by))].sort().map(by => `${by}: ${yeses.loose.filter(y => y.by === by).map(y => y.note).join(', ')}`).join('; ')})`] : []), ...(yeses.found.length ? [HOW_CARRIED] : [])], 'None.')
+    ...(yeses ? part('A yes that could be lost, by who asked', [...yeses.found.map(y => `- ${y.by}: ${y.card} ${y.why}. The yes: ${y.note}`), ...(yeses.unlinked.length ? [`(${yeses.unlinked.length} more don't say which card does the job: ${yeses.unlinked.join(', ')})`] : []), ...(yeses.loose ? [`(${yeses.loose.length} standing yeses ask for something and name no card, so nothing shows whether anyone did it: put the job's card on the note's card line. ${byOwner(yeses.loose, 'note')})`] : []), ...(yeses.found.length ? [HOW_CARRIED] : [])], 'None.')
       : ['', '## A yes that could be lost', `NOT checked: ${yesesError}`]),
     ...(merged ? part('All its work has merged, and nothing said since: close it, or say what is left', merged.map(m => `- ${m.card} (${m.status.replace('_', ' ')}, ${m.holder ?? 'nobody on it'}), merged ${time(Date.parse(m.merged))}`), 'None.')
       : ['', '## All its work has merged, and nothing said since', "NOT known: the board check's last pass has no list of them."]),
@@ -301,7 +302,7 @@ export function report({ chats, unread, board, boardError, orders = null, orders
       : ['', '## What the board check found', "NOT known: the board check's last pass has no list."]),
     ...(unseen ? part('Closed tools, skills and guards never seen in use', unseen.cards.length ? [`${unseen.cards.length}, with nothing on the card that says where it was seen in use (looked at ${time(Date.parse(unseen.at))}): ${unseen.cards.join(', ')}`] : [], 'None.')
       : ['', '## Closed tools, skills and guards never seen in use', "NOT known: the board check's last pass has no list of them."]),
-    ...(unproven ? part('Older cards, closed with no proof for a finish point', unproven.cards.length ? [`${unproven.cards.length}, closed before anybody was told (looked at ${time(Date.parse(unproven.at))}): ${unproven.cards.join(', ')}`] : [], 'None.')
+    ...(unproven ? part('Older cards, closed with no proof for a finish point', unproven.cards.length ? [`${unproven.cards.length}, closed before anybody was told (looked at ${time(Date.parse(unproven.at))}): ${byOwner(unproven.cards, 'card')}`] : [], 'None.')
       : ['', '## Older cards, closed with no proof for a finish point', "NOT known: the board check's last pass has no list of them."]),
     ...(pages ? [
       ...part("Says something needs Warwick, with no source beside it (each line ends with what its owner does)", pages.needs.map(x => `- ${x.where}:${x.line} (${x.owner}): ${PRIVATE.test(x.owner) ? '(words left out)' : clip(x.says)} To do: ${adviceFor(x)}.`), 'None.'),

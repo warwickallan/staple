@@ -189,11 +189,20 @@ test('GH-614: a yes whose card closed without saying it was carried out is liste
   for (const q of ['Shall Moss dig the pond each spring?', 'Put a pond in the garden?', '(Unprompted.) Keep the pond full?']) assert.deepEqual((await go(note(null, 'standing', q), 'todo')).loose, [{ note: N, by: 'Fern' }], q);
   for (const q of ['May agents use the pond?', '(Unprompted.) Who may use the pond?']) assert.deepEqual(await go(note(null, 'standing', q), 'todo'), { found: [], unlinked: [] }, q);
   assert.deepEqual(await go(note('none, it only gives leave', 'standing'), 'todo'), { found: [], unlinked: [] });
-  const text = report({ chats: [], unread: [], board: null, boardError: 'off', now, hours: 24, yeses: { found: [], unlinked: [], loose: [{ note: 'b', by: 'Moss' }, { note: 'a', by: 'Fern' }, { note: 'c', by: 'Moss' }] }, unproven: { at: CLOSED, cards: ['STA-7', 'STA-8'] } }).text;
-  assert.match(text, /3 standing yeses ask for something and name no card.*Fern: a; Moss: b, c\)/); assert.match(text, /no proof for a finish point\n2, closed before anybody was told \(looked at 2026-12-20 10:00Z\): STA-7, STA-8/);
+  const text = report({ chats: [], unread: [], board: null, boardError: 'off', now, hours: 24, yeses: { found: [], unlinked: [], loose: [{ note: 'b', by: 'Moss' }, { note: 'a', by: 'Fern' }, { note: 'c', by: 'Moss' }] }, unproven: { at: CLOSED, cards: [{ card: 'STA-7', by: 'Moss' }, { card: 'STA-8', by: 'Fern' }] } }).text;
+  assert.match(text, /3 standing yeses ask for something and name no card.*Fern: a; Moss: b, c\)/); assert.match(text, /no proof for a finish point\n2, closed before anybody was told \(looked at 2026-12-20 10:00Z\): Fern: STA-8; Moss: STA-7/);
   assert.match(report({ chats: [], unread: [], board: null, boardError: 'off', now, hours: 24 }).text, /no proof for a finish point\nNOT known/);
   assert.deepEqual(toTell([{ card: 'a' }, { card: 'b', closed: '2026-12-20T09:59:00Z' }, { card: 'c', closed: CLOSED }], CLOSED).map(y => y.card), ['a', 'c'], 'one closed before the check began telling is only listed');
   assert.deepEqual(toTell([{ card: 'a' }, { card: 'c', closed: CLOSED }], undefined).map(y => y.card), ['a'], 'nor one when that time is not known');
+});
+test('GH-614: the morning notice rings nobody about a yes whose card closed before this began, and the list still shows it', async (t) => {
+  const { root, out, key, decisions, rules } = world(t), sync = join(out, 'sync.json'), began = ago(2 * DAY), posts = [], shut = (n, d, x = {}) => ({ id: `d${n}`, identifier: `STA-${n}`, title: 'Pond', status: 'done', description: '', updatedAt: ago(HOUR), completedAt: ago(d * DAY), ...x });
+  const all = [shut(81, 3), shut(82, 1), shut(83, 3, { status: 'cancelled', completedAt: null, cancelledAt: ago(3 * DAY) })];
+  for (const [n, lasts] of [[81, 'once'], [82, 'once'], [83, 'standing'], [81, 'standing']]) writeFileSync(join(decisions, `2026-12-01-pond-${n}-${lasts}.md`), `---\ndate: 2026-12-01T09:00:00Z\nchat: Fern\nanswer: yes\nlasts: ${lasts}\ncard: STA-${n}\nreplaces:\nproof: c1 m1\n---\n`);
+  const go = async (off) => { posts.length = 0; writeFileSync(sync, JSON.stringify({ off })); await main(['--key', key, '--tell', 'Fern'], { root, out, decisions, rules, sync, now: NOW, env: {}, say: () => {}, post: s => posts.push(s), fetchImpl: async url => ({ ...await board(url), text: async () => JSON.stringify(/agents\/me/.test(url) ? { companyId: 'c' } : all) }) }); return readFileSync(join(out, readdirSync(out).find(f => f.endsWith('.md'))), 'utf8'); };
+  const text = await go({ proofSince: began }); for (const s of ['STA-81 closed without', 'STA-82 closed without', 'STA-83 was cancelled']) assert.ok(text.includes(s), s);
+  assert.equal(posts.length, 2); assert.match(posts[1], /STA-82 closed without/); assert.doesNotMatch(posts.join(), /STA-8[13]/);
+  for (const off of [undefined, {}]) { assert.ok((await go(off)).includes('STA-82 closed without')); assert.equal(posts.length, 1, 'when that time is not known, nobody is rung'); assert.doesNotMatch(posts[0], /STA-8/); }
 });
 test('GH-569: a line on its card saying it was carried out takes that one yes off, whatever happened to the card', async () => {
   const now = Date.parse('2026-12-20T12:00:00Z'), AP = '0a1b2c3d-1111-4222-8333-444455556666', N = '2026-12-18-dig-pond', M = '2026-12-18-dig-pond-again';
