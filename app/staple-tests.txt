@@ -182,3 +182,20 @@ server/src/__tests__/heartbeat-running-followup.test.ts
 
 # Cards owned by process agents show as In progress (GH-555).
 server/src/__tests__/issue-display-status.test.ts
+
+# Found behind or broken by the first full run, because none of them was listed here (GH-631).
+packages/db/src/backup-lib-binary.test.ts
+packages/shared/src/gitignore-runtime.test.ts
+server/scripts/reporting-lock-policy.test.mjs
+server/src/__tests__/activity-routes.test.ts
+server/src/__tests__/agent-hire-ai-connections.test.ts
+server/src/__tests__/documents.test.ts
+server/src/__tests__/heartbeat-process-recovery-part-1.test.ts
+server/src/__tests__/heartbeat-process-recovery-part-2.test.ts
+server/src/__tests__/heartbeat-process-recovery-part-3.test.ts
+server/src/__tests__/heartbeat-process-recovery-part-4.test.ts
+server/src/__tests__/interrupted-preparation-hold-settle.test.ts
+server/src/__tests__/issue-detail-statements.test.ts
+server/src/__tests__/write-path-membership.test.ts
+server/src/services/native-runtime/native-workspace-reconstruction.test.ts
+server/src/services/task-retry.test.ts
