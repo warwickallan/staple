@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, readTar, switchOver, words } from './staple-swap.mjs';
+import { routeOf } from './programme.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
 const SHA = `222222222222${'2'.repeat(28)}`;
@@ -166,3 +167,18 @@ test('back goes ahead when the board is down or its card calls fail; swap does n
   assert.equal(await checkedBefore('swap', async () => 'fine'), null);
 });
 
+
+test('the rule calls nothing quick that this install cannot put in, for every file in the app', () => {
+  const issue = { number: 9, state: 'open', labels: [{ name: 'type:feature' }, { name: 'risk:normal' }], body: '' };
+  const files = execFileSync('git', ['ls-files', 'app'], { cwd: join(fileURLToPath(import.meta.url), '..', '..'), encoding: 'utf8', maxBuffer: 1e8 }).split('\n').filter(Boolean);
+  const quick = files.filter(file => routeOf({ files: [file], issue }).route === 'quick');
+  for (const file of quick) assert.doesNotThrow(() => builtFrom(list(file), OLD, SHA), file);
+  assert.ok(quick.length > 500, `only ${quick.length} files are quick, so this looked at too little`);
+  for (const file of ['app/packages/shared/src/index.ts', 'app/cli/src/index.ts', 'app/scripts/x.mjs']) {
+    assert.match(routeOf({ files: ['app/server/src/a.ts', file], issue }).why.join(), /can't put in by itself/, file);
+  }
+  // A test's own helper is in no build, so beside ordinary code it stops neither of them.
+  const helper = ['app/server/src/a.ts', 'app/server/src/__tests__/helpers/x.ts'];
+  assert.equal(routeOf({ files: helper, issue }).route, 'quick');
+  assert.ok(builtFrom(list(...helper), OLD, SHA).built.size);
+});
