@@ -395,6 +395,8 @@ describe("reconstruction after confirmed native workspace loss", () => {
       // Staple (GH-9): one automatic follow-up, so a failed retry is not retried.
       expect(second).toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, retry.run.id))).toHaveLength(0);
+      // A failing run settles its own wake in the app; this fixture failed the runs by hand.
+      await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.companyId, f.companyId));
       // The stranded sweep leaves it to the assigned-work sweep, which gives the task one more run.
       expect(await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId }))
         .toMatchObject({ continuationRequeued: 0, escalated: 0 });

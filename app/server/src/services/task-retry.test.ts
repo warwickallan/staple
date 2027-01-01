@@ -167,6 +167,8 @@ describe("durable task Retry admission", () => {
     // The agent is busy, so the next run stays queued here.
     await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.parent.agentId));
     await db.insert(heartbeatRuns).values({ companyId: f.input.companyId, agentId: f.parent.agentId, status: "running" });
+    // A failing run settles its own wake in the app; this fixture failed the runs by hand.
+    await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.companyId, f.input.companyId));
     // The stranded sweep leaves it to the assigned-work sweep, which gives the task one more run.
     expect(await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.input.companyId, issueId: f.input.issueId }))
       .toMatchObject({ continuationRequeued: 0, escalated: 0 });

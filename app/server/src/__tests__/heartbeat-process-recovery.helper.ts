@@ -13099,6 +13099,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       const source = (await issueService(db).list(companyId)).find((issue) => issue.id === issueId);
       expect(source).toBeDefined();
       expect(source).not.toHaveProperty("productivityReview");
+      // The review is an open sub-task of a person's, so the task is waiting on it.
+      await db.execute(sql`update heartbeat_runs set finished_at = finished_at - interval '1 hour' where company_id = ${companyId}`);
+      expect(await heartbeat.checkAssignedWorkInvariant({ companyId, issueId }))
+        .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "dependency" } });
+      return;
     }
     await expectOneMoreRunThenPerson(heartbeat, { companyId, agentId, issueId });
   });
