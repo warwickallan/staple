@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildNext, builtFrom, onlyVersionDiffers, readTar, switchOver } from './staple-swap.mjs';
+import { buildNext, builtFrom, onlyVersionDiffers, readTar, switchOver, words } from './staple-swap.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
 const SHA = `222222222222${'2'.repeat(28)}`;
@@ -82,4 +82,12 @@ test('a switch that fails leaves the way back from the one before it', async () 
     const saved = JSON.parse(readFileSync(record, 'utf8'));
     assert.deepEqual([saved.previous, saved.now], ['one', 'two']);   // the caller puts 'two' back, and back then goes to 'one'
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('shipped words are told apart from readme files and libraries', () => {
+  assert.equal(words('skills/paperclip/SKILL.md'), true);
+  assert.equal(words('dist/onboarding-assets/default/AGENTS.md'), true);
+  assert.equal(words('README.md'), false);
+  assert.equal(words('node_modules/x/docs.md'), false);
+  assert.equal(words('dist/a.js'), false);
 });
