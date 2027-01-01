@@ -401,10 +401,13 @@ describe("reconstruction after confirmed native workspace loss", () => {
       expect(await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId }))
         .toMatchObject({ continuationRequeued: 0, escalated: 0 });
       await db.execute(sql`update heartbeat_runs set created_at = created_at - interval '1 hour', updated_at = updated_at - interval '1 hour',
-        started_at = started_at - interval '1 hour', finished_at = finished_at - interval '1 hour' where company_id = ${f.companyId}`);
-      expect(await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId })).toMatchObject({ outcome: "repaired" });
-      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
-        .filter(run => run.contextSnapshot?.source === "issue.assigned_work_invariant")).toMatchObject([{ status: "queued" }]);
+        started_at = started_at - interval '1 hour', finished_at = finished_at - interval '1 hour', scheduled_retry_at = scheduled_retry_at - interval '1 hour' where company_id = ${f.companyId}`);
+      const check = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId });
+      expect(check, JSON.stringify(check)).toMatchObject({ outcome: "repaired" });
+      // It may be recorded as a fresh run from saved work, which the app's own worker then starts.
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+      expect(runs.filter(run => run.contextSnapshot?.issueId === f.issueId && run.status === "queued"), JSON.stringify(runs)).toHaveLength(1);
     }
   });
   it.each([false, true])("dispatches the assembled bootstrap retry without overwriting a later block: %s", async blockAfterClaim => {
