@@ -38,8 +38,10 @@ const ORDER = /^- \*\*((?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|N
 
 // Only a standalone observation is passive; mixed instructions still need attention.
 const passiveProof = (s) => {
-  const wait = flat(s).replace(/^unblock owner:\s*[^.;]+\s*[.;]\s*waiting on warwick:\s*/i, '').replace(/^waiting on warwick:\s*/i, '');
+  const wait = flat(s).replace(/^unblock owner:\s*[^.;]+\s*[.;]\s*/i, '').replace(/^waiting on warwick(?: until [^:]+)?:\s*/i, '');
   if (/^(?:to be |will be |is )?(?:proved|proven|verified)(?: when| once) warwick (?:next |subsequently )?(?:uses|tries) (?:it|this)(?:\s*[.!])?$/i.test(wait)) return true;
+  // Ordinary use is passive only when the rest is limited to preparation, no-chase and follow-up.
+  if (/^[^.?!]+\bin ordinary use[.]?(?:\s*it needs app version there first[.])?(?:\s*nobody chases warwick for it[.])?(?:\s*marley tells keel when one comes in[.])?(?:\s*looked at again on [^.?!]+[.])?$/i.test(wait) && !/\b(?:must|should|please|needs to|asked to|required to|asks? warwick to|warwick (?:opens|presses|signs|approves|installs|turns|connects))\b/i.test(wait)) return true;
   // A natural-use wait can say explicitly that nobody is asking Warwick to try it.
   // Limit the surrounding sentences so an additional instruction is never hidden.
   return /^warwick (?:using|uses) [^.?!]+[.]\s*(?:everything built for it is live and checked[.]\s*)?nobody asks warwick to try it[.](?:\s*looked at again on [^.?!]+ if nothing has happened[.])?$/i.test(wait);

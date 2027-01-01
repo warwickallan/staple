@@ -417,3 +417,20 @@ test('natural-use wait is passive only when it contains no additional action', a
   assert.ok(lineOf(r, 'Proved', 'TST-41')); assert.equal(lineOf(r, 'Waiting', 'Shed job 41'), undefined);
   assert.equal(lineOf(r, 'Proved', 'TST-42'), undefined); assert.ok(lineOf(r, 'Waiting', 'Shed job 42'));
 });
+
+
+test('ordinary use waits are passive while a specific remote access action remains owed', async () => {
+  const waits = [
+    'Waiting on Warwick: Pass back pressed once on a real phone, in ordinary use. It needs app version there first. Nobody chases Warwick for it. Marley tells Keel when one comes in. Looked at again on 3 January 2027.',
+    'Waiting on Warwick until 3 January: one typed and one spoken conversation with a helper, on the PC and on the phone, in ordinary use',
+    'Waiting on Warwick until 3 January: a short look at older chats and at what the helper says it is doing, in ordinary use',
+    'Waiting on Warwick: one thing left: Warwick opens the new PC from one of their own machines. Looked at again on 3 January 2027.',
+    'Waiting on Warwick: Warwick must use the phone in ordinary use.',
+    'Waiting on Warwick: Warwick opens the new PC in ordinary use.'
+  ];
+  const cards = waits.map((action, n) => card(50+n, { unblockDescriptor: { owner: 'board', action } }));
+  const needs = cards.map(c => ({ id: c.id, kind: 'blocked', title: c.title, ask: c.unblockDescriptor.action, card: c.identifier, link: URL_ }));
+  const r = await world({ needs, blocked: cards }).run();
+  for (const n of [50, 51, 52]) { assert.ok(lineOf(r, 'Proved', `TST-${n}`)); assert.equal(lineOf(r, 'Waiting', `Shed job ${n}`), undefined); }
+  for (const n of [53, 54, 55]) { assert.equal(lineOf(r, 'Proved', `TST-${n}`), undefined); assert.ok(lineOf(r, 'Waiting', `Shed job ${n}`)); }
+});
