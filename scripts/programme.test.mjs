@@ -663,9 +663,13 @@ test('GH-604: may-go-live reads the commits between live and the new one (a real
     assert.doesNotMatch(switchedOn(() => run(['may-go-live', now, '--live', live])).text, /PR 4|route is off|not the one GitHub merged|no package/, 'tool work in between is no part of it');
     assert.match(run(['may-go-live', now, '--live', live], fake(OLD)).text, /PR 5: this commit is not the one GitHub merged/);
     for (const args of [['may-go-live', live, '--live', now], ['may-go-live', now, '--live', OLD]]) assert.match(run(args).text, /isn't known here as an earlier one .* It takes the full route/);
+    const copy = run(['may-go-live', now, '--live', live.slice(0, 12), '--test-copy']);
+    assert.equal(copy.code, 1); assert.match(copy.text, /PR 5: the gate is /, 'on a test copy everything else still holds');
+    assert.doesNotMatch(copy.text, /route is off/);
+    assert.match(run(['may-go-live', now, '--live', live.slice(0, 12)]).text, /the quick route is off/, 'the short commit is the same question');
     const hidden = commit('Another tool (#4)', 'app/package.json');
     assert.match(run(['may-go-live', hidden, '--live', live]).text, /changes a package or lock file: app\/package\.json/, 'what really changed counts, not only what the PRs list');
-    for (const bad of [['may-go-live', now], ['may-go-live', now.slice(0, 8), '--live', live], ['may-go-live', now, '--live', 'abc']]) assert.match(run(bad).text, /usage: may-go-live/);
+    for (const bad of [['may-go-live', now], ['may-go-live', now, '--live', live, '--testcopy'], ['may-go-live', now, '--live', live, '--test-copy', 'x'], ['may-go-live', now.slice(0, 8), '--live', live], ['may-go-live', now, '--live', 'abc']]) assert.match(run(bad).text, /usage: may-go-live/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

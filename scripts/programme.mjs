@@ -15,7 +15,7 @@
 //   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge, then tidy this repo's finished worktree
 //   node scripts/programme.mjs pr|brief|ready|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
 //   node scripts/programme.mjs release <n> <sha>    is it ready, and what is in it? Prints the go-live request
-//   node scripts/programme.mjs may-go-live <sha> --live <sha>   may this go live by the quick route, in no release? Refuses while that route is off
+//   node scripts/programme.mjs may-go-live <sha> --live <sha> [--test-copy]   may this go live by the quick route, in no release? Refuses while that route is off
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
 //
 // GitHub is the only record: a milestone is a release, its issues are the list. Nothing is kept in a file or a memory.
@@ -701,9 +701,9 @@ export function yesProblems(release, sha) {
 }
 
 // May these merged PRs go live by the quick route? merged: [{number, files, route, why, comments, problems}] between live and sha, oldest
-// first. Nothing may while the route is off.
-export function quickProblems({ files = [], merged = [], loose = [] }) {
-  const out = [...(quickOn() ? [] : ["the quick route is off: Warwick's standing yes starts only when Veritas's pass on a test copy is recorded in this script, so this needs a release and its own yes"]), ...loose], app = merged.filter(m => m.files.some(inApp));
+// first. Nothing may while the route is off, except on a test copy, where everything else still holds: that is where it is proved.
+export function quickProblems({ files = [], merged = [], loose = [], testCopy = false }) {
+  const out = [...(quickOn() || testCopy ? [] : ["the quick route is off: Warwick's standing yes starts only when Veritas's pass on a test copy is recorded in this script, so this needs a release and its own yes"]), ...loose], app = merged.filter(m => m.files.some(inApp));
   if (!app.length) out.push('nothing in the app has changed since live');
   for (const m of app.filter(m => m.route !== 'quick')) out.push(`PR ${m.number} takes the full route (${m.why.join('; ')}), so it goes first, in its own release`);
   if (app.every(m => m.route === 'quick')) out.push(...fullReasons(files));   // what the PRs' own lists might not show
@@ -1328,12 +1328,12 @@ function between(gh, from, sha, run) {
   const merged = commits.filter(x => x.n).map(x => { const p = loadPr(gh, x.n); return { ...p, ...routeOf(p), at: x.at, number: x.n, title: p.pr.title, issue: p.issue?.number ?? null, full: p }; });
   return { loose, merged };
 }
-function judgeQuick(gh, live, sha, run = exec) {
-  try { run('git', ['merge-base', '--is-ancestor', live, sha]); } catch { return { merged: [], problems: [`the commit on live (${live}) isn't known here as an earlier one than this, so what is new can't be worked out. It takes the full route`] }; }
+function judgeQuick(gh, live, sha, { testCopy = false, run = exec } = {}) {
+  try { live = run('git', ['rev-parse', '--verify', '--quiet', `${live}^{commit}`]).trim(); run('git', ['merge-base', '--is-ancestor', live, sha]); } catch { return { merged: [], problems: [`the commit on live (${live}) isn't known here as an earlier one than this, so what is new can't be worked out. It takes the full route`] }; }
   const { loose, merged } = between(gh, live, sha, run);
   for (const m of merged) m.problems = [...(m.full.pr.merge_commit_sha === m.at ? [] : ['this commit is not the one GitHub merged']), ...(m.files.some(inApp) ? [...checked(gh, m.full), ...ciProblems(REPO, ciOn(gh, m.full.pr.head.sha))] : [])];
   const files = run('git', ['diff', '--name-only', '--no-renames', '-z', live, sha]).split('\0').filter(Boolean);
-  const problems = quickProblems({ files, merged, loose });
+  const problems = quickProblems({ files, merged, loose, testCopy });
   if (!gh.list(`commits/${sha}/check-runs`).some(c => /package/.test(c.name) && c.conclusion === 'success')) problems.push('no package has been built from this commit');
   return { merged: merged.filter(m => m.files.some(inApp)), problems };
 }
@@ -1541,11 +1541,12 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     return 0;
   }
   if (command === 'may-go-live') {
-    const full = /^[0-9a-f]{40}$/;   // what is on live comes from the machine itself, never from a note
-    if (argv.length !== 4 || !full.test(a) || b !== '--live' || !full.test(argv[3])) return say(['usage: may-go-live <full commit> --live <full commit running on live now>']);
-    const x = judgeQuick(gh, argv[3], a);
+    // What is running comes from the machine itself, never from a note. Its version names 12 characters of its commit.
+    const testCopy = argv[4] === '--test-copy';
+    if (argv.length !== (testCopy ? 5 : 4) || !/^[0-9a-f]{40}$/.test(a) || b !== '--live' || !/^[0-9a-f]{12,40}$/.test(argv[3])) return say(['usage: may-go-live <full commit> --live <commit running now, 12 characters or more> [--test-copy]']);
+    const x = judgeQuick(gh, argv[3], a, { testCopy });
     console.log(`Commit ${a}, replacing ${argv[3]}\n\nIn it:\n${x.merged.map(m => `  - ${m.title} (PR ${m.number}, ${m.route})`).join('\n') || '  nothing in the app'}\n`);
-    return say(x.problems, 'May go live by the quick route.');
+    return say(x.problems, testCopy ? `May go on a test copy by the quick route. This is no leave to go live${quickOn() ? '' : ', where the route is still off'}.` : 'May go live by the quick route.');
   }
   if ((command === 'release' && a && b) || (command === 'may-release' && a)) {
     const sha = command === 'release' ? b : a, open = gh.list('milestones?state=open');

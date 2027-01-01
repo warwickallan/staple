@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { checkInstanceEnv, resolveBackupPaths, verifyArtifact } from './staple-test-install.mjs';
@@ -206,6 +206,19 @@ async function healthy(port, version, seconds) {
   throw new Error(`health check did not pass within ${seconds} seconds (last: ${seen})`);
 }
 
+/** GH-604: ask programme.mjs whether these changes may go on by this route, before anything is touched. Anything but a yes throws. What is running comes from its own
+ *  version. Off live it says `--test-copy`, which leaves out only that the route is not switched on yet. Reads GitHub only, through gh-read.mjs, which can't write. */
+export function askMayGoLive({ sha, oldVersion, port }, call = execFileSync) {
+  const here = dirname(fileURLToPath(import.meta.url)), running = /\.g([0-9a-f]{12,40})$/.exec(oldVersion)?.[1];
+  assert.ok(running, `${oldVersion} does not say which commit is running; nothing changed`);
+  const args = [join(here, 'programme.mjs'), 'may-go-live', sha, '--live', running, ...(String(port) === '3100' ? [] : ['--test-copy'])];
+  try {
+    return call(process.execPath, args, { cwd: dirname(here), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { STAPLE_GH_READ: `node ${join(here, 'gh-read.mjs')}`, ...process.env } });
+  } catch (error) {
+    throw new Error(`programme.mjs did not say these changes may go on by this route, so nothing changed:\n${[error.stdout, error.stderr].filter(Boolean).join('\n').trim() || error.message}`);
+  }
+}
+
 const run = script => execFileSync(script, [], { stdio: 'ignore' });
 const freeBytes = path => { const s = statfsSync(path); return s.bavail * s.bsize; };
 
@@ -239,6 +252,7 @@ async function main() {
     assert.ok(o.artifact && o.sha && o.sources, '--artifact, --sha and --sources are needed');
     const before = freeBytes(installs);
     plan = planSwap(running, o.artifact, o.sha, readFileSync(o.sources, 'utf8'));
+    console.log(askMayGoLive({ sha: o.sha, oldVersion: plan.oldVersion, port: o.port }));
     const real = plan.write.filter(entry => !entry.stamp);
     console.log(`${clock()} ${plan.oldVersion} -> ${plan.version}: ${real.length} built files to put in, ${plan.stampOnly} version stamps, ${plan.remove.length} removed, ${plan.same} identical`);
     const libraries = new Set(plan.left.map(path => /^.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(path)?.[1]).filter(name => name && !name.startsWith('@paperclipai/')));
