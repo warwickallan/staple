@@ -504,7 +504,8 @@ export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.
 export const inApp = f => shipsWords(f) || (f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f));
 
 // What the quick install can put in file by file, and the rule's list of what may go that way: the server's own code and the screens. It uses this too.
-export const serverCode = f => /(^|\/)(migrations|__tests__)\//.test(f) ? null : /^app\/server\/src\/(.+)\.tsx?$/.exec(f)?.[1] ?? null;
+// A .d.ts holds only types: the build makes no file from it, so the install would find nothing to put in.
+export const serverCode = f => /(^|\/)(migrations|__tests__)\/|\.d\.ts$/.test(f) ? null : /^app\/server\/src\/(.+)\.tsx?$/.exec(f)?.[1] ?? null;
 export const screenCode = f => /^app\/ui\/(src|public)\/|^app\/ui\/index\.html$/.test(f);
 
 // GH-604: the quick route is OFF until both of these are recorded here, by a PR like any other change to these rules:

@@ -173,9 +173,11 @@ test('the rule calls nothing quick that this install cannot put in, for every fi
   const quick = files.filter(file => routeOf({ files: [file], issue }).route === 'quick');
   for (const file of quick) assert.doesNotThrow(() => builtFrom(list(file), OLD, SHA), file);
   assert.ok(quick.length > 500, `only ${quick.length} files are quick, so this looked at too little`);
-  for (const file of ['app/packages/shared/src/index.ts', 'app/cli/src/index.ts', 'app/scripts/x.mjs']) {
+  for (const file of ['app/packages/shared/src/index.ts', 'app/cli/src/index.ts', 'app/scripts/x.mjs', 'app/server/src/types/express.d.ts']) {
     assert.match(routeOf({ files: ['app/server/src/a.ts', file], issue }).why.join(), /can't put in by itself/, file);
   }
+  assert.throws(() => builtFrom(list('app/server/src/types/express.d.ts'), OLD, SHA), /full installer/);
+  assert.equal(routeOf({ files: ['app/ui/src/vite-env.d.ts'], issue }).route, 'quick', 'the screens are built as one');
   // A test's own helper is in no build, so beside ordinary code it stops neither of them.
   const helper = ['app/server/src/a.ts', 'app/server/src/__tests__/helpers/x.ts'];
   assert.equal(routeOf({ files: helper, issue }).route, 'quick');
