@@ -7,6 +7,7 @@
 //
 // GH-524: it also lists unverified card quotes attributed to Warwick that aren't in the decisions list, and messages that look like more than one
 // ask when the replies name only one card, and waits set more than a day ahead. With --tell it says in Buzz, as you, that the list is ready, so a timer can run it: counts only.
+// GH-620: the same notice then names each agent's own lines to them, by card, page or skill, with what to do about each, and never Warwick's words or anything private.
 // Everything the board check's last pass found is here too, by who it is for, because that check wakes nobody about it (Warwick, 31 Dec 2026).
 //
 // It lists board approval decisions that no note in the decisions list names, however old. It never writes the note:
@@ -257,6 +258,31 @@ export async function yesesAdrift({ notes, cards, approvals = [], agents = [], c
 }
 /** The yeses whose askers are told. One whose card closed before the board check began telling people (`from`), or when that isn't known, is only listed (GH-614). */
 export const toTell = (found, from) => found.filter(y => !y.closed || Date.parse(y.closed) >= Date.parse(from));
+/** What to do about a finding of the board check whose own words only say what is so, by its kind. */
+const TO_DO = { proven: '. Close it, or say what is left', quiet: '. Carry on with it, or say that', parked: '. Say it, or start it', issue: '. Put the two in step, or say why not', release: '. Close it, or say what is left' };
+/** GH-620: each agent's own lines in the list, by name, with what to do about each. A line that is nobody's, or that only waits for its day, stays in the list: nobody has to do anything about it.
+ *  No words of Warwick's, no private chat or page, and no person: only agents are told. `check` is left out when its last pass failed, because it may be old. */
+export function ownLines({ chats = [], orders = null, answers = null, yeses = [], loose = [], merged = null, check = null, pages = null, skills = null, board = null, agents = [] }) {
+  // The same advice about several things is one line, with their names first.
+  const by = new Map(), add = (name, what, says) => { if (!name || /^(?:warwick|board)$/i.test(name)) return; const own = by.get(name) ?? by.set(name, new Map()).get(name); own.set(says, (own.get(says) ?? new Set()).add(what)); };
+  const named = new Set(agents.map(a => a.name)), holder = c => agents.find(a => a.id === c.assigneeAgentId)?.name, when = list => list.map(a => time(a.at)).join(', ');
+  for (const c of chats.filter(x => !x.hidden && named.has(x.name))) {
+    const none = c.asks.filter(a => !a.card && enough(a.words)), several = c.asks.filter(a => a.cards?.size === 1 && a.wants > 1);
+    if (none.length) add(c.name, when(none), 'your replies named no card for what Warwick wrote in your chat then. Find or make its card, unless it asked for nothing');
+    for (const a of several) add(c.name, a.card, `what Warwick wrote at ${time(a.at)} looks like more than one job. Check each has a card`);
+  }
+  for (const o of orders?.lost.filter(x => x.order) ?? []) add(holder(o.card), o.card.identifier, `words given as Warwick's that the decisions list doesn't have. Find where Warwick typed them and record them, or mark them unconfirmed`);
+  for (const a of answers ?? []) add(a.by, `question ${a.id}${a.cards.length ? ` on ${a.cards.join(' and ')}` : ''}`, 'answered, but in no decision note. Record it: decisions.mjs add <file> --approval <that number>');
+  for (const y of yeses) add(y.by, null, `${y.card} ${y.why} (a yes recorded ${time(y.at)}). Check the source on the decision note and update the card`);
+  for (const y of loose) add(y.by, `the standing yes of ${y.note.slice(0, 10)}`, "names no card. Put the job's card on the note's card line");
+  const found = check && !check.error ? check.found : [];
+  for (const f of found) add(f.tell, null, `${f.says}${TO_DO[f.key?.split(' ')[0]] ?? ''}`);
+  for (const m of merged ?? []) if (!found.some(f => f.tell === m.holder && f.says.startsWith(`${m.card} `))) add(m.holder, m.card, `all the work has merged, and nothing was said since. Close it, or say what is left`);
+  for (const [list, say] of [[pages?.needs, x => `something said to need Warwick, with no source. To do: ${adviceFor(x)}`], [pages?.dead, () => 'points to a file that is gone or retired. Point it at the right one, or take it out']]) for (const x of list ?? []) if (!PRIVATE.test(`${x.owner} ${x.where}`)) add(x.owner, `${x.where}:${x.line}`, say(x));
+  for (const s of skills?.idle ?? []) add(s.owner, `the skill ${s.name}`, `${s.unsure ? "can't tell whether anybody uses it. Say where it is used" : 'nobody uses it. Put it to use'}, or retire it`);
+  for (const c of board?.still ?? []) add(holder(c), c.identifier, `in progress, with nothing on it for ${STILL_DAYS} days. Carry on with it, or say what it waits for`);
+  return [...by].sort(([a], [b]) => a.localeCompare(b)).map(([name, own]) => `@${name}\n${[...own].map(([says, on]) => `- ${[...on].filter(Boolean).join(', ')}${on.has(null) ? '' : ': '}${says}`).join('\n')}`);
+}
 /** Every note in the decisions list, whole. An empty list is a fault, never "nothing recorded". */
 export function readDecisions(dir) {
   const files = readdirSync(dir).filter(f => /^\d{4}-\d{2}-\d{2}.*\.md$/.test(f));
@@ -334,9 +360,9 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
   if (words.length || !(hours > 0 && hours <= 24 * 14) || (flags.tell !== undefined && !/^[A-Za-z][A-Za-z0-9-]*$/.test(flags.tell))) throw new Error('usage: forgotten.mjs --key <your board key file> [--hours 24] [--tell <your own name>]');
   const file = join(out, 'settings.json'), settings = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
   const { chats, unread } = await readChats({ root, since: now - hours * 3_600_000, names: settings.names });
-  let board = null, boardError = null, orders = null, ordersError = null, answers = null, answersError = null, yeses = null, yesesError = null, waits = null, merged = null, check = null, unseen = null, unproven = null, toldFrom = null;
+  let board = null, boardError = null, orders = null, ordersError = null, answers = null, answersError = null, yeses = null, yesesError = null, waits = null, merged = null, check = null, unseen = null, unproven = null, toldFrom = null, agents = [];
   try {
-    const last = JSON.parse(readFileSync(sync, 'utf8')), found = Object.values(last.findings ?? {});
+    const last = JSON.parse(readFileSync(sync, 'utf8')), found = Object.entries(last.findings ?? {}).map(([key, f]) => ({ ...f, key }));
     ({ waits = null, mergedOpen: merged = null, unseen = null, unproven = null } = last); toldFrom = last.off?.proofSince;
     if (last.findings && found.every(f => f.says)) check = { at: last.at, error: last.error, found: found.sort((a, b) => a.tell.localeCompare(b.tell) || a.since.localeCompare(b.since)) };
   } catch { /* the list says they aren't known */ }
@@ -354,7 +380,8 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
     try { orders = await unrecorded(cards, { since: now - hours * 3_600_000, comments, decisions: readDecisions(decisions), rules: existsSync(rules) ? readFileSync(rules, 'utf8') : '' }); } catch (e) { ordersError = e.message; }
     try {
       const company = `/companies/${encodeURIComponent(cards[0]?.companyId ?? '')}`, cardsOf = a => listOf(`/approvals/${encodeURIComponent(a.id)}/issues`, 'the cards of a question');
-      const approvals = await listOf(`${company}/approvals`, "the board's questions"), agents = await listOf(`${company}/agents`, "the board's agents");
+      agents = await listOf(`${company}/agents`, "the board's agents");
+      const approvals = await listOf(`${company}/approvals`, "the board's questions");
       answers = await unnamedAnswers({ approvals, agents, cards, decisions: readDecisions(decisions), cardsOf });
       const whole = async c => (c.descriptionTruncated ? get(`/issues/${encodeURIComponent(c.id)}`, `the text of ${c.identifier}`) : c);
       try { yeses = await yesesAdrift({ notes: readNotes(decisions), approvals, agents, cards, comments, whole, cardsOf, waits, now }); } catch (e) { yesesError = e.message; }
@@ -373,9 +400,10 @@ export async function main(argv, { root = join(homedir(), '.claude', 'projects')
   if (flags.tell) {
     const send = post ?? (text => buzz(speakAs(flags.tell, env)).say(STAPLE_ROOM, text));
     send(`@Marley the daily list of what may have been forgotten is ready. ${counts}`);
-    // Whoever asked hears which card and which yes, by its time. The words stay in the list.
+    // Each agent hears which lines are its own, and what to do. The words stay in the list.
     const tell = toTell(yeses?.found ?? [], toldFrom);
-    if (tell.length) send(`The decisions list records a yes for these. Check the source on the decision note and update the card:\n\n${[...new Set(tell.map(y => y.by))].map(by => `@${by}\n${tell.filter(y => y.by === by).map(y => `- ${y.card} ${y.why} (recorded ${time(y.at)})`).join('\n')}`).join('\n\n')}\n\n${HOW_CARRIED}`);
+    const own = ownLines({ chats, orders, answers, yeses: tell, loose: yeses?.loose, merged, check, pages, skills, board, agents });
+    if (own.length) send(`What today's list has under your name, and what to do about each:\n\n${own.join('\n\n')}${tell.length ? `\n\n${HOW_CARRIED}` : ''}`);
   }
   return board && orders && answers && yeses && !unread.length && (!look || (pages && !pages.unread.length)) && (!idle || (skills && !skills.unread.length)) ? 0 : 1;
 }

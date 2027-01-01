@@ -234,16 +234,17 @@ export function saysShort(text) {
 }
 const shortReason = words => `the proof says itself that it is ${words.join(' and ')}, so it doesn't prove the point (if it only mentions the word, put the word in quotes)`;
 
-/** Why a line proves nothing, or null. `short` leaves out what a line that admits it falls short may say: that something isn't done. */
+/** Why a line proves nothing, or null: what is missing from this very line, in words its writer can act on (GH-620). `short` leaves out what a line that admits it falls short may say: that something isn't done. */
 function validateProof(text, { short = false } = {}) {
   const clean = String(text ?? '').trim().replace(/^[-*]\s+/, '');
   const claim = clean.replace(/"[^"]*"/g, ' '), falls = saysShort(clean);
   if (falls.length && !short) return shortReason(falls);
-  if (!clean || !short && (UNFINISHED_PROOF_RE.test(claim) || UNFINISHED_STATE_RE.test(claim.replace(PROOF_POINTER_RE, ' ').replace(/^[^A-Za-z]+/, '')))) return 'proof states the work is unfinished or missing';
-  if (isTestOnlyProof(clean)) return 'passing tests alone never makes an outcome finished';
+  const undone = !clean ? [''] : short ? null : UNFINISHED_PROOF_RE.exec(claim) ?? UNFINISHED_STATE_RE.exec(claim.replace(PROOF_POINTER_RE, ' ').replace(/^[^A-Za-z]+/, ''));
+  if (undone) return `proof states the work is unfinished or missing${undone[0].trim() ? `: it says "${undone[0].trim()}". If that is about something else, write it on a separate line` : ''}`;
+  if (isTestOnlyProof(clean)) return 'passing tests alone never makes an outcome finished. Say what the work itself was seen doing';
   const pointers = clean.match(PROOF_POINTER_RE) ?? [];
   if (!pointers.length) return 'proof must point to something openable (link, commit, file, comment, or screenshot)';
-  if (!OBSERVED_RE.test(claim.replace(PROOF_POINTER_RE, ' '))) return 'proof must say what was opened or run and what was seen';
+  if (!OBSERVED_RE.test(claim.replace(PROOF_POINTER_RE, ' '))) return 'proof must say what was opened or run and what was seen. It has something to open, but no word for somebody looking, such as "opened", "ran", "saw" or "shows" (words in quotes don\'t count)';
   const observed = clean.replace(PROOF_POINTER_RE, ' ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
   const words = observed ? observed.split(/\s+/) : [];
   if (observed.length < 12 || words.length < 2) return 'proof must say what was seen alongside the pointer';
@@ -313,11 +314,17 @@ const lookingOnlyOrResearch = ({ description, labels, title }) => /\blooking onl
   || /^research\s*:/i.test(title ?? '');
 /** GH-604: is this card for a change to the Staple app? By its issue's own label. */
 export const isAppWork = ({ issue, repo } = {}) => /^warwickallan\/staple$/i.test(repo ?? '') && (issue?.labels ?? []).some(l => ['type:feature', 'type:upgrade', 'type:hotfix', 'proof-on-live'].includes(l.name ?? l));
-const saysSeen = label => comments => comments.some(c => !c.deletedAt && String(c.body ?? '').split(/\r?\n/).some(l => { const m = label.exec(l); return m && !validateProof(m[1]); }));
+const labelled = label => comments => comments.filter(c => !c.deletedAt).flatMap(c => String(c.body ?? '').split(/\r?\n/).flatMap(l => { const m = label.exec(l); return m ? [{ text: l.trim(), reason: validateProof(m[1]) }] : []; }));
+const IN_USE = labelled(/^[\s*_-]*(?:in use|seen (?:working )?on live)\s*[*_]*:[*_]*\s*(\S.*)$/i), ON_LIVE = labelled(/^[\s*_-]*seen (?:working )?on live\s*[*_]*:[*_]*\s*(\S.*)$/i);
+const saysSeen = lines => comments => lines(comments).some(x => !x.reason);
+/** GH-620: the line that was refused, in its own words. */
+const theLine = text => `The line: ${quoteText(text, { maxLines: 1, maxChars: 500, maxLineChars: 500 }).replace(/^> /, '')}`;
+/** Why no such line counts: the newest one there, quoted, with what it lacks; or, with none there, `none`. */
+const whyUnseen = (lines, comments, name, none) => { const last = lines(comments).at(-1); return last ? `the "${name}" line on the card doesn't count: ${last.reason}. ${theLine(last.text)}` : none; };
 /** GH-443: does a line say where it was seen in use? "In use: <where, and what was seen>", held to the same rules as any proof. A quoted line never counts. Seen on live is in use. */
-export const seenInUse = saysSeen(/^[\s*_-]*(?:in use|seen (?:working )?on live)\s*[*_]*:[*_]*\s*(\S.*)$/i);
+export const seenInUse = saysSeen(IN_USE);
 /** GH-604: the same for an app card, which must say live: "Seen on live: <where, and what was seen>". */
-export const seenOnLive = saysSeen(/^[\s*_-]*seen (?:working )?on live\s*[*_]*:[*_]*\s*(\S.*)$/i);
+export const seenOnLive = saysSeen(ON_LIVE);
 /** What whyNotClosed needs to know of both, for a card that something other than `finish` closes. */
 export const notSeen = ({ issue, repo, title, description, labels }, comments) => ({ unused: isToolWork({ issue, title, description, labels }) && !seenInUse(comments), notOnLive: isAppWork({ issue, repo }) && !seenOnLive(comments) });
 /** GH-526: the note `finish` left on a card, as { by, at, same }: who ran it, and whether these are the points it proved. Null when it was never
@@ -1279,7 +1286,10 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
     lines.push(`${pt.number}. ${quoteText(pt.text, { maxLines: 2, maxChars: 200 }).replace(/\n/g, '\n   ')}`);
     if (proved) for (const pr of bucket.valid) lines.push(`   PROOF (${pr.author}${pr.createdAt ? `, ${pr.createdAt}` : ''}): ${quoteText(pr.text, { maxLines: 2, maxChars: 220 }).replace(/^> /, '')}`);
     else if (agreed) lines.push(`   NOT PROVEN, closed as ${last.short.join(' and ')} (${last.author}${last.createdAt ? `, ${last.createdAt}` : ''}): ${quoteText(last.text, { maxLines: 2, maxChars: 220 }).replace(/^> /, '')}`);
-    else lines.push(`   MISSING PROOF (point #${pt.number}): ${(last ?? bucket.rejected[0])?.reason ?? 'no proof found on card'}`);
+    else {
+      const refused = last ?? bucket.rejected.at(-1);
+      lines.push(`   MISSING PROOF (point #${pt.number}): ${refused?.reason ?? 'no proof found on card'}`, ...(refused ? [`   ${theLine(refused.text)}`] : []));
+    }
   }
   if (hasProof) report.push({ number: null, text: null, proved: true, proofs: [{ author: ctx.agentName, createdAt: null, text: proof }], rejected: [] });
   const proofsOk = missingPoints.length === 0;
@@ -1287,15 +1297,16 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
   if (!proofsOk && missingPoints.every(n => endsShort.some(x => x.number === n))) lines.push(`${sayShort([...new Set(endsShort.flatMap(x => x.words))])}. If it has an issue, that then stays open.`);
   if (!proofsOk) return { ok: false, card: brief.card.identifier, points: report, missingPoints, text: lines.join('\n') };
   // Merged isn't in use: a skill sat merged and unused for nine days because nothing asked.
-  if (brief.taskFor.toolWork && !seenInUse([...brief.comments, { body: proof }])) {
-    const why = 'this is a tool, skill or guard, and no line on the card says where it was seen in use. Write one on it, with something that can be opened: "In use: <where, and what you saw>"';
-    lines.push(`CANNOT FINISH: ${why}.`);
+  const written = [...sortComments(brief.comments, false), { body: proof }];
+  if (brief.taskFor.toolWork && !seenInUse(written)) {
+    const why = whyUnseen(IN_USE, written, 'In use:', 'no line on the card says where it was seen in use. Write one on it, with something that can be opened: "In use: <where, and what you saw>"');
+    lines.push(`CANNOT FINISH: this is a tool, skill or guard, and ${why}`);
     return { ok: false, card: brief.card.identifier, reason: 'not_in_use', points: report, missingPoints, text: lines.join('\n') };
   }
   // Working on live is the last step of an app card (Warwick, 1 Jan 2027).
-  if (brief.taskFor.appWork && !seenOnLive([...brief.comments, { body: proof }])) {
-    const why = 'this changes the app, and no line on the card says what was seen working on live. Write one on it, with something that can be opened: "Seen on live: <where, and what you saw>"';
-    lines.push(`CANNOT FINISH: ${why}.`);
+  if (brief.taskFor.appWork && !seenOnLive(written)) {
+    const why = whyUnseen(ON_LIVE, written, 'Seen on live:', 'no line on the card says what was seen working on live. Write one on it, with something that can be opened: "Seen on live: <where, and what you saw>"');
+    lines.push(`CANNOT FINISH: this changes the app, and ${why}`);
     return { ok: false, card: brief.card.identifier, reason: 'not_on_live', points: report, missingPoints, text: lines.join('\n') };
   }
   if (/^warwickallan\/staple#/i.test(brief.taskFor.linkedRef ?? '') && brief.taskFor.ghMessage) lines.push(`Its issue ${brief.taskFor.linkedRef} couldn't be read, so I don't know whether this is app work. If it is, it also needs a "Seen on live:" line.`);

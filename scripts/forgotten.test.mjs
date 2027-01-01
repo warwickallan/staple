@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { HOW_CARRIED, asksIn, carriedOut, main, quotedIn, quotesOf, readChat, readDecisions, recorded, report, speakAs, stoppedCards, toTell, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
+import { HOW_CARRIED, ownLines, asksIn, carriedOut, main, quotedIn, quotesOf, readChat, readDecisions, recorded, report, speakAs, stoppedCards, toTell, typed, unrecorded, unnamedAnswers, yesesAdrift } from './forgotten.mjs';
 
 const NOW = Date.now(), HOUR = 3_600_000, DAY = 24 * HOUR;
 const ago = (ms) => new Date(NOW - ms).toISOString();
@@ -311,18 +311,18 @@ test('nobody can send the list somewhere else, and a chat that fails is named', 
 });
 
 test("the list shows unrecorded words, hides a private card's, and says so in Buzz with counts only when asked to", async (t) => {
-  const { root, out, key, decisions, rules, sync } = world(t), posts = [], words = 'Warwick: "plant the roses by the wall"';
+  const { root, out, key, decisions, rules, sync } = world(t), posts = [], counts = () => posts.findLast(p => p.startsWith('@Marley the daily list')), words = 'Warwick: "plant the roses by the wall"';
   const fetchImpl = async (url) => (/comments$/.test(url) ? { ok: true, status: 200, json: async () => (/\/(p|r)\//.test(url) ? [{ authorAgentId: 'x', createdAt: ago(HOUR), body: words }] : []) } : { ...await board(url), text: async () => JSON.stringify(/agents\/me/.test(url) ? { companyId: 'c' } : cards.map(c => ({ ...c, updatedAt: ago(HOUR) }))) });
   const go = (args, extra = {}) => main(['--key', key, ...args], { root, out, decisions, rules, sync, now: NOW, env: {}, fetchImpl, say: () => {}, post: (s) => posts.push(s), ...extra }), text = () => readFileSync(join(out, readdirSync(out).find(f => f.endsWith('.md'))), 'utf8');
   assert.equal(await go([]), 0); assert.deepEqual(posts, []); assert.match(text(), /## Unverified card quotes attributed to Warwick and not in the decisions list\n- STA-1: "plant the roses by the wall"\n- STA-7: \(private, words left out\)/);
   assert.equal(await go(['--tell', 'Fern']), 0); assert.equal(posts.length, 1); assert.match(posts[0], /0 answered questions in no decision note\./); assert.match(posts[0], /^@Marley the daily list .* ready\. 3 of 5 messages .* 2 unverified card quotes attributed to Warwick/); assert.doesNotMatch(posts[0], /roses|shed|Zebra/);
   // A page that couldn't be read, or a check that failed, is never a clean run.
   const seen = { needs: [{ where: 'a.md', line: 1, owner: 'Fern', says: 'secret words' }], dead: [], unread: [] };
-  assert.equal(await go(['--tell', 'Fern'], { look: () => seen }), 0); assert.match(posts.at(-1), /1 lines say something needs Warwick with no source, 0 point/); assert.doesNotMatch(posts.at(-1), /secret words/);
-  assert.equal(await go(['--tell', 'Fern'], { look: () => ({ ...seen, unread: [{ where: 'b', why: 'off' }] }) }), 1); assert.equal(await go(['--tell', 'Fern'], { look: () => { throw new Error('off'); } }), 1); assert.match(posts.at(-1), /RULES AND NOTES WERE NOT CHECKED/);
+  assert.equal(await go(['--tell', 'Fern'], { look: () => seen }), 0); assert.match(counts(), /1 lines say something needs Warwick with no source, 0 point/); assert.doesNotMatch(counts(), /secret words/);
+  assert.equal(await go(['--tell', 'Fern'], { look: () => ({ ...seen, unread: [{ where: 'b', why: 'off' }] }) }), 1); assert.equal(await go(['--tell', 'Fern'], { look: () => { throw new Error('off'); } }), 1); assert.match(counts(), /RULES AND NOTES WERE NOT CHECKED/);
   // The same for skills.
-  assert.equal(await go(['--tell', 'Fern'], { idle: () => ({ idle: [{ owner: 'Moss', name: 'oiling', added: NOW, used: null }], unread: [] }) }), 0); assert.match(posts.at(-1), /1 skills nobody seems to use\./); assert.doesNotMatch(posts.at(-1), /oiling/);
-  assert.equal(await go(['--tell', 'Fern'], { idle: () => ({ idle: [], unread: [{ kind: 'Codex', bad: 1, why: 'off' }] }) }), 1); assert.match(posts.at(-1), /Codex CHATS NOT ALL READ/); assert.equal(await go(['--tell', 'Fern'], { idle: () => { throw new Error('off'); } }), 1); assert.match(posts.at(-1), /SKILLS WERE NOT CHECKED/);
+  assert.equal(await go(['--tell', 'Fern'], { idle: () => ({ idle: [{ owner: 'Moss', name: 'oiling', added: NOW, used: null }], unread: [] }) }), 0); assert.match(counts(), /1 skills nobody seems to use\./); assert.doesNotMatch(counts(), /oiling/);
+  assert.equal(await go(['--tell', 'Fern'], { idle: () => ({ idle: [], unread: [{ kind: 'Codex', bad: 1, why: 'off' }] }) }), 1); assert.match(counts(), /Codex CHATS NOT ALL READ/); assert.equal(await go(['--tell', 'Fern'], { idle: () => { throw new Error('off'); } }), 1); assert.match(counts(), /SKILLS WERE NOT CHECKED/);
   posts.splice(1);
   assert.equal(await go(['--tell', 'Fern'], { decisions: join(out, 'nowhere') }), 1); assert.match(posts[1], /THE DECISIONS LIST WAS NOT CHECKED/); assert.match(text(), /NOT checked: /);
   await assert.rejects(go(['--tell', '../Fern']), /usage/); await assert.rejects(go(['--tell', 'Fern'], { post: () => { throw new Error('Buzz: down'); } }), /Buzz: down/);
@@ -361,4 +361,43 @@ test('blocked cards are listed the longest first, each with since when, and a lo
   const c = (n, h, action) => ({ identifier: `STA-${n}`, title: `Bed ${n}`, status: 'blocked', blockedTransitionAt: h === null ? null : new Date(Date.parse('2026-12-20T12:00:00Z') - h * HOUR).toISOString(), unblockDescriptor: { owner: { agentId: 'x' }, action } });
   const text = report({ chats: [], unread: [], now: NOW, hours: 24, board: { still: [], theirs: [], blocked: [c(1, 1, 'Waiting on Fern: a hose'), c(2, 50, 'Waiting on Warwick: which day?'), c(3, null, `Waiting on Moss: ${'word '.repeat(60)}`)] } }).text;
   assert.match(text, /## Blocked, the longest first\n- STA-3 Bed 3 \| since a time the board does not say \| waits on an agent: Waiting on Moss: (?:word )+w?o?r?d?…\n- STA-2 Bed 2 \| since 2026-12-18 10:00Z \| waits on WARWICK: which day\?\n- STA-1 Bed 1 \| since 2026-12-20 11:00Z \| waits on an agent: Waiting on Fern: a hose/);
+});
+
+test('GH-620: each agent is given the names of their own lines and what to do about each, and nothing private', () => {
+  const at = NOW, agents = [{ id: 'f', name: 'Fern' }, { id: 'm', name: 'Moss' }], ask = (words, more = {}) => ({ at, words, card: null, cards: new Set(), wants: 1, ...more }), c = (n, who, more = {}) => ({ identifier: `STA-${n}`, title: 'Secret shed', assigneeAgentId: who, ...more });
+  const all = {
+    agents, chats: [{ name: 'Fern', asks: [ask('paint the secret shed door green'), ask('ok'), ask('two secret jobs here please', { card: 'STA-1', cards: new Set(['STA-1']), wants: 2 })] }, { name: 'Moss', hidden: true, asks: [ask('a secret thing in a private chat')] }, { name: 'Somebody else', asks: [ask('words in a chat that is no agent')] }],
+    orders: { lost: [{ card: c(2, 'm', { visibility: 'private' }), words: 'a secret order', order: true }, { card: c(3, 'm'), words: 'in passing', order: false }, { card: c(4, null), words: 'nobody has it', order: true }] },
+    answers: [{ id: '0a1b2c3d', at, by: 'Fern', cards: ['STA-5'], title: 'A secret question?' }, { id: '1a1b2c3d', at, by: null, cards: [], title: null }],
+    yeses: [{ by: 'Moss', card: 'STA-6', why: 'is parked', at, note: '2026-12-01-secret-pond' }], loose: [{ by: 'Moss', note: '2026-12-02-secret-well' }],
+    merged: [{ card: 'STA-7', holder: 'Fern' }, { card: 'STA-8', holder: 'Moss' }, { card: 'STA-9', holder: null }, { card: 'STA-11', holder: 'Fern' }], check: { found: [{ tell: 'Moss', key: 'proven STA-8', says: 'STA-8 (to do, Moss) has proof for every one of its points, but is still open' }, { tell: 'Warwick', says: 'x' }] },
+    pages: { needs: [{ where: 'a.md', line: 3, owner: 'Fern', says: 'secret words' }, { where: 'b.md', line: 4, owner: 'Travers', says: 'secret words' }], dead: [{ where: 'c.md', line: 5, owner: 'Moss', path: 'secret/path', why: 'is gone' }] },
+    skills: { idle: [{ owner: 'Moss', name: 'oiling' }, { owner: 'Moss', name: 'sowing', unsure: 'its chats are elsewhere' }] }, board: { still: [c(10, 'f')] },
+  };
+  const own = ownLines(all), when = '\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\dZ';
+  assert.equal(own.length, 2); assert.doesNotMatch(own.join(), /secret|private|Travers|Warwick\n|Somebody|STA-[349]\b/i);
+  assert.match(own[0], new RegExp(`^@Fern
+- ${when}: your replies named no card for what Warwick wrote in your chat then\\. Find or make its card, unless it asked for nothing
+- STA-1: what Warwick wrote at ${when} looks like more than one job\\. Check each has a card
+- question 0a1b2c3d on STA-5: answered, but in no decision note\\. Record it: decisions\\.mjs add <file> --approval <that number>
+- STA-7, STA-11: all the work has merged, and nothing was said since\\. Close it, or say what is left
+- a\\.md:3: something said to need Warwick, with no source\\. To do: add the source or take it out
+- STA-10: in progress, with nothing on it for 2 days\\. Carry on with it, or say what it waits for$`));
+  assert.match(own[1], new RegExp(`^@Moss
+- STA-2: words given as Warwick's that the decisions list doesn't have\\. Find where Warwick typed them and record them, or mark them unconfirmed
+- STA-6 is parked \\(a yes recorded ${when}\\)\\. Check the source on the decision note and update the card
+- the standing yes of 2026-12-02: names no card\\. Put the job's card on the note's card line
+- STA-8 \\(to do, Moss\\) has proof for every one of its points, but is still open\\. Close it, or say what is left
+- c\\.md:5: points to a file that is gone or retired\\. Point it at the right one, or take it out
+- the skill oiling: nobody uses it\\. Put it to use, or retire it
+- the skill sowing: can't tell whether anybody uses it\\. Say where it is used, or retire it$`), 'a card the board check already names is named once');
+  assert.deepEqual(ownLines({ agents, check: { ...all.check, error: 'HTTP 502' } }), [], 'what a failed pass left may be old'); assert.deepEqual(ownLines({}), []);
+});
+test('GH-620: the morning notice carries those lines, and without --tell nothing is sent', async (t) => {
+  const { root, out, key, decisions, rules } = world(t), sync = join(out, 'sync.json'), posts = [];
+  writeFileSync(sync, JSON.stringify({ at: ago(HOUR), findings: { a: { tell: 'Moss', says: 'STA-4 is quiet. Say what it waits for', since: ago(HOUR) } } }));
+  const go = args => main(['--key', key, ...args], { root, out, decisions, rules, sync, now: NOW, env: {}, fetchImpl: board, say: () => {}, post: s => posts.push(s), idle: () => ({ idle: [{ owner: 'Fern', name: 'oiling', added: NOW, used: null }], unread: [] }) });
+  await go([]); assert.deepEqual(posts, []);
+  await go(['--tell', 'Fern']); assert.equal(posts.length, 2); assert.match(posts[0], /^@Marley the daily list/); assert.doesNotMatch(posts[0], /oiling|STA-4/);
+  assert.equal(posts[1], "What today's list has under your name, and what to do about each:\n\n@Fern\n- the skill oiling: nobody uses it. Put it to use, or retire it\n\n@Moss\n- STA-4 is quiet. Say what it waits for");
 });
