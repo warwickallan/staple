@@ -50,7 +50,7 @@ const lineOf = (r, start, words) => { const l = partOf(r, start).lines.find(x =>
 
 test('the parts come in the order Warwick cares about, every line has a link and the time it was read, and it starts yesterday', async () => {
   const w = world({ needs: [ask('paint')], done: [card(1)], going: [card(2)], agents: [{ name: 'Ann', state: 'working', card: 'TST-2', title: 'Shed job 2', link: `${URL_}/TST/issues/TST-2`, moved: '2030-01-10T08:00:00Z' }, { name: 'Bob', state: 'quiet', card: null }], blocked: [card(3)] }), r = await w.run(), text = print(r, NOW);
-  assert.deepEqual(r.parts.map(p => p.title.split(',')[0]), ['Waiting on Warwick', 'Answered on the board or marked settled by the asker', 'Live now', 'Delivered: merged', 'Delivered: finished cards', 'Blocked on somebody else', 'In review', 'Who is on what', 'What comes next', 'Every other card']);
+  assert.deepEqual(r.parts.map(p => p.title.split(',')[0]), ['Waiting on Warwick', 'Answered on the board or marked settled by the asker', 'Live now', 'Delivered: merged', 'Delivered: finished cards', 'Proved when Warwick next uses it', 'Blocked on somebody else', 'In review', 'Who is on what', 'What comes next', 'Every other card']);
   assert.equal(new Date(r.from).toISOString(), '2030-01-09T00:00:00.000Z');
   for (const l of text.split('\n').filter(l => l.startsWith('- ') && !/^- (?:None|NOT KNOWN|UNKNOWN)/.test(l))) assert.match(l, / \| https:\/\/\S+ \| read \d\d:\d\d$/);
   assert.match(text, /^WHERE WE ARE: .*\(London time\), as Ann$/m, 'whose key was used'); assert.match(text, /No card in progress: Bob/); assert.match(text, /First in the order: the shed/); assert.doesNotMatch(text, /Beside the order/);
@@ -254,8 +254,8 @@ test('a CAP card is a number and a link everywhere, and its repo is never read',
 
 test('a source that can\'t be read is named as unknown in its place, and the others still answer', async () => {
   const r = await world({ needs: new Error('The board can\'t be reached.'), merged: new Error('GitHub couldn\'t be read.'), done: [card(1)], map: 'nothing here' }).run(), text = print(r, NOW);
-  for (const t of ['Waiting', 'Answered', 'Delivered: merged', 'Blocked', 'What comes next']) { assert.equal(partOf(r, t).lines, null, t); assert.ok(partOf(r, t).unknown[0], t); }
-  assert.equal(text.match(/^- UNKNOWN: this couldn't be read/gm).length, 5); assert.ok(lineOf(r, 'Delivered: finished', 'TST-1'));
+  for (const t of ['Waiting', 'Answered', 'Delivered: merged', 'Proved', 'Blocked', 'What comes next']) { assert.equal(partOf(r, t).lines, null, t); assert.ok(partOf(r, t).unknown[0], t); }
+  assert.equal(text.match(/^- UNKNOWN: this couldn't be read/gm).length, 6); assert.ok(lineOf(r, 'Delivered: finished', 'TST-1'));
   assert.match(text, /^LIVE NOW\n- Staple version 9\.9 \| https:/m, 'GitHub failing doesn\'t hide it');
   const quiet = await world({ over: { '/health': { version: '9.9' } } }).run();
   assert.match(partOf(quiet, 'Live').unknown[0], /didn't say which version/); assert.ok(partOf(quiet, 'Delivered: merged').lines);
@@ -265,7 +265,7 @@ test('a source that can\'t be read is named as unknown in its place, and the oth
 
 test('what was read over an hour ago is called stale', async () => {
   const r = await world().run();
-  assert.doesNotMatch(print(r, NOW + 3_599_000), /STALE/); assert.equal(print(r, NOW + 3_601_000).match(/STALE: read over an hour ago/g).length, 10);
+  assert.doesNotMatch(print(r, NOW + 3_599_000), /STALE/); assert.equal(print(r, NOW + 3_601_000).match(/STALE: read over an hour ago/g).length, 11);
 });
 
 test('it only reads: GETs to the board, and nothing said about the key or the address', async () => {
@@ -365,4 +365,34 @@ test('Commercial folds a blocked card into its open question without dropping th
   const s = shop({ pending: [['sign', 'May we sign?', 'COM-9']], over: { '/companies/shop/issues?status=blocked&limit=1000&offset=0': [c], '/issues/x': c, '/issues/x/comments': [] } });
   const out = await commercialQuestions(s.commercial);
   assert.equal(out.owed.length, 1); assert.match(out.owed[0].facts.join(' '), /blocked card also says: Sign the form/);
+});
+
+
+test('passive blocked and review waits appear once in the dedicated section; mixed waits remain actionable', async () => {
+  const passive = card(11, { unblockDescriptor: { owner: 'board', action: 'Proved when Warwick next uses it' } });
+  const review = card(12, { unblockDescriptor: { owner: 'board', action: 'Will be verified once Warwick tries this' } });
+  const mixed = card(13, { unblockDescriptor: { owner: 'board', action: 'Proved when Warwick next uses it; Warwick must approve first' } });
+  const items = [11, 13].map(n => ({ id: `c${n}`, kind: 'blocked', title: `Shed job ${n}`, why: n === 11 ? 'Waiting on Warwick: Proved when Warwick next uses it' : mixed.unblockDescriptor.action, card: `TST-${n}`, link: `${URL_}/TST/issues/TST-${n}` }));
+  const r = await world({ needs: items, blocked: [passive, mixed], review: [review] }).run();
+  const section = partOf(r, 'Proved'); assert.equal(section.lines.length, 2);
+  assert.ok(lineOf(r, 'Proved', 'TST-11')); assert.ok(lineOf(r, 'Proved', 'TST-12'));
+  assert.equal(lineOf(r, 'Blocked', 'TST-11'), undefined); assert.equal(lineOf(r, 'In review', 'TST-12'), undefined);
+  assert.ok(lineOf(r, 'Waiting', 'Shed job 13'));
+});
+
+test('Commercial passive wait is shown once and excluded card is not fetched', async () => {
+  const c = { id: 'x', identifier: 'COM-9', title: 'Shop job', unblockDescriptor: { owner: 'board', action: 'Proved when Warwick next uses it' } };
+  const s = shop({ over: { '/companies/shop/issues?status=blocked&limit=1000&offset=0': [c, { id: 'secret', identifier: 'COM-38' }], '/issues/x': c, '/issues/x/comments': [] } });
+  const r = await world().run({ commercial: s.commercial });
+  assert.ok(lineOf(r, 'Proved', 'Shop job')); assert.equal(lineOf(r, 'Waiting', 'Shop job'), undefined);
+  assert.ok(!s.asked.some(p => p.includes('secret')));
+});
+
+
+test('holder comment wait-line syntax is classified without hiding a mixed action', async () => {
+  const c = card(20), d = card(21);
+  const over = { '/issues/c20/comments': [note(ann, 'Unblock owner: Warwick. Waiting on Warwick: Proved when Warwick next uses it')], '/issues/c21/comments': [note(ann, 'Unblock owner: Warwick. Waiting on Warwick: Proved when Warwick next uses it; approve the change') ] };
+  const r = await world({ blocked: [c, d], over }).run();
+  assert.ok(lineOf(r, 'Proved', 'TST-20')); assert.equal(lineOf(r, 'Blocked', 'TST-20'), undefined);
+  assert.equal(lineOf(r, 'Proved', 'TST-21'), undefined); assert.ok(lineOf(r, 'Blocked', 'TST-21'));
 });

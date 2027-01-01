@@ -37,7 +37,7 @@ const CLOSED_CARDS = new Set(['COM-38']);
 const ORDER = /^- \*\*((?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth) in the order\b.*?)\*\*\s*(.*)$/;
 
 // Only a standalone observation is passive; mixed instructions still need attention.
-const passiveProof = (s) => /^(?:to be |will be |is )?(?:proved|proven|verified)(?: when| once) warwick (?:next |subsequently )?(?:uses|tries) (?:it|this)(?:\s*[.!])?$/i.test(flat(s));
+const passiveProof = (s) => /^(?:to be |will be |is )?(?:proved|proven|verified)(?: when| once) warwick (?:next |subsequently )?(?:uses|tries) (?:it|this)(?:\s*[.!])?$/i.test(flat(s).replace(/^unblock owner:\s*warwick\s*[.;]\s*waiting on warwick:\s*/i, '').replace(/^waiting on warwick:\s*/i, ''));
 const flat = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const clip = (s, n = 220) => { const t = flat(s); return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t; };
 const clock = (t, how) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', ...how }).format(new Date(t)).replace(',', '');
@@ -114,13 +114,14 @@ export async function commercialQuestions({ get, prefix, origin }) {
     if (batch.length < PAGE) break;
   }
   const names = new Map(list(people, 'the board').map(a => [a.id, a.name])), cap = (...words) => /\bcap\b/i.test(words.join(' '));
-  const owed = [], settled = [], blockedOwed = []; let closed = 0;
+  const owed = [], settled = [], blockedOwed = [], passive = []; let closed = 0;
   for (const c of list(blocked, 'the board')) {
     if (CLOSED_CARDS.has(c.identifier)) { closed++; continue; }
     if (/\bcap\b/i.test(`${c.title ?? ''} ${c.projectName ?? ''}`)) continue;
     const whole = await get(`/issues/${encodeURIComponent(c.id)}`);
     const comments = list(await get(`/issues/${encodeURIComponent(c.id)}/comments`), 'the board');
     const on = waitsOn({ ...c, ...whole }, comments, id => names.get(id));
+    if (on && passiveProof(on.why)) passive.push({ text: `Commercial: ${clip(c.title)}`, link: page('issues', c.identifier), facts: [c.identifier, clip(on.why)] });
     if (on && !passiveProof(on.why) && (on.who === 'Warwick' || /\bwaiting on warwick\b/i.test(on.why))) blockedOwed.push({ card: c.identifier, text: `Commercial: ${clip(c.title)}`, link: page('issues', c.identifier), facts: [c.identifier, clip(on.why)] });
   }
   await Promise.all(list(pending, 'the board').map(async (a) => {
@@ -145,7 +146,7 @@ export async function commercialQuestions({ get, prefix, origin }) {
     if (question) question.facts.push(`blocked card also says: ${card.facts[1]} (${card.link})`);
     else { const { card: _card, ...line } = card; owed.push(line); }
   }
-  return { owed, settled, closed };
+  return { owed, settled, passive, closed };
 }
 
 /** Every answer, each part read on its own, so one that fails is named and the rest still stand. */
@@ -200,10 +201,11 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
   })();
   reviews.catch(() => {});
 
+  const commercialRead = commercial ? commercialQuestions(commercial).catch((e) => ({ failed: e.message })) : Promise.resolve(null);
   const answered = { title: 'Answered on the board or marked settled by the asker', lines: [], unknown: [] };
   const owed = await part('Waiting on Warwick', async (unknown) => {
     const { items: listed, notRead } = await waiting, { nameOf } = await common;
-    const theirs = commercial && await commercialQuestions(commercial).catch((e) => ({ failed: e.message }));
+    const theirs = await commercialRead;
     // The cockpit's own reader never reads that board, and says so. That line stays unless it has just been read here.
     unknown.push(...notRead.filter(u => !theirs || !/^The Commercial board can't be read/.test(u)));
     if (theirs?.failed) unknown.push(`Commercial's questions: ${theirs.failed}`);
@@ -303,6 +305,26 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
     }));
   });
 
+  const passive = part('Proved when Warwick next uses it', async (unknown) => {
+    const { cards, isCap } = await common, { items, notRead } = await waiting, seen = new Set(), lines = [];
+    const add = (id, line) => { if (!seen.has(id)) { seen.add(id); lines.push(line); } };
+    for (const i of items.filter(i => i.kind === 'blocked' && passiveProof(i.why))) add(i.card, { text: `${i.card} ${i.title}`, link: i.link, facts: [clip(i.why)] });
+    for (const c of await cards('blocked')) {
+      if (seen.has(c.identifier)) continue;
+      try {
+        const whole = { ...c, ...await get(`/issues/${encodeURIComponent(c.id)}`) };
+        const on = waitsOn(whole, list(await get(`/issues/${encodeURIComponent(c.id)}/comments`), 'the board'), () => null);
+        if (passiveProof(on?.why)) add(c.identifier, { text: `${c.identifier} ${isCap(c, on.why) ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [isCap(c, on.why) ? null : clip(on.why)] });
+      } catch { unknown.push(`${c.identifier}: wait could not be read`); }
+    }
+    for (const { c, on, cap } of await reviews) if (passiveProof(on?.why)) add(c.identifier, { text: `${c.identifier} ${cap ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [cap ? null : clip(on.why)] });
+    const theirs = await commercialRead;
+    if (theirs?.failed) unknown.push(`Commercial: ${theirs.failed}`);
+    else if (theirs) for (const line of theirs.passive) add(line.facts[0], line);
+    else unknown.push(...notRead.filter(u => /^The Commercial board can't be read/.test(u)));
+    return lines;
+  });
+
   const blocked = part('Blocked on somebody else', async () => {
     const { cards, isCap, nameOf } = await common, { items } = await waiting, asks = new Set(items.filter(i => i.kind === 'approval').flatMap(i => [i.card, ...(i.also ?? []).map(a => a.card)]));
     const above = new Set(items.filter(i => i.kind === 'blocked' && !passiveProof(i.why)).flatMap(i => [i.card, ...(i.also ?? []).map(a => a.card)]));
@@ -311,14 +333,15 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
       try {
         const whole = { ...c, ...await get(`/issues/${encodeURIComponent(c.id)}`) }, on = waitsOn(whole, list(await get(`/issues/${encodeURIComponent(c.id)}/comments`), 'the board'), nameOf);
         const cap = isCap(c, on?.why);
+        if (passiveProof(on?.why)) return null;
         return line(cap, on ? [on.who && `waits on ${on.who}`, !cap && clip(on.why)].filter(Boolean).join(': ') || 'waits on somebody' : asks.has(c.identifier) ? null : 'DOESN\'T SAY on whom', asks.has(c.identifier) && 'a question on it waits on Warwick, above');
       } catch { return line(isCap(c), 'on whom: unknown (it couldn\'t be read)'); }
-    }));
+    })).then(lines => lines.filter(Boolean));
   });
 
   const reviewed = part('In review, and who each waits on', async () => {
     const { nameOf } = await common, asks = new Set((await waiting.catch(() => ({ items: [] }))).items.filter(i => i.kind === 'approval').map(i => i.card));
-    return (await reviews).filter(r => !r.his || passiveProof(r.on?.why)).map(({ c, on, unread, cap }) => {
+    return (await reviews).filter(r => !r.his && !passiveProof(r.on?.why)).map(({ c, on, unread, cap }) => {
       const word = on ? [on.who && `waits on ${on.who}`, !cap && clip(on.why)].filter(Boolean).join(': ') || 'waits on somebody' : unread ? 'on whom: unknown (it couldn\'t be read)' : asks.has(c.identifier) ? 'a question on it waits on Warwick, above' : 'DOESN\'T SAY on whom';
       return { text: `${c.identifier} ${cap ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [nameOf(c.assigneeAgentId) && `held by ${nameOf(c.assigneeAgentId)}`, word] };
     });
@@ -351,7 +374,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
     return lines;
   });
 
-  return { from, started, as: await common.then(c => flat(c.name) || null, () => null), parts: [owed, answered, ...await Promise.all([running, merged, finished, blocked, reviewed, people, next, rest])] };
+  return { from, started, as: await common.then(c => flat(c.name) || null, () => null), parts: [owed, answered, ...await Promise.all([running, merged, finished, passive, blocked, reviewed, people, next, rest])] };
 }
 
 /** Plain lines. A part that couldn't be read says so in its own place, and one read over an hour ago is called stale. */
