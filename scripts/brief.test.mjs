@@ -2485,3 +2485,39 @@ test('GH-614: it gives the numbers of the finish points with no proof, none once
   assert.deepEqual(unproved({ description, comments: [note(mark, { authorAgentId: null })] }), [1, 2]);
   assert.deepEqual(unproved({ description: 'a card', issueBody: description, comments: [proof] }), [2], "its issue's points count"); assert.equal(unproved({ description: '', comments: [proof] }), null);
 });
+
+// GH-620: real lines that were refused, with the names and numbers changed. Each refusal quotes the line and says what it lacks.
+test('GH-620: a refused proof is quoted, with exactly what is missing from it, and the newest one is the one shown', async (t) => {
+  const go = async (...bodies) => { const w = await noPoints(t, { description: '## Done when\n1. The pump runs.' }); w.mock.state.comments.u1 = bodies.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:0${i}:00.000Z`, body })); return w.finish({ log: LOG }); };
+  const RUN = 'https://github.com/acme/widget/actions/runs/1', NO_WORD = /no word for somebody looking, such as "opened", "ran", "saw" or "shows"/;
+  for (const [line, why] of [
+    ['opened the same run and saw "a pump given too little time is refused" and "its words are read" pass. The first needs Linux, so it is skipped here.', /must point to something openable/],
+    [`on the old code the four new tests failed (${RUN}), and with the fix all of them passed (${RUN}2). Moss passed it at \`0a1b2c3d\`.`, NO_WORD],
+    [`opened the record and saw the pump run (${RUN}). The one stop, the yes not yet written on the plan, I wrote myself.`, /unfinished or missing: it says "not yet"\. If that is about something else, write it on a separate line/],
+    [`all tests pass ${RUN}`, /passing tests alone never makes an outcome finished\. Say what the work itself was seen doing/],
+  ]) {
+    const r = await go(`- Proof 1: ${line}`), [, said] = r.text.split('MISSING PROOF (point #1): ');
+    assert.equal(r.ok, false, line); assert.match(said, why); assert.ok(said.includes(`The line: ${line}`), said);
+  }
+  const two = await go('Proof 1: the first try', 'Proof 1: the second try'); assert.match(two.text, /The line: the second try/); assert.doesNotMatch(two.text, /The line: the first try/);
+  const none = await go('Nothing here.'); assert.match(none.text, /no proof found on card/); assert.doesNotMatch(none.text, /The line:/);
+  // One line may hold more than one link.
+  assert.equal((await go(`- Proof 1: I opened both runs. With the fix the pump ran: ${RUN}. On the old code it was refused, which is the fault itself: ${RUN}2.`)).ok, true);
+  assert.equal((await go(`- Proof 1: on the old code the pump stopped (${RUN}), and with the fix I saw it run (${RUN}2, ${RUN}3).`)).ok, true);
+});
+test('GH-620: an "In use:" or "Seen on live:" line that is there and refused is quoted, not called missing', async (t) => {
+  const say = (w, ...bodies) => { w.mock.state.comments.u1 = bodies.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:0${i}:00.000Z`, body })); return w.finish({ proof: SEEN, log: LOG }); };
+  const tool = await noPoints(t, { title: 'A pump guard' });
+  for (const [line, why] of [
+    ['In use: on the live pump since this afternoon. Its first notice, for the made-up card WRK-8, reached Moss in the room. https://github.com/acme/widget/pull/5', /no word for somebody looking/],
+    ['In use: the pump on live. Moss\'s words on WRK-2 (a1b2c3d4), which I didn\'t see happen: "saw live on 5e6f7a8b by 00:21Z with nobody pressing anything".', /no word for somebody looking.*words in quotes don't count/],
+    ['**In use: `pump ready`, tonight at 22:06Z, for https://github.com/acme/widget/pull/6** (Fern). It asked Moss with the link. Moss passed it and I merged it.', /no word for somebody looking/],
+    ['In use: I saw it run on the pump.', /must point to something openable/],
+  ]) {
+    const r = await say(tool, line); assert.deepEqual([r.ok, r.reason], [false, 'not_in_use'], line);
+    assert.match(r.text, /the "In use:" line on the card doesn't count: /); assert.match(r.text, why); assert.ok(r.text.includes(`The line: ${line}`), r.text); assert.doesNotMatch(r.text, /no line on the card says/);
+  }
+  assert.match((await say(tool, 'In use: the first', 'In use: the second')).text, /The line: In use: the second/);
+  const app = await noPoints(t, { description: 'https://github.com/warwickallan/staple/issues/9' }, { ghIssues: { 'warwickallan/staple#9': { number: 9, title: 'A screen', state: 'closed', updated_at: '2026-12-25T11:00:00.000Z', body: 'A screen.', labels: [{ name: 'type:feature' }] } } });
+  const r = await say(app, 'Seen on live: the page, https://example.com/pr/9'); assert.equal(r.reason, 'not_on_live'); assert.match(r.text, /the "Seen on live:" line on the card doesn't count: .*The line: Seen on live: the page/);
+});

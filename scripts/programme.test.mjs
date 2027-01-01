@@ -363,12 +363,12 @@ test('programme reads through STAPLE_GH_READ, and that never lets it write (GH-2
   assert.deepEqual(both.map(c => c.slice(0, 2)), [['node', 'r.mjs'], ['node', 'gh-as.mjs']], 'reads via the reader, writes via the agent identity');
 });
 
-test('a release waits until Warwick wants it, however finished the work is', () => {
-  const unasked = ms().description.replace(/\nWanted:.*/, ''), at = d => ready({ milestone: ms({ description: d }) });
-  has(at(unasked), /Warwick hasn't asked for this release/);
-  for (const w of ['Marley, chat, 2026-12-30 09:00Z: it is ready', 'Warwick, chat, 2026-12-30 09:00Z', 'Warwick, chat, 2026-12-30 09:00Z:  ', 'Warwick wants it']) has(at(`${unasked}\nWanted: ${w}`), /hasn't asked/);
-  assert.deepEqual(at(`${unasked}\nYes: Warwick, chat, 2026-12-30 12:00Z, for ${SHA}`), [], 'a recorded yes is Warwick wanting it');
-  assert.ok(!ready({ milestone: ms({ title: 'Hot fix 1: Live is down', description: unasked }) }).some(p => /hasn't asked/.test(p)), 'a hot fix never waits for this');
+test('a finished release may be asked about with no "Wanted:" line, and still goes nowhere without a yes', () => {
+  const unasked = ms().description.replace(/\nWanted:.*/, '');
+  assert.deepEqual(ready({ milestone: ms({ description: unasked }) }), []);
+  assert.match(heldBack({ route: 'full' }, ms({ description: unasked })), /Ask once, saying what is in it, and hold the merge until there is a yes/);
+  assert.match(rulesText(), /RELEASE the app only on a yes\. Marley asks once/);
+  assert.doesNotMatch(rulesText(), /only when Warwick wants one/);
 });
 
 test('one release a day: a second release the same UTC day is refused, the next day is not', () => {
@@ -2116,7 +2116,7 @@ test('GH-407: until Gemini is back, a fresh Veritas verdict counts at any risk; 
 });
 
 // ---- STA-353: Codex checks from the day Warwick said so, with Rook taking over Grok's checks at the cutoff. Made-up dates and rooms; no Codex is run. --------
-const FROM = Date.parse(PROGRAMME.next.from), LIMIT = PROGRAMME.next.maxChecksAWeek;
+const FROM = Date.parse(PROGRAMME.next.from), MANY = 25, STOP = PROGRAMME.next.stopAtPlanUsed;
 const onDay = (t, at) => { const was = clock.now; t.after(() => { clock.now = was; }); clock.now = () => at; };
 const planAt = (usedPercent, at = clock.now() - 3_600_000, resetsAt = clock.now() + 3 * 86_400_000) => () => ({ fetchedAt: new Date(at).toISOString(), windows: [{ kind: 'seven_day', usedPercent, resetsAt: new Date(resetsAt).toISOString() }] });
 const codexAsks = n => Array.from({ length: n }, (_, i) => `@Codex ready to check: ${PR_URL(REPO, 100 + i)} at \`${SHA}\`. Risk NORMAL.`);
@@ -2150,19 +2150,18 @@ test('STA-353: from its start date Codex can be asked, is told how to answer, an
   assert.match(rulesText(), /From 2026-12-31 04:00 UTC, Rook \(GPT\) takes over the checks Elon and Kimbal did/);
 });
 
-test('STA-353: at its weekly limit Codex is refused in plain words that name the next free checker, and nothing is posted', t => {
+test('STA-353: however many checks it has had, Codex is asked until its plan is nearly used; then it is refused in plain words that name the next free checker, and nothing is posted', t => {
   onDay(t, FROM + 2 * 86_400_000);
-  const under = readyCase({ room: codexAsks(LIMIT - 1), plan: planAt(10) }); assert.equal(under.go('--to', 'Codex').code, 0);
+  const under = readyCase({ room: codexAsks(MANY), plan: planAt(STOP - 1) }); assert.equal(under.go('--to', 'Codex').code, 0);
   for (const [over, re] of [
-    [{ room: codexAsks(LIMIT), plan: planAt(10) }, new RegExp(`Codex has had ${LIMIT} checks in the last seven days, and ${LIMIT} is its weekly limit`)],
-    [{ plan: planAt(PROGRAMME.next.stopAtPlanUsed) }, /60% of Codex's plan is used this week, and checks stop at 60%/],
+    [{ plan: planAt(PROGRAMME.next.stopAtPlanUsed) }, /90% of Codex's plan is used this week, and checks stop at 90%/],
     [{ plan: () => null }, /no reading of Codex's plan/], [{ plan: planAt(1, FROM) }, /no reading of Codex's plan/],
   ]) {
     const x = readyCase(over), had = x.room.length, r = x.go('--to', 'Codex');
     assert.equal(r.code, 1); assert.match(r.text, re); assert.match(r.text, /The next free checker is Gravity: --to Gravity/); assert.equal(x.room.length, had);
   }
   // Already asked at this commit: nothing more is used, so the limit isn't what is said.
-  const asked = [...codexAsks(LIMIT), `@Codex ready to check: ${PR_URL(REPO, 7)} at \`${SHA}\`. Risk NORMAL.`];
+  const asked = [...codexAsks(MANY), `@Codex ready to check: ${PR_URL(REPO, 7)} at \`${SHA}\`. Risk NORMAL.`];
   assert.match(readyCase({ room: asked, plan: planAt(99) }).go('--to', 'Codex').text, /Codex was already asked at this commit/);
   // It failed the PR, so it would be asked first for the re-check. Full, it is passed over for the next.
   const fail = say(`Cross-family check (Codex, at \`${OLD}\`): **FAIL**\nBlocks: done-when`);
@@ -2172,7 +2171,7 @@ test('STA-353: at its weekly limit Codex is refused in plain words that name the
 
 test('STA-353: a new plan week starts at nothing used, and only the last seven days\' asks are looked for', t => {
   onDay(t, FROM + 86_400_000);
-  assert.equal(nextFull({ asked: 0, reading: planAt(95, clock.now() - 3_600_000, clock.now() - 60_000)() }), null);
+  assert.equal(nextFull({ reading: planAt(95, clock.now() - 3_600_000, clock.now() - 60_000)() }), null);
   const seen = [], full = { number: 7, html_url: PR_URL(REPO, 7), title: 'GH-9: a change', body: 'Built by: Keel (Opus)', state: 'open', draft: false, changed_files: 1, created_at: '2026-12-21T00:00:00Z', head: { sha: SHA, ref: 'gh-9-x' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
   const gh = { repo: REPO, get: p => (p === 'pulls/7' ? full : issue({ labels: ['type:tool', 'risk:normal', 'ready-to-build'] })), list: p => (p.startsWith('pulls/7/files') ? [{ filename: 'carbon-buzz/x.mjs' }] : p.startsWith('commits/') ? [{ name: 'gate', status: 'completed', conclusion: 'success' }] : p.startsWith('pulls?') ? [full] : []) };
   const chat = () => ({ find: (room, since) => { seen.push([room, since]); return { channel: 'c', messages: [] }; }, say: () => ({ ok: true }) });
@@ -2217,14 +2216,13 @@ test('GH-567: Rook is refused on a PR that Rook or any other GPT or Codex seat b
   for (const v of ['PASS', 'FAIL']) has(checkProblems(capJob({ pr: pr({ body: 'Built by: Percy (Claude)' }), comments: [capSays('Rook', v, 'marley-wa[bot]')] })), /no checker's verdict yet: Rook's doesn't count/);
 });
 
-test('GH-567: Rook and Codex share one weekly share, and a refusal names the next free checker', t => {
+test('GH-567: Rook and Codex stop at the same point of the plan, and a refusal names the next free checker', t => {
   onDay(t, ROOK);
-  const mixed = [...codexAsks(LIMIT - 1), ...rookAsks(1)];
-  const under = readyCase({ room: [...codexAsks(LIMIT - 2), ...rookAsks(1)], plan: planAt(10) });
+  const mixed = [...codexAsks(MANY), ...rookAsks(MANY)];
+  const under = readyCase({ room: mixed, plan: planAt(STOP - 1) });
   assert.equal(under.go('--to', 'Rook').code, 0);
   for (const [over, re] of [
-    [{ room: mixed, plan: planAt(10) }, new RegExp(`Rook and Codex have had ${LIMIT} checks in the last seven days, and ${LIMIT} is their weekly limit`)],
-    [{ plan: planAt(PROGRAMME.next.stopAtPlanUsed) }, /60% of Codex's plan is used this week, and checks stop at 60%/],
+    [{ plan: planAt(PROGRAMME.next.stopAtPlanUsed) }, /90% of Codex's plan is used this week, and checks stop at 90%/],
     [{ plan: () => null }, /no reading of Codex's plan/],
   ]) {
     const x = readyCase(over), had = x.room.length, r = x.go('--to', 'Rook');
@@ -2251,7 +2249,7 @@ test('GH-567: the printed rules say Rook, the shared share, the ended Grok verdi
   assert.match(r, /From 2026-12-31 04:00 UTC, Rook \(GPT\) takes over the checks Elon and Kimbal did/);
   assert.match(r, /Before the cutoff, Rook is refused and told when it starts\. A plain "ready" still asks Gravity first/);
   assert.match(r, /Rook never checks CAP, nor a PR that Rook or any other GPT or Codex seat built/);
-  assert.match(r, /Rook and Codex share one weekly share of the GPT plan: at most 10 checks/);
+  assert.match(r, /Rook and Codex share the GPT plan: neither takes a check once 90% of its week is used/);
   assert.match(r, /From 2026-12-31 04:00 UTC a new verdict by Elon or Kimbal no longer counts; one given before the cutoff still does/);
   assert.match(r, /PRs checked while the Veritas cover ran are still judged as they were/);
   assert.doesNotMatch(r, /Until 2026-12-27 10:40Z/);
