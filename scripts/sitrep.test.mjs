@@ -139,13 +139,13 @@ test('STA-436: Commercial\'s questions are listed with an agent\'s own seat ther
   assert.match(lineOf(r, 'Waiting', 'sell'), /^Commercial: May we sell\? \| COM-2 \| asked by Ann \| since 9 Jan/); assert.ok(lineOf(r, 'Waiting', 'Which sign')); assert.ok(lineOf(r, 'Waiting', 'May we paint'), 'Staple\'s own are still there');
   assert.match(lineOf(r, 'Answered', 'May we rent'), /marked settled in a note by Ann \| "Already answered: yes"/); assert.equal(lineOf(r, 'Waiting', 'May we rent'), undefined);
   assert.ok(lineOf(r, 'Waiting', 'a CAP question')); assert.doesNotMatch(text, /hush|sealed|COM-38|Gone/i); assert.ok(!s.asked.includes('/approvals/seal/comments'));
-  assert.match(text, /Commercial: only its questions were read, 3 waiting for Warwick, and 2 more on a card that is closed/);
+  assert.match(text, /Commercial: its questions and blocked cards were read, 3 waiting for Warwick, and 2 more on a card that is closed/);
 });
 
 test('STA-436: without a seat there, or when that board fails, the answer says so and Staple\'s own list still stands', async () => {
   const w = world({ needs: [ask('paint')], unread: ['The Commercial board can\'t be read yet.'] }), said = async (commercial) => partOf(await w.run({ commercial }), 'Waiting');
   assert.deepEqual((await said(null)).unknown, ['The Commercial board can\'t be read yet.']);
-  assert.deepEqual((await said(shop().commercial)).unknown, ['Commercial: only its questions were read, 0 waiting for Warwick. Its blocked cards were read.']);
+  assert.deepEqual((await said(shop().commercial)).unknown, ['Commercial: its questions and blocked cards were read, 0 waiting for Warwick. Its blocked cards were read.']);
   for (const over of [{ '/companies/shop/owner-questions': new Error('the board answered 500') }, { '/approvals/sell/issues': new Error('the board answered 500') }]) {
     const down = await said(shop({ pending: [['sell', 'May we sell?', 'COM-2']], over }).commercial);
     assert.deepEqual(down.unknown, ['Commercial\'s questions: the board answered 500']); assert.equal(down.lines.length, 1);
@@ -348,4 +348,21 @@ test('passive proof wording is not a request for Warwick to act', async () => {
   const active = { ...passive, id: 'c2', title: 'Active', why: 'Waiting on Warwick: sign it', card: 'TST-2' };
   const r = await world({ needs: [passive, active] }).run();
   assert.equal(lineOf(r, 'Waiting', 'Passive'), undefined); assert.ok(lineOf(r, 'Waiting', 'Active'));
+});
+
+
+test('passive wait variations remain distinct from requests to act', async () => {
+  const phrases = ['Proved when Warwick next uses it.', 'Will be verified once Warwick tries this', 'PROVEN WHEN WARWICK USES IT'];
+  const items = phrases.map((why, n) => ({ id: `p${n}`, kind: 'blocked', title: `Passive ${n}`, why, card: `TST-${n}`, link: URL_ }));
+  items.push({ ...items[0], title: 'Mixed action', why: 'Proved when Warwick next uses it; Warwick must approve first' });
+  const r = await world({ needs: items }).run();
+  for (let n = 0; n < phrases.length; n++) assert.equal(lineOf(r, 'Waiting', `Passive ${n}`), undefined);
+  assert.ok(lineOf(r, 'Waiting', 'Mixed action'));
+});
+
+test('Commercial folds a blocked card into its open question without dropping the wait', async () => {
+  const c = { id: 'x', identifier: 'COM-9', title: 'Shop job', unblockDescriptor: { owner: 'board', action: 'Sign the form' } };
+  const s = shop({ pending: [['sign', 'May we sign?', 'COM-9']], over: { '/companies/shop/issues?status=blocked&limit=1000&offset=0': [c], '/issues/x': c, '/issues/x/comments': [] } });
+  const out = await commercialQuestions(s.commercial);
+  assert.equal(out.owed.length, 1); assert.match(out.owed[0].facts.join(' '), /blocked card also says: Sign the form/);
 });

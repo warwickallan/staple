@@ -36,7 +36,8 @@ const COMMERCIAL = { prefix: 'COM', names: ['commercial/claim-response.json', 'c
 const CLOSED_CARDS = new Set(['COM-38']);
 const ORDER = /^- \*\*((?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth) in the order\b.*?)\*\*\s*(.*)$/;
 
-const passiveProof = (s) => /\bproved when warwick next uses it\b/i.test(String(s ?? ''));
+// Only a standalone observation is passive; mixed instructions still need attention.
+const passiveProof = (s) => /^(?:to be |will be |is )?(?:proved|proven|verified)(?: when| once) warwick (?:next |subsequently )?(?:uses|tries) (?:it|this)(?:\s*[.!])?$/i.test(flat(s));
 const flat = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const clip = (s, n = 220) => { const t = flat(s); return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t; };
 const clock = (t, how) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', ...how }).format(new Date(t)).replace(',', '');
@@ -100,7 +101,7 @@ export function waitsOn(card, comments, nameOf) {
   return on.length ? { who: null, why: `waits for ${on.map(b => b.identifier).join(', ')}` } : null;
 }
 
-/** STA-436: the questions waiting for Warwick on Commercial's board, read with the asking agent's own seat there. Only its questions, not its cards. */
+/** STA-436: Commercial questions and blocked cards, read with the asking agent's own seat. */
 export async function commercialQuestions({ get, prefix, origin }) {
   const { companyId } = await get('/agents/me') ?? {};
   if (!companyId) throw new Error('the board didn\'t say whose key this is');
@@ -113,14 +114,14 @@ export async function commercialQuestions({ get, prefix, origin }) {
     if (batch.length < PAGE) break;
   }
   const names = new Map(list(people, 'the board').map(a => [a.id, a.name])), cap = (...words) => /\bcap\b/i.test(words.join(' '));
-  const owed = [], settled = []; let closed = 0;
+  const owed = [], settled = [], blockedOwed = []; let closed = 0;
   for (const c of list(blocked, 'the board')) {
     if (CLOSED_CARDS.has(c.identifier)) { closed++; continue; }
     if (/\bcap\b/i.test(`${c.title ?? ''} ${c.projectName ?? ''}`)) continue;
     const whole = await get(`/issues/${encodeURIComponent(c.id)}`);
     const comments = list(await get(`/issues/${encodeURIComponent(c.id)}/comments`), 'the board');
     const on = waitsOn({ ...c, ...whole }, comments, id => names.get(id));
-    if (on && !passiveProof(on.why) && (on.who === 'Warwick' || /\bwaiting on warwick\b/i.test(on.why))) owed.push({ text: `Commercial: ${clip(c.title)}`, link: page('issues', c.identifier), facts: [c.identifier, clip(on.why)] });
+    if (on && !passiveProof(on.why) && (on.who === 'Warwick' || /\bwaiting on warwick\b/i.test(on.why))) blockedOwed.push({ card: c.identifier, text: `Commercial: ${clip(c.title)}`, link: page('issues', c.identifier), facts: [c.identifier, clip(on.why)] });
   }
   await Promise.all(list(pending, 'the board').map(async (a) => {
     // Which card it is on comes first: nothing from a closed card is read or shown.
@@ -137,6 +138,12 @@ export async function commercialQuestions({ get, prefix, origin }) {
   for (const q of list(asked?.questions, 'the board').filter(q => q.state === 'open')) {
     if (CLOSED_CARDS.has(q.card)) { closed++; continue; }
     owed.push({ text: `Commercial: ${cap(q.question, q.cardTitle) ? 'a CAP question' : clip(q.question)}`, link: page('issues', q.card), facts: [q.card, q.askedBy?.name && `asked by ${q.askedBy.name}`, `since ${when(q.askedAt)}`] });
+  }
+  // Keep the card's own words, but fold it into an existing open question on that card.
+  for (const card of blockedOwed) {
+    const question = owed.find(line => line.facts.includes(card.card));
+    if (question) question.facts.push(`blocked card also says: ${card.facts[1]} (${card.link})`);
+    else { const { card: _card, ...line } = card; owed.push(line); }
   }
   return { owed, settled, closed };
 }
@@ -200,7 +207,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
     // The cockpit's own reader never reads that board, and says so. That line stays unless it has just been read here.
     unknown.push(...notRead.filter(u => !theirs || !/^The Commercial board can't be read/.test(u)));
     if (theirs?.failed) unknown.push(`Commercial's questions: ${theirs.failed}`);
-    else if (theirs) unknown.push(`Commercial: only its questions were read, ${theirs.owed.length} waiting for Warwick${theirs.closed ? `, and ${theirs.closed} more on a card that is closed to this report` : ''}. Its blocked cards were read.`);
+    else if (theirs) unknown.push(`Commercial: its questions and blocked cards were read, ${theirs.owed.length} waiting for Warwick${theirs.closed ? `, and ${theirs.closed} more on a card that is closed to this report` : ''}. Its blocked cards were read.`);
     const inReview = await reviews.catch((e) => { unknown.push(`Cards in review: ${e.message}`); return []; });
     const items = [...listed.filter(i => i.kind !== 'blocked' || !passiveProof(i.why)), ...inReview.filter(r => r.his && !passiveProof(r.on?.why)).map(({ c, on, cap }) => ({ id: c.id, kind: 'review', title: cap ? 'A CAP card needs you' : c.title, why: cap ? null : on?.why, who: nameOf(c.assigneeAgentId), card: c.identifier, link: page(c.identifier) }))];
     const asked = new Map(items.filter(i => i.kind === 'approval').map(i => [i.id, i])), folded = new Map(), fold = (id, fact) => folded.set(id, [...(folded.get(id) ?? []), fact]);
