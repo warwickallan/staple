@@ -2334,14 +2334,15 @@ export function recoveryService(
           });
           return null;
         }
+        const scheduling: StrandedRecoveryOutcome = {};
+        const retry = await deps.scheduleRecoveryRetry?.(predecessor.id, scheduling);
+        if (retry) return retry;
+        // Only a retry with its own limit follows a follow-up (GH-9), so none here means its one follow-up is spent.
         if (isAutomaticFollowUp(parseObject(predecessor.contextSnapshot))) {
           if (input.outcome) input.outcome.retryExhausted = true;
           return null;
         }
         if (deps.scheduleRecoveryRetry) {
-          const scheduling: StrandedRecoveryOutcome = {};
-          const retry = await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
-          if (retry) return retry;
           if (input.outcome && scheduling.continuationRefused) input.outcome.continuationRefused = true;
           // A spent budget is the one "no retry" the sweeper must not wait
           // out: nothing else will ever queue a successor for this run, so
