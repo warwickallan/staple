@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildNext, builtFrom, onlyVersionDiffers, readTar, switchOver, words } from './staple-swap.mjs';
+import { buildNext, builtFrom, onlyVersionDiffers, readTar, switchOver, words, answersSignedIn } from './staple-swap.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
 const SHA = `222222222222${'2'.repeat(28)}`;
@@ -90,4 +90,18 @@ test('shipped words are told apart from readme files and libraries', () => {
   assert.equal(words('README.md'), false);
   assert.equal(words('node_modules/x/docs.md'), false);
   assert.equal(words('dist/a.js'), false);
+});
+
+test('a build with good health whose pages fail is not OK', async () => {
+  const fake = answers => async (url, { headers }) => {
+    const path = new URL(url).pathname;
+    const [status, body] = headers ? answers[path] : [401, {}];
+    return { status, ok: status < 300, json: async () => body };
+  };
+  const good = { '/api/companies': [200, [{ id: 'c' }]], '/api/companies/c/issues': [200, []] };
+  assert.match(await answersSignedIn('http://x', {}, fake(good)), /list cards/);
+  await assert.rejects(answersSignedIn('http://x', {}, fake({ ...good, '/api/companies/c/issues': [500, {}] })), /card list answered HTTP 500/);
+  const seat = { '/api/companies': [403, {}], '/api/agents/me': [200, { companyId: 'c' }], '/api/companies/c/issues': [200, []] };
+  assert.match(await answersSignedIn('http://x', {}, fake(seat)), /list cards/);
+  await assert.rejects(answersSignedIn('http://x', {}, async () => ({ status: 200, ok: true, json: async () => [] })), /instead of refusing/);
 });
