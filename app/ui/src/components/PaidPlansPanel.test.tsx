@@ -39,7 +39,12 @@ it("shows each plan with what is left, its age and when its reset moved", () => 
   expect(text("Grok")).toMatch(/13% left.*too old to say.*Out of date\. Checked 5h ago\.$/);
   expect(text("Gemini")).toBe("GeminiNo figure for this plan yet.");
   expect(page.querySelectorAll('[role="progressbar"]')).toHaveLength(2);
-  expect(page.querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow")).toBe("62");
+  const [claude, grok] = page.querySelectorAll<HTMLElement>('[role="progressbar"]');
+  expect(claude.style.width).toBe("38.4%");
+  expect(claude.getAttribute("aria-label")).toBe("Claude: 38% left");
+  expect(claude.className).toContain("status-task-done");
+  expect(grok.style.width).toBe("13%");
+  expect(grok.className).toContain("status-task-todo");
 });
 
 it("is not there when nothing is set up, and says so when the figures can't be read", () => {

@@ -40,6 +40,7 @@ export function PaidPlansPanel({ plans, failed = false }: { plans: PaidPlanUsage
                 <p className="text-sm font-medium">{plan.name}</p>
               ) : (
                 <QuotaBar
+                  showLeft
                   label={plan.name}
                   percentUsed={100 - plan.remainingPercent}
                   leftLabel={`${Math.round(plan.remainingPercent)}% left`}
