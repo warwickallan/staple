@@ -15,6 +15,7 @@
 //   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge, then tidy this repo's finished worktree
 //   node scripts/programme.mjs pr|brief|ready|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
 //   node scripts/programme.mjs release <n> <sha>    is it ready, and what is in it? Prints the go-live request
+//   node scripts/programme.mjs may-go-live <sha> --live <sha>   may this go live by the quick route, in no release? Refuses without a yes
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
 //
 // GitHub is the only record: a milestone is a release, its issues are the list. Nothing is kept in a file or a memory.
@@ -498,12 +499,39 @@ export function releaseProblems(milestone, issues) {
 export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f));
 export const inApp = f => f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f);
 
+// How a merged change reaches live (Warwick, 1 Jan 2027: "why we can't just do what is needed there and then and merged into main?").
+// 'merge': nothing in the app, in use when it merges. 'quick': an ordinary card, in no release. 'full': a release of its own, for what
+// could lose data, open access or not be put back. The script decides from the files, the type and the risk; nobody chooses.
+const PACKAGES = /(^|\/)(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-(lock|workspace)\.yaml|yarn\.lock|\.npmrc|\.pnpmfile\.c?js|\.nvmrc)$|(^|\/)patches\//;
+const DATABASE = /^app\/packages\/db\/|(^|\/)migrations?\/|\.sql$/i;
+function fullReasons(files) {
+  const app = files.filter(inApp), why = [], some = (list, what) => { if (list.length) why.push(`${what}: ${list.slice(0, 3).join(', ')}${list.length > 3 ? ` and ${list.length - 3} more` : ''}`); };
+  some(app.filter(f => DATABASE.test(f)), 'changes the database');
+  some(app.filter(f => PACKAGES.test(f)), 'changes a package or lock file');
+  some(app.filter(f => !DATABASE.test(f) && GUARDED.some(re => re.test(f))), 'changes a guarded file');
+  return why;
+}
+export function routeOf({ files, issue, comments = [], repo = REPO }) {
+  if (!rulesFor(repo).released || !files.some(inApp)) return { route: 'merge', why: [] };
+  const why = fullReasons(files);
+  if (!issue) why.push('names no issue');
+  if (!why.length && riskOf({ files, issue, comments, repo }) === 'high') why.push('high risk');
+  return { route: why.length ? 'full' : 'quick', why };
+}
+const routeText = ({ route, why }) => ({
+  merge: 'Route: in use when it merges. Nothing in the app changes.',
+  quick: 'Route: quick. An ordinary card: no release, and live as soon as it is merged and has its yes.',
+  full: `Route: full. It needs a release (${why.join('; ')}).`,
+})[route];
+
 export function prProblems({ pr, files, issue, siblings, comments = [], repo = REPO }) {
   if (wordsOnly(files)) return [];
   if (!issue) return ['the PR names no issue: start the title "GH-<n>:" or write "Part of #<n>"'];
   const out = issueProblems(issue);
   if (issue.state !== 'open') out.push(`#${issue.number} is closed`);
-  if (rulesFor(repo).released && files.some(inApp) && !releaseOf(issue.milestone)?.open) out.push(`this changes the app, so #${issue.number} must be feature, upgrade or hotfix work in an open release`);
+  const way = routeOf({ files, issue, comments, repo });
+  if (way.route === 'full' && !releaseOf(issue.milestone)?.open) out.push(`this changes the app by the full route (${way.why.join('; ')}), so #${issue.number} must be feature, upgrade or hotfix work in an open release`);
+  if (way.route === 'quick' && typed(issue, TYPES).includes('type:tool')) out.push(`this changes the app, so #${issue.number} can't be tool work`);
   if (issue.milestone && issue.milestone.state !== 'open') out.push(`"${issue.milestone.title}" is closed`);
   if (!names(issue).includes('ready-to-build')) out.push(`#${issue.number} is not marked ready-to-build`);
   const points = doneWhen(issue.body);
@@ -644,7 +672,7 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   const tested = /^\S.*, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for ([0-9a-f]{40})$/.exec(r.tested ?? '');
   if (tested?.[1] !== sha) out.push('this commit has no pass on the test copy. After one, add to the milestone: "Tested: <who>, <YYYY-MM-DD HH:MMZ>, for <full commit>"');
   const listed = new Set(issues.map(i => i.number));
-  for (const p of merged.filter(p => p.files.some(inApp) && !listed.has(p.issue))) out.push(`PR ${p.number} changes the app but is not on the list${p.issue ? ` (#${p.issue})` : ''}`);
+  for (const p of merged.filter(p => p.files.some(inApp) && p.route !== 'quick' && !listed.has(p.issue))) out.push(`PR ${p.number} changes the app but is not on the list${p.issue ? ` (#${p.issue})` : ''}`);
   if (!/^[0-9a-f]{40}$/.test(sha)) out.push('give the full 40-character commit');
   return out;
 }
@@ -654,6 +682,20 @@ export function yesProblems(release, sha) {
   const yes = /^(Warwick|GPT|Crumpet), .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for ([0-9a-f]{40})$/.exec(release.yes ?? '');
   if (!yes) return ['no go-live yes recorded. After one is given directly, add to the milestone: "Yes: <Warwick|GPT|Crumpet>, <where>, <YYYY-MM-DD HH:MMZ>, for <full commit>"'];
   return yes[2] === sha ? [] : ['the yes was for a different commit'];
+}
+
+// May these merged PRs go live by the quick route? merged: [{number, files, route, why, comments, problems}] between live and sha, oldest
+// first. A yes is a comment on one of them by a known author: "Yes: <who>, <where>, <when>, for <full commit>". Every one needs it
+// (Marley, 1 Jan 2027: "Until then every change to live still needs its own yes").
+export function quickProblems({ sha, files = [], merged = [], loose = [] }) {
+  const out = [...loose], app = merged.filter(m => m.files.some(inApp));
+  if (!app.length) out.push('nothing in the app has changed since live');
+  for (const m of app.filter(m => m.route !== 'quick')) out.push(`PR ${m.number} takes the full route (${m.why.join('; ')}), so it goes first, in its own release`);
+  if (app.every(m => m.route === 'quick')) out.push(...fullReasons(files));   // what the PRs' own lists might not show
+  for (const m of merged) out.push(...(m.problems ?? []).map(x => `PR ${m.number}: ${x}`));
+  const yes = app.flatMap(m => m.comments ?? []).filter(c => TRUSTED.has(c.user?.login)).map(c => labelled(c.body, 'Yes')?.[1]).filter(Boolean);
+  if (!yes.some(y => !yesProblems({ commit: sha, yes: y }, sha).length)) out.push(`no go-live yes for this commit. After one is given directly, comment on PR ${app.at(-1)?.number ?? '<n>'}: "Yes: <Warwick|GPT|Crumpet>, <where>, <YYYY-MM-DD HH:MMZ>, for ${sha}"`);
+  return out;
 }
 
 // GH-262: a stacked PR (based on another PR's branch) merges only after that PR has, and then only once retargeted.
@@ -1008,9 +1050,11 @@ export function rulesText() {
 
 1. PLAN. Every open issue has one type (${TYPES.map(t => t.slice(5)).join(', ')}) and one risk (${RISKS.map(t => t.slice(5)).join(', ')}).
    Tool work (CI, scripts, bridges, skills) is in no release: it goes into use when it merges, and if a running
-   bridge or service needs restarting for it, Mack does that. App work (feature, upgrade, hot fix) is in a release,
-   parked, or a decision.
-2. RELEASES hold only app changes. A release is a GitHub milestone named "Release N: name" with a "Purpose:" line,
+   bridge or service needs restarting for it, Mack does that. An ordinary app card is in no release either: once merged
+   and given its yes it goes live by the quick route, and it closes when it is seen working there. Working on live is part of done.
+   "programme.mjs pr <PR>" says which route a change takes, from its files, type and risk.
+2. RELEASES are only for the full route: the database, permissions and other guarded files, packages, Paperclip's own updates, hot fixes
+   and anything else at high risk. One at a time, each from its own card. A release is a GitHub milestone named "Release N: name" with a "Purpose:" line,
    agreed with Warwick. It has no item limit. It goes out only when Warwick wants one, never because work is finished
    (Warwick, 24 Dec 2026), and never more than one a day (hot fixes aside).
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. Dispatch work only through
@@ -1060,7 +1104,10 @@ export function rulesText() {
    Issues live here, except MABEL's, CAP's and Commercial's: in a MABEL PR, "#n" is MABEL's own issue (theirs likewise) and "${REPO}#n" is one here.
    Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
    "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
-7. RELEASE the app only when Warwick wants one, recorded as "Wanted:" on the milestone. Say once that work is ready, then don't ask again.
+7. GO LIVE by the quick route: merged, checked as above, and a yes for that exact commit, as a comment on its PR:
+   "Yes: <Warwick|GPT|Crumpet>, <where>, <YYYY-MM-DD HH:MMZ>, for <full commit>". No milestone, no "Wanted:" and no one-a-day limit.
+   "programme.mjs may-go-live <commit> --live <the commit on live>" refuses it while a full-route change is merged and not yet live.
+   RELEASE by the full route only when Warwick wants one, recorded as "Wanted:" on the milestone. Say once that work is ready, then don't ask again.
    Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
@@ -1256,17 +1303,31 @@ export function ciProblems(repo, ci) {
 export const releaseBuilders = merged => [...new Set(merged.filter(m => (m.full?.files ?? m.files ?? []).some(f => inApp(f.filename ?? f)))
   .map(m => family(traceLine(m.full?.pr?.body ?? '', 'Built by').replace(/^[^:]*:/, ''))).filter(Boolean))];
 
+// The PRs merged between the commit on live and another, oldest first, with the route each takes.
+function between(gh, from, sha, run) {
+  run('git', ['merge-base', '--is-ancestor', from, sha]);
+  const commits = run('git', ['log', '--first-parent', '--reverse', '--format=%H %s', `${from}..${sha}`]).trim().split('\n').filter(Boolean)
+    .map(l => ({ at: l.slice(0, 40), s: l.slice(41) })).map(c => ({ ...c, n: Number((/\(#(\d+)\)\s*$/.exec(c.s) ?? /^Merge pull request #(\d+)/.exec(c.s))?.[1] ?? 0) }));
+  const loose = commits.filter(x => !x.n).map(x => `commit "${x.s}" came from no PR`);
+  const merged = commits.filter(x => x.n).map(x => { const p = loadPr(gh, x.n); return { ...p, ...routeOf(p), at: x.at, number: x.n, title: p.pr.title, issue: p.issue?.number ?? null, full: p }; });
+  return { loose, merged };
+}
+function judgeQuick(gh, live, sha, run = exec) {
+  const { loose, merged } = between(gh, live, sha, run);
+  for (const m of merged) m.problems = [...(m.full.pr.merge_commit_sha === m.at ? [] : ['this commit is not the one GitHub merged']), ...(m.files.some(inApp) ? checked(gh, m.full) : [])];
+  const files = run('git', ['diff', '--name-only', '--no-renames', '-z', live, sha]).split('\0').filter(Boolean);
+  const problems = quickProblems({ sha, files, merged, loose });
+  if (!gh.list(`commits/${sha}/check-runs`).some(c => /package/.test(c.name) && c.conclusion === 'success')) problems.push('no package has been built from this commit');
+  return { merged: merged.filter(m => m.files.some(inApp)), problems };
+}
+
 function judgeRelease(gh, milestone, sha, run = exec) {
   const r = releaseOf(milestone), all = gh.list('milestones?state=all');
   const earlier = all.filter(m => m.number !== milestone.number).map(releaseOf).filter(Boolean);
   const base = earlier.filter(e => liveAt(e.live) && e.commit).sort((a, b) => Date.parse(liveAt(b.live)) - Date.parse(liveAt(a.live)))[0];
   if (!base) throw new Error('no earlier release has "Live:" and "Commit:" lines, so what is new can\'t be worked out');
   const issues = issuesIn(gh, milestone), listed = new Set(issues.map(i => i.number));
-  run('git', ['merge-base', '--is-ancestor', base.commit, sha]);
-  const numbers = run('git', ['log', '--first-parent', '--format=%s', `${base.commit}..${sha}`]).trim().split('\n').filter(Boolean)
-    .map(s => ({ s, n: Number((/\(#(\d+)\)\s*$/.exec(s) ?? /^Merge pull request #(\d+)/.exec(s))?.[1] ?? 0) }));
-  const loose = numbers.filter(x => !x.n).map(x => `commit "${x.s}" came from no PR`);
-  const merged = numbers.filter(x => x.n).map(x => { const p = loadPr(gh, x.n); return { ...p, number: x.n, title: p.pr.title, issue: p.issue?.number ?? null, full: p }; });
+  const { loose, merged } = between(gh, base.commit, sha, run);
   const prs = [
     ...recentPrs(gh).filter(p => p.state === 'open' && listed.has(issueOfPr(p))).map(p => ({ number: p.number, state: 'open' })),
     ...merged.filter(m => m.full.pr.created_at >= RULES.start).map(m => ({ number: m.number, state: 'merged', problems: checked(gh, m.full) })),
@@ -1376,8 +1437,9 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     const openIssues = gh.list('issues?state=open').filter(i => !i.pull_request), prsOf = new Map();
     for (const p of recentPrs(gh)) { const n = issueOf(p); if (n) prsOf.set(n, (prsOf.get(n) ?? 0) + 1); }
     for (const i of openIssues) if (prsOf.get(i.number) > RULES.manyPrs) console.log(`Note: #${i.number} has ${prsOf.get(i.number)} PRs. Is each one worth its own? ${i.title}`);
+    // Ordinary app work needs no release, and its route shows once it is built. Upgrades and hot fixes always need one.
     for (const i of openIssues.filter(i => !i.milestone)) {
-      if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map', 'type:tool'].includes(l))) problems.push(`#${i.number} is app work in no release, and not parked or a decision: ${i.title}`);
+      if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map', 'type:tool', 'type:feature'].includes(l))) problems.push(`#${i.number} is an upgrade, a hot fix or has no type, in no release, and not parked or a decision: ${i.title}`);
     }
     if (new Date().toISOString() >= RULES.sameProviderReview) problems.push(`due since ${RULES.sameProviderReview}: compare same-provider and other-provider checks (STA-111), then change or keep the rule by PR`);
     try {
@@ -1433,6 +1495,7 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   }
   if ((command === 'pr' || command === 'merge') && target) {
     const x = judgePr(g, n, gh, ghFor);
+    if (command === 'pr' && x.repo === REPO) console.log(routeText(routeOf(x)));
     if (command === 'pr') return say(x.problems, `${name} follows the programme.`);
     const ci = ciOn(g, x.pr.head.sha);
     const problems = [...x.problems, ...checked(g, x), ...ciProblems(x.repo, ci)];
@@ -1444,7 +1507,7 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     problems.push(...commitClosingProblems({ pr: x.pr, commits: g.list(`pulls/${n}/commits`), repo: x.repo }));
     if (problems.length) return say(problems);
     g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha, ...mergeSubject(n, x.pr.head.ref)]);
-    console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? ' until this is released' : ''}.`);
+    console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? routeOf(x).route === 'quick' ? ' until this has its yes and goes in by the quick route' : ' until this is released' : ''}.`);
     if (x.repo === REPO) {
       try {
         tidyMergedWorktree({
@@ -1458,6 +1521,13 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     }
     return 0;
   }
+  if (command === 'may-go-live') {
+    const full = /^[0-9a-f]{40}$/;
+    if (argv.length !== 4 || !full.test(a) || b !== '--live' || !full.test(argv[3])) return say(['usage: may-go-live <full commit> --live <full commit running on live now>']);
+    const x = judgeQuick(gh, argv[3], a);
+    console.log(`Commit ${a}, replacing ${argv[3]}\n\nIn it:\n${x.merged.map(m => `  - ${m.title} (PR ${m.number}, ${m.route})`).join('\n') || '  nothing in the app'}\n`);
+    return say(x.problems, 'May go live by the quick route.');
+  }
   if ((command === 'release' && a && b) || (command === 'may-release' && a)) {
     const sha = command === 'release' ? b : a, open = gh.list('milestones?state=open');
     const milestone = open.find(m => { const r = releaseOf(m); return r && (command === 'release' ? m.title.startsWith(/^\d+$/.test(a) ? `Release ${a}:` : `${a}:`) : r.commit === sha); });
@@ -1467,7 +1537,9 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     if (command === 'may-release') return say([...problems, ...yesProblems(x.r, sha)], `${x.r.title}: ready, with a yes from ${x.r.yes}`);
     console.log(`${x.r.title}\n${x.r.purpose}\nCommit ${sha}, replacing ${x.base.title}\n\nIn it:`);
     for (const i of x.issues) console.log(`  - ${i.title} (#${i.number})`);
-    const other = x.merged.filter(m => !x.issues.some(i => i.number === m.issue));
+    const beside = x.merged.filter(m => m.route === 'quick' && !x.issues.some(i => i.number === m.issue));
+    if (beside.length) console.log(`\nOrdinary cards merged since that release:\n${beside.map(m => `  - ${m.title} (PR ${m.number})`).join('\n')}`);
+    const other = x.merged.filter(m => !beside.includes(m) && !x.issues.some(i => i.number === m.issue));
     if (other.length) console.log(`\nAlso merged since, not in the app:\n${other.map(m => `  - ${m.title} (PR ${m.number})`).join('\n')}`);
     console.log('');
     return say(problems, 'READY to ask for the go-live yes.');
