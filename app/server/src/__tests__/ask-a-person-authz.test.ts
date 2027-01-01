@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
-import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
@@ -171,6 +171,27 @@ function makePhoneKey() {
     privateKey,
     spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
   };
+}
+
+async function listenLoopback(app: ReturnType<typeof express>): Promise<{ server: Server; port: number }> {
+  return new Promise((resolve, reject) => {
+    const server = app.listen(0, "127.0.0.1");
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close(() => reject(new Error("Expected numeric loopback address from server.address()")));
+        return;
+      }
+      resolve({ server, port: address.port });
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+  });
 }
 
 describeDb("GH-623 only a signed-in person can answer a question put to a person", () => {
@@ -638,9 +659,8 @@ describeDb("GH-623 only a signed-in person can answer a question put to a person
         .send(body);
 
     // Yes from the web page, verified end-to-end through ask-a-person.mjs askAPerson().
-    const server = app.listen(0, "127.0.0.1");
+    const { server, port } = await listenLoopback(app);
     try {
-      const port = (server.address() as AddressInfo).port;
       const board = askScript.client({ base: `http://127.0.0.1:${port}`, token: f.seatToken });
       let stepped = false;
       const outcome = await askScript.askAPerson(
