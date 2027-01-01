@@ -472,7 +472,7 @@ interface CompactAction {
 function collectCompactActions(item: AttentionItem): CompactAction[] {
   return item.decisionVerbs
     .slice(0, 3)
-    .flatMap((verb) => {
+    .flatMap((verb): CompactAction[] => {
       const action = item.sourceKind === "approval" && verb.id === "request_revision" ? "pass_back" : compactDecisionAction(item, verb.id);
       return action ? [{ action, label: verb.label, id: verb.id, description: verb.description ?? "" }] : [];
     })

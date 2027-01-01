@@ -3,7 +3,7 @@
 // checks use, so there is no separate document to drift. AGENTS.md only points here.
 //
 //   node scripts/programme.mjs rules                print the procedure
-//   node scripts/programme.mjs status               every open release, its items, and anything out of place
+//   node scripts/programme.mjs status               every open release, its items, leftover merged worktrees, and anything out of place
 //   node scripts/programme.mjs mismatches            where GitHub and the board disagree, from the card sync's last pass; no key needed
 //   node scripts/programme.mjs mismatches --key <file> [--repo <owner/name>] [--board <url>] [--company <id>]  the same, read from the board now
 //   node scripts/programme.mjs overnight            overnight scheduled checks on the HP and their last run
@@ -12,12 +12,13 @@
 //   node scripts/programme.mjs dispatch <n|repo#n> [--gap "..."]  show merged PRs and Done-when before handing out work
 //   node scripts/programme.mjs brief <n>            the checker's brief for this PR, or the re-check brief after a FAIL
 //   node scripts/programme.mjs ready <n> --as <you> [--to <checker>] [--dry]   ask a checker whose verdict will count, in Buzz, once a commit
-//   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge
+//   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge, then tidy this repo's finished worktree
 //   node scripts/programme.mjs pr|brief|ready|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
 //   node scripts/programme.mjs release <n> <sha>    is it ready, and what is in it? Prints the go-live request
+//   node scripts/programme.mjs may-go-live <sha> --live <sha> [--test-copy]   may this go live by the quick route, in no release? Refuses while that route is off
 //   node scripts/programme.mjs may-release <sha>    the live installer runs this; refuses without a ready release and a yes
 //
-// GitHub is the only record: a milestone is a release, its issues are the list. Nothing is kept in a file or a memory.
+// A GitHub milestone is a release and its issues are the list. The original yes stays in the Staple App or the decisions list.
 // Reads use `gh`, or STAPLE_GH_READ (scripts/gh-read.mjs: read-only, for live, which has no gh). Writes need STAPLE_GH, an agent's own identity, e.g. STAPLE_GH="node <path>/gh-as.mjs Marley gh",
 // so this never acts as Warwick. `ready` needs only the caller's name: `--as <you>`, or the one
 // STAPLE_GH already holds. From it come the GitHub identity and the Buzz identity file in the caller's own folder. For a
@@ -32,6 +33,10 @@ import { DISK, diskCheck } from './disk-room.mjs';
 import { EXIT_FINDINGS, REPORT_DIR } from './memory-routine.mjs';
 import { firstIssueNumber, plan as cardSyncPlan } from './github-card-sync.mjs';
 import { DEFAULT_USAGE_DIR } from './usage-dir.mjs';
+import { saysOff } from './closing-rule.mjs';
+import { formatLeftovers, leftoverMergedWorktrees, tidyMergedWorktree } from './finished-worktree.mjs';
+import { FINISH_HEADING_ALT, isProgrammeFinishHeading } from './finish-headings.mjs';
+import { readReleaseApproval, releaseQuestion } from './release-approval.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -46,9 +51,12 @@ export const RULES = Object.freeze({
   relief: Object.freeze({ checker: 'veritas', from: '2026-12-24T14:45:00Z', until: '2026-12-27T10:40:00Z' }),
   // STA-353, Warwick, 26 Dec 2026: "Grok can be replaced by Codex/Gpt on pro 100 sub when the Grok sub ends." Later that
   // day, sooner: "If Gemini runs out you may use beauty and booboo on sensible model." Those two are Codex. Nothing changes
-  // before `from`. The plan is Warwick's own GPT's too, so checks get a weekly share of it: at most maxChecksAWeek asks in any
-  // seven days, and none once the plan's week is stopAtPlanUsed percent gone, whoever used it.
-  next: Object.freeze({ checker: 'Codex', from: '2026-12-26T21:26:00Z', maxChecksAWeek: 10, stopAtPlanUsed: 60, readingHours: 26 }),
+  // before `from`. The plan is GPT's own too, so checks stop once its week is stopAtPlanUsed percent gone, whoever used it. There is no
+  // limit on how many before that (Warwick, 1 Jan 2027: "I would rather my subs run out a day early than finished the week with a shit load to spare I have paid for").
+  next: Object.freeze({ checker: 'Codex', from: '2026-12-26T21:26:00Z', stopAtPlanUsed: 90, readingHours: 26 }),
+  // GH-567, Warwick, 29 Dec 2026: Rook takes over at the cutoff below and does the checking Elon and Kimbal did.
+  // Rook is on the GPT plan too, so the same stop holds for both. A new verdict by Elon or Kimbal from `from` no longer counts.
+  rook: Object.freeze({ checker: 'Rook', from: '2026-12-31T04:00:00Z' }),
 });
 export const clock = { now: () => Date.now() };   // tests set it, so none of them depends on today's date
 const relieved = (repo, who, at) => !rulesFor(repo).checkers && agentsNamed(who).join() === RULES.relief.checker
@@ -98,7 +106,7 @@ export const REPOS = Object.freeze({
   // GH-343: CAP, run as MABEL is, with its own checkers (in the order asked) and its own room for asks and verdicts.
   // `never`: those agents' verdicts are passed over, whoever posts them, and so are the builder's own. CAP material is outside
   // the Grok seats (GH-370), so a checker of the builder's own provider is asked, for a fresh check, unless the risk is high.
-  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok', 'codex', 'booboo', 'beauty']), base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
+  'FusionOSv2/cap': Object.freeze({ ci: null, released: false, ownIssues: true, ownRules: true, room: 'cap', verdictRoom: 'cap', checkers: Object.freeze(['Gravity', 'Carbon']), never: Object.freeze(['veritas', 'kimbal', 'elon', 'grok', 'codex', 'booboo', 'beauty', 'rook']), base: 'normal', high: [/^\.github\/workflows\//, ...GUARDED] }),
 });
 const SHORT = Object.fromEntries(Object.keys(REPOS).map(r => [r.split('/')[1].toLowerCase(), r]));
 // GH-314: repositories that hold their own GitHub issues (this repo, plus any repo with ownIssues) and have their cards on our board.
@@ -448,7 +456,7 @@ const agentOf = login => String(login ?? '').replace(/(-wa)?\[bot\]$/, '').toLow
 // Top-level list items under a "Done when" or "Acceptance" heading. null when there is no such heading.
 export function doneWhen(body) {
   const lines = String(body ?? '').replace(/\r/g, '').split('\n');
-  const at = lines.findIndex(l => /^\s*(#{1,6}\s+|\*\*)\s*(done when|acceptance)\b/i.test(l));
+  const at = lines.findIndex(isProgrammeFinishHeading);
   if (at < 0) return null;
   let n = 0;
   for (const l of lines.slice(at + 1)) {
@@ -489,15 +497,69 @@ export function releaseProblems(milestone, issues) {
   return [...out, ...issues.flatMap(issueProblems)];
 }
 
-export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f));
-export const inApp = f => f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f);
+// Words that ship: skills, agents' instructions and the like are copied into the build as they are, so changing one changes the app. The list is from
+// what Release 13's built packages hold, and the quick install (staple-swap.mjs) uses this same one. Every other page, and each package's own README, is only words.
+const SHIPS = /^app\/(skills|server\/src\/(onboarding-assets|built-ins|services\/scripts)|ui\/public|packages\/(skills-catalog\/catalog|adapters\/[^/]+\/skills))\/.*\.md$|^app\/packages\/shared\/src\/cliplab\/PROVENANCE\.md$/i;
+export const shipsWords = f => SHIPS.test(f);
+export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f) && !shipsWords(f));
+export const inApp = f => shipsWords(f) || (f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f));
+
+// What the quick install can put in file by file, and the rule's list of what may go that way: the server's own code and the screens. It uses this too.
+// A .d.ts holds only types: the build makes no file from it, so the install would find nothing to put in.
+export const serverCode = f => /(^|\/)(migrations|__tests__)\/|\.d\.ts$/.test(f) ? null : /^app\/server\/src\/(.+)\.tsx?$/.exec(f)?.[1] ?? null;
+export const screenCode = f => /^app\/ui\/(src|public)\/|^app\/ui\/index\.html$/.test(f);
+
+// GH-604: the quick route is OFF until both of these are recorded here, by a PR like any other change to these rules:
+//   yes:    Warwick's standing yes, "Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>"
+//   tested: Veritas's pass of this and the quick install together on a test copy, "Veritas, <YYYY-MM-DD HH:MMZ>, for <full commit>"
+// Warwick's yes starts only with the second, and covers an ordinary Staple card: not the database, permissions, packages, Paperclip's own updates,
+// or putting an older version back. While it is off every change to live goes as before: in a release, with its own yes. Tests set it, as they do the clock.
+export const quickRoute = { yes: "Warwick, Marley's chat, 2027-01-01 00:57Z: Yes", tested: 'Veritas, 2027-01-01 03:58Z, for 19528d8585227f518f5984ecfab28785bc591ec5' };
+export const quickOn = ({ yes, tested } = quickRoute) => /^Warwick, .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z: \S/.test(yes ?? '') && /^Veritas, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for [0-9a-f]{40}$/.test(tested ?? '');
+
+// How a merged change reaches live (Warwick, 1 Jan 2027: "why we can't just do what is needed there and then and merged into main?").
+// 'merge': nothing in the app, in use when it merges. 'quick': an ordinary card, in no release. 'full': a release of its own, for what
+// could lose data, open access or not be put back. The script decides from the files, the type and the risk; nobody chooses.
+const PACKAGES = /(^|\/)(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-(lock|workspace)\.yaml|yarn\.lock|\.npmrc|\.pnpmfile\.c?js|\.nvmrc)$|(^|\/)patches\//;
+const DATABASE = /^app\/packages\/db\/|(^|\/)migrations?\/|\.sql$/i;
+function fullReasons(files) {
+  const app = files.filter(inApp), why = [], some = (list, what) => { if (list.length) why.push(`${what}: ${list.slice(0, 3).join(', ')}${list.length > 3 ? ` and ${list.length - 3} more` : ''}`); };
+  some(app.filter(f => DATABASE.test(f)), 'changes the database');
+  some(app.filter(f => PACKAGES.test(f)), 'changes a package or lock file');
+  some(app.filter(shipsWords), "changes a skill or instructions that ship in the build, which the quick install doesn't place");
+  some(app.filter(f => !DATABASE.test(f) && GUARDED.some(re => re.test(f))), 'changes a guarded file');
+  if (!why.length) some(app.filter(f => !serverCode(f) && !screenCode(f)), "changes a file the quick install can't put in by itself");
+  return why;
+}
+export function routeOf({ files, issue, comments = [], repo = REPO }) {
+  if (!rulesFor(repo).released || !files.some(inApp)) return { route: 'merge', why: [] };
+  const why = fullReasons(files);
+  if (!issue) why.push('names no issue');
+  if (!why.length && riskOf({ files, issue, comments, repo }) === 'high') why.push('high risk');
+  return { route: why.length ? 'full' : 'quick', why };
+}
+const routeText = ({ route, why }) => ({
+  merge: 'Route: in use when it merges. Nothing in the app changes.',
+  quick: `Route: quick. An ordinary card: live when it is merged, with no release.${quickOn() ? '' : ' That route is still off, so for now it goes in a release like the rest.'}\nNo file here shows a permission change, and a risk:high label is the only other sign of one. If this loosens who can do what, label its issue risk:high.`,
+  full: `Route: full. It needs a release (${why.join('; ')}).`,
+})[route];
+
+// An install takes everything up to one commit, so a full change that is merged but not live holds back every ordinary one merged after it.
+// Its release has no commit before the merge, so the sign of a yes is that Warwick asked for it. A warning only: Marley holds the merge.
+export function heldBack({ route }, milestone) {
+  const r = milestone && releaseOf(milestone);
+  return route === 'full' && !r?.yes && !r?.wanted ? 'WARNING: this takes the full route and its release has no "Wanted:" or "Yes:" line yet. Ask once, saying what is in it, and hold the merge until there is a yes. Once merged, it holds back every ordinary change merged after it until it is live.' : null;
+}
 
 export function prProblems({ pr, files, issue, siblings, comments = [], repo = REPO }) {
   if (wordsOnly(files)) return [];
   if (!issue) return ['the PR names no issue: start the title "GH-<n>:" or write "Part of #<n>"'];
   const out = issueProblems(issue);
   if (issue.state !== 'open') out.push(`#${issue.number} is closed`);
-  if (rulesFor(repo).released && files.some(inApp) && !releaseOf(issue.milestone)?.open) out.push(`this changes the app, so #${issue.number} must be feature, upgrade or hotfix work in an open release`);
+  const way = routeOf({ files, issue, comments, repo });
+  const quick = way.route === 'quick' && quickOn();
+  if (way.route !== 'merge' && !quick && !releaseOf(issue.milestone)?.open) out.push(`this changes the app, so #${issue.number} must be feature, upgrade or hotfix work in an open release`);
+  if (quick && typed(issue, TYPES).includes('type:tool')) out.push(`this changes the app, so #${issue.number} can't be tool work`);
   if (issue.milestone && issue.milestone.state !== 'open') out.push(`"${issue.milestone.title}" is closed`);
   if (!names(issue).includes('ready-to-build')) out.push(`#${issue.number} is not marked ready-to-build`);
   const points = doneWhen(issue.body);
@@ -515,9 +577,21 @@ export function prProblems({ pr, files, issue, siblings, comments = [], repo = R
 // Gravity") leaves it unclear whose check it is, so it doesn't count (GH-262).
 // GH-343: a verdict by an agent who never checks this repo, or who built this PR (GH-370): that agent's name, else null.
 // It is passed over, so its FAIL doesn't stand either.
-const passedOver = (repo, who, poster, pr) => {
+const grokSeat = who => {
+  const words = String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? [];
+  return ['elon', 'kimbal', 'grok'].find(n => words.includes(n)) ?? null;
+};
+// GH-567: from the cutoff a new verdict by Elon, Kimbal or Grok no longer counts. Earlier verdicts still count.
+const grokEnded = (who, at) => {
+  const seat = grokSeat(who);
+  if (!seat) return null;
+  const when = Date.parse(at ?? '') || clock.now();
+  return when >= Date.parse(RULES.rook.from) ? seat : null;
+};
+const passedOver = (repo, who, poster, pr, at) => {
   const { never } = rulesFor(repo), words = String(who ?? '').toLowerCase().match(/[a-z]+/g) ?? [];
-  return never ? [...never, ...buildersOf(pr)].find(n => n === poster || words.includes(n)) ?? null : null;
+  const barred = never ? [...never, ...buildersOf(pr)].find(n => n === poster || words.includes(n)) ?? null : null;
+  return barred ?? grokEnded(who, at);
 };
 // The agents who built a PR. Antigravity is the program Carbon works in, so on its own that name means Carbon.
 const buildersOf = pr => { const built = builtBy(pr), named = agentsNamed(built); return named.length ? named : /\bantigravity\b/i.test(built) ? ['carbon'] : []; };
@@ -551,12 +625,12 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     const v = parseVerdict(c, head);
     if (!v) continue;
     const who = whoOf(c.body), poster = agentOf(c.user.login);
-    const barred = passedOver(repo, who, poster, pr);
+    const barred = passedOver(repo, who, poster, pr, c.created_at);
     if (barred) { over = barred; continue; }
     verdicts.push({ ...v, at, given: c.created_at, body: c.body, poster, who, blocks: stated(c.body, 'Blocks') });
   }
   const last = verdicts.at(-1);
-  if (!last) return [over ? `no checker's verdict yet: ${named(over)}'s doesn't count on ${repo}${rulesFor(repo).never.includes(over) ? '' : ', because it built this'}` : 'no checker\'s verdict yet'];
+  if (!last) return [over ? `no checker's verdict yet: ${named(over)}'s doesn't count on ${repo}${(rulesFor(repo).never ?? []).includes(over) || grokSeat(over) ? '' : ', because it built this'}` : 'no checker\'s verdict yet'];
   const built = traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim(), builder = family(built), checker = family(last.who);
   if (!builder) return ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'];
   if (agentsNamed(last.who).length > 1) return [`the verdict names ${agentsNamed(last.who).join(' and ')}: a verdict, relayed or not, names only the checking agent, e.g. "(Gravity, at \`<sha>\`)"`];
@@ -618,24 +692,26 @@ export function readyProblems({ milestone, issues, prs, merged, earlier, sha, to
   for (const p of prs.filter(p => p.state === 'open')) out.push(`PR ${p.number} is still open`);
   for (const p of prs.filter(p => p.problems?.length)) out.push(...p.problems.map(x => `PR ${p.number}: ${x}`));
   if (r.hold) out.push(`on hold: ${r.hold}`);
-  // Finished work is no reason for a release (Warwick, 24 Dec 2026). It waits, tested, until Warwick wants it. A recorded yes says so too.
-  if (!r.hotfix && !r.yes && !/^Warwick, .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z: \S/.test(r.wanted ?? '')) out.push("Warwick hasn't asked for this release, so don't ask for a yes. Say once that it's ready, then leave it. When Warwick wants it, add to the milestone: \"Wanted: Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>\"");
   // At most one release a day (Warwick, 19 Dec 2026): each one costs a test run, a review, his yes, and a backup that fills the HP.
   const sameDay = !r.hotfix && earlier.find(e => !e.hotfix && liveAt(e.live)?.slice(0, 10) === today.slice(0, 10));
   if (sameDay) out.push(`one release a day: Release ${sameDay.number} went live today, so this one waits until tomorrow (UTC). Add any other ready work to it meanwhile.`);
   const tested = /^\S.*, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for ([0-9a-f]{40})$/.exec(r.tested ?? '');
   if (tested?.[1] !== sha) out.push('this commit has no pass on the test copy. After one, add to the milestone: "Tested: <who>, <YYYY-MM-DD HH:MMZ>, for <full commit>"');
   const listed = new Set(issues.map(i => i.number));
-  for (const p of merged.filter(p => p.files.some(inApp) && !listed.has(p.issue))) out.push(`PR ${p.number} changes the app but is not on the list${p.issue ? ` (#${p.issue})` : ''}`);
+  for (const p of merged.filter(p => p.files.some(inApp) && !(p.route === 'quick' && quickOn()) && !listed.has(p.issue))) out.push(`PR ${p.number} changes the app but is not on the list${p.issue ? ` (#${p.issue})` : ''}`);
   if (!/^[0-9a-f]{40}$/.test(sha)) out.push('give the full 40-character commit');
   return out;
 }
 
-export function yesProblems(release, sha) {
-  if (release.commit !== sha) return [`"${release.title}" names commit ${release.commit ?? '(none)'}, not ${sha}`];
-  const yes = /^(Warwick|GPT|Crumpet), .+, \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z, for ([0-9a-f]{40})$/.exec(release.yes ?? '');
-  if (!yes) return ['no go-live yes recorded. After one is given directly, add to the milestone: "Yes: <Warwick|GPT|Crumpet>, <where>, <YYYY-MM-DD HH:MMZ>, for <full commit>"'];
-  return yes[2] === sha ? [] : ['the yes was for a different commit'];
+// May these merged PRs go live by the quick route? merged: [{number, files, route, why, comments, problems}] between live and sha, oldest
+// first. Nothing may while the route is off, except on a test copy, where everything else still holds: that is where it is proved.
+export function quickProblems({ files = [], merged = [], loose = [], testCopy = false }) {
+  const out = [...(quickOn() || testCopy ? [] : ["the quick route is off: Warwick's standing yes starts only when Veritas's pass on a test copy is recorded in this script, so this needs a release and its own yes"]), ...loose], app = merged.filter(m => m.files.some(inApp));
+  if (!app.length) out.push('nothing in the app has changed since live');
+  for (const m of app.filter(m => m.route !== 'quick')) out.push(`PR ${m.number} takes the full route (${m.why.join('; ')}), so it goes first, in its own release`);
+  if (app.every(m => m.route === 'quick')) out.push(...fullReasons(files));   // what the PRs' own lists might not show
+  for (const m of merged) out.push(...(m.problems ?? []).map(x => `PR ${m.number}: ${x}`));
+  return out;
 }
 
 // GH-262: a stacked PR (based on another PR's branch) merges only after that PR has, and then only once retargeted.
@@ -700,7 +776,7 @@ export function dispatchProblems({ issue, merged = [], gap = null }) {
 
 export function dispatchText({ repo = REPO, issue, merged = [], gap = null }) {
   const where = repo === REPO ? '' : `${repo} `;
-  const done = section(issue?.body, '(done when|acceptance)');
+  const done = section(issue?.body, `(?:${FINISH_HEADING_ALT})`);
   const lines = [`DISPATCH ${where}#${issue.number}: ${issue.title}`];
   if (merged.length) {
     lines.push('', 'Merged PRs:');
@@ -830,16 +906,18 @@ function parseMismatchesArgs(args) {
 // The agents who check, in the order they're asked (AGENTS.md names Gravity and Veritas; Carbon is the spare).
 export const CHECKERS = Object.freeze(['Gravity', 'Veritas', 'Carbon']);
 export const checkersFor = repo => rulesFor(repo).checkers ?? CHECKERS;
-// Who `ready` may ask: from RULES.next.from, Codex too, last. It has no GitHub account of its own, so Marley copies
-// its verdict to the PR. A repo that names its own checkers (CAP) keeps them.
+// Who `ready` may ask: from RULES.next.from, Codex too; from RULES.rook.from, Rook as well, last. Neither has its
+// verdict counted from its own GitHub account here, so Marley copies it to the PR. A repo that names its own checkers (CAP) keeps them.
 const nextIn = repo => !rulesFor(repo).checkers && clock.now() >= Date.parse(RULES.next.from);
-const askable = repo => (nextIn(repo) ? [...checkersFor(repo), RULES.next.checker] : checkersFor(repo));
+const rookIn = repo => !rulesFor(repo).checkers && clock.now() >= Date.parse(RULES.rook.from);
+const askable = repo => [...checkersFor(repo), ...(nextIn(repo) ? [RULES.next.checker] : []), ...(rookIn(repo) ? [RULES.rook.checker] : [])];
 const isNext = name => String(name ?? '').toLowerCase() === RULES.next.checker.toLowerCase();
+const isRook = name => String(name ?? '').toLowerCase() === RULES.rook.checker.toLowerCase();
+const isShare = name => isNext(name) || isRook(name);
 
-/** Why Codex can't take another check now, or null. asked: its asks in the last seven days. reading: its plan's usage file. */
-export function nextFull({ asked, reading, now = clock.now() }) {
+/** Why Codex can't take another check now, or null. reading: its plan's usage file. */
+export function nextFull({ reading, now = clock.now() }) {
   const N = RULES.next, week = reading?.windows?.find(w => ['seven_day', 'weekly', 'week'].includes(w.kind));
-  if (asked >= N.maxChecksAWeek) return `${N.checker} has had ${asked} checks in the last seven days, and ${N.maxChecksAWeek} is its weekly limit`;
   if (typeof week?.usedPercent !== 'number' || !(now - Date.parse(reading.fetchedAt) < N.readingHours * 3_600_000)) return `there is no reading of ${N.checker}'s plan from the last ${N.readingHours} hours, so it can't be told how much is left`;
   if (Date.parse(week.resetsAt) <= now) return null;   // the week it describes is over
   return week.usedPercent >= N.stopAtPlanUsed ? `${Math.round(week.usedPercent)}% of ${N.checker}'s plan is used this week, and checks stop at ${N.stopAtPlanUsed}%` : null;
@@ -850,8 +928,8 @@ export const roomFor = repo => rulesFor(repo).room ?? 'staple';
 const verdictRoom = repo => rulesFor(repo).verdictRoom ?? 'staple';
 const named = who => `${who[0].toUpperCase()}${who.slice(1)}`;
 const hasGitHub = name => TRUSTED.has(`${name.toLowerCase()}-wa[bot]`);
-const verdictsOn = ({ pr, comments = [], repo = REPO }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login) })).filter(x => x.v)
-  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: whoOf(x.body) })).filter(x => !passedOver(repo, x.who, x.poster, pr));
+const verdictsOn = ({ pr, comments = [], repo = REPO }) => comments.map((c, at) => ({ at, v: TRUSTED.has(c.user?.login) ? parseVerdict(c, pr.head.sha) : null, body: c.body, poster: agentOf(c.user?.login), given: c.created_at })).filter(x => x.v)
+  .map(x => ({ ...x.v, at: x.at, body: x.body, poster: x.poster, who: whoOf(x.body), given: x.given })).filter(x => !passedOver(repo, x.who, x.poster, pr, x.given));
 const builtBy = pr => traceLine(pr.body, 'Built by').replace(/^[^:]*:/, '').trim();
 // GH-506: the agent the "Built by" line names first, as Buzz knows them, or null when it names none: "Stark (Claude); pushed by
 // Marley" is Stark. A model's or a company's name isn't an agent's, and Antigravity on its own is Carbon, as in buildersOf.
@@ -874,15 +952,27 @@ export function whoMayCheck(x, checkers = checkersFor(x.repo ?? REPO)) {
   const builder = family(builtBy(x.pr)), failed = standingFail(x), recheck = Boolean(failed);
   const own = Boolean(rulesFor(x.repo ?? REPO).checkers), now = new Date(clock.now()).toISOString(), same = name => family(name) === builder;
   const pass = name => ({ created_at: now, user: { login: hasGitHub(name) ? `${name.toLowerCase()}-wa[bot]` : 'marley-wa[bot]' }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : same(name) ? ', fresh' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
-  const can = checkers.filter(n => builder && (own || !same(n) || relieved(x.repo ?? REPO, n, now)) && !passedOver(x.repo ?? REPO, n, null, x.pr) && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
+  const can = checkers.filter(n => builder && (own || !same(n) || relieved(x.repo ?? REPO, n, now)) && !passedOver(x.repo ?? REPO, n, null, x.pr, now) && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
   const before = recheck ? agentsNamed(failed.who)[0] : null;   // whoever failed it knows the blocker: ask them first
   return can.sort((a, b) => (b.toLowerCase() === before) - (a.toLowerCase() === before));
+}
+
+// GH-443: tool work goes into use when it merges. Two skills merged switched off, and for nine days nobody had the job of switching them on. So a PR for a skill, hook or
+// guard always says who does, and any other tool PR does when its own words say something is left off.
+const SWITCHES = /(^|\/)(?:skills|hooks)\/|guard/i, SWITCHED_ON = /^[\s*_-]*switched on by\s*[*_]*:[*_]*\s*(\S.*)$/im;
+const LEFT_OFF = /\bby name only\b|\bonly (?:if|when|runs? when|runs? if) (?:it's |they're )?(?:called|asked)|\bnothing live changes\b|\bduring the trial\b/i;
+export function switchOnProblems({ pr, files, issue }) {
+  const body = String(pr.body ?? ''), line = SWITCHED_ON.exec(body)?.[1], kind = files.find(f => SWITCHES.test(f) && !isTestFile(f) && !/\.md$/i.test(f.replace(/SKILL\.md$/, '')));
+  if (line && (/^(?:the )?merg(?:e|ing)\b/i.test(line) || /^nobody needed\W+\w.*\w{3}/i.test(line) || /\b[A-Z]{2,6}-\d+\b/.test(line) || /^[A-Z][\w ]{1,30}?,? (?:after|once|when|as soon as)\b\W*\w{3}/i.test(line))) return [];
+  const said = !kind && (issue?.labels ?? []).some(l => (l.name ?? l) === 'type:tool') && (LEFT_OFF.exec(body)?.[0] ?? saysOff(body).find(x => !/\bwait/i.test(x.says))?.says);
+  if (!kind && !said) return [];
+  return [`${kind ? `this changes a skill, hook or guard (${kind})` : `the description says something is left off ("${said}")`}, so say who switches it on and after what, on a line of its own: "Switched on by: Mack, after <what>". If the merge does it: "Switched on by: the merge". If nothing is left to switch on: "Switched on by: nobody needed, <why>"`];
 }
 
 // What to do about a PR its builder calls ready: { refuse: [why] }, { done: why nobody need be asked }, or { ask: [names], ... }.
 export function readyPlan({ problems = [], ci, to = null, checkers, full = () => null, ...x }) {
   const { pr, files, issue, comments, repo = REPO } = x, risk = riskOf({ files, issue, comments, repo });
-  const refuse = [...problems, ...ciProblems(repo, ci)];
+  const refuse = [...problems, ...switchOnProblems(x), ...ciProblems(repo, ci)];
   if (pr.state !== 'open' || pr.draft) refuse.push('not an open, finished PR');
   if (refuse.length) return { refuse };
   if (wordsOnly(files) || risk === 'low') return { done: `no checker needed: ${wordsOnly(files) ? 'only words change' : 'low risk, so automatic tests are enough'}. Marley can merge it.` };
@@ -894,10 +984,11 @@ export function readyPlan({ problems = [], ci, to = null, checkers, full = () =>
   let can = whoMayCheck(x, checkers ?? askable(repo));
   const own = rulesFor(repo).checkers && (checkers ?? checkersFor(repo));
   if (isNext(to) && !rulesFor(repo).checkers && !nextIn(repo)) return { refuse: [`${RULES.next.checker} starts checking on ${RULES.next.from.slice(0, 10)}, not before; ask ${can.join(' or ') || 'Marley'}`] };
-  // Its share of the plan is looked at only when it would be the one asked.
-  const why = can.some(isNext) && (to ? isNext(to) : isNext(can[0])) ? full() : null;
+  if (isRook(to) && !rulesFor(repo).checkers && !rookIn(repo)) return { refuse: [`${RULES.rook.checker} starts checking on ${RULES.rook.from.slice(0, 16).replace('T', ' ') + ' UTC'}, not before; ask ${can.join(' or ') || 'Marley'}`] };
+  // Its share of the plan is looked at only when it would be the one asked. Rook and Codex share that one share.
+  const why = can.some(isShare) && (to ? isShare(to) : isShare(can[0])) ? full(to ?? can[0]) : null;
   if (why) {
-    can = can.filter(n => !isNext(n));
+    can = can.filter(n => !isShare(n));
     if (to || !can.length) return { refuse: [`${why}. ${can.length ? `The next free checker is ${can[0]}: --to ${can[0]}` : 'No other checker may check this one, so ask Marley'}`] };
   }
   if (!can.length && own) return { ask: ['Marley'], nobody: `Nobody may check this: it is ${risk} risk and built by ${family(builtBy(pr))}, and the checkers for ${repo} are ${own.map(n => `${n} (${family(n)}${buildersOf(pr).includes(n.toLowerCase()) ? ', the builder' : ''})`).join(' and ')}. Marley decides who does.`, risk, room: roomFor(repo), recheck: false, confirm: null, needs: open };
@@ -923,7 +1014,7 @@ export function askText({ name, pr, repo = REPO, risk, recheck, confirm, nobody 
       : recheck ? ['This is a RE-CHECK of a FAIL: rule on the fix, and name this commit in the verdict.']
       : family(name) === family(builtBy(pr)) && !nobody ? ['You and the builder have the same provider: use a new chat and say "fresh" in the verdict, or it won\'t count.'] : []),
     ...(nobody || rulesFor(repo).ci ? [] : ['This repo has no CI: put your own test run on a "Ran:" line.']),
-    ...(isNext(name) && !nobody ? [`You have no GitHub account here, so give your verdict in #${verdictRoom(repo)} and Marley copies it to the PR. Name yourself as "${RULES.next.checker}".`] : []),
+    ...(isShare(name) && !nobody ? [`You have no GitHub account here, so give your verdict in #${verdictRoom(repo)} and Marley copies it to the PR. Name yourself as "${name}".`] : []),
     ...(rulesFor(repo).verdictRoom && !nobody ? [`Give your verdict in #${verdictRoom(repo)} only${hasGitHub(name) ? ', and on the PR' : '. Your own GitHub account isn\'t counted, so Marley copies it to the PR'}.`] : []),
     `Brief: node scripts/programme.mjs brief ${repo === REPO ? '' : `${repo}#`}${pr.number}`].join('\n');
 }
@@ -949,7 +1040,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), tellVerdict(pr, repo),
   ].join('\n');
   const intro = String(issue?.body ?? '').replace(/\r/g, '').split(/\n\s*\n|\n#/)[0].trim();
-  const done = section(issue?.body, '(done when|acceptance)'), risks = section(issue?.body, 'risks?');
+  const done = section(issue?.body, `(?:${FINISH_HEADING_ALT})`), risks = section(issue?.body, 'risks?');
   return [
     `CHECK of ${where}PR ${pr.number} (${pr.html_url ?? ''}) at \`${pr.head.sha}\`.`,
     issue ? `Issue ${!issueRepo || issueRepo === REPO ? '' : issueRepo}#${issue.number}: ${issue.title}` : 'No issue.', intro,
@@ -958,6 +1049,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
     ...(risks.length ? ['', 'Look hardest at:', ...risks] : []),
     '', `Files changed (${files.length}):`, ...files.slice(0, 40).map(f => `  ${f}`), ...(files.length > 40 ? ['  ...'] : []),
+    ...(repo === REPO && files.some(inApp) ? ['', "Ask of this change: does it loosen who can do what? A file list can't show that. If it does and the risk above isn't high, it must be: say so first, and its issue gets risk:high."] : []),
     '', 'Run the tests that prove each point and the suites for these files. List what ran, and what you couldn\'t run, on a "Ran:" line.', ...noCi,
     `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
     'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check. If you also ask for a test, you can confirm both in the same chat.',
@@ -968,14 +1060,19 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
 
 export function rulesText() {
   const R = RULES;
+  const rookFrom = R.rook.from.slice(0, 16).replace('T', ' ') + ' UTC';
   return `STAPLE: HOW WORK IS PLANNED, CHECKED AND RELEASED (printed from the checks themselves)
 
 1. PLAN. Every open issue has one type (${TYPES.map(t => t.slice(5)).join(', ')}) and one risk (${RISKS.map(t => t.slice(5)).join(', ')}).
    Tool work (CI, scripts, bridges, skills) is in no release: it goes into use when it merges, and if a running
    bridge or service needs restarting for it, Mack does that. App work (feature, upgrade, hot fix) is in a release,
-   parked, or a decision.
+   parked, or a decision. Working on live is part of done: an app card can't finish until a line on it says "Seen on live: <where, and what you saw>".
+   THE QUICK ROUTE (${quickOn() ? 'ON' : "OFF: Warwick's standing yes starts only when Veritas's pass on a test copy is recorded in this script; until then every change to live goes in a release, with its own yes"}):
+   an ordinary app card goes live when it is merged, in no release, with no one-a-day limit. The full route, a release,
+   is for the database, permissions and other guarded files, packages, Paperclip's own updates, hot fixes and anything else at high risk.
+   "programme.mjs pr <PR>" says which route a change takes and why, from its files, type and risk.
 2. RELEASES hold only app changes. A release is a GitHub milestone named "Release N: name" with a "Purpose:" line,
-   agreed with Warwick. It has no item limit. It goes out only when Warwick wants one, never because work is finished
+   agreed with Warwick. It has no item limit. It goes out only on a yes, never just because work is finished
    (Warwick, 24 Dec 2026), and never more than one a day (hot fixes aside).
 3. BUILD only from an issue marked ready-to-build with 1 to ${R.maxDoneWhen} "Done when" points. Dispatch work only through
    "programme.mjs dispatch <issue>" (with --gap "<unmet items>" if PRs have already merged); the builder's brief carries the gap line.
@@ -988,18 +1085,21 @@ export function rulesText() {
    that the builder didn't start or post. It gets only "programme.mjs brief <PR>"
    and the code, and lists what it ran on a "Ran:" line.
    High (workflows, database, access, installer, these rules, hot fixes, upgrades): another provider, and "Way back:".
-   Until ${R.relief.until.slice(0, 16).replace('T', ' ')}Z, while Gemini is short, a fresh Veritas chat may check any risk, whoever built it, except on
-   CAP (Warwick, 24 Dec 2026). Ask with "--to Veritas" once Gravity is out.
-   From ${R.next.from.slice(0, 10)}, ${R.next.checker} (GPT) may check when Gemini's allowance is out, and from 2027-01-05 it takes over
-   Grok's checks (Warwick, 26 Dec 2026). Booboo and Beauty are its two seats: they answer on their own cards, by name.
-   Ask with "--to ${R.next.checker}". It shares its plan with Warwick's own GPT, so it takes at most ${R.next.maxChecksAWeek} checks in any seven days
-   and none once ${R.next.stopAtPlanUsed}% of the plan's week is used; "ready" then names the next free checker. It never checks CAP.
+   From ${R.next.from.slice(0, 10)}, ${R.next.checker} (GPT) may check when Gemini's allowance is out (Warwick, 26 Dec 2026).
+   Booboo and Beauty are its two seats: they answer on their own cards, by name. Ask with "--to ${R.next.checker}".
+   From ${rookFrom}, ${R.rook.checker} (GPT) takes over the checks Elon and Kimbal did (Warwick, 29 Dec 2026).
+   Ask with "--to ${R.rook.checker}". Before the cutoff, Rook is refused and told when it starts. A plain "ready" still asks Gravity first.
+   Rook never checks CAP, nor a PR that Rook or any other GPT or Codex seat built.
+   Rook and Codex share the GPT plan: neither takes a check once ${R.next.stopAtPlanUsed}% of its week is used, or when there's no reading of it
+   from the last ${R.next.readingHours} hours; "ready" then names the next free checker. Codex never checks CAP.
+   From ${rookFrom} a new verdict by Elon or Kimbal no longer counts; one given before the cutoff still does.
+   PRs checked while the Veritas cover ran are still judged as they were.
    Every verdict names the checking agent, whose provider the script knows. Which model each agent uses is in its
    own instructions, not here. A fresh one says "fresh", before or after the commit: Marley asks the usual checker to start a new chat, never a
    one-off run. The board check tells the builder when the tests end. "programme.mjs ready <PR> --as <you>" then asks a checker
    whose verdict will count (#mabel for MABEL, #cap for CAP, else #staple), once a commit, who @mentions Marley and the builder with the verdict.
    CAP is checked by ${checkersFor('FusionOSv2/cap').join(', or by ')} if ${checkersFor('FusionOSv2/cap')[0]} built it, in a fresh chat when the builder is Gemini too. The builder,
-   Veritas and the Grok seats (Kimbal, Elon) never check it: their verdicts there don't count. When nobody may, as at high risk
+   Veritas, the Grok seats (Kimbal, Elon), Codex and Rook never check it: their verdicts there don't count. When nobody may, as at high risk
    for a Gemini build, "ready" asks Marley who does. Its verdicts go to #cap, not #staple.
 5. FAIL only for: ${BLOCKERS.join('; ')}. The verdict says which on a "Blocks:" line. Everything else is a note.
    Leaks and lost data count however unlikely. A blocker fixable in a few lines comes with the exact patch in a
@@ -1021,15 +1121,20 @@ export function rulesText() {
    Issues live here, except MABEL's, CAP's and Commercial's: in a MABEL PR, "#n" is MABEL's own issue (theirs likewise) and "${REPO}#n" is one here.
    Every change there starts at normal risk; a repo with no CI needs the checker's own test run on the PASS's
    "Ran:" line. A stacked PR merges only after its base PR, once retargeted.
-7. RELEASE the app only when Warwick wants one, recorded as "Wanted:" on the milestone. Say once that work is ready, then don't ask again.
+7. RELEASE the app only on a yes. Marley asks once, saying what's in it, holds the merge of its full-route changes until then, and doesn't ask
+   again. A yes given before there is a commit to name goes on the milestone as "Wanted: Warwick, <where>, <YYYY-MM-DD HH:MMZ>: <Warwick's words>".
    Test the exact commit once on the test copy
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
-   prints the request. It needs a yes from Warwick, GPT or Crumpet, given directly, recorded on the milestone.
+   prints the request. It needs a direct yes from Warwick, GPT or Crumpet for that release and commit.
+   "programme.mjs may-release <commit>" reads Warwick's answer in the Staple App or the decisions list, or GPT's or Crumpet's "Yes:" on the milestone.
    Both it and the live installer refuse when the real free space on the WSL disk's drive is less than a release needs
    (the live install, a copy of the live instance and a backup, measured, else ${DISK.releaseGb} GB) plus a ${DISK.marginGb} GB margin,
    and list what Mack's keep-list would remove, and what a clean-up must never remove because live reads it to start. Space reusable inside WSL is shown, never counted. They only read:
    deleting is Warwick's yes.
+   By the quick route there is no release: the quick install asks "programme.mjs may-go-live <commit> --live <the commit on live>", which
+   needs a PASS and green tests for every app PR in between, and refuses while a full-route change is merged and not yet live. It backs up
+   the data first, keeps the version before, and checks health after. Putting an older version back still needs Warwick's yes.
 8. HOT FIX only when live is broken, losing data or leaking: "Hot fix N: name", one issue, from live's commit. Same yes, no waiting.
 The live installer refuses any commit that breaks these.`;
 }
@@ -1217,17 +1322,32 @@ export function ciProblems(repo, ci) {
 export const releaseBuilders = merged => [...new Set(merged.filter(m => (m.full?.files ?? m.files ?? []).some(f => inApp(f.filename ?? f)))
   .map(m => family(traceLine(m.full?.pr?.body ?? '', 'Built by').replace(/^[^:]*:/, ''))).filter(Boolean))];
 
+// The PRs merged between the commit on live and another, oldest first, with the route each takes.
+function between(gh, from, sha, run) {
+  run('git', ['merge-base', '--is-ancestor', from, sha]);
+  const commits = run('git', ['log', '--first-parent', '--reverse', '--format=%H %s', `${from}..${sha}`]).trim().split('\n').filter(Boolean)
+    .map(l => ({ at: l.slice(0, 40), s: l.slice(41) })).map(c => ({ ...c, n: Number((/\(#(\d+)\)\s*$/.exec(c.s) ?? /^Merge pull request #(\d+)/.exec(c.s))?.[1] ?? 0) }));
+  const loose = commits.filter(x => !x.n).map(x => `commit "${x.s}" came from no PR`);
+  const merged = commits.filter(x => x.n).map(x => { const p = loadPr(gh, x.n); return { ...p, ...routeOf(p), at: x.at, number: x.n, title: p.pr.title, issue: p.issue?.number ?? null, full: p }; });
+  return { loose, merged };
+}
+function judgeQuick(gh, live, sha, { testCopy = false, run = exec } = {}) {
+  try { run('git', ['merge-base', '--is-ancestor', live, sha]); } catch { return { merged: [], problems: [`the commit on live (${live}) isn't known here as an earlier one than this, so what is new can't be worked out. It takes the full route`] }; }
+  const { loose, merged } = between(gh, live, sha, run);
+  for (const m of merged) m.problems = [...(m.full.pr.merge_commit_sha === m.at ? [] : ['this commit is not the one GitHub merged']), ...(m.files.some(inApp) ? [...checked(gh, m.full), ...ciProblems(REPO, ciOn(gh, m.full.pr.head.sha))] : [])];
+  const files = run('git', ['diff', '--name-only', '--no-renames', '-z', live, sha]).split('\0').filter(Boolean);
+  const problems = quickProblems({ files, merged, loose, testCopy });
+  if (!gh.list(`commits/${sha}/check-runs`).some(c => /package/.test(c.name) && c.conclusion === 'success')) problems.push('no package has been built from this commit');
+  return { merged: merged.filter(m => m.files.some(inApp)), problems };
+}
+
 function judgeRelease(gh, milestone, sha, run = exec) {
   const r = releaseOf(milestone), all = gh.list('milestones?state=all');
   const earlier = all.filter(m => m.number !== milestone.number).map(releaseOf).filter(Boolean);
   const base = earlier.filter(e => liveAt(e.live) && e.commit).sort((a, b) => Date.parse(liveAt(b.live)) - Date.parse(liveAt(a.live)))[0];
   if (!base) throw new Error('no earlier release has "Live:" and "Commit:" lines, so what is new can\'t be worked out');
   const issues = issuesIn(gh, milestone), listed = new Set(issues.map(i => i.number));
-  run('git', ['merge-base', '--is-ancestor', base.commit, sha]);
-  const numbers = run('git', ['log', '--first-parent', '--format=%s', `${base.commit}..${sha}`]).trim().split('\n').filter(Boolean)
-    .map(s => ({ s, n: Number((/\(#(\d+)\)\s*$/.exec(s) ?? /^Merge pull request #(\d+)/.exec(s))?.[1] ?? 0) }));
-  const loose = numbers.filter(x => !x.n).map(x => `commit "${x.s}" came from no PR`);
-  const merged = numbers.filter(x => x.n).map(x => { const p = loadPr(gh, x.n); return { ...p, number: x.n, title: p.pr.title, issue: p.issue?.number ?? null, full: p }; });
+  const { loose, merged } = between(gh, base.commit, sha, run);
   const prs = [
     ...recentPrs(gh).filter(p => p.state === 'open' && listed.has(issueOfPr(p))).map(p => ({ number: p.number, state: 'open' })),
     ...merged.filter(m => m.full.pr.created_at >= RULES.start).map(m => ({ number: m.number, state: 'merged', problems: checked(gh, m.full) })),
@@ -1265,7 +1385,7 @@ function readyArgs(rest) {
 // GitHub says 404 for a repo that doesn't exist yet or that this login can't open. Any other failure isn't this.
 const cantOpen = e => /HTTP 404|Not Found/i.test(`${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`);
 
-export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = null, plan = readPlan, lastPass = lastBoardPass) {
+export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = null, plan = readPlan, lastPass = lastBoardPass, approval = readReleaseApproval) {
   const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
@@ -1337,10 +1457,19 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     const openIssues = gh.list('issues?state=open').filter(i => !i.pull_request), prsOf = new Map();
     for (const p of recentPrs(gh)) { const n = issueOf(p); if (n) prsOf.set(n, (prsOf.get(n) ?? 0) + 1); }
     for (const i of openIssues) if (prsOf.get(i.number) > RULES.manyPrs) console.log(`Note: #${i.number} has ${prsOf.get(i.number)} PRs. Is each one worth its own? ${i.title}`);
+    // With the quick route on, a feature's route shows only once it is built. Upgrades and hot fixes always need a release.
     for (const i of openIssues.filter(i => !i.milestone)) {
-      if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map', 'type:tool'].includes(l))) problems.push(`#${i.number} is app work in no release, and not parked or a decision: ${i.title}`);
+      if (!names(i).some(l => ['parked', 'decision', 'wayfinder:map', 'type:tool', ...(quickOn() ? ['type:feature'] : [])].includes(l))) problems.push(`#${i.number} is app work in no release, and not parked or a decision: ${i.title}`);
     }
     if (new Date().toISOString() >= RULES.sameProviderReview) problems.push(`due since ${RULES.sameProviderReview}: compare same-provider and other-provider checks (STA-111), then change or keep the rule by PR`);
+    try {
+      const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+      const merged = gh.list('pulls?state=closed&sort=updated&direction=desc').filter(p => p.merged_at);
+      const left = formatLeftovers(leftoverMergedWorktrees({ repoRoot, mergedPrs: merged }));
+      if (left) console.log(left);
+    } catch (e) {
+      console.log(`Worktrees whose PRs have merged could not be listed: ${String(e.stderr || e.message || e).trim().split('\n')[0].slice(0, 160)}`);
+    }
     return say(problems, 'Everything is in place.');
   }
   const onPr = ['brief', 'pr', 'ready', 'merge'].includes(command), target = onPr ? parseTarget(a) : null;
@@ -1362,11 +1491,13 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     if (bad) return say(['usage: ready <PR> --as <you> [--to <checker>] [--dry]']);
     const x = judgePr(g, n, gh, ghFor), ci = ciOn(g, x.pr.head.sha);
     let b = null;
-    const full = () => {
-      const N = RULES.next, start = `@${N.checker} ready to check: `, since = Math.floor(clock.now() / 1000) - 7 * 86400;
+    const full = who => {
+      const N = RULES.next, starts = [`@${N.checker} ready to check:`, ...(rookIn(x.repo) ? [`@${RULES.rook.checker} ready to check:`] : [])], since = Math.floor(clock.now() / 1000) - 7 * 86400;
       b ??= chat();
-      const asks = [...new Set([...new Set(Object.keys(REPOS).filter(r => !rulesFor(r).checkers).map(roomFor))].flatMap(room => b.find(room, since, start).messages).filter(m => m.startsWith(start)))];
-      return asks.some(m => m.startsWith(askStart(N.checker, x.pr))) ? null : nextFull({ asked: asks.length, reading: plan() });   // asked already: nothing more is used
+      const rooms = [...new Set(Object.keys(REPOS).filter(r => !rulesFor(r).checkers).map(roomFor))];
+      const asks = [...new Set(starts.flatMap(start => rooms.flatMap(room => b.find(room, since, start).messages).filter(m => m.startsWith(start))))];
+      const askedName = isRook(who) ? RULES.rook.checker : RULES.next.checker;
+      return asks.some(m => m.startsWith(askStart(askedName, x.pr))) ? null : nextFull({ reading: plan() });   // asked already: nothing more is used
     };
     const p = readyPlan({ ...x, ci, to, full, compare: compareTo(g, x.pr) });
     if (p.refuse) return say(p.refuse);
@@ -1384,6 +1515,9 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
   }
   if ((command === 'pr' || command === 'merge') && target) {
     const x = judgePr(g, n, gh, ghFor);
+    const way = x.repo === REPO ? routeOf(x) : null, held = way && heldBack(way, x.issue?.milestone);
+    if (command === 'pr' && way) console.log(routeText(way));
+    if (held) console.log(held);
     if (command === 'pr') return say(x.problems, `${name} follows the programme.`);
     const ci = ciOn(g, x.pr.head.sha);
     const problems = [...x.problems, ...checked(g, x), ...ciProblems(x.repo, ci)];
@@ -1395,27 +1529,70 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     problems.push(...commitClosingProblems({ pr: x.pr, commits: g.list(`pulls/${n}/commits`), repo: x.repo }));
     if (problems.length) return say(problems);
     g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha, ...mergeSubject(n, x.pr.head.ref)]);
-    console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? ' until this is released' : ''}.`);
+    console.log(`${name} merged. The app on live is unchanged${x.repo === REPO && x.files.some(inApp) ? routeOf(x).route === 'quick' && quickOn() ? ' until this goes in by the quick route' : ' until this is released' : ''}.`);
+    if (x.repo === REPO) {
+      try {
+        tidyMergedWorktree({
+          repoRoot: join(dirname(fileURLToPath(import.meta.url)), '..'),
+          branch: x.pr.head.ref,
+          headSha: x.pr.head.sha,
+        });
+      } catch (e) {
+        console.log(`Left the work folder: ${String(e.stderr || e.message || e).trim().split('\n')[0].slice(0, 160)}.`);
+      }
+    }
     return 0;
+  }
+  if (command === 'may-go-live') {
+    // What is running comes from the machine itself, never from a note. Its version names 12 characters of its commit.
+    const testCopy = argv[4] === '--test-copy';
+    if (argv.length !== (testCopy ? 5 : 4) || !/^[0-9a-f]{40}$/.test(a) || b !== '--live' || !/^[0-9a-f]{12,40}$/.test(argv[3])) return say(['usage: may-go-live <full commit> --live <commit running now, 12 characters or more> [--test-copy]']);
+    const x = judgeQuick(gh, argv[3], a, { testCopy });
+    console.log(`Commit ${a}, replacing ${argv[3]}\n\nIn it:\n${x.merged.map(m => `  - ${m.title} (PR ${m.number}, ${m.route})`).join('\n') || '  nothing in the app'}\n`);
+    return say(x.problems, testCopy ? `May go on a test copy by the quick route. This is no leave to go live${quickOn() ? '' : ', where the route is still off'}.` : 'May go live by the quick route.');
   }
   if ((command === 'release' && a && b) || (command === 'may-release' && a)) {
     const sha = command === 'release' ? b : a, open = gh.list('milestones?state=open');
-    const milestone = open.find(m => { const r = releaseOf(m); return r && (command === 'release' ? m.title.startsWith(/^\d+$/.test(a) ? `Release ${a}:` : `${a}:`) : r.commit === sha); });
+    if (!/^[0-9a-f]{40}$/.test(sha)) return say(['give the full 40-character commit']);
+    const matches = open.filter(m => { const r = releaseOf(m); return r && (command === 'release' ? m.title.startsWith(/^\d+$/.test(a) ? `Release ${a}:` : `${a}:`) : r.commit === sha); });
+    if (matches.length > 1) return say([`more than one open release names commit ${sha}`]);
+    const [milestone] = matches;
     if (!milestone) return say([`no open release ${command === 'release' ? `"${a}"` : `names commit ${sha}`}`]);
-    // GH-278: a release never starts when the HP is too short of disk to survive it. Reads only; deletes nothing.
+    // GH-278: a release never starts when the HP is too short of disk to survive it.
     const x = judgeRelease(gh, milestone, sha), problems = [...x.problems, ...disk()];
-    if (command === 'may-release') return say([...problems, ...yesProblems(x.r, sha)], `${x.r.title}: ready, with a yes from ${x.r.yes}`);
+    const showApproval = checked => {
+      for (const warning of checked?.warnings ?? []) console.log(warning);
+      if (checked?.source) console.log(`Go-live yes from ${checked.source}.`);
+      if (checked?.reason) console.log(`Go-live approval: ${checked.reason}.`);
+    };
+    if (command === 'may-release') {
+      if (problems.length) return say(problems);
+      return approval(x.r, sha).then(({ source, reason, warnings = [] }) => {
+        for (const warning of warnings) console.log(warning);
+        return say(reason ? [reason] : [], `${x.r.title}: ready, with a yes from ${source}`);
+      });
+    }
     console.log(`${x.r.title}\n${x.r.purpose}\nCommit ${sha}, replacing ${x.base.title}\n\nIn it:`);
     for (const i of x.issues) console.log(`  - ${i.title} (#${i.number})`);
-    const other = x.merged.filter(m => !x.issues.some(i => i.number === m.issue));
+    const beside = x.merged.filter(m => quickOn() && m.route === 'quick' && !x.issues.some(i => i.number === m.issue));
+    if (beside.length) console.log(`\nOrdinary cards merged since that release:\n${beside.map(m => `  - ${m.title} (PR ${m.number})`).join('\n')}`);
+    const other = x.merged.filter(m => !beside.includes(m) && !x.issues.some(i => i.number === m.issue));
     if (other.length) console.log(`\nAlso merged since, not in the app:\n${other.map(m => `  - ${m.title} (PR ${m.number})`).join('\n')}`);
+    if (!problems.length) {
+      const question = releaseQuestion(x.r, sha);
+      console.log(`\nStaple App question (${question.kind})\n${question.title}\n${question.summary}`);
+    }
     console.log('');
-    return say(problems, 'READY to ask for the go-live yes.');
+    if (x.r.commit !== sha) return say(problems, 'READY to ask for the go-live yes.');
+    return approval(x.r, sha, { optional: true }).then(checked => {
+      showApproval(checked);
+      return say(problems, checked ? 'Release readiness checks passed.' : 'READY to ask for the go-live yes.');
+    });
   }
   console.error(readFileSync(new URL(import.meta.url), 'utf8').split('\n').filter(l => l.startsWith('//   node')).map(l => l.slice(5)).join('\n'));
   return 2;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { process.exitCode = main(process.argv.slice(2)); } catch (e) { console.error(`REFUSED: could not check (${String(e.stderr || e.message).trim().slice(0, 400)})`); process.exitCode = 2; }
+  try { process.exitCode = await main(process.argv.slice(2)); } catch (e) { console.error(`REFUSED: could not check (${String(e.stderr || e.message).trim().slice(0, 400)})`); process.exitCode = 2; }
 }

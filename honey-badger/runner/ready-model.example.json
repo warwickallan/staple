@@ -1,1 +1,1 @@
-{ "model": "", "needs_mib": 13100, "spare_mib": 1500, "small_mib": 2000 }
+{ "model": "", "needs_mib": 13100, "spare_mib": 1500, "small_mib": 2000, "job_free_mib": 22500 }

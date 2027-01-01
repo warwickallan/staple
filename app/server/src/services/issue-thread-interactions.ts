@@ -154,7 +154,7 @@ import {
   appendBoardEvent,
   publishCommittedBoardEvent,
 } from "./headless-common.js";
-import type { BoardEventView } from "@paperclipai/shared";
+import { isPassedBackNote, type BoardEventView } from "@paperclipai/shared";
 import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
 import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit } from "./product-telemetry.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
@@ -6464,10 +6464,13 @@ export function issueThreadInteractionService(
         authorUserId?: string | null;
         createdByRunId?: string | null;
         origin?: string | null;
+        metadata?: unknown;
       },
       actor: InteractionActor,
     ) => {
       if (!comment.authorUserId || comment.origin === "fast_response") return [];
+      // GH-504: passing one question back says nothing about the others.
+      if (isPassedBackNote(comment)) return [];
       // Local-CLI adapters post under user auth, so authorUserId can't tell a human from a
       // machine; createdByRunId can. Only genuine human comments (no run context) supersede.
       if (comment.createdByRunId) return [];
@@ -6605,7 +6608,7 @@ export function issueThreadInteractionService(
         if (!shouldSupersedeInteractionOnUserComment(interaction)) continue;
 
         const supersedingComment = comments.find((comment) =>
-          isCommentAtOrAfterInteraction({
+          !isPassedBackNote(comment) && isCommentAtOrAfterInteraction({
             commentCreatedAt: comment.createdAt,
             interactionCreatedAt: row.createdAt,
           }),

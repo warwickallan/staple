@@ -7,7 +7,7 @@ const url = number => `https://github.com/owner/name/issues/${number}`;
 const issue = (number, extra = {}) => ({ number, title: `Issue ${number}`, state: 'open', labels: [{ name: 'staple' }], ...extra });
 const card = (id, number, extra = {}) => ({ id, description: `${url(number)}\nDetails`, status: 'backlog', assigneeAgentId: null, assigneeUserId: null, ...extra });
 
-function fixture(issues, cards, patchStatus = 200) {
+function fixture(issues, cards, patchStatus = 200, comments = {}) {
   const calls = [];
   const fetcher = async (input, init = {}) => {
     const path = new URL(input).pathname;
@@ -20,6 +20,8 @@ function fixture(issues, cards, patchStatus = 200) {
       const created = { id: `new-${cards.length + 1}`, ...JSON.parse(init.body) };
       cards.push(created);
       body = created;
+    } else if (path.endsWith('/comments') && method === 'GET') {
+      body = comments[path.split('/').at(-2)] ?? [];
     } else if (path.startsWith('/api/issues/') && method === 'PATCH') {
       if (patchStatus !== 200) return { ok: false, status: patchStatus, headers: new Headers(), json: async () => ({}) };
       const existing = cards.find(value => value.id === path.split('/').at(-1));
@@ -112,4 +114,13 @@ test('plan reports reopened issues and compares all linked cards when label is o
     { type: 'reopened', number: 13, card: 'done-card' },
     { type: 'update', number: 14, card: 'open-card', status: 'done' },
   ]);
+});
+
+test('a card whose last note says something is still off is left open by a merge, and the log says why (GH-443)', async () => {
+  const closed = [issue(15, { state: 'closed', state_reason: 'completed' })], said = body => ({ a: [{ body, createdAt: '2026-01-01T00:00:00Z' }] }), logged = [];
+  const f = fixture(closed, [card('a', 15)], 200, said("What's left is the go-live yes."));
+  await sync({ ...config, apply: true }, { fetcher: f.fetcher, env: { PAPERCLIP_API_KEY: 'secret' }, log: line => logged.push(JSON.parse(line)) });
+  assert.equal(f.cards[0].status, 'backlog'); assert.match(logged.find(x => x.type === 'left-open').why, /still off/);
+  const g = fixture(closed, [card('a', 15)], 200, said('Built, merged and seen on the page.')); await g.run(true); assert.equal(g.cards[0].status, 'done');
+  const tool = fixture([issue(15, { state: 'closed', state_reason: 'completed', labels: [{ name: 'type:tool' }, ...(issue(15).labels ?? [])] })], [card('a', 15)], 200, said('Merged.')); await tool.run(true); assert.equal(tool.cards[0].status, 'backlog', 'and so is a tool nobody has seen in use');
 });

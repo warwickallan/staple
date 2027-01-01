@@ -12,8 +12,16 @@ import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_BOARD = 'http://127.0.0.1:3100';
 export const DEFAULT_AGENT_ROOT = 'C:/Paperclip/Agents';
-/** The key files an agent's own folder may hold, in the order _kit/questions.mjs tries them. */
-const KEY_FILES = ['staple-key.json', 'claim-response.json', 'staple/claim-response.json'];
+
+/** A resolution on a board approval record. The record identifies a board user, without identifying the client they used. */
+export function approvalDecisionAt(approval) {
+  if (!['approved', 'rejected'].includes(approval?.status)) return null;
+  if (typeof approval.decidedByUserId !== 'string' || !approval.decidedByUserId.trim() || approval.decidedByUserId === 'board') return null;
+  const at = Date.parse(approval.decidedAt);
+  return Number.isFinite(at) ? at : null;
+}
+/** The key files an agent's own folder may hold, in the order they are tried. The last is the name the Codex runner gives its agent's key. */
+const KEY_FILES = ['staple-key.json', 'claim-response.json', 'staple/claim-response.json', 'paperclip-key.json'];
 
 export function parseBoardUrl(raw) {
   let u;
@@ -46,10 +54,11 @@ export function readToken({ keyFile = null, env = process.env, readFile = readFi
 
 /** `--as <you>`: that agent's own key file, and the name the board gives whoever holds it. It is the first key the board accepts for this
  *  company, as an old key or another board's may lie beside it. When there is none it says why, and never the path or what a file holds. */
-export async function ownKey({ me, url, prefix, env = process.env, fetchImpl = fetch }) {
+export async function ownKey({ me, url, prefix, names = KEY_FILES, env = process.env, fetchImpl = fetch }) {
   if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(me ?? '')) throw new Error('--as takes your own name, as your folder has it: letters, numbers and dashes only.');
-  const root = String(env.STAPLE_AGENT_ROOT ?? '').trim() || DEFAULT_AGENT_ROOT, files = KEY_FILES.map(f => join(root, me, f)).filter(f => existsSync(f));
+  const root = String(env.STAPLE_AGENT_ROOT ?? '').trim() || DEFAULT_AGENT_ROOT, files = names.map(f => join(root, me, f)).filter(f => existsSync(f));
   if (!files.length) throw new Error(`${me} has no board key for Staple in its own folder. Ask Mack for one.`);
+  const others = new Set();   // boards a key here does work for
   for (const file of files) {
     let token;
     try { token = readToken({ keyFile: file }); } catch { continue; }
@@ -61,7 +70,10 @@ export async function ownKey({ me, url, prefix, env = process.env, fetchImpl = f
     };
     const who = await read('/agents/me'), company = who?.companyId && await read(`/companies/${encodeURIComponent(who.companyId)}`);
     if (company?.issuePrefix === prefix) return { keyFile: file, name: String(who.name ?? me) };
+    if (/^[A-Z][A-Z0-9]*$/.test(company?.issuePrefix ?? '')) others.add(company.issuePrefix);
   }
+  // GH-435: a working key for another company isn't a broken key.
+  if (others.size) throw new Error(`${prefix} cards belong to another company, and ${me}'s own folder has no key for it, only for ${[...others].join(' and ')}. Nothing is wrong with ${me}'s key. If ${me} needs ${prefix} cards, ask Mack.`);
   throw new Error(`The board doesn't accept any key in ${me}'s own folder. Ask Mack to look at it.`);
 }
 
@@ -89,15 +101,30 @@ export async function listCards({ board = null, company = null, keyFile = null, 
     companyId = String(me?.companyId ?? '').trim();
     if (!companyId) throw new Error('could not determine companyId from /api/agents/me; pass --company <id>');
   }
-  const cards = [];
-  for (let offset = 0; ; offset += 100) {
-    const url = `${base}/api/companies/${encodeURIComponent(companyId)}/issues?limit=100&offset=${offset}`;
-    const { body, headers } = await getJson(fetchImpl, url, token);
-    if (!Array.isArray(body)) throw new Error('unexpected Paperclip issues response');
-    cards.push(...body);
-    if (headers.get('X-Paperclip-Has-More') === 'false' || body.length < 100) break;
+  const readOnce = async () => {
+    const cards = [];
+    for (let offset = 0; ; offset += 100) {
+      const url = `${base}/api/companies/${encodeURIComponent(companyId)}/issues?limit=100&offset=${offset}`;
+      const { body, headers } = await getJson(fetchImpl, url, token);
+      if (!Array.isArray(body)) throw new Error('unexpected Paperclip issues response');
+      cards.push(...body);
+      if (headers.get('X-Paperclip-Has-More') === 'false' || body.length < 100) break;
+    }
+    return cards;
+  };
+  // Offset pages can repeat a card and skip another when the board moves between pages. Keep each id once;
+  // a repeat means the list shifted, so read the whole board again. Three shifted reads fail the pass.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const seen = new Set(), cards = [];
+    let twice = false;
+    for (const card of await readOnce()) {
+      if (card?.id != null && seen.has(card.id)) { twice = true; continue; }
+      if (card?.id != null) seen.add(card.id);
+      cards.push(card);
+    }
+    if (!twice) return cards;
   }
-  return cards;
+  throw new Error('the board listed the same card twice after three reads, so this pass makes nothing');
 }
 
 function parseCli(argv) {

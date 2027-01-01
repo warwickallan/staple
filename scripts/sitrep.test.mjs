@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ownKey } from './board-read.mjs';
 import { main as brief } from './brief.mjs';
-import { boardGet, ghFor, main, print, settledBy, sitrep, waitsOn } from './sitrep.mjs';
+import { boardGet, commercialQuestions, ghFor, main, print, settledBy, sitrep, waitsOn } from './sitrep.mjs';
 
 const NOW = Date.parse('2030-01-10T12:00:00Z'), LIVE = 'a'.repeat(40), URL_ = 'https://board.example';
 const ann = 'ag-ann', bob = 'ag-bob';
@@ -16,7 +16,7 @@ const card = (n, more) => ({ id: `c${n}`, identifier: `TST-${n}`, title: `Shed j
 const ask = (id, more) => ({ id, kind: 'approval', title: `May we ${id}?`, about: null, why: null, who: 'Ann', since: '2030-01-09T10:00:00Z', card: 'TST-1', link: `${URL_}/TST/approvals/${id}`, ...more });
 
 /** A made-up board, GitHub and cockpit. `over` replaces any answer; an Error is thrown. */
-function world({ needs = [], blocked = [], done = [], going = [], review = [], others = [], agents = [], merged = [], prs = {}, status = 'ahead', map = '- **First in the order: the shed (10 Jan).** Paint it.\n- **Beside the order:** the gate.', over = {}, now = () => NOW } = {}) {
+function world({ needs = [], blocked = [], done = [], going = [], review = [], others = [], agents = [], merged = [], prs = {}, status = 'ahead', unread = [], map = '- **First in the order: the shed (10 Jan).** Paint it.\n- **Beside the order:** the gate.', over = {}, now = () => NOW } = {}) {
   const asked = [], answers = {
     '/agents/me': { companyId: 'co', name: 'Ann' }, '/companies/co/agents': [{ id: ann, name: 'Ann' }, { id: bob, name: 'Bob' }],
     '/companies/co/projects?includeArchived=true': [{ id: 'p-cap', name: 'CAP' }, { id: 'p-shed', name: 'Shed' }], '/health': { version: '9.9', commit: LIVE }, ...over,
@@ -38,7 +38,7 @@ function world({ needs = [], blocked = [], done = [], going = [], review = [], o
   };
   const reader = (v) => async () => { if (v instanceof Error) throw v; return v; };
   const cockpit = {
-    boardReader: () => ({ needsYou: reader(needs instanceof Error ? needs : { items: needs, notRead: [] }), happening: reader({ agents }) }),
+    boardReader: () => ({ needsYou: reader(needs instanceof Error ? needs : { items: needs, notRead: unread }), happening: reader({ agents }) }),
     githubReader: ({ repos }, { now: day }) => { asked.push(`repos ${repos.join(' ')}`, `day ${day()}`); return reader(merged instanceof Error ? merged : { open: [], merged, notRead: [] }); },
     panel: ({ read }) => ({ get: async () => { try { return { state: 'ok', data: await read() }; } catch (e) { return { state: 'down', why: e.message, data: null }; } } }),
     londonMidnight: (t) => new Date(Math.floor(t / 86_400_000) * 86_400_000),
@@ -50,7 +50,7 @@ const lineOf = (r, start, words) => { const l = partOf(r, start).lines.find(x =>
 
 test('the parts come in the order Warwick cares about, every line has a link and the time it was read, and it starts yesterday', async () => {
   const w = world({ needs: [ask('paint')], done: [card(1)], going: [card(2)], agents: [{ name: 'Ann', state: 'working', card: 'TST-2', title: 'Shed job 2', link: `${URL_}/TST/issues/TST-2`, moved: '2030-01-10T08:00:00Z' }, { name: 'Bob', state: 'quiet', card: null }], blocked: [card(3)] }), r = await w.run(), text = print(r, NOW);
-  assert.deepEqual(r.parts.map(p => p.title.split(',')[0]), ['Waiting on Warwick', 'Answered already', 'Live now', 'Delivered: merged', 'Delivered: finished cards', 'Blocked on somebody else', 'In review', 'Who is on what', 'What comes next', 'Every other card']);
+  assert.deepEqual(r.parts.map(p => p.title.split(',')[0]), ['Waiting on Warwick', 'Answered on the board or marked settled by the asker', 'Live now', 'Delivered: merged', 'Delivered: finished cards', 'Blocked on somebody else', 'In review', 'Who is on what', 'What comes next', 'Every other card']);
   assert.equal(new Date(r.from).toISOString(), '2030-01-09T00:00:00.000Z');
   for (const l of text.split('\n').filter(l => l.startsWith('- ') && !/^- (?:None|NOT KNOWN|UNKNOWN)/.test(l))) assert.match(l, / \| https:\/\/\S+ \| read \d\d:\d\d$/);
   assert.match(text, /^WHERE WE ARE: .*\(London time\), as Ann$/m, 'whose key was used'); assert.match(text, /No card in progress: Bob/); assert.match(text, /First in the order: the shed/); assert.doesNotMatch(text, /Beside the order/);
@@ -81,46 +81,93 @@ test('a finished card is proven only with an accepted proof line for every point
   const said = (n) => lineOf(r, 'Delivered: finished', `TST-${n} `);
   assert.match(said(1), /PROVEN: a proof line for each of its 2 points/);
   assert.match(said(2), /proof not shown for 1 of 2/); assert.match(said(3), /proof not shown \(it has no numbered/); assert.match(said(4), /proof unknown/);
-  assert.match(said(5), /proof not shown for 1 of 3/, 'the issue\'s own points count, not an older copy on the card');
+  // GH-526: the same rule as `finish`. Where the card's points and its issue's differ, the line says which were counted, so an older copy on the card shows.
+  const others = / \(counted on the card's own points; warwickallan\/staple#9 has different ones, not counted here\)/;
+  assert.match(said(5), /PROVEN: a proof line for each of its 2 points \(counted/); assert.match(said(5), others);
+  const both = `https://github.com/warwickallan/staple/issues/9\n`, again = await world({ over: { ...over, 'issue 9': two, '/issues/c2/comments': [note(ann, proof(1))], '/issues/c7/comments': over['/issues/c5/comments'], '/issues/c8/comments': over['/issues/c5/comments'] }, done: [card(2, { description: `${both}${issue(['Wet', 'Open'])}` }), card(7, { description: `${both}${two}` }), card(8, { description: both })] }).run(), then = n => lineOf(again, 'Delivered: finished', `TST-${n} `);
+  assert.match(then(2), /proof not shown for 1 of 2 points \(counted on the card's own points/);
+  for (const n of [7, 8]) { assert.match(then(n), /PROVEN: a proof line for each of its 2 points/); assert.doesNotMatch(then(n), /counted on/, 'the same points, or none on the card'); }
   assert.equal(said(6), undefined);
 });
 
-test('a question is settled only by whoever asked it, only with the two openings, and only while nothing is said after', () => {
+test('a question is settled only by whoever asked it, only with the agreed openings, and only while nothing is said after', () => {
   const ok = (...notes) => settledBy(ann, notes).settled;
   assert.ok(ok(note(ann, 'Already answered: yes, in Bob\'s chat'))); assert.ok(ok(note(ann, '**No longer needed:** it rained')));
   for (const bad of ['This was already answered: yes', 'Already answered yes', 'Done, nothing left to do', 'Not already answered: still waiting']) assert.ok(!ok(note(ann, bad)), bad);
   assert.ok(!ok(note(bob, 'Already answered: yes')), 'somebody else');
+  assert.ok(!ok({ ...note(null, 'Already answered: yes'), authorUserId: ann }), 'a board-user field does not identify the asking agent');
   assert.ok(!settledBy(undefined, [{ body: 'Already answered: yes', createdAt: '2030-01-10T09:00:00Z' }]).settled, 'nobody knows who asked');
-  assert.ok(!ok(note(ann, 'Already answered: yes'), note(bob, 'It is not', '2030-01-10T10:00:00Z')), 'something was said after');
-  assert.ok(!ok({ ...note(ann, 'Already answered: yes'), deletedAt: '2030-01-10T09:30:00Z' }), 'deleted');
+  assert.ok(!ok(note(ann, 'No longer needed: it rained'), note(bob, 'It is not', '2030-01-10T10:00:00Z')), 'something was said after');
+  assert.ok(!ok({ ...note(ann, 'No longer needed: it rained'), deletedAt: '2030-01-10T09:30:00Z' }), 'deleted');
+  // STA-436: "overtaken" settles it too, and somebody else saying the same afterwards doesn't put it back.
+  for (const over of ['Overtaken, no answer needed: please press Reject.', '**Overtaken:** it rained', 'Overtaken. It rained']) assert.ok(ok(note(ann, over)), over);
+  for (const bad of ['Overtaken by the rain? No, still needed', 'Not overtaken: still waiting']) assert.ok(!ok(note(ann, bad)), bad);
+  assert.ok(!ok(note(bob, 'Overtaken, do not act on this')), 'somebody else'); assert.ok(ok(note(ann, 'No longer needed: it rained'), note(bob, 'Overtaken, do not act on this', '2030-01-10T10:00:00Z')));
+  assert.equal(settledBy(ann, [note(ann, 'No longer needed: it rained'), note(bob, 'Overtaken, do not act', '2030-01-10T10:00:00Z')]).note.authorAgentId, ann, 'the asker\'s own words are the ones shown');
+  assert.ok(!ok(note(ann, 'Overtaken: it rained'), note(ann, 'It is needed after all', '2030-01-10T10:00:00Z')), 'taken back by the asker');
 });
 
-test('an answered question moves to its own list with where; any other note leaves it owed; an unread one says so', async () => {
+test('only the asking agent can mark their report entry settled, with the clipped note attributed to that agent', async () => {
+  const body = `Already answered: yes, in Bob's chat. ${'More context. '.repeat(20)}End of note.`;
   const from = { requestedByAgentId: ann }, over = {
-    '/approvals/paint': from, '/approvals/paint/comments': [note(ann, 'Already answered: yes, in Bob\'s chat')],
+    '/approvals/paint': from, '/approvals/paint/comments': [note(ann, body)],
     '/approvals/dig': from, '/approvals/dig/comments': [note(bob, 'Already answered: yes')], '/approvals/mow': from, '/approvals/mow/comments': new Error('no'), '/approvals/sow': from,
+    '/approvals/plant': from, '/approvals/plant/comments': [{ ...note(null, 'Already answered: yes'), authorUserId: ann }],
   };
-  const r = await world({ over, needs: ['paint', 'dig', 'mow', 'sow'].map(i => ask(i)) }).run();
-  assert.equal(partOf(r, 'Waiting').lines.length, 3);
-  assert.match(lineOf(r, 'Answered', 'paint'), /in Bob's chat.*said by Ann, in a note on the question/);
+  const r = await world({ over, needs: ['paint', 'dig', 'mow', 'sow', 'plant'].map(i => ask(i)) }).run();
+  assert.equal(partOf(r, 'Waiting').lines.length, 4);
+  const painted = lineOf(r, 'Answered', 'paint');
+  assert.match(painted, /marked settled in a note by Ann \| "Already answered: yes, in Bob's chat\..*…"/);
+  assert.doesNotMatch(painted, /End of note|Warwick|the board records|Staple App/);
+  assert.equal(lineOf(r, 'Waiting', 'paint'), undefined);
+  assert.equal(lineOf(r, 'Answered', 'dig'), undefined); assert.equal(lineOf(r, 'Answered', 'plant'), undefined);
+  assert.match(lineOf(r, 'Waiting', 'plant'), /has a later note, 10 Jan 09:00: look/);
   assert.match(lineOf(r, 'Waiting', 'dig'), /has a later note, 10 Jan 09:00: look/); assert.match(lineOf(r, 'Waiting', 'mow'), /couldn't be read/); assert.doesNotMatch(lineOf(r, 'Waiting', 'sow'), /note/);
 });
 
-test('a card still blocked after Warwick\'s yes stays owed, and one blocked on a listed question is not counted twice', async () => {
+/** A made-up Commercial board. */
+const shop = ({ pending = [], questions = [], over = {} } = {}) => {
+  const asked = [], answers = { '/agents/me': { companyId: 'shop' }, '/companies/shop/agents': [{ id: ann, name: 'Ann' }], '/companies/shop/approvals?status=pending': pending.map(([id, title]) => ({ id, type: 'x', payload: { title }, requestedByAgentId: ann, createdAt: '2030-01-09T10:00:00Z' })), '/companies/shop/owner-questions': { questions }, ...over };
+  for (const [id, , identifier, notes = []] of pending) { answers[`/approvals/${id}/issues`] ??= [{ identifier, title: 'A shop job' }]; answers[`/approvals/${id}/comments`] ??= notes; }
+  return { asked, commercial: { prefix: 'COM', origin: URL_, get: async (path) => { asked.push(path); const v = answers[path]; if (v instanceof Error) throw v; if (v === undefined) throw new Error('the board answered 404'); return v; } } };
+};
+
+test('STA-436: Commercial\'s questions are listed with an agent\'s own seat there, and nothing from its closed card', async () => {
+  const open = (card, question) => ({ id: card, state: 'open', card, cardTitle: 'A shop job', question, askedBy: { name: 'Ann' }, askedAt: '2030-01-09T10:00:00Z' });
+  const s = shop({ pending: [['sell', 'May we sell?', 'COM-2'], ['seal', 'Sealed words', 'COM-38'], ['old', 'May we rent?', 'COM-3', [note(ann, 'Already answered: yes')]], ['hat', 'The CAP hush words', 'COM-4']], questions: [open('COM-5', 'Which sign?'), open('COM-38', 'Sealed ask'), { ...open('COM-6', 'Gone'), state: 'answered' }] });
+  const r = await world({ needs: [ask('paint')] }).run({ commercial: s.commercial }), text = print(r, NOW);
+  assert.match(lineOf(r, 'Waiting', 'sell'), /^Commercial: May we sell\? \| COM-2 \| asked by Ann \| since 9 Jan/); assert.ok(lineOf(r, 'Waiting', 'Which sign')); assert.ok(lineOf(r, 'Waiting', 'May we paint'), 'Staple\'s own are still there');
+  assert.match(lineOf(r, 'Answered', 'May we rent'), /marked settled in a note by Ann \| "Already answered: yes"/); assert.equal(lineOf(r, 'Waiting', 'May we rent'), undefined);
+  assert.ok(lineOf(r, 'Waiting', 'a CAP question')); assert.doesNotMatch(text, /hush|sealed|COM-38|Gone/i); assert.ok(!s.asked.includes('/approvals/seal/comments'));
+  assert.match(text, /Commercial: only its questions were read, 3 waiting for Warwick, and 2 more on a card that is closed/);
+});
+
+test('STA-436: without a seat there, or when that board fails, the answer says so and Staple\'s own list still stands', async () => {
+  const w = world({ needs: [ask('paint')], unread: ['The Commercial board can\'t be read yet.'] }), said = async (commercial) => partOf(await w.run({ commercial }), 'Waiting');
+  assert.deepEqual((await said(null)).unknown, ['The Commercial board can\'t be read yet.']);
+  assert.deepEqual((await said(shop().commercial)).unknown, ['Commercial: only its questions were read, 0 waiting for Warwick. Its blocked cards were not.']);
+  for (const over of [{ '/companies/shop/owner-questions': new Error('the board answered 500') }, { '/approvals/sell/issues': new Error('the board answered 500') }]) {
+    const down = await said(shop({ pending: [['sell', 'May we sell?', 'COM-2']], over }).commercial);
+    assert.deepEqual(down.unknown, ['Commercial\'s questions: the board answered 500']); assert.equal(down.lines.length, 1);
+  }
+  await assert.rejects(commercialQuestions({ get: async () => ({}), prefix: 'COM', origin: URL_ }), /didn't say whose key/);
+});
+
+test('a card still blocked after a recorded yes stays owed, and one blocked on a listed question is not counted twice', async () => {
   const wait = (n, why) => ({ id: `c${n}`, kind: 'blocked', title: `Shed job ${n}`, about: null, why, who: 'Ann', since: '2030-01-09T10:00:00Z', card: `TST-${n}`, link: `${URL_}/TST/issues/TST-${n}` });
   const past = { id: 'aaaaaaaa-1', status: 'approved', decidedByUserId: 'w', decidedAt: '2030-01-09T11:00:00Z' }, open = { id: 'bbbbbbbb-1', status: 'pending' };
   const over = { '/issues/c1/approvals': [past], '/issues/c2/approvals': [open], '/issues/c3/approvals': [past], '/issues/c4/approvals': [{ ...past, decidedByUserId: null, decidedByAgentId: bob }], '/issues/c5/approvals': new Error('no'), '/issues/c6/approvals': [open], '/approvals/bbbbbbbb-1': { requestedByAgentId: ann } };
   const r = await world({ over, needs: [ask('bbbbbbbb-1'), wait(1, 'approval aaaaaaaa'), wait(2, 'app bbbbbbbb'), wait(3, 'paint it?'), wait(4, 'approval aaaaaaaa'), wait(5, ''), wait(6, 'dry it?')] }).run(), owed = (n) => lineOf(r, 'Waiting', `job ${n}`);
-  assert.equal(partOf(r, 'Answered').lines.length, 0); assert.match(owed(1), /said yes in the Staple App, 9 Jan 11:00, and the card still waits on Warwick/);
+  assert.equal(partOf(r, 'Answered').lines.length, 0); assert.match(owed(1), /the board records a yes \(approved\), 9 Jan 11:00, and the card still waits on Warwick/);
   assert.equal(owed(2), undefined); assert.match(lineOf(r, 'Waiting', 'bbbbbbbb'), /TST-2 is blocked on this/);
-  assert.match(owed(3), /was answered 9 Jan 11:00: look/); assert.ok(owed(4), 'an agent\'s answer isn\'t Warwick\'s'); assert.match(owed(5), /couldn't be read/); assert.equal(owed(6), undefined);
+  assert.match(owed(3), /the board records a yes on a question on this card, 9 Jan 11:00: look/); assert.ok(owed(4), 'an agent does not decide the approval'); assert.match(owed(5), /couldn't be read/); assert.equal(owed(6), undefined);
   assert.match(lineOf(r, 'Waiting', 'bbbbbbbb'), /also waiting, from TST-6: "Shed job 6 dry it\?" \(https:\/\/\S+TST-6\)/, 'one line, and its own words are kept');
 });
 
 test('a card shares a question\'s line only while that question is owed, whichever of its cards the question is on', async () => {
   const wait = { id: 'c7', kind: 'blocked', title: 'Shed job 7', about: null, why: 'which lock?', who: 'Ann', since: '2030-01-09T10:00:00Z', card: 'TST-7', also: [{ card: 'TST-1' }], link: `${URL_}/TST/issues/TST-7` };
   const run = (body) => world({ needs: [ask('paint'), wait], over: { '/approvals/paint': { requestedByAgentId: ann }, '/approvals/paint/comments': [note(ann, body)] } }).run();
-  const still = await run('A thought'), over = await run('Already answered: yes');
+  const still = await run('A thought'), over = await run('No longer needed: it rained');
   assert.equal(partOf(still, 'Waiting').lines.length, 1); assert.match(lineOf(still, 'Waiting', 'paint'), /from TST-7 and TST-1: "Shed job 7 which lock\?"/);
   assert.match(lineOf(over, 'Waiting', 'job 7'), /TST-7/, 'its own question may not be the answered one'); assert.doesNotMatch(lineOf(over, 'Answered', 'paint'), /which lock/);
 });
@@ -132,13 +179,14 @@ test('a yes that still needs Warwick\'s hands stays owed, with what the card say
     '/issues/c1/approvals': said('approved'), '/issues/c1/comments': [note(ann, 'Before', '2030-01-09T10:00:00Z'), note(ann, 'Two presses left', '2030-01-10T07:00:00Z')], '/issues/c2/approvals': said('rejected'),
     '/issues/c3/approvals': said('approved'), '/issues/c3/comments': new Error('no'), '/issues/c4/approvals': said('approved'), '/issues/c4/comments': [note(ann, 'Hush note')],
     '/issues/c6/approvals': said('approved'), '/issues/c6/comments': [note(ann, 'Before', '2030-01-09T10:00:00Z')],
-    '/issues/c5/approvals': [{ id: 'paint', status: 'pending' }], '/approvals/paint': { requestedByAgentId: ann }, '/approvals/paint/comments': [note(ann, 'Already answered: yes')],
+    '/issues/c5/approvals': [{ id: 'paint', status: 'pending' }], '/approvals/paint': { requestedByAgentId: ann }, '/approvals/paint/comments': [note(ann, 'No longer needed: it rained')],
   };
   const r = await world({ over, needs: [wait(1), wait(2), wait(3), wait(4, { title: 'A CAP card needs you', why: 'aaaaaaaa hush' }), wait(5, { title: 'Shed job 5, paint' }), wait(6), ask('paint')] }).run(), owed = (n) => lineOf(r, 'Waiting', `job ${n}`);
-  assert.match(owed(1), /said yes in the Staple App, 9 Jan 11:00.*the card says: "On yes: Warwick turns the key" \| since then, Ann, 10 Jan 07:00: "Two presses left"/);
-  assert.equal(owed(2), undefined); assert.match(lineOf(r, 'Answered', 'job 2'), /rejected in the Staple App/); assert.doesNotMatch(owed(6), /since then/, 'nothing was'); assert.match(owed(3), /what was said since couldn't be read/);
-  assert.match(lineOf(r, 'Waiting', 'CAP'), /TST-4.*said yes/); assert.doesNotMatch(print(r, NOW), /hush/i);
-  assert.match(owed(5), /the question it names is answered \(below\), and the card still waits on Warwick/); assert.ok(lineOf(r, 'Answered', 'paint'));
+  assert.match(owed(1), /the board records a yes \(approved\), 9 Jan 11:00.*the card says: "On yes: Warwick turns the key" \| since then, Ann, 10 Jan 07:00: "Two presses left"/);
+  assert.equal(owed(2), undefined); assert.match(lineOf(r, 'Answered', 'job 2'), /the board records a no \(rejected\)/); assert.doesNotMatch(owed(6), /since then/, 'nothing was'); assert.match(owed(3), /what was said since couldn't be read/);
+  assert.doesNotMatch([owed(1), lineOf(r, 'Answered', 'job 2')].join('\n'), /Warwick said|Staple App/);
+  assert.match(lineOf(r, 'Waiting', 'CAP'), /TST-4.*records a yes/); assert.doesNotMatch(print(r, NOW), /hush/i);
+  assert.match(owed(5), /the asker marked the question it names as settled, and the card still waits on Warwick/); assert.ok(lineOf(r, 'Answered', 'paint'));
 });
 
 test('a card in review is with Warwick when Warwick holds or reviews it, and otherwise says whom it waits on', async () => {
@@ -170,6 +218,9 @@ test('a blocked card says who and why, or that it doesn\'t', async () => {
   assert.deepEqual(waitsOn({ ...c, blockedBy: [{ identifier: 'TST-8', status: 'todo' }, { identifier: 'TST-9', status: 'done' }] }, [], name), { who: null, why: 'waits for TST-8' });
   const r = await world({ blocked: [card(1), card(2)], needs: [{ ...ask('x', { kind: 'blocked', card: 'TST-2' }), id: 'c2' }] }).run();
   assert.match(lineOf(r, 'Blocked', 'TST-1'), /DOESN'T SAY on whom/); assert.equal(lineOf(r, 'Blocked', 'TST-2'), undefined, 'it is with the decisions');
+  // STA-436: its own question to Warwick is what it waits on, beside anything else it says.
+  const own = await world({ blocked: [card(1), card(3, { unblockDescriptor: { owner: { agentId: bob }, action: 'Bring the paint' } })], needs: [ask('x'), ask('y', { card: 'TST-9', also: [{ card: 'TST-3' }] })] }).run();
+  assert.match(lineOf(own, 'Blocked', 'TST-1'), /held by Ann \| a question on it waits on Warwick, above$/); assert.match(lineOf(own, 'Blocked', 'TST-3'), /waits on Bob: Bring the paint \| a question on it waits on Warwick, above$/);
 });
 
 test('every card in progress is named, each person\'s together, and whoever moved one last comes first', async () => {
@@ -239,6 +290,7 @@ function folders(t) {
   const put = (path, body) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), body); }, key = (token) => JSON.stringify({ token });
   put('Ann/staple-key.json', key('old-made-up')); put('Ann/claim-response.json', key('other-made-up')); put('Ann/staple/claim-response.json', key('good-made-up'));
   put('Bob/staple-key.json', '{ odd-made-up'); put('Bob/claim-response.json', key('old-made-up')); put('Cat/notes.md', 'no key'); put('Dan/staple-key.json', key('down-made-up')); put('Eve/staple-key.json', key('sick-made-up'));
+  put('Fay/paperclip-key.json', key('good-made-up')); put('Gus/staple-key.json', key('good-made-up')); put('Gus/paperclip-key.json', key('other-made-up')); put('Fay/shop/key.json', key('other-made-up'));
   const prefix = { 'good-made-up': 'STA', 'other-made-up': 'OTH' };
   const fetchImpl = async (u, { method, headers }) => {
     const token = headers.Authorization.slice(7), path = u.slice(URL_.length + 4); asked.push([method, token, path]);
@@ -253,8 +305,12 @@ test('--as finds that agent\'s own key, the first the board accepts for this com
   const { root, env, fetchImpl, asked } = folders(t), find = (me) => ownKey({ me, url: URL_, prefix: 'STA', env, fetchImpl });
   const says = (words) => (e) => words.test(e.message) && !/made-up|board\.example|\.json/.test(e.message) && !e.message.includes(root);
   assert.deepEqual(await find('Ann'), { keyFile: join(root, 'Ann', 'staple/claim-response.json'), name: 'Ann' }, 'past an old key and another company\'s');
+  assert.equal((await find('Fay')).keyFile, join(root, 'Fay', 'paperclip-key.json'), 'STA-499: a runner agent\'s key has its own file name');
+  asked.length = 0; await find('Gus'); assert.deepEqual([...new Set(asked.map(a => a[1]))], ['good-made-up'], 'and that name is the last one tried');
+  assert.equal((await ownKey({ me: 'Fay', url: URL_, prefix: 'OTH', names: ['shop/claim-response.json', 'shop/key.json'], env, fetchImpl })).keyFile, join(root, 'Fay', 'shop/key.json'), 'STA-436: a seat on another board, by its own file names');
   for (const me of ['Cat', 'Nobody']) await assert.rejects(find(me), says(new RegExp(`${me} has no board key.*Ask Mack`)));
   await assert.rejects(find('Bob'), says(/doesn't accept any key in Bob's own folder.*Mack/));
+  await assert.rejects(ownKey({ me: 'Ann', url: URL_, prefix: 'NEW', env, fetchImpl }), says(/^NEW cards belong to another company.*only for OTH and STA\. Nothing is wrong with Ann's key/), 'GH-435: a good key for another company is not a bad key');
   for (const me of ['Dan', 'Eve']) await assert.rejects(find(me), says(/didn't answer.*Try again/), 'a board that is down is not a missing key');
   assert.deepEqual([...new Set(asked.map(a => a[0]))], ['GET']); asked.length = 0;
   for (const bad of ['../Ann', 'Ann/staple', 'Ann\\staple', '..', 'Ann.old', 'C:', '', undefined]) await assert.rejects(find(bad), says(/letters, numbers and dashes only/), String(bad));

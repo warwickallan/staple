@@ -39,6 +39,7 @@ import { InteractionPreparationNotice } from "./InteractionPreparationNotice";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { PromptText } from "./PromptText";
+import { passBackSlot, type PassBackInteraction } from "./PassBack";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
@@ -156,6 +157,8 @@ interface IssueThreadInteractionCardProps {
   onCancelInteraction?: (
     interaction: AskUserQuestionsInteraction,
   ) => Promise<void> | void;
+  /** GH-504: send an agent's question back to it, with or without a reason. */
+  onPassBackInteraction?: PassBackInteraction;
   /** Render confirmation CTAs with the primary action rightmost (task-chat grammar). */
   primaryActionOnRight?: boolean;
   /** This decision is also rendered in another view (Needs You card + Review
@@ -4284,6 +4287,7 @@ export function IssueThreadInteractionCard({
   onRejectInteraction,
   onSubmitInteractionAnswers,
   onCancelInteraction,
+  onPassBackInteraction,
   primaryActionOnRight,
   shareReviseDraft = false,
   onSubmitInteractionVerdicts,
@@ -4612,7 +4616,7 @@ export function IssueThreadInteractionCard({
               key={JSON.stringify([interaction.id, currentUserId, interaction.status])}
               draftKey={interactionQuestionDraftKey(interaction, currentUserId)}
               questionView={questionView}
-              footerSlot={footerSlot}
+              footerSlot={footerSlot ?? passBackSlot(interaction, onPassBackInteraction)}
               interaction={interaction}
               compact={compactDecision}
               onSubmitInteractionAnswers={onSubmitInteractionAnswers}

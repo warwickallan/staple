@@ -4,6 +4,16 @@ One line each, newest first: what went wrong or nearly did, and what to do inste
 line here and names it under **Lesson** in the PR template (#18). Keep each line short, and link where it was learned.
 `node scripts/lessons-gap.mjs` lists merged PRs whose lesson isn't here yet; `--write` adds them.
 
+## 30 December 2026
+
+- **A dated checker change must be tested on both sides of the date, including tests whose default clock is already past it.** A test that listed Rook among names whose verdict never counts would fail after the Rook cutoff. *(GH-567.)*
+- **`programme.mjs status` must not walk leftover work folders for links.** Merge already does that walk before it removes anything. Status only needs the quick checks, then "finished and still here". *(GH-560.)*
+- **Two checks of the same handover must use the same rules.** Loose phrases anywhere in the text let a wrong page pass and a right one fail. Look for the exact headings, in order, each at the start of its own line. *(#564.)*
+- **A test that reads the gate log, or a 503 reason, must wait for that thing to be there.** The log is written behind the gate, and the reason is set on the next tick; a short wait or an immediate read fails by chance. *(#561.)*
+- **A board list read 100 cards at a time can repeat one card and miss another if the board moves between pages.** Keep each card once, read the whole list again when any id came back twice, and look again before making a card. *(#556.)*
+- **A card owned by a process agent must keep the status that was set.** Paperclip's display rule shows In progress only while it has a run; our chat agents are `adapter_type = process`, even when their record holds a command that does nothing. *(GH-555.)*
+- **On Windows, `git worktree remove` can unregister a folder and still leave junctions behind.** Unlink those leftovers without following them. Leave the folder if a link points outside it, or if any part of it cannot be read. *(GH-560.)*
+
 ## 25 December 2026: from the week's builds
 
 - **Before writing rules to fix one batch of faults, agree the pass mark and the number of tries.** Each new set of rules can fix some faults and make others. *(mabel#105 and mabel#141: the third try did worse than the second, and the agreed limit ended it there.)*

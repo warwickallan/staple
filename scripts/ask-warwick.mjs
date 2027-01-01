@@ -115,7 +115,7 @@ export function questionFrom(flags) {
 export function describe(q) {
   if (!q.question) return `${q.id}: asked by ${q.askedBy?.name ?? 'someone'} on a private card you can't open (${q.state})`;
   const lines = [`${q.id} on ${q.card}, asked by ${q.askedBy?.name ?? 'someone'}: ${q.question}`];
-  if (q.answer) lines.push(`  Answered by ${q.answer.by ?? 'Warwick'}${q.answer.through ? `, through ${q.answer.through},` : ''} at ${q.answer.at}: ${q.answer.words}`);
+  if (q.state === 'answered' && q.answer) lines.push(`  Answer recorded by the board at ${q.answer.at}${q.answer.by ? ` (display name: ${q.answer.by})` : ''}${q.answer.through ? `, through ${q.answer.through}` : ''}: ${q.answer.words}`);
   else if (q.passedBack) lines.push(`  Passed back at ${q.closedAt}: ${q.why}`);
   else if (q.state === 'closed') lines.push(`  Closed without an answer. ${q.why ?? ''}`.trimEnd());
   else lines.push(`  Open since ${q.askedAt}${q.neededBy ? `, needed by ${q.neededBy}` : ''}`);
@@ -133,12 +133,12 @@ export function messageFor(q) {
     const next = q.approval
       ? `Ask it again in new words: node scripts/ask-warwick.mjs again ${q.id} --title "..." --summary "..." --as <you>\nOr withdraw it: node scripts/ask-warwick.mjs withdraw ${q.id} "why" --as <you>`
       : `Ask it again in new words: node scripts/ask-warwick.mjs ask ... --again ${q.id}\nOr withdraw it: node scripts/ask-warwick.mjs withdraw ${q.id} "why" --as <you>`;
-    const told = `${handle(q)} Warwick passed your question on ${q.card} back to you. It isn't a yes or a no.`;
+    const told = `${handle(q)} the board shows your question on ${q.card} was passed back to you for revision.`;
     return q.private ? `${told} The card is private, so read it there.\n${next}` : `${told}\nYou asked: ${q.question}\n${q.why === NO_REASON ? NO_REASON : `The reason, word for word:\n${q.why}`}\n\n${next}`;
   }
   const finish = `When you've acted on it: node scripts/ask-warwick.mjs done ${q.id} "what you did" --as <you>`;
-  if (q.private) return `${handle(q)} your question on ${q.card} ${q.answer ? 'has been answered' : 'was closed without an answer'}. The card is private, so read it there.\n${finish}`;
-  if (q.answer) return `${handle(q)} ${q.answer.by ?? 'Warwick'} answered your question on ${q.card}${q.answer.through ? `, through ${q.answer.through}` : ''}.\nYou asked: ${q.question}\nThe answer, word for word:\n${q.answer.words}\n\n${finish}`;
+  if (q.private) return `${handle(q)} your question on ${q.card} ${q.state === 'answered' ? 'has been answered' : 'was closed without an answer'}. The card is private, so read it there.\n${finish}`;
+  if (q.state === 'answered' && q.answer) return `${handle(q)} the board recorded an answer to your question on ${q.card}${q.answer.by ? ` (display name: ${q.answer.by})` : ''}${q.answer.through ? `, through ${q.answer.through}` : ''}.\nYou asked: ${q.question}\nThe answer, word for word:\n${q.answer.words}\n\n${finish}`;
   return `${handle(q)} your question on ${q.card} was closed without an answer. ${q.why ?? ''}\nYou asked: ${q.question}\n${finish}`;
 }
 
@@ -173,8 +173,8 @@ export async function carry({ board, before, say, save = () => {}, apply = false
   }
   if (problems.length) { status.error = problems[0]; status.failures = (before?.failures ?? 0) + 1; }
   // Said once when it keeps failing, and once when it works again. If Buzz itself is down, --check still says so.
-  if (status.failures >= 3 && !status.failing) try { post(`@Marley answers from Warwick aren't being carried back: ${status.failures} passes in a row have failed. ${status.error}`); status.failing = true; } catch { /* said next pass */ }
-  if (!status.failures && status.failing) try { post('Answers from Warwick are being carried back again.'); status.failing = false; } catch { /* said next pass */ }
+  if (status.failures >= 3 && !status.failing) try { post(`@Marley board answers aren't being carried back: ${status.failures} passes in a row have failed. ${status.error}`); status.failing = true; } catch { /* said next pass */ }
+  if (!status.failures && status.failing) try { post('Board answers are being carried back again.'); status.failing = false; } catch { /* said next pass */ }
   if (apply) save(status);
   return status;
 }

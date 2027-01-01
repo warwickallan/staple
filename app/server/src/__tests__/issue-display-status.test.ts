@@ -23,7 +23,7 @@ describeEmbeddedPostgres("Execution-backed task presentation", () => {
   async function fixture() {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Monitoring");
     const agentId = randomUUID();
-    await ctx.db.insert(agents).values({ id: agentId, companyId: company.companyId, name: "Monitor owner", role: "engineer", status: "paused", adapterType: "process", adapterConfig: {} });
+    await ctx.db.insert(agents).values({ id: agentId, companyId: company.companyId, name: "Monitor owner", role: "engineer", status: "paused", adapterType: "hermes_gateway", adapterConfig: {} });
     const nextCheckAt = new Date(Date.now() + 60 * 60_000);
     const issueId = randomUUID();
     await ctx.db.insert(issues).values({
@@ -207,5 +207,92 @@ describeEmbeddedPostgres("Execution-backed task presentation", () => {
     await ctx.db.update(issueRecoveryActions).set({ evidence: { automaticRecovery: { replay: "allowed" } } }).where(eq(issueRecoveryActions.id, hold!.id));
     expect(await getExecutionBlocker(ctx.db, f.companyId, f.issueId)).toBeNull();
     expect((await displayStatus(f.issueId)).displayStatus).toBe("monitoring");
+  });
+
+  async function chatOwnedIssue(adapterConfig: Record<string, unknown> = { command: "/bin/true" }) {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Chat agents");
+    const agentId = randomUUID();
+    // Our chat agents are adapter_type process, whatever command the record holds.
+    await ctx.db.insert(agents).values({
+      id: agentId, companyId: company.companyId, name: "Chat worker", role: "engineer",
+      status: "idle", adapterType: "process", adapterConfig,
+    });
+    const issueId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: issueId, companyId: company.companyId, title: "Own chat work", status: "in_progress",
+      assigneeAgentId: agentId, createdByUserId: company.actor.userId,
+    });
+    return { ...company, agentId, issueId };
+  }
+
+  it("shows a card owned by a process agent as In progress in list, columns and filter", async () => {
+    const f = await chatOwnedIssue();
+    expect(await displayStatus(f.issueId)).toEqual({ status: "in_progress", displayStatus: "in_progress" });
+    const svc = issueService(ctx.db);
+    const listed = await svc.list(f.companyId, { displayStatus: "in_progress", listProjection: "index" });
+    expect(listed).toEqual([expect.objectContaining({ id: f.issueId, status: "in_progress", displayStatus: "in_progress" })]);
+    expect(await svc.list(f.companyId, { displayStatus: "todo" })).toEqual([]);
+    expect(await svc.count(f.companyId, { displayStatus: "in_progress" })).toBe(1);
+    expect(await svc.count(f.companyId, { status: "in_progress" })).toBe(1);
+    const app = routeApp(ctx.db, f.actor, issueRoutes);
+    expect((await request(app).get(`/api/issues/${f.issueId}`).expect(200)).body)
+      .toMatchObject({ status: "in_progress", displayStatus: "in_progress" });
+    const boardColumns = listed.reduce<Record<string, typeof listed>>((groups, row) => {
+      const key = row.displayStatus ?? row.status;
+      (groups[key] ??= []).push(row);
+      return groups;
+    }, {});
+    expect(boardColumns.in_progress).toEqual([expect.objectContaining({ id: f.issueId })]);
+    expect(boardColumns.todo).toBeUndefined();
+  });
+
+  it("shows In progress for a process agent whose command rings a bell and finishes", async () => {
+    const f = await chatOwnedIssue({ command: "node", args: ["ring-bell.mjs"] });
+    expect(await displayStatus(f.issueId)).toEqual({ status: "in_progress", displayStatus: "in_progress" });
+    expect(await issueService(ctx.db).count(f.companyId, { displayStatus: "in_progress" })).toBe(1);
+  });
+
+  it("keeps Paperclip-run agents on the existing idle, queued, blocked and review display", async () => {
+    const f = await fixture();
+    await ctx.db.update(issues).set({ monitorNextCheckAt: null, executionPolicy: null }).where(eq(issues.id, f.issueId));
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("todo");
+    const runId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, status: "queued" });
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("in_progress");
+    await ctx.db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("in_progress");
+    await ctx.db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    await ctx.db.insert(issueRecoveryActions).values({
+      companyId: f.companyId, sourceIssueId: f.issueId, kind: "source", ownerType: "board",
+      cause: "process_lost", fingerprint: randomUUID(), nextAction: "Inspect stopped run",
+    });
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("blocked");
+    await ctx.db.execute(sql`UPDATE issue_recovery_actions SET status = 'resolved' WHERE source_issue_id = ${f.issueId}`);
+    await ctx.db.update(issues).set({
+      executionState: { status: "pending", currentStageId: "review", currentStageType: "review", currentParticipant: { type: "user", userId: "reviewer" } },
+    }).where(eq(issues.id, f.issueId));
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("in_review");
+  });
+
+  it("keeps blocked and in-review cards of process agents as Blocked or In review", async () => {
+    const f = await chatOwnedIssue();
+    await ctx.db.insert(issueRecoveryActions).values({
+      companyId: f.companyId, sourceIssueId: f.issueId, kind: "source", ownerType: "board",
+      cause: "process_lost", fingerprint: randomUUID(), nextAction: "Inspect stopped run",
+    });
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("blocked");
+    await ctx.db.execute(sql`UPDATE issue_recovery_actions SET status = 'escalated' WHERE source_issue_id = ${f.issueId}`);
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("blocked");
+    await ctx.db.execute(sql`UPDATE issue_recovery_actions SET status = 'resolved' WHERE source_issue_id = ${f.issueId}`);
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("in_progress");
+    await ctx.db.update(issues).set({
+      executionState: { status: "pending", currentStageId: "review", currentStageType: "review", currentParticipant: { type: "user", userId: "reviewer" } },
+    }).where(eq(issues.id, f.issueId));
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("in_review");
+    await ctx.db.insert(issueThreadInteractions).values({
+      companyId: f.companyId, issueId: f.issueId, kind: "request_confirmation", addresseeUserId: f.actor.userId,
+      payload: { version: 1, prompt: "Authorize the connection" },
+    });
+    expect((await displayStatus(f.issueId)).displayStatus).toBe("in_review");
   });
 });

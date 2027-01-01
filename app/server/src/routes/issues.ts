@@ -32,7 +32,7 @@ import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../serv
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { withConversationReadState } from "../services/agent-chat-read-state.js";
-import { markIssueReadSchema } from "@paperclipai/shared";
+import { markIssueReadSchema, PASSED_BACK_NOTE_METADATA } from "@paperclipai/shared";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
@@ -2689,7 +2689,7 @@ async function tellAskerPassedBack(input: {
     const card = await issueService(db).getById(issue.id);
     // In an agent's own chat the question already shows it was passed back and why. A second message would read as a new instruction.
     if (card && !card.conversationAgentId) {
-      await issueService(db).addComment(issue.id, passedBackNote(question, null, reason), { userId: actor.actorId });
+      await issueService(db).addComment(issue.id, passedBackNote(question, null, reason), { userId: actor.actorId }, { metadata: PASSED_BACK_NOTE_METADATA });
     }
   } catch (err) {
     logger.warn({ err, issueId: issue.id, interactionId: interaction.id }, "failed to put a passed-back question on its card");
@@ -4308,6 +4308,21 @@ export function issueRoutes(
       decision.allowed &&
       decision.grant?.permissionKey === "tasks:write_without_run",
     );
+  }
+
+  /**
+   * A `process` seat works in its own chat, so it never has a run to show. If it
+   * may comment without one, it may attach proof wherever it may comment. Seats
+   * that Paperclip runs keep the run lock.
+   */
+  async function attachesLikeAComment(
+    req: Request,
+    issue: Parameters<typeof canAgentWriteWithoutRun>[1],
+  ) {
+    if (req.actor.type !== "agent" || !req.actor.agentId) return false;
+    if (!(await canAgentWriteWithoutRun(req, issue))) return false;
+    const agent = await agentsSvc.getById(req.actor.agentId);
+    return agent?.adapterType === "process";
   }
 
   async function assertCrossIssueInfluenceWithinRunCap(
@@ -6387,7 +6402,13 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean; allowWriteWithoutRun?: boolean } = {},
+    options: {
+      /** The route destroys something for good, so an idle card keeps it to its assignee. */
+      assigneeOnlyWhenIdle?: boolean;
+      /** The actor is removing words they wrote, whoever holds the card. */
+      ownWords?: boolean;
+      allowWriteWithoutRun?: boolean;
+    } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6449,6 +6470,7 @@ export function issueRoutes(
       return true;
     }
     if (issue.assigneeAgentId !== actorAgentId) {
+      if (options.ownWords) return true;
       if (
         await hasActiveCheckoutManagementOverride(
           actorAgentId,
@@ -6473,9 +6495,8 @@ export function issueRoutes(
           },
         );
       }
-      // Past the run lock the issue is idle, so only channels that have not
-      // adopted the default-open rule still refuse another agent's issue.
-      if (!options.allowVisibleIssueWrite) {
+      // Past the run lock the issue is idle, and every agent may write on it.
+      if (options.assigneeOnlyWhenIdle) {
         res.status(403).json({
           error: "Agent cannot mutate another agent's issue",
           details: {
@@ -12098,9 +12119,7 @@ export function issueRoutes(
       );
       if (!issue) return;
       if (
-        !(await assertAgentIssueMutationAllowed(req, res, issue, {
-          allowVisibleIssueWrite: true,
-        }))
+        !(await assertAgentIssueMutationAllowed(req, res, issue))
       )
         return;
       const keyParsed = issueDocumentKeySchema.safeParse(
@@ -13598,7 +13617,7 @@ export function issueRoutes(
       res.status(404).json({ error: "Issue not found" });
       return;
     }
-    if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    if (!(await assertAgentIssueMutationAllowed(req, res, issue, { assigneeOnlyWhenIdle: true }))) return;
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -15789,7 +15808,7 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true, allowWriteWithoutRun: true },
+        { allowWriteWithoutRun: true },
       );
       if (!issueMutationAccess) return;
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -18524,7 +18543,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!existing) return;
-    if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
+    if (!(await assertAgentIssueMutationAllowed(req, res, existing, { assigneeOnlyWhenIdle: true }))) return;
     const attachments = await svc.listAttachments(id);
 
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -19334,9 +19353,7 @@ export function issueRoutes(
       if (!issue) return;
       if (req.actor.type === "agent") {
         if (
-          !(await assertAgentIssueMutationAllowed(req, res, issue, {
-            allowVisibleIssueWrite: true,
-          }))
+          !(await assertAgentIssueMutationAllowed(req, res, issue))
         )
           return;
         const isLowTrustAllowedHumanInteraction =
@@ -20481,19 +20498,20 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!issue) return;
-    if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
 
     const comment = await svc.getComment(commentId);
+    const actor = getActorInfo(req);
+    const actorOwnsComment =
+      !!comment &&
+      comment.issueId === id &&
+      (actor.actorType === "agent"
+        ? comment.authorAgentId === actor.agentId
+        : comment.authorUserId === actor.actorId);
+    if (!(await assertAgentIssueMutationAllowed(req, res, issue, { ownWords: actorOwnsComment }))) return;
     if (!comment || comment.issueId !== id) {
       res.status(404).json({ error: "Comment not found" });
       return;
     }
-
-    const actor = getActorInfo(req);
-    const actorOwnsComment =
-      actor.actorType === "agent"
-        ? comment.authorAgentId === actor.agentId
-        : comment.authorUserId === actor.actorId;
     const deleteMode = req.query.mode === "cancel" ? "cancel" : "delete";
 
     const authoritativeQueueWake = issue.assigneeAgentId
@@ -21035,9 +21053,7 @@ export function issueRoutes(
         !crossIssueCommentOnlyGrant
       ) {
         if (
-          !(await assertAgentIssueMutationAllowed(req, res, issue, {
-            allowVisibleIssueWrite: true,
-          }))
+          !(await assertAgentIssueMutationAllowed(req, res, issue))
         )
           return;
       }
@@ -22119,7 +22135,9 @@ export function issueRoutes(
       if (issue.conversationAgentId && req.actor.type === "board" && req.actor.userId !== issue.conversationUserId) {
         throw forbidden("Only the conversation owner can upload attachments");
       }
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      if (await attachesLikeAComment(req, issue)) {
+        if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
+      } else if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -22368,7 +22386,7 @@ export function issueRoutes(
       res.status(404).json({ error: "Issue not found" });
       return;
     }
-    if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    if (!(await assertAgentIssueMutationAllowed(req, res, issue, { assigneeOnlyWhenIdle: true }))) return;
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 
