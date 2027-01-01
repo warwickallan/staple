@@ -1127,7 +1127,7 @@ export function rulesText() {
    and record it on the milestone, with a review of the whole release by a provider that built none of it.
    "programme.mjs release <N> <commit>"
    prints the request. It needs a direct yes from Warwick, GPT or Crumpet for that release and commit.
-   "programme.mjs may-release <commit>" reads the original answer in the Staple App or the decisions list.
+   "programme.mjs may-release <commit>" reads Warwick's answer in the Staple App or the decisions list, or GPT's or Crumpet's "Yes:" on the milestone.
    Both it and the live installer refuse when the real free space on the WSL disk's drive is less than a release needs
    (the live install, a copy of the live instance and a backup, measured, else ${DISK.releaseGb} GB) plus a ${DISK.marginGb} GB margin,
    and list what Mack's keep-list would remove, and what a clean-up must never remove because live reads it to start. Space reusable inside WSL is shown, never counted. They only read:
@@ -1560,6 +1560,11 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     if (!milestone) return say([`no open release ${command === 'release' ? `"${a}"` : `names commit ${sha}`}`]);
     // GH-278: a release never starts when the HP is too short of disk to survive it.
     const x = judgeRelease(gh, milestone, sha), problems = [...x.problems, ...disk()];
+    const showApproval = checked => {
+      for (const warning of checked?.warnings ?? []) console.log(warning);
+      if (checked?.source) console.log(`Go-live yes from ${checked.source}.`);
+      if (checked?.reason) console.log(`Go-live approval: ${checked.reason}.`);
+    };
     if (command === 'may-release') {
       if (problems.length) return say(problems);
       return approval(x.r, sha).then(({ source, reason, warnings = [] }) => {
@@ -1578,7 +1583,11 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
       console.log(`\nStaple App question (${question.kind})\n${question.title}\n${question.summary}`);
     }
     console.log('');
-    return say(problems, 'READY to ask for the go-live yes.');
+    if (x.r.commit !== sha) return say(problems, 'READY to ask for the go-live yes.');
+    return approval(x.r, sha, { optional: true }).then(checked => {
+      showApproval(checked);
+      return say(problems, checked ? 'Release readiness checks passed.' : 'READY to ask for the go-live yes.');
+    });
   }
   console.error(readFileSync(new URL(import.meta.url), 'utf8').split('\n').filter(l => l.startsWith('//   node')).map(l => l.slice(5)).join('\n'));
   return 2;

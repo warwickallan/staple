@@ -647,11 +647,11 @@ test('release and may-release check disk; only an original approval can authoriz
     const logs = [], real = console.log;
     console.log = m => logs.push(String(m));
     try {
-      const code = await main(args, gh, undefined, disk, undefined, undefined, null, undefined, undefined, (release, sha) => {
-        approvalChecks++;
+      const code = await main(args, gh, undefined, disk, undefined, undefined, null, undefined, undefined, (release, sha, options) => {
+        if (!options?.optional) approvalChecks++;
         assert.equal(release.number, 6);
         assert.equal(sha, head);
-        return approval();
+        return approval(options);
       });
       return { code, text: logs.join('\n') };
     } finally { console.log = real; }
@@ -671,8 +671,16 @@ test('release and may-release check disk; only an original approval can authoriz
   const pending = await run(['may-release', head], () => [], async () => ({ source: 'decision from Warwick', warnings: ['The matching App question is still open.'] }));
   assert.equal(pending.code, 0);
   assert.match(pending.text, /question is still open[\s\S]*ready, with a yes from decision from Warwick/);
-  const question = await run(['release', '6', head], () => []);
+  const question = await run(['release', '6', head], () => [], async options => {
+    assert.deepEqual(options, { optional: true });
+    return null;
+  });
   assert.match(question.text, new RegExp(`May Release 6 go live\\?\\nRelease 6, commit ${head}, goes on the live Staple board\\.`));
+  const answered = await run(['release', '6', head], () => [], async options => {
+    assert.deepEqual(options, { optional: true });
+    return { source: 'decision from Warwick' };
+  });
+  assert.match(answered.text, /Go-live yes from decision from Warwick/);
   assert.equal(approvalChecks, 3);
   assert.match(rulesText(), /real free space[\s\S]*plus a 3 GB margin[\s\S]*never counted/);
 });

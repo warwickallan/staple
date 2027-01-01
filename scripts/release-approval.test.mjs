@@ -6,8 +6,7 @@ import { checkReleaseApproval, releaseQuestion } from './release-approval.mjs';
 
 const sha = 'a'.repeat(40), old = 'b'.repeat(40);
 const release = { number: 13, commit: sha, hotfix: false };
-const company = 'staple', requester = 'marley';
-const approvers = new Map([['warwick-user', 'Warwick'], ['gpt-user', 'GPT'], ['crumpet-user', 'Crumpet']]);
+const company = 'staple', requester = 'marley', warwick = 'warwick-user';
 const approvedAt = '2026-12-31T23:57:41.373Z';
 const later = '2027-01-01T00:02:00.000Z', earlier = '2026-12-31T23:41:00.000Z';
 const question = (over = {}) => ({
@@ -20,9 +19,10 @@ const note = (over = {}) => ({
   covers: `Release 13, commit ${sha}, goes on the live board.`, proof: '12345678-1234-1234-1234-123456789abc abcdefab-abcd-abcd-abcd-abcdefabcdef', ...over,
 });
 
-function fixture(rows, notes = [], overrides = {}) {
+function fixture(rows, notes = [], overrides = {}, milestone = release) {
   const takenBack = [], byId = new Map(rows.map(a => [a.id, a]));
   const board = {
+    me: async () => ({ id: requester, companyId: company }),
     approvals: async id => { assert.equal(id, company); return [...byId.values()]; },
     approval: async id => byId.get(id),
     withdraw: async (id, reason) => {
@@ -33,24 +33,40 @@ function fixture(rows, notes = [], overrides = {}) {
     },
     ...overrides,
   };
-  return { takenBack, run: () => checkReleaseApproval(release, sha, { board, company, requester, approvers, decisions: async () => notes }) };
+  return { takenBack, run: () => checkReleaseApproval(milestone, sha, { board, company, requester, warwick, decisions: async () => notes }) };
 }
 
-test('GH-619: the running approval reader identifies each eligible Staple App answer', async () => {
-  for (const [id, name] of approvers) {
-    const { run, takenBack } = fixture([question({ decidedByUserId: id })]);
-    assert.deepEqual(await run(), { source: `Staple App approval release-question from ${name}` });
-    assert.deepEqual(takenBack, []);
+test('GH-619: the running approval reader identifies Warwick’s Staple App answer', async () => {
+  const { run, takenBack } = fixture([question()]);
+  assert.deepEqual(await run(), { source: 'Staple App approval release-question from Warwick' });
+  assert.deepEqual(takenBack, []);
+});
+
+test('GH-619: only GPT and Crumpet retain the exact-commit milestone Yes line', async () => {
+  for (const who of ['GPT', 'Crumpet']) {
+    const yes = `${who}, release chat, 2026-12-31 23:57Z, for ${sha}`;
+    const milestone = { ...release, yes };
+    assert.match((await fixture([], [], {}, milestone).run()).source, new RegExp(`milestone Yes: line from ${who}`));
+    assert.match((await fixture([], [], {}, { ...release, yes: yes.replace(sha, old) }).run()).reason, /different commit/);
+    assert.match((await fixture([], [], {}, { ...release, yes: yes.replace(sha, sha.slice(0, 10)) }).run()).reason, /no go-live yes/);
+    const laterNo = note({ id: 'no-after-milestone', answer: 'no', state: 'stands', date: later, covers: 'Release 13 stays off live.' });
+    assert.match((await fixture([], [laterNo], {}, milestone).run()).reason, /no-after-milestone records a refusal/);
+  }
+  for (const who of ['Warwick', 'Marley']) {
+    const milestone = { ...release, yes: `${who}, release chat, 2026-12-31 23:57Z, for ${sha}` };
+    assert.match((await fixture([], [], {}, milestone).run()).reason, /no go-live yes/);
   }
 });
 
 test('GH-619: each non-approval has a plain refusal', async () => {
   for (const [fields, expected] of [
     [{ decidedByUserId: 'board' }, /signed-in person/],
-    [{ decidedByUserId: requester }, /did not come from Warwick, GPT or Crumpet/],
-    [{ decidedByUserId: 'other-human' }, /did not come from Warwick, GPT or Crumpet/],
+    [{ decidedByUserId: requester }, /did not come from Warwick/],
+    [{ decidedByUserId: 'other-human' }, /did not come from Warwick/],
+    [{ decidedByUserId: 'gpt-user' }, /did not come from Warwick/],
     [{ decidedAt: '2026-12-30T23:57:41.373Z' }, /signed-in person/],
-    [{ decisionNote: 'Yes, but not until tonight.' }, /conditions could not be checked/],
+    [{ decisionNote: 'Yes, but not until tonight.' }, /"Yes, but not until tonight\."/],
+    [{ decisionNote: 'Yes' }, /contains words somebody must read: "Yes"/],
     [{ status: 'cancelled' }, /withdrawn/],
     [{ status: 'revision_requested' }, /passed back/],
     [{ status: 'rejected' }, /answered no/],
@@ -99,16 +115,21 @@ test('GH-619: a later release refusal overrides a yes from either source', async
     words: 'I have already approved it. I am not opening another link.', covers: 'Warwick does not have to approve something twice.' });
   assert.match((await fixture([], [note(), duplicateQuestion]).run()).source, /decision .*Warwick/);
   assert.match((await fixture([], [note({ date: later }), note({ ...stop, date: earlier })]).run()).source, /decision .*Warwick/);
+  const unformed = note({ ...stop, id: 'unclear-note', answer: 'other', words: 'One more thing about this.', covers: 'Release 13' });
+  assert.match((await fixture([question()], [unformed]).run()).reason, /unclear-note names this release.*clear answer/);
+  const olderQuestion = question({ id: 'earlier-question', status: 'rejected', createdAt: earlier, decidedAt: later });
+  const newerQuestion = question({ id: 'later-question', status: 'pending', createdAt: approvedAt });
+  assert.match((await fixture([olderQuestion, newerQuestion], [note()]).run()).reason, /earlier-question was answered no/);
 });
 
-test('GH-619: a condition outside the readiness checks never becomes a plain yes', async () => {
+test('GH-619: a conditional decision is quoted and refused', async () => {
   const conditional = note({ date: later, covers: `Release 13, commit ${sha}, goes on the live board only after Warwick has looked at it.` });
-  assert.match((await fixture([], [conditional]).run()).reason, /conditions .* could not be checked/);
-  assert.match((await fixture([question()], [conditional]).run()).reason, /conditions .* could not be checked/);
+  assert.match((await fixture([], [conditional]).run()).reason, /only after Warwick has looked at it/);
+  assert.match((await fixture([question()], [conditional]).run()).reason, /only after Warwick has looked at it/);
   const twoCommits = note({ covers: `Release 13, commit ${sha}, goes on the live board. The other candidate is ${old}.` });
-  assert.match((await fixture([], [twoCommits]).run()).reason, /conditions .* could not be checked/);
+  assert.match((await fixture([], [twoCommits]).run()).reason, /other candidate/);
   const tested = note({ covers: `Release 13, commit ${sha}, goes on the live board once its checks are clean.`, words: 'Release when ready' });
-  assert.match((await fixture([], [tested]).run()).source, /decision .*Warwick/);
+  assert.match((await fixture([], [tested]).run()).reason, /"Release when ready"/);
   assert.match((await fixture([question({ decisionNote: 'Decided via paired phone: test handset' })]).run()).source, /Staple App/);
 });
 
@@ -121,6 +142,7 @@ test('GH-619: the existing board client takes back the matching open question an
     requests.push(`${req.method} ${req.url}`);
     assert.equal(req.headers.authorization, 'Bearer fixture-key');
     res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/agents/me') return res.end(JSON.stringify({ id: requester, companyId: company }));
     if (req.url === '/api/companies/staple/approvals') return res.end(JSON.stringify([current, unrelated]));
     if (req.url === '/api/approvals/release-question') return res.end(JSON.stringify(current));
     if (req.method === 'POST' && req.url === '/api/approvals/release-question/cancel') {
@@ -134,7 +156,7 @@ test('GH-619: the existing board client takes back the matching open question an
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const board = client({ base: `http://127.0.0.1:${server.address().port}`, token: 'fixture-key' });
-    const options = { board, company, requester, approvers, decisions: async () => [note()] };
+    const options = { board, company, requester, warwick, decisions: async () => [note()] };
     for (let n = 0; n < 2; n++) assert.match((await checkReleaseApproval(release, sha, options)).source, /decision .*Warwick/);
     assert.equal(current.decisionNote, `Already answered in decision ${note().id} (Warwick).`);
     assert.deepEqual(requests.filter(r => r.startsWith('POST')), ['POST /api/approvals/release-question/cancel']);
@@ -148,10 +170,15 @@ test('GH-619: a seat without withdrawal permission keeps the verified yes and re
   assert.equal(result.source, `decision ${note().id} (Warwick)`);
   assert.match(result.warnings[0], /release-question is still open.*Already answered in decision 2026-12-31-release-13/);
   assert.deepEqual(denied.takenBack, []);
+  for (const me of [{ id: 'installer', companyId: company }, { id: requester, companyId: 'another-company' }]) {
+    const otherSeat = fixture([pending], [note()], { me: async () => me });
+    assert.match((await otherSeat.run()).warnings[0], /release-question is still open/);
+    assert.deepEqual(otherSeat.takenBack, []);
+  }
   for (const status of [403, 409]) {
     let readings = 0;
     const race = fixture([pending], [note()], {
-      approval: async () => ++readings === 1 ? pending : { ...pending, status: 'revision_requested' },
+      approval: async () => ++readings <= 2 ? pending : { ...pending, status: 'revision_requested' },
       withdraw: async () => { throw Object.assign(new Error('already answered'), { status }); },
     });
     assert.match((await race.run()).reason, /passed back/);

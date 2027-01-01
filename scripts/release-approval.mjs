@@ -1,6 +1,6 @@
-// A release uses the original board answer or a decision from the existing register.
+// Warwick's yes comes from the board or the register. The milestone still records a yes from GPT or Crumpet.
 import { pathToFileURL } from 'node:url';
-import { client, judge, settings } from './ask-a-person.mjs';
+import { client, hideKeys, judge, settings } from './ask-a-person.mjs';
 
 const COMMIT = /^[0-9a-f]{40}$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -12,46 +12,61 @@ const SUBJECT = '(Release|Hot fix) (\\d+)';
 const TITLE = new RegExp(`^May ${SUBJECT} go live\\?$`);
 const SCOPE = new RegExp(`^${SUBJECT}, commit ([0-9a-f]{40}), (?:with Release \\d+ inside it, )?goes on (?:the )?live\\b`);
 const BOARD_SCOPE = new RegExp(`^${SUBJECT}, commit ([0-9a-f]{40}), goes on the live Staple board\\.(?:\\r?\\n|$)`);
-const ELSEWHERE = 'Already answered in decision ';
+const ELSEWHERE = /^Already answered in (?:decision |the milestone Yes: line from (?:GPT|Crumpet)\b)/;
+const MILESTONE_YES = /^(GPT|Crumpet), (.+), (\d{4}-\d{2}-\d{2} \d{2}:\d{2}Z), for ([0-9a-f]{40})$/;
 const CONDITION = /\b(?:only|except|unless|provided|subject to|once|when|if|until|after|before|pending|not yet|tomorrow)\b/i;
 const RELEASE_STOP = /\b(?:(?:hold|stop|pause|defer|postpone|cancel|withdraw|revoke)\b[^.\n]*\b(?:release|hot fix|go live)|(?:not|never|don['’]t)\s+(?:go live|release|deploy))\b/i;
+const ABOUT_ASKING = /\b(?:approval links?|approv(?:e|ed) (?:something twice|it twice)|ask(?:ing)? (?:Warwick )?again|answer twice)\b/i;
 const refuse = reason => ({ reason });
 const sameRelease = (m, release) => m?.[1].toLowerCase() === (release.hotfix ? 'hot fix' : 'release') && Number(m[2]) === release.number;
+const quote = words => JSON.stringify(hideKeys([words]).texts[0].slice(0, 240));
 
 export function releaseQuestion(release, sha) {
   const name = `${release.hotfix ? 'Hot fix' : 'Release'} ${release.number}`;
   return { kind: 'release', title: `May ${name} go live?`, summary: `${name}, commit ${sha}, goes on the live Staple board.` };
 }
 
-function fromBoard(answer, asked, approvers) {
+function fromBoard(answer, asked, warwick) {
   const result = judge(answer, asked);
   if (!result) return refuse('the Staple App question is still waiting for an answer');
   if (result.answer === 'passed_back') return refuse('the Staple App question was passed back');
   if (result.answer === 'rejected') return refuse('the Staple App question was answered no');
   if (result.answer !== 'approved') return refuse(result.reason);
-  const approver = approvers.get(answer.decidedByUserId);
-  if (!approver) return refuse('the Staple App answer did not come from Warwick, GPT or Crumpet');
+  if (answer.decidedByUserId !== warwick) return refuse('the Staple App answer did not come from Warwick');
   const note = answer.decisionNote?.trim() ?? '';
-  if (note && !/^(?:(?:yes|approved)[.!]?|Decided via paired phone: [^\r\n]+)$/i.test(note)) {
-    return refuse('the Staple App yes has a note whose conditions could not be checked');
+  if (note && (!/^Decided via paired phone: [^\r\n]+$/.test(note) || note.includes(' [via paired phone: '))) {
+    return refuse(`the Staple App yes contains words somebody must read: ${quote(note)}`);
   }
-  return { source: `Staple App approval ${asked.id} from ${approver}` };
+  return { source: `Staple App approval ${asked.id} from Warwick` };
 }
 
-function namesRelease(note, release) {
-  const scope = `${note.words ?? ''}\n${note.covers ?? ''}`;
-  const subjects = `${note.question ?? ''}\n${scope}`.matchAll(new RegExp(`\\b${SUBJECT}\\b`, 'gi'));
-  return [...subjects].some(m => sameRelease(m, release)) && (note.kind === 'go live' || RELEASE_STOP.test(scope));
+function milestoneYes(release, sha) {
+  const line = MILESTONE_YES.exec(release.yes ?? '');
+  if (!line) return null;
+  const [, who, where, when, commit] = line;
+  if (commit !== sha) return refuse(`the milestone yes from ${who} was for a different commit`);
+  if (/\b(?:only after|not until|unless|provided|subject to)\b/i.test(where)) return refuse(`the milestone yes contains a condition: ${quote(where)}`);
+  const at = Date.parse(when.replace(' ', 'T'));
+  if (!Number.isFinite(at)) return refuse(`the milestone yes from ${who} has no usable time`);
+  return { source: `the milestone Yes: line from ${who} at ${when}`, at };
 }
 
-function uncheckedCondition(note) {
-  // Both the test-copy pass and the ordinary readiness checks run before any yes is used.
-  const words = (note.words ?? '').replace(/^release when ready[.!]?$/i, 'release');
-  const covers = note.covers.replace(/\bonce its checks are clean\b/i, '');
-  return CONDITION.test(`${words}\n${covers}`) || new Set(covers.match(/\b[0-9a-f]{40}\b/gi)).size > 1;
+function decisionScope(note, release) {
+  const body = `${note.words ?? ''}\n${note.covers ?? ''}`;
+  const subjects = `${note.question ?? ''}\n${body}`.matchAll(new RegExp(`\\b${SUBJECT}\\b`, 'gi'));
+  if (![...subjects].some(m => sameRelease(m, release))) return null;
+  if (note.kind === 'go live' || RELEASE_STOP.test(body)) return 'release';
+  if (ABOUT_ASKING.test(body)) return null;
+  return 'unclear';
 }
 
-function fromDecisions(notes, release, sha, appYes) {
+function conditionOf(note) {
+  if (CONDITION.test(note.words ?? '')) return note.words;
+  if (CONDITION.test(note.covers) || new Set(note.covers.match(/\b[0-9a-f]{40}\b/gi)).size > 1) return note.covers;
+  return null;
+}
+
+function chooseApproval(notes, release, sha, appYes, legacyYes, appRefusals) {
   const active = notes.filter(n => !/^(?:replaced by|ended)\b/.test(n.state));
   const scoped = active.filter(n => n.kind === 'go live' && n.state === 'for that one time' && !n.partly?.length)
     .map(n => [n, SCOPE.exec(n.covers)]).filter(([, scope]) => scope);
@@ -60,31 +75,42 @@ function fromDecisions(notes, release, sha, appYes) {
   // A copied App resolution must still be read on the board, where its current status can be checked.
   const verified = exact.map(([n]) => n).filter(n => n.answer === 'yes' && (MESSAGE.test(n.proof) || GPT.test(n.proof)));
   const hasTime = n => !DAY.test(n.date) && Number.isFinite(Date.parse(n.date));
-  const unconditional = verified.filter(n => hasTime(n) && !uncheckedCondition(n));
+  const unconditional = verified.filter(n => hasTime(n) && !conditionOf(n));
   const [latest] = unconditional.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
-  const newestYes = Math.max(appYes?.at ?? -Infinity, latest ? Date.parse(latest.date) : -Infinity);
+  const listedYes = latest && { source: `decision ${latest.id} (${GPT.test(latest.proof) ? 'Warwick, recorded by GPT' : 'Warwick'})`, at: Date.parse(latest.date) };
+  const [winner] = [appYes, listedYes, legacyYes].filter(yes => yes?.source).sort((a, b) => b.at - a.at);
+  const newestYes = winner?.at ?? -Infinity;
   const couldBeAtOrAfter = n => {
     const at = Date.parse(n.date);
     return !Number.isFinite(at) || (DAY.test(n.date) ? at + 86_400_000 > newestYes : at >= newestYes);
   };
-  const no = active.find(n => n.answer === 'no' && namesRelease(n, release) && couldBeAtOrAfter(n));
-  if (no) {
-    const reason = Date.parse(no.date) >= newestYes ? 'the decisions list records a refusal for this release'
-      : 'the decisions list records a refusal for this release but does not say which came last';
-    return { reason, blocks: true };
+  const appNo = appRefusals.find(couldBeAtOrAfter);
+  if (appNo) return { reason: `the Staple App question ${appNo.id} was answered no`, blocks: true };
+  for (const note of active.filter(couldBeAtOrAfter)) {
+    const scope = decisionScope(note, release);
+    if (scope === 'release' && note.answer === 'no') {
+      const timing = Date.parse(note.date) >= newestYes ? '' : ' and does not say which came last';
+      return { reason: `decision ${note.id} records a refusal for this release${timing}`, blocks: true };
+    }
+    if (scope === 'unclear' || (scope === 'release' && note.answer === 'other')) {
+      return { reason: `decision ${note.id} names this release but does not give a clear answer about going live`, blocks: true };
+    }
   }
-  if (verified.some(n => couldBeAtOrAfter(n) && (!hasTime(n) || uncheckedCondition(n)))) {
-    return { reason: 'the decision has conditions or timing that could not be checked', blocks: true };
+  const uncertain = verified.find(n => couldBeAtOrAfter(n) && (!hasTime(n) || conditionOf(n)));
+  if (uncertain) {
+    const condition = conditionOf(uncertain);
+    const detail = condition ? `contains words somebody must read: ${quote(condition)}` : 'has no usable time';
+    return { reason: `decision ${uncertain.id} ${detail}`, blocks: true };
   }
-  if (appYes && appYes.at === newestYes) return { source: appYes.source, app: true };
-  if (latest) return { source: `decision ${latest.id} (${GPT.test(latest.proof) ? 'Warwick, recorded by GPT' : 'Warwick'})` };
+  if (winner) return winner === appYes ? { source: winner.source, app: true } : { source: winner.source };
+  if (legacyYes?.reason) return legacyYes;
   if (exact.length) return refuse('the decisions list has no verified direct yes for this release');
   if (scoped.some(([, scope]) => sameRelease(scope, release))) return refuse('the decision was for a different commit');
   if (scoped.some(([, scope]) => scope[3] === sha)) return refuse('the decision was for a different release');
   return refuse('there is no go-live yes for this release and commit');
 }
 
-export async function checkReleaseApproval(release, sha, { board, company, requester, approvers, decisions }) {
+export async function checkReleaseApproval(release, sha, { board, company, requester, warwick, decisions }) {
   if (!COMMIT.test(sha) || release.commit !== sha) return refuse('this release names a different commit');
   const listed = await board.approvals(company);
   if (!Array.isArray(listed)) throw new Error('the board gave no list of questions');
@@ -99,45 +125,60 @@ export async function checkReleaseApproval(release, sha, { board, company, reque
   const answer = latest && await board.approval(latest.id);
   let appYes;
   if (answer?.status === 'approved') {
-    const result = fromBoard(answer, latest, approvers);
+    const result = fromBoard(answer, latest, warwick);
     if (result.reason) return result;
     appYes = { source: result.source, at: Date.parse(answer.decidedAt) };
-  } else if (latest && !['pending', 'cancelled'].includes(answer?.status)) return fromBoard(answer, latest, approvers);
-  if (answer?.status === 'cancelled' && !answer.decisionNote?.startsWith(ELSEWHERE)) return fromBoard(answer, latest, approvers);
-  const decision = fromDecisions(await decisions(), release, sha, appYes);
+  } else if (latest && !['pending', 'cancelled'].includes(answer?.status)) return fromBoard(answer, latest, warwick);
+  if (answer?.status === 'cancelled' && !ELSEWHERE.test(answer.decisionNote ?? '')) return fromBoard(answer, latest, warwick);
+  const appRefusals = [];
+  for (const asked of matches.filter(a => a !== latest && a.status === 'rejected')) {
+    const oldAnswer = await board.approval(asked.id);
+    const result = judge(oldAnswer, asked);
+    if (result?.answer !== 'rejected') return refuse('the board changed an earlier refusal while checking this release');
+    appRefusals.push({ id: asked.id, date: oldAnswer.decidedAt });
+  }
+  const decision = chooseApproval(await decisions(), release, sha, appYes, milestoneYes(release, sha), appRefusals);
   if (decision.blocks) return refuse(decision.reason);
   if (decision.app) return { source: decision.source };
   const reason = `Already answered in ${decision.source}.`;
-  if (answer?.status === 'cancelled' && (decision.reason || answer.decisionNote !== reason)) return fromBoard(answer, latest, approvers);
+  if (answer?.status === 'cancelled' && (decision.reason || answer.decisionNote !== reason)) return fromBoard(answer, latest, warwick);
   if (decision.reason) {
-    if (latest) return fromBoard(answer, latest, approvers);
+    if (latest) return fromBoard(answer, latest, warwick);
     if (target.length) return refuse('the Staple App question was for a different commit');
     if (questions.some(a => BOARD_SCOPE.exec(a.payload.summary ?? '')?.[3] === sha)) return refuse('the Staple App question was for a different release');
     return decision;
   }
   const warnings = [];
-  for (const asked of matches.filter(a => a.status === 'pending')) {
-    const current = asked === latest ? answer : await board.approval(asked.id);
+  const pending = matches.filter(a => a.status === 'pending');
+  const me = pending.length ? await board.me().catch(() => null) : null;
+  const canWithdraw = me?.id === requester && me?.companyId === company;
+  for (const asked of pending) {
+    const current = await board.approval(asked.id);
     if (current?.status !== 'pending') {
       if (current?.status === 'cancelled' && current.decisionNote === reason) continue;
-      const result = fromBoard(current, asked, approvers);
+      const result = fromBoard(current, asked, warwick);
       if (result.reason) return result;
       continue;
     }
     const result = judge(current, asked);
     if (result) return refuse(result.reason);
+    const notice = `Staple App question ${asked.id} is still open. The asker can withdraw it. ${reason}`;
+    if (!canWithdraw) { warnings.push(notice); continue; }
     let withdrawn;
     try {
       withdrawn = await board.withdraw(asked.id, reason);
-    } catch (error) {
-      if (![403, 409].includes(error.status)) return refuse(`the open Staple App question could not be withdrawn (${error.message})`);
+    } catch {
       withdrawn = await board.approval(asked.id);
-      if (error.status === 403 && withdrawn?.status === 'pending' && !judge(withdrawn, asked)) {
-        warnings.push(`Staple App question ${asked.id} is still open. Only the asker or an authorized board user can withdraw it. ${reason}`);
-        continue;
-      }
     }
-    if (withdrawn?.status !== 'cancelled' || withdrawn.decisionNote !== reason) return fromBoard(withdrawn, asked, approvers);
+    if (withdrawn?.status === 'pending' && !judge(withdrawn, asked)) {
+      warnings.push(notice);
+      continue;
+    }
+    if (withdrawn?.status !== 'cancelled' || withdrawn.decisionNote !== reason) {
+      const updated = fromBoard(withdrawn, asked, warwick);
+      if (updated.reason) return updated;
+      continue;
+    }
     // Check the board did not return another or changed question in the withdrawal reply.
     const checked = judge({ ...withdrawn, status: 'pending' }, asked);
     if (checked) return refuse(checked.reason);
@@ -145,13 +186,13 @@ export async function checkReleaseApproval(release, sha, { board, company, reque
   return warnings.length ? { ...decision, warnings } : decision;
 }
 
-export async function readReleaseApproval(release, sha, env = process.env) {
-  const company = env.STAPLE_RELEASE_COMPANY_ID, requester = env.STAPLE_RELEASE_REQUESTER_ID;
-  const approvers = new Map([['Warwick', env.STAPLE_RELEASE_WARWICK_ID], ['GPT', env.STAPLE_RELEASE_GPT_ID], ['Crumpet', env.STAPLE_RELEASE_CRUMPET_ID]]
-    .filter(([, id]) => id).map(([name, id]) => [id, name]));
-  if (!company || !requester || !env.STAPLE_RELEASE_WARWICK_ID) throw new Error('set the Staple company, release requester and Warwick user IDs before checking a release');
-  const board = client(settings({ STAPLE_URL: env.STAPLE_INSTALL_BASE || env.STAPLE_URL,
-    STAPLE_ASK_KEY_FILE: env.STAPLE_RELEASE_BOARD_KEY_FILE || env.STAPLE_ASK_KEY_FILE }));
+export async function readReleaseApproval(release, sha, { optional = false, env = process.env } = {}) {
+  const company = env.STAPLE_RELEASE_COMPANY_ID, requester = env.STAPLE_RELEASE_REQUESTER_ID, warwick = env.STAPLE_RELEASE_WARWICK_ID;
+  const keyFile = env.STAPLE_RELEASE_BOARD_KEY_FILE || env.STAPLE_ASK_KEY_FILE;
+  const url = env.STAPLE_INSTALL_BASE || env.STAPLE_URL;
+  if (optional && (!company || !requester || !warwick || !keyFile || !url)) return null;
+  if (!company || !requester || !warwick) throw new Error('set the Staple company, release requester and Warwick user IDs before checking a release');
+  const board = client(settings({ STAPLE_URL: url, STAPLE_ASK_KEY_FILE: keyFile }));
   const drive = process.platform === 'win32' ? 'C:' : '/mnt/c';
   const decisions = async () => {
     try {
@@ -161,5 +202,5 @@ export async function readReleaseApproval(release, sha, env = process.env) {
       throw new Error('the existing decisions list could not be read');
     }
   };
-  return checkReleaseApproval(release, sha, { board, company, requester, approvers, decisions });
+  return checkReleaseApproval(release, sha, { board, company, requester, warwick, decisions });
 }
