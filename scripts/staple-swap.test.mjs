@@ -5,7 +5,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, readTar, switchOver, words } from './staple-swap.mjs';
+import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, readTar, switchOver, words, liveNeeds } from './staple-swap.mjs';
 import { routeOf } from './programme.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
@@ -167,7 +167,6 @@ test('back goes ahead when the board is down or its card calls fail; swap does n
   assert.equal(await checkedBefore('swap', async () => 'fine'), null);
 });
 
-
 test('the rule calls nothing quick that this install cannot put in, for every file in the app', () => {
   const issue = { number: 9, state: 'open', labels: [{ name: 'type:feature' }, { name: 'risk:normal' }], body: '' };
   const files = execFileSync('git', ['ls-files', 'app'], { cwd: join(fileURLToPath(import.meta.url), '..', '..'), encoding: 'utf8', maxBuffer: 1e8 }).split('\n').filter(Boolean);
@@ -181,4 +180,16 @@ test('the rule calls nothing quick that this install cannot put in, for every fi
   const helper = ['app/server/src/a.ts', 'app/server/src/__tests__/helpers/x.ts'];
   assert.equal(routeOf({ files: helper, issue }).route, 'quick');
   assert.ok(builtFrom(list(...helper), OLD, SHA).built.size);
+});
+
+test('live needs its own key, token and, to go back, the owner\'s yes; a test copy needs none of it', () => {
+  const live = { live: true, home: '/home/paperclip', port: '3100', keyFile: 'k', token: 't' };
+  assert.equal(liveNeeds({ command: 'swap', live: false, home: '/x', port: '3200' }), null);
+  assert.equal(liveNeeds({ ...live, command: 'swap' }), null);
+  assert.throws(() => liveNeeds({ ...live, command: 'swap', port: '3200' }), /not by another/);
+  assert.throws(() => liveNeeds({ ...live, command: 'swap', home: '/home/staple-test' }), /not by another/);
+  assert.throws(() => liveNeeds({ ...live, command: 'swap', keyFile: undefined }), /--key-file/);
+  assert.throws(() => liveNeeds({ ...live, command: 'swap', token: '' }), /GitHub token/);
+  assert.throws(() => liveNeeds({ ...live, command: 'back' }), /owner's yes/);
+  assert.equal(liveNeeds({ ...live, command: 'back', token: '', ownerYes: ' "put it back", Mack chat, 02:00Z ' }), '"put it back", Mack chat, 02:00Z');
 });

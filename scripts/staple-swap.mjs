@@ -2,8 +2,9 @@
 // STA-562: put a new build on by writing only the files that differ, next to the running version.
 // The new folder is a hard-linked copy of the running one, so it costs almost no disk and the old version is never
 // written to. Anything that needs the full installer (packages, dependencies, migrations) is refused before any change.
-// Test copy only for now: port 3100 is refused until the question on the card is answered.
-//   node staple-swap.mjs swap --artifact <dir> --sha <40 hex> --sources <file> --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] (--key-file <file> | --login-file <file>) [--dry-run]
+// Live: only when programme.mjs may-go-live says yes (it refuses until the route is switched on), with a seat key and a
+// read-only GitHub token; `back` on live needs the owner's yes for that time (--owner-yes "<words, where, when>").
+//   node staple-swap.mjs swap --artifact <dir> --sha <40 hex> --sources <file> --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] (--key-file <file> | --login-file <file>) [--gh-token-stdin] [--dry-run]
 //   node staple-swap.mjs back --home <dir> --port <n> --start <sh> --stop <sh> [--plugin-dir <dir>] (--key-file <file> | --login-file <file>)
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -292,16 +293,36 @@ export async function switchOver({ use, start, check, record, previous, target }
 const run = script => execFileSync(script, [], { stdio: 'ignore' });
 const freeBytes = path => { const s = statfsSync(path); return s.bavail * s.bsize; };
 
+/**
+ * What live needs on top of a test copy. Anything missing throws, before anything is read or touched. Returns the
+ * words to keep with a `back`, or null.
+ */
+export function liveNeeds({ command, live, home, port, keyFile, token, ownerYes }, liveHome = '/home/paperclip') {
+  if (!live) return null;
+  assert.ok(Number(port) === 3100 && resolve(home) === resolve(liveHome), `this is live by one sign and not by another: live is ${liveHome} on port 3100, so check --home and --port`);
+  assert.ok(keyFile, 'live is tried signed in with an agent seat key: use --key-file');
+  if (command === 'swap') {
+    assert.ok(token, 'live needs a short-lived read-only GitHub token for the rule: give it on stdin with --gh-token-stdin');
+    return null;
+  }
+  assert.ok(ownerYes && ownerYes.trim().length >= 10, 'going back on live puts an older version on and needs the owner\'s yes for this time: --owner-yes "<the words, where, when>"');
+  return ownerYes.trim();
+}
+
 async function main() {
   const { values: o, positionals: [command] } = parseArgs({ allowPositionals: true, options: {
     artifact: { type: 'string' }, sha: { type: 'string' }, sources: { type: 'string' }, home: { type: 'string' }, port: { type: 'string' },
     start: { type: 'string' }, stop: { type: 'string' }, 'key-file': { type: 'string' }, 'login-file': { type: 'string' }, 'plugin-dir': { type: 'string' }, 'dry-run': { type: 'boolean' },
+    'gh-token-stdin': { type: 'boolean' }, 'owner-yes': { type: 'string' },
   } });
   assert.ok(command === 'swap' || command === 'back', 'say swap or back');
   for (const name of ['home', 'port', 'start', 'stop']) assert.ok(o[name], `--${name} is needed`);
   assert.equal(resolve(o.home), process.env.HOME, 'run as the owner of --home');
   const live = isLive(o);
-  assert.ok(/^\d+$/.test(o.port) && !live, 'test copy only: this is live, by its port, its home folder or the port in its settings, and live is not switched on (STA-562)');
+  assert.ok(/^\d+$/.test(o.port), '--port is a number');
+  if (o['gh-token-stdin']) process.env.STAPLE_GH_TOKEN = readFileSync(0, 'utf8').split('\n')[0].trim();
+  const yes = liveNeeds({ command, live, home: o.home, port: o.port, keyFile: o['key-file'], token: process.env.STAPLE_GH_TOKEN, ownerYes: o['owner-yes'] });
+  if (yes) console.log(`going back on live on this yes: ${yes}`);
   assert.ok(Boolean(o['key-file']) !== Boolean(o['login-file']), 'give one of --key-file or --login-file, to try the pages signed in');
   assert.ok(!o['login-file'] || Number(o.port) === 3200, 'a password sign-in is for the test copy on port 3200 only: use --key-file');
   const signedIn = async () => answersSignedIn(`http://127.0.0.1:${o.port}`,
