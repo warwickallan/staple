@@ -593,6 +593,19 @@ test('an undated wait on Warwick ends when the card is moved back into active wo
   assert.deepEqual(await at('in_progress', 2), []);
   assert.deepEqual(await at('in_progress', 95), ['asked A'], 'moved before it was written'); assert.deepEqual(await at('backlog', 2), ['asked A']);
 });
+// GH-604: a merge closes an issue, but an app card is done only once its change has been seen on live.
+test("an app card isn't finished by its issue closing, or quietly by hand, until a line says what was seen on live", async () => {
+  const app = issue(1, { state: 'closed', labels: [{ name: 'type:feature' }] }), make = (comments, card = {}) => office({ cards: [kept('A', { description: link(S, 1), ...card }), kept('B')], issues: { [S]: [app] }, comments: { A: comments } });
+  for (const body of ['Merged.', 'In use: ran it on the test copy for card STA-4 and saw it load']) {
+    const r = await make([says(body)]).run();
+    assert.deepEqual(r.finished, [], body); assert.match(r.found[0].says, /Left open: it changes the app, and nothing on the card says what was seen working on live/);
+  }
+  const seen = says('**Seen on live:** opened card STA-4 on the board and saw it load');
+  assert.deepEqual((await make([seen]).run()).finished, ['A']);
+  const look = comments => { const w = make(comments, { status: 'done', completedAt: hoursAgo(1) }); return handClosed({ board: w.board, github: w.github, cards: w.cards, agents: w.agents, issuesByRepo: w.issues, before: { since: hoursAgo(5), seen: {}, open: [] }, now: NOW }); };
+  assert.match((await look([says('Merged.', { createdAt: hoursAgo(1) })])).found[0].says, /A is closed, but it changes the app/);
+  assert.deepEqual((await look([seen])).found, []);
+});
 test('a card closed by hand is looked at once it has settled, stays a finding until it is put right, and nothing from before the first pass is', async () => {
   const done = (id, h, x = {}) => kept(id, { status: 'done', completedAt: hoursAgo(h), description: link(S, 1), ...x }), tool = issue(1, { labels: [{ name: 'type:tool' }] });
   const w = office({ cards: [done('A', 1), done('B', 0.1), done('C', 9), done('D', 1, { visibility: 'private' }), done('E', 1, { description: '', title: 'Garden' }), done('F', 1, { description: '', title: 'Pond' })], issues: { [S]: [tool] }, comments: { A: [says('Closing: merged.', { createdAt: hoursAgo(1) })], D: [says('Not live yet.')], E: [says('Not live yet.', { createdAt: hoursAgo(1) })] } });

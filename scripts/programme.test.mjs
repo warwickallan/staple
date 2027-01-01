@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
-import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, quickProblems, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
+import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, inApp, issueProblems, modelFamily, prProblems, liveAt, quickOn, quickProblems, quickRoute, readyProblems, routeOf, releaseBuilders, releaseOf, releaseProblems, riskOf, rulesText, sameChanges, wordsOnly, yesProblems } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
 import { REPO } from './programme.mjs';
 import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, switchOnProblems, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
@@ -39,9 +39,8 @@ test('a PR is refused for each rule it breaks', () => {
     [{ issue: issue({ labels: ['risk:normal', 'ready-to-build'] }) }, /one type label/],
     [{ issue: issue({ labels: ['type:tool', 'risk:low', 'risk:normal', 'ready-to-build'] }) }, /one risk label/],
     [{ issue: issue({ labels: ['type:tool', 'risk:normal'] }) }, /not marked ready-to-build/],
-    [{ files: ['app/server/src/x.ts'] }, /changes the app, so #9 can't be tool work/],
-    [{ files: ['app/pnpm-lock.yaml'], issue: feature({ milestone: null }) }, /by the full route \(changes a package or lock file: app\/pnpm-lock\.yaml\), so #9 must be feature, upgrade or hotfix work in an open release/],
-    [{ files: ['app/pnpm-lock.yaml'], issue: feature({ milestone: ms({ state: 'closed' }) }) }, /open release/],
+    [{ files: ['app/server/src/x.ts'] }, /changes the app, so #9 must be feature, upgrade or hotfix work in an open release/],
+    [{ files: ['app/server/src/x.ts'], issue: feature({ milestone: ms({ state: 'closed' }) }) }, /open release/],
     [{ issue: issue({ milestone: ms() }) }, /tool work, which goes into use when it merges/],
     [{ issue: issue({ state: 'closed' }) }, /is closed/],
     [{ issue: issue({ body: 'no list' }) }, /no "Done when"/],
@@ -105,7 +104,7 @@ test('a release is ready only when finished, tested, on the list and not too soo
   has(ready({ milestone: ms({ description: `${ms().description}\nOn hold: Warwick, 16 Dec` }) }), /on hold: Warwick/);
 });
 
-// STA-562: an ordinary card goes live in no release; the script says which cards are ordinary.
+// GH-604: an ordinary card goes live in no release; the script says which cards are ordinary.
 const SCREEN = ['app/ui/src/components/IssueRow.tsx', 'app/server/src/services/issue-display-status.ts'];
 const plain = (o = {}) => feature({ milestone: null, ...o });
 test('the script says which route a change takes', () => {
@@ -123,30 +122,41 @@ test('the script says which route a change takes', () => {
   full(at(SCREEN, { issue: null }), /names no issue/);
   full(at([...SCREEN, 'app/package.json'], { comments: [say('Risk: low', 'warwickallan')] }), /package or lock file/);
 });
-test('an ordinary app PR needs no release, and may still sit in one', () => {
+const STANDING = { yes: 'Warwick, Staple App, 2027-01-02 09:00Z: "Yes"', tested: `Veritas, 2027-01-02 10:00Z, for ${SHA}` };
+const switchedOn = f => { const was = { ...quickRoute }; Object.assign(quickRoute, STANDING); try { return f(); } finally { Object.assign(quickRoute, was); } };
+const going = (o = {}, m = {}) => quickProblems({ files: SCREEN, merged: [{ number: 5, files: SCREEN, route: 'quick', why: [], ...m }], ...o });
+test('the quick route is off, and while it is every change to live needs a release and its own yes, as before', () => {
+  assert.equal(quickRoute.tested, null, "changing this switches it on: it needs Veritas's pass of both halves on a test copy, and its own check");
+  assert.equal(quickOn({ ...quickRoute, tested: STANDING.tested }), true, "Warwick's yes is recorded, so only that pass is missing");
+  assert.equal(quickOn(), false);
+  has(going(), /^the quick route is off: /);
+  has(prProblems(job({ files: SCREEN, issue: plain() })), /must be feature, upgrade or hotfix work in an open release/);
+  has(ready({ merged: [{ number: 5, files: SCREEN, issue: 77, route: 'quick' }] }), /not on the list \(#77\)/);
+  assert.match(rulesText(), /THE QUICK ROUTE \(OFF: /);
+});
+test('only both records switch the quick route on', () => {
+  assert.equal(quickOn(STANDING), true);
+  for (const half of [{ ...STANDING, yes: null }, { ...STANDING, tested: null }, { ...STANDING, yes: 'Marley, chat, 2027-01-02 09:00Z: yes' }, { ...STANDING, yes: 'Warwick, chat, 2027-01-02 09:00Z' }, { ...STANDING, tested: 'Keel, 2027-01-02 10:00Z, for ' + SHA }, { ...STANDING, tested: 'Veritas, 2027-01-02 10:00Z' }]) assert.equal(quickOn(half), false);
+});
+test('once on, an ordinary app card needs no release, and may still sit in one', () => switchedOn(() => {
+  assert.deepEqual(going(), []);
   assert.deepEqual(prProblems(job({ files: SCREEN, issue: plain() })), []);
   assert.deepEqual(prProblems(job({ files: SCREEN, issue: feature(), siblings: [feature()] })), []);
-  has(prProblems(job({ files: SCREEN, issue: plain({ labels: ['type:feature', 'risk:high', 'ready-to-build'] }) })), /full route \(high risk\)/);
+  has(prProblems(job({ files: SCREEN })), /changes the app, so #9 can't be tool work/);
+  for (const x of [{ files: ['app/pnpm-lock.yaml'], issue: plain() }, { files: SCREEN, issue: plain({ labels: ['type:feature', 'risk:high', 'ready-to-build'] }) }]) has(prProblems(job(x)), /in an open release/);
   has(prProblems(job({ files: SCREEN, issue: plain({ labels: ['type:feature', 'risk:normal'] }) })), /not marked ready-to-build/);
-});
-const YES = `Yes: Warwick, Marley's chat, 2027-01-02 09:00Z, for ${SHA}`;
-const going = (o = {}, m = {}) => quickProblems({ sha: SHA, files: SCREEN, merged: [{ number: 5, files: SCREEN, route: 'quick', why: [], comments: [say(YES, 'marley-wa[bot]')], ...m }], ...o });
-test('an ordinary card goes live only with a yes for that exact commit, from someone who may record one', () => {
-  assert.deepEqual(going(), []);
-  for (const comments of [[], undefined, [say(YES, 'a-stranger')], [say(YES.replace(SHA, OLD), 'marley-wa[bot]')], [say(YES.replace('Warwick', 'Marley'), 'marley-wa[bot]')], [say('Yes please', 'marley-wa[bot]')]]) has(going({}, { comments }), /^no go-live yes for this commit\. .*comment on PR 5: "Yes: /);
-});
-test('the quick route refuses what it cannot vouch for', () => {
+  assert.deepEqual(ready({ merged: [{ number: 5, files: SCREEN, issue: 77, route: 'quick' }] }), [], 'a release carries ordinary cards merged before it');
+  has(ready({ merged: [{ number: 5, files: ['app/pnpm-lock.yaml'], issue: 77, route: 'full' }] }), /not on the list \(#77\)/);
+  assert.match(rulesText(), /THE QUICK ROUTE \(ON\)/);
+}));
+test('even when on, the quick route refuses what it cannot vouch for', () => switchedOn(() => {
   const change = { number: 6, files: ['app/pnpm-lock.yaml'], route: 'full', why: ['changes a package or lock file: app/pnpm-lock.yaml'] };
-  has(quickProblems({ sha: SHA, merged: [change, { number: 5, files: SCREEN, route: 'quick', comments: [say(YES, 'marley-wa[bot]')] }] }), /^PR 6 takes the full route .*so it goes first/);
+  has(quickProblems({ merged: [change, { number: 5, files: SCREEN, route: 'quick' }] }), /^PR 6 takes the full route .*so it goes first/);
   has(going({ files: [...SCREEN, 'app/package.json'] }), /^changes a package or lock file/);
   has(going({ loose: ['commit "x" came from no PR'] }), /came from no PR/);
   has(going({}, { problems: ['no checker'] }), /^PR 5: no checker$/);
-  has(quickProblems({ sha: SHA, merged: [{ number: 7, files: ['scripts/a.mjs'], route: 'merge' }] }), /nothing in the app has changed/);
-});
-test('a full release carries ordinary cards merged before it, but every full-route PR must be on its list', () => {
-  assert.deepEqual(ready({ merged: [{ number: 5, files: SCREEN, issue: 77, route: 'quick' }] }), []);
-  has(ready({ merged: [{ number: 5, files: ['app/pnpm-lock.yaml'], issue: 77, route: 'full' }] }), /not on the list \(#77\)/);
-});
+  has(quickProblems({ merged: [{ number: 7, files: ['scripts/a.mjs'], route: 'merge' }] }), /nothing in the app has changed/);
+}));
 
 test('a hot fix is one issue and does not wait, but still needs testing and a yes', () => {
   const milestone = ms({ title: 'Hot fix 1: Name' }), hot = issue({ state: 'closed', milestone, labels: ['type:hotfix', 'risk:normal'] });
@@ -622,7 +632,7 @@ test('GH-278: release and may-release both carry the disk refusal (real git, thi
   assert.match(rulesText(), /real free space[\s\S]*plus a 3 GB margin[\s\S]*never counted/);
 });
 
-test('STA-562: may-go-live reads the commits between live and the new one (a real, throwaway git repo)', () => {
+test('GH-604: may-go-live reads the commits between live and the new one (a real, throwaway git repo)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'go-live-')), was = process.cwd(), file = 'app/ui/src/a.tsx';
   const git = (...a) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t.local', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8' }).trim();
   const commit = (s, f) => { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), s); git('add', '-A'); git('commit', '-qm', s); return git('rev-parse', 'HEAD'); };
@@ -632,15 +642,17 @@ test('STA-562: may-go-live reads the commits between live and the new one (a rea
     const pr = (n, at) => ({ number: n, title: `GH-9: Card ${n}`, body: 'Built by: Keel', changed_files: 1, head: { sha: SHA }, merge_commit_sha: at, created_at: '2026-12-30T00:00:00Z' });
     const fake = (five = now) => ({ repo: REPO, write: () => { throw new Error('no writes'); },
       get: p => ({ 'pulls/4': pr(4, tool), 'pulls/5': pr(5, five), 'issues/9': plain() })[p] ?? null,
-      list: p => (p.endsWith('/files') ? [{ filename: p.includes('/5/') ? file : 'scripts/a.mjs' }] : p.startsWith('commits/') ? [{ name: 'package', conclusion: 'success' }] : p === 'issues/5/comments' ? [say(YES.replace(SHA, now), 'marley-wa[bot]')] : []) });
+      list: p => (p.endsWith('/files') ? [{ filename: p.includes('/5/') ? file : 'scripts/a.mjs' }] : p.startsWith('commits/') ? [{ name: 'package', conclusion: 'success' }] : []) });
     const run = (args, gh = fake()) => { const logs = [], real = console.log; console.log = m => logs.push(String(m)); process.chdir(dir); try { return { code: main(args, gh), text: logs.join('\n') }; } finally { console.log = real; process.chdir(was); } };
     const x = run(['may-go-live', now, '--live', live]);
     assert.equal(x.code, 1);
     assert.match(x.text, /GH-9: Card 5 \(PR 5, quick\)/);
     assert.match(x.text, /^ {2}- PR 5: /m, 'nobody has checked it');
-    assert.doesNotMatch(x.text, /PR 4|no go-live yes|not the one GitHub merged|no package/, 'tool work in between is no part of it');
+    assert.match(x.text, /^ {2}- PR 5: the gate is /m, 'nor is its gate green');
+    assert.match(x.text, /the quick route is off/);
+    assert.doesNotMatch(switchedOn(() => run(['may-go-live', now, '--live', live])).text, /PR 4|route is off|not the one GitHub merged|no package/, 'tool work in between is no part of it');
     assert.match(run(['may-go-live', now, '--live', live], fake(OLD)).text, /PR 5: this commit is not the one GitHub merged/);
-    assert.throws(() => run(['may-go-live', live, '--live', now]), 'live is not behind it');
+    for (const args of [['may-go-live', live, '--live', now], ['may-go-live', now, '--live', OLD]]) assert.match(run(args).text, /isn't known here as an earlier one .* It takes the full route/);
     const hidden = commit('Another tool (#4)', 'app/package.json');
     assert.match(run(['may-go-live', hidden, '--live', live]).text, /changes a package or lock file: app\/package\.json/, 'what really changed counts, not only what the PRs list');
     for (const bad of [['may-go-live', now], ['may-go-live', now.slice(0, 8), '--live', live], ['may-go-live', now, '--live', 'abc']]) assert.match(run(bad).text, /usage: may-go-live/);

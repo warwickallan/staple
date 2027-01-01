@@ -12,7 +12,7 @@ import {
   insertLogEntry,
   issueFingerprint,
   isTestOnlyProof,
-  isToolWork,
+  isAppWork, isToolWork,
   main,
   parseFinishPoints,
   parseSections,
@@ -1960,6 +1960,30 @@ test('a tool, skill or guard is not finished until a line on its card says where
   const own = await noPoints(t, { title: 'A bank skill' }); assert.equal((await own.finish({ proof: `In use: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
   assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [{ name: 'type:skill' }] }, title: 'Resume skill' }), isToolWork({ issue: { labels: [] }, title: 'A page for tools' }), isToolWork({ title: 'Garden page' })], [true, true, false, false], 'by its label, or by a title that names a skill, hook or guard');
   assert.deepEqual([isToolWork({ title: 'Can Codex enforce the cache guard?' }), isToolWork({ title: 'Why did the guard refuse? Fix it' }), isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'Can the guard do this?' })], [false, true, true], 'a question is answered, not put into use, unless its issue says it is a tool');
+});
+
+// GH-604: working on live is the last step of an app card.
+test('an app card is not finished until a line on it says what was seen working on live', async (t) => {
+  const made = (labels, o = {}) => noPoints(t, { description: 'https://github.com/warwickallan/staple/issues/9', ...o }, { ghIssues: { 'warwickallan/staple#9': { number: 9, title: 'A screen', state: 'closed', updated_at: '2026-12-25T11:00:00.000Z', body: 'A screen.', labels: labels.map(name => ({ name })) } } });
+  const say = (w, body) => { w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body }]; };
+  const w = await made(['type:feature', 'risk:normal']), no = await w.finish({ proof: SEEN, log: LOG });
+  assert.deepEqual([no.ok, no.reason, w.card().status, w.posts.length, w.read()], [false, 'not_on_live', 'in_progress', 0, w.old]);
+  assert.match(no.text, /CANNOT FINISH: this changes the app, and no line on the card says what was seen working on live.*"Seen on live: <where, and what you saw>"/);
+  for (const body of ['Seen on live: yes', `> Seen on live: ${SEEN}`, `In use: ${SEEN}`, 'It was seen on live.', `Seen on live: Partial. ${SEEN}`]) { say(w, body); assert.equal((await w.finish({ proof: SEEN, log: LOG })).reason, 'not_on_live', body); }
+  say(w, `Out.\n- **Seen on live:** ${SEEN}`);
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  const own = await made(['type:upgrade']); assert.equal((await own.finish({ proof: `Seen working on live: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
+  const guard = await made(['type:feature'], { title: 'A guard on the page' }); assert.equal((await guard.finish({ proof: `Seen on live: ${SEEN}`, log: LOG })).ok, true, 'one line answers for both');
+  assert.equal((await (await made(['type:decision'])).finish({ proof: SEEN, log: LOG })).ok, true, 'not app work');
+  for (const [labels, repo, is] of [[['type:feature'], 'warwickallan/staple', true], [['type:hotfix'], 'warwickallan/staple', true], [['type:tool', 'proof-on-live'], 'warwickallan/staple', true], [['type:tool'], 'warwickallan/staple', false], [['type:feature'], 'acme/widget', false]]) assert.equal(isAppWork({ issue: { labels }, repo }), is, `${labels} ${repo}`);
+  assert.equal(isAppWork(), false);
+});
+test('a card whose Staple issue could not be read says it does not know whether live needs proving', async (t) => {
+  const own = repo => noPoints(t, { description: `https://github.com/${repo}/issues/9\n\n## Done when\n1. It loads.` });
+  const proved = async w => { w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `- Proof 1: ${SEEN}` }]; return w.finish({ log: LOG }); };
+  const r = await proved(await own('warwickallan/staple'));
+  assert.match(r.text, /Its issue warwickallan\/staple#9 couldn't be read, so I don't know whether this is app work/);
+  assert.doesNotMatch((await proved(await own('acme/widget'))).text, /app work/);
 });
 
 // STA-515: a looking-only or research card with no GitHub issue is not a tool, even if the title says tools.

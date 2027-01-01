@@ -304,8 +304,15 @@ const lookingOnlyOrResearch = ({ description, labels, title }) => /\blooking onl
   || /\bno issue:\s*research\b/i.test(String(description ?? ''))
   || /\(research\)/i.test(title ?? '')
   || /^research\s*:/i.test(title ?? '');
-/** GH-443: does a line say where it was seen in use? "In use: <where, and what was seen>", held to the same rules as any proof. A quoted line never counts. */
-export const seenInUse = comments => comments.some(c => !c.deletedAt && String(c.body ?? '').split(/\r?\n/).some(l => { const m = /^[\s*_-]*in use\s*[*_]*:[*_]*\s*(\S.*)$/i.exec(l); return m && !validateProof(m[1]); }));
+/** GH-604: is this card for a change to the Staple app? By its issue's own label. */
+export const isAppWork = ({ issue, repo } = {}) => /^warwickallan\/staple$/i.test(repo ?? '') && (issue?.labels ?? []).some(l => ['type:feature', 'type:upgrade', 'type:hotfix', 'proof-on-live'].includes(l.name ?? l));
+const saysSeen = label => comments => comments.some(c => !c.deletedAt && String(c.body ?? '').split(/\r?\n/).some(l => { const m = label.exec(l); return m && !validateProof(m[1]); }));
+/** GH-443: does a line say where it was seen in use? "In use: <where, and what was seen>", held to the same rules as any proof. A quoted line never counts. Seen on live is in use. */
+export const seenInUse = saysSeen(/^[\s*_-]*(?:in use|seen (?:working )?on live)\s*[*_]*:[*_]*\s*(\S.*)$/i);
+/** GH-604: the same for an app card, which must say live: "Seen on live: <where, and what was seen>". */
+export const seenOnLive = saysSeen(/^[\s*_-]*seen (?:working )?on live\s*[*_]*:[*_]*\s*(\S.*)$/i);
+/** What whyNotClosed needs to know of both, for a card that something other than `finish` closes. */
+export const notSeen = ({ issue, repo, title, description, labels }, comments) => ({ unused: isToolWork({ issue, title, description, labels }) && !seenInUse(comments), notOnLive: isAppWork({ issue, repo }) && !seenOnLive(comments) });
 /** GH-526: the note `finish` left on a card, as { by, at, same }: who ran it, and whether these are the points it proved. Null when it was never
  *  run, or the card was opened again since, because then the work it accepted was not the end of it. */
 export function acceptedFinish({ comments, activity, points }) {
@@ -542,7 +549,7 @@ async function assembleCardBrief(cardRef, ctx, deps, startedMs, { withKnown = fa
     putOff: putOff({ card, comments: commentsState.ok ? comments : null, activity, agentsById: ctx.agentsById }),
     comments, companyAim: resolveCompanyAim(ctx.goals, card.companyId ?? ctx.companyId),
     projectOutcome: resolveProjectOutcome(card, ctx.goals, projectState.body, goalState.body, readErrors),
-    taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, toolWork: isToolWork({ issue: ghIssue ?? (ghRef ? { labels: [] } : null), title: card.title, description: card.description, labels: card.labels }), issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
+    taskFor: { cardTitle: card.title ?? '', linkedRef: ghRef ? `${ghRef.fullRepo}#${ghRef.number}` : null, ghStatus: ghResult ? (ghResult.ok ? (ghClosed ? 'closed' : 'open') : ghResult.kind) : 'none', ghMessage: ghFail ? ghResult.message : null, ghIssueTitle: ghIssue?.title ?? null, toolWork: isToolWork({ issue: ghIssue ?? (ghRef ? { labels: [] } : null), title: card.title, description: card.description, labels: card.labels }), appWork: isAppWork({ issue: ghIssue, repo: ghRef?.fullRepo }), issueFingerprint: issueFp, recordedFingerprint: recordedFp, issueVersionStatus, changedSince, issueOutcome: ghSec?.outcome ?? null, cardOutcome: cardSec.outcome ?? null },
     finishedWhen: !fwSec ? { status: ghResult.kind, message: ghResult.message, points: [], openingLine: null, rawText: null, changedSince: false, closed: false }
       : { status: fwSec.finishPoints.length || fwSec.doneWhen ? 'ok' : 'no_finish_line', source: fwSource, ...(ghFail ? { fromCardFallback: true } : {}), message: fwSec.finishPoints.length || fwSec.doneWhen ? null : 'This card has no finish line yet', openingLine: fwSec.openingLine, points: fwSec.finishPoints, rawText: fwSec.finishPoints.length ? null : fwSec.doneWhen, ...(finishMismatch ? { cardDiff: { openingLine: cardSec.openingLine, points: cardSec.finishPoints, rawText: cardSec.finishPoints.length ? null : cardSec.doneWhen } } : {}), changedSince, issueVersionStatus, closed: ghClosed, ...(ghIssue ? { stateReason: ghIssue.state_reason ?? null } : {}) },
     heldTo: pointsFor(card.description, ghIssue?.body, { unread: ghFail }),
@@ -1278,6 +1285,13 @@ async function finishCard({ deps, ctx, brief }, depsOverrides) {
     lines.push(`CANNOT FINISH: ${why}.`);
     return { ok: false, card: brief.card.identifier, reason: 'not_in_use', points: report, missingPoints, text: lines.join('\n') };
   }
+  // Working on live is the last step of an app card (Warwick, 1 Jan 2027).
+  if (brief.taskFor.appWork && !seenOnLive([...brief.comments, { body: proof }])) {
+    const why = 'this changes the app, and no line on the card says what was seen working on live. Write one on it, with something that can be opened: "Seen on live: <where, and what you saw>"';
+    lines.push(`CANNOT FINISH: ${why}.`);
+    return { ok: false, card: brief.card.identifier, reason: 'not_on_live', points: report, missingPoints, text: lines.join('\n') };
+  }
+  if (/^warwickallan\/staple#/i.test(brief.taskFor.linkedRef ?? '') && brief.taskFor.ghMessage) lines.push(`Its issue ${brief.taskFor.linkedRef} couldn't be read, so I don't know whether this is app work. If it is, it also needs a "Seen on live:" line.`);
   // Three finished jobs sat switched off for days: each closing note said so, and named nobody who had the rest.
   const off = await stillOff({ deps, brief }, [depsOverrides.log, proof].map(x => String(x ?? '')).filter(Boolean));
   if (off !== null) {
