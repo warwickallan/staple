@@ -79,8 +79,8 @@ module("fastapi.responses", JSONResponse=Reply, Response=Reply, StreamingRespons
 module("pydantic", BaseModel=object)
 module("numpy", asarray=lambda x, dtype=None: types.SimpleNamespace(reshape=lambda *a: x))
 module("av")
-module("torch", bfloat16=None)
-module("faster_qwen3_tts", FasterQwen3TTS=Voice)
+module("torch", bfloat16=None, cat=None)
+module("faster_qwen3_tts", FasterQwen3TTS=Voice, streaming=types.SimpleNamespace(fast_generate_streaming=None))
 module("faster_whisper", WhisperModel=Ears)
 
 READY = {"state": "ready", "turn": None, "waiting": [], "free_mib": 10000, "spare_mib": 1500}
@@ -265,4 +265,142 @@ print(json.dumps([[c, need] for c in cards for need in (800, 6800) for f in thei
     const { stdout } = await run(PY, ['-c', code], { cwd: REPO_ROOT, encoding: 'utf8' });
     assert.deepEqual(JSON.parse(stdout), []);
   });
+});
+
+test('GH-321 the voice: a small first piece, then the usual size, and nothing lost, repeated or moved', async () => {
+  const code = `
+import ast, json
+src = ast.parse(open("jarvis/voices/live/server.py", encoding="utf8").read())
+fn = next(n for n in src.body if isinstance(n, ast.FunctionDef) and n.name == "first_piece_small")
+scope = {}
+exec(compile(ast.Module([fn], []), "server.py", "exec"), scope)
+asked = []
+def steps(total):
+    def generate(chunk_size=12, **kw):   # the library's: pieces of chunk_size, and a shorter last one
+        asked.append([chunk_size, kw])
+        for at in range(0, total, chunk_size):
+            ids = list(range(at, min(at + chunk_size, total)))
+            yield ids, {"chunk_steps": len(ids)}
+    return generate
+def sizes(total, first, size):
+    got = list(scope["first_piece_small"](steps(total), first, lambda parts: sum(parts, []))(chunk_size=size, top_k=50))
+    assert sum((ids for ids, _ in got), []) == list(range(total)), got
+    return [len(ids) for ids, _ in got]
+out = {"%d of %d, %d" % c: sizes(*c) for c in ((27, 3, 8), (2, 3, 8), (3, 3, 8), (4, 3, 8), (11, 3, 8), (0, 3, 8), (10, 2, 4), (20, 8, 8), (20, 12, 8))}
+early = scope["first_piece_small"](steps(1000), 3, lambda parts: sum(parts, []))(chunk_size=8)
+next(early); early.close()   # Stop, after the first piece
+# and the voice really uses it: load() itself, with the library and the card stood in for
+import sys, types
+lib = types.ModuleType("faster_qwen3_tts")
+lib.streaming = types.SimpleNamespace(fast_generate_streaming=steps(27))
+heard = []
+class Voice:
+    @staticmethod
+    def from_pretrained(*a, **kw): return Voice()
+    def generate_voice_clone_streaming(self, text, chunk_size, **kw):   # as the library does, it looks the function up when called
+        for ids, _ in lib.streaming.fast_generate_streaming(chunk_size=chunk_size):
+            heard.append(len(ids))
+            yield ids, 24000, {}
+lib.FasterQwen3TTS = Voice
+sys.modules["faster_qwen3_tts"] = lib
+sys.modules["torch"] = types.SimpleNamespace(bfloat16=None, cat=lambda parts: sum(parts, []))
+load = next(n for n in src.body if isinstance(n, ast.FunctionDef) and n.name == "load")
+first = next(n.value for n in src.body if isinstance(n, ast.Assign) and n.targets[0].id == "FIRST")
+first = eval(compile(ast.Expression(first), "server.py", "eval"), {"os": types.SimpleNamespace(environ={}), "int": int})   # as it is set when nothing says otherwise
+scope.update(card_mb=lambda: (0, 99999), ollama_mb=lambda: 0, MODEL="x", FIRST=first, voices=lambda: {"jarvis": {}}, clone_args=lambda v: {"chunk_size": 8})
+exec(compile(ast.Module([load], []), "server.py", "exec"), scope)
+for n in ast.walk(load):   # its limits on card memory don't matter here
+    if isinstance(n, ast.Name) and n.id.isupper(): scope.setdefault(n.id, 0)
+scope["load"]()
+print(json.dumps([out, asked[0], heard]))
+`;
+  const { stdout } = await run(PY, ['-c', code], { cwd: REPO_ROOT, encoding: 'utf8' });
+  const [out, asked, heard] = JSON.parse(stdout);
+  assert.deepEqual(out, {
+    '27 of 3, 8': [3, 3, 6, 9, 6], '2 of 3, 8': [2], '3 of 3, 8': [3], '4 of 3, 8': [3, 1], '11 of 3, 8': [3, 3, 5], '0 of 3, 8': [],
+    '10 of 2, 4': [2, 2, 4, 2], '20 of 8, 8': [8, 8, 4], '20 of 12, 8': [8, 8, 4],
+  });
+  assert.deepEqual(asked, [3, { top_k: 50 }], 'the other settings are passed on as they were');
+  assert.deepEqual(heard, [4, 4, 8, 8, 3], 'load() puts it in the voice, and after the first 8 the pieces end where they always did, or the sound changes');
+});
+
+// Needs the real speed filter (PyAV), so it skips where that isn't installed. Where the screen's own Python runs, it is.
+const HAS_AV = await run(PY, ['-c', 'import av, numpy']).then(() => true, () => false);
+test('GH-321 the voice: the first piece is heard before the second is made, and the sound is the same', { skip: !HAS_AV && 'needs PyAV' }, async () => {
+  const code = `
+import ast, json, math, queue, threading
+import av, numpy as np
+src = ast.parse(open("jarvis/voices/live/server.py", encoding="utf8").read())
+keep = [n for n in src.body if (isinstance(n, ast.FunctionDef) and n.name == "say") or (isinstance(n, ast.Assign) and n.targets[0].id in ("RATE", "SLICE"))]
+def play(pieces, speed, cut=None):
+    asked, heard = [0], []
+    class Out:
+        def get(self):
+            asked[0] += 1
+            return pieces[asked[0] - 1] if asked[0] <= len(pieces) else DONE
+    DONE = object()
+    scope = {"av": av, "np": np, "threading": threading, "DONE": DONE, "queue": type("Q", (), {"Queue": Out}), "jobs": queue.Queue()}
+    exec(compile(ast.Module(keep, []), "server.py", "exec"), scope)
+    if cut: scope["SLICE"] = cut
+    for s in scope["say"]("x", {}, speed, threading.Event()):
+        heard.append([asked[0], len(s), s])
+    return heard
+t = np.arange(1920 * 30) / 24000
+sound = (0.4 * np.sin(2 * math.pi * 180 * t) * (0.6 + 0.4 * np.sin(2 * math.pi * 3 * t))).astype("float32")
+small = [sound[a:b] for a, b in zip((0, 5760, 11520, 23040), (5760, 11520, 23040, len(sound)))]
+out = {}
+for speed in (0.9, 1.15, 1.5):
+    new, whole = play(small, speed), play([sound], speed, 10 ** 9)
+    a, b = (np.concatenate([x[2] for x in r]) for r in (new, whole))
+    out[speed] = {"first": sum(n for k, n, _ in new if k == 1) / 24000, "same": len(a) == len(b) and bool((a == b).all())}
+print(json.dumps(out))
+`;
+  const { stdout } = await run(PY, ['-c', code], { cwd: REPO_ROOT, encoding: 'utf8' });
+  for (const [speed, r] of Object.entries(JSON.parse(stdout))) {
+    assert.ok(r.first >= 0.24 / speed - 0.07,   // all of it but the little the filter always keeps
+      `at ${speed}: ${r.first} s of the first piece was heard before the second was made`);
+    assert.ok(r.same, `at ${speed}: the same sound as in one go`);
+  }
+});
+
+// The whole server over real HTTP with a stand-in voice, so it needs the server's own libraries.
+const HAS_SERVER = await run(PY, ['-c', 'import av, numpy, fastapi, uvicorn']).then(() => true, () => false);
+test('GH-321 the voice: a line he was stopped in is dropped at once, so the next one does not wait for it', { skip: !HAS_SERVER && 'needs fastapi, uvicorn and PyAV' }, async () => {
+  const code = `
+import gc, http.client, importlib.util, json, os, socket, sys, threading, time
+os.environ["VOICE_GATE_URL"] = "http://127.0.0.1:9/card"
+sys.dont_write_bytecode = True
+import numpy as np, uvicorn
+spec = importlib.util.spec_from_file_location("voice_server", "jarvis/voices/live/server.py")
+S = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(S)
+made = {}
+class Voice:
+    def generate_voice_clone_streaming(self, text, **kw):
+        for i in range(100 if text == "long" else 2):
+            time.sleep(0.05)
+            made[text] = i + 1
+            yield np.full(7680, 0.1, "float32"), 24000, {}
+S.load, S.voices, S.clone_args = lambda: Voice(), lambda: {"jarvis": {"speed": 1.15}}, lambda v: {}
+free = socket.socket(); free.bind(("127.0.0.1", 0)); port = free.getsockname()[1]; free.close()
+server = uvicorn.Server(uvicorn.Config(S.app, host="127.0.0.1", port=port, log_level="error"))
+threading.Thread(target=server.run, daemon=True).start()
+while not server.started: time.sleep(0.02)
+def ask(text):
+    k = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    k.request("POST", "/v1/audio/speech", json.dumps({"input": text, "voice": "jarvis", "response_format": "pcm"}), {"Content-Type": "application/json"})
+    r = k.getresponse()
+    return k, r, r.read1(4096)
+ask("warm")[1].read()
+gc.disable()   # or Python's own tidying up might end the line by luck
+k, r, _ = ask("long"); r.close(); k.close()
+k, r, first = ask("next"); rest = r.read()
+print(json.dumps([made["long"], made["next"], len(first + rest)]), flush=True)
+os._exit(0)
+`;
+  const { stdout } = await run(PY, ['-c', code], { cwd: REPO_ROOT, encoding: 'utf8', timeout: 60000 });
+  const [long, next, bytes] = JSON.parse(stdout.trim().split('\n').pop());
+  assert.ok(long < 20, `${long} of 100 pieces were made of a line nobody was listening to`);
+  assert.equal(next, 2, 'the next line is said in full');
+  assert.ok(bytes > 2 * 2 * 7680 / 1.15 * 0.95, `the next line is heard in full: ${bytes} bytes`);
 });

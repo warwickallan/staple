@@ -25,7 +25,9 @@ GATE = os.environ.get("VOICE_GATE_URL", "http://beast-gate:11435/card")
 STAY = ("ready", "resting", "loading")  # the gate's states in which nothing else wants the card
 # Room to come back: the voice and the ears together, as the screen counts them, so the two can't both squeeze into the gate's spare.
 NEED_MB = 6000 + 800
+FIRST = int(os.environ.get("VOICE_FIRST_STEPS", "4"))  # steps of sound (12 a second) in a line's first piece. Half the usual 8, so later pieces end where they always did: with 3 they don't, and the sound changes a little
 RATE = 24000
+SLICE = 480  # samples (20 ms) given to the speed filter at a time
 TYPES = {"pcm": "audio/pcm", "wav": "audio/wav", "mp3": "audio/mpeg", "opus": "audio/ogg", "flac": "audio/flac"}
 CODECS = {"wav": ("wav", "pcm_s16le"), "mp3": ("mp3", "libmp3lame"), "opus": ("ogg", "libopus"), "flac": ("flac", "flac")}
 
@@ -78,6 +80,23 @@ def clone_args(v):
     return dict(language="English", ref_audio=os.path.join(HERE, v["clip"]), ref_text=v["words"], chunk_size=v.get("chunk", 8))
 
 
+def first_piece_small(generate, first, join):
+    """The library makes sound in pieces of one size, so the first word waits for a whole piece. This asks it for
+    small ones, hands on the first as it is, and joins the rest back up to at least the usual size. On the way there
+    no piece is made longer than the sound already handed on, or that would run out before the piece arrived."""
+    def pieces(*args, chunk_size=12, **kw):
+        held, steps, sent = [], 0, 0
+        for ids, timing in generate(*args, chunk_size=min(first, chunk_size), **kw):
+            held.append(ids)
+            steps += len(ids)
+            if steps >= min(sent, chunk_size):
+                yield join(held), {**timing, "chunk_steps": steps}
+                held, steps, sent = [], 0, sent + steps
+        if held:
+            yield join(held), {**timing, "chunk_steps": steps}
+    return pieces
+
+
 def load():
     used, free = card_mb()
     ours = ollama_mb()
@@ -86,7 +105,8 @@ def load():
         print("voice not loaded: " + why, flush=True)
         raise RuntimeError(f"the graphics card is in use ({why}); not loading the voice")
     import torch
-    from faster_qwen3_tts import FasterQwen3TTS
+    from faster_qwen3_tts import FasterQwen3TTS, streaming
+    streaming.fast_generate_streaming = first_piece_small(streaming.fast_generate_streaming, FIRST, torch.cat)
     m = FasterQwen3TTS.from_pretrained(MODEL, device="cuda", dtype=torch.bfloat16)
     for v in voices().values():
         for _ in m.generate_voice_clone_streaming(text="Ready when you are. This is a short warm up.", **clone_args(v)):
@@ -139,9 +159,9 @@ def worker():
 threading.Thread(target=worker, daemon=True).start()
 
 
-def say(text, voice, speed):
+def say(text, voice, speed, stop):
     """Yield s16 mono sample arrays, time-stretched to `speed` with the pitch kept."""
-    out, stop = queue.Queue(), threading.Event()
+    out = queue.Queue()
     jobs.put((text, voice, out, stop))
     g = None
     if abs(speed - 1) > 0.01:
@@ -166,11 +186,15 @@ def say(text, voice, speed):
             if g is None:
                 yield s
                 continue
-            f = av.AudioFrame.from_ndarray(s.reshape(1, -1), format="s16", layout="mono")
-            f.sample_rate, f.pts = RATE, pts
-            pts += len(s)
-            g.push(f)
-            yield from drain()
+            # In small slices: the filter keeps back what it was last given until it's given more, so a whole piece
+            # at once would hold up the first word until the second piece was made. The sound is the same.
+            for at in range(0, len(s), SLICE):
+                part = s[at:at + SLICE]
+                f = av.AudioFrame.from_ndarray(part.reshape(1, -1), format="s16", layout="mono")
+                f.sample_rate, f.pts = RATE, pts
+                pts += len(part)
+                g.push(f)
+                yield from drain()
         if g is not None and pts:
             g.push(None)
             yield from drain()
@@ -215,6 +239,16 @@ def warm():
     return {"ok": True}
 
 
+class Spoken(StreamingResponse):
+    """Tells the voice to stop as soon as the listener goes. Left to Python, that waits until it next tidies up, the
+    whole line is made for nobody, and the next line waits behind it."""
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.stop.set()
+
+
 @app.post("/v1/audio/speech")
 def speech(r: Speech):
     vs = voices()
@@ -227,7 +261,8 @@ def speech(r: Speech):
     v = vs[r.voice]
     # the voice's own usual pace, times whatever the caller asks for
     speed = min(2.0, max(0.5, v.get("speed", 1.0) * (r.speed or 1.0)))
-    parts = say(r.input, v, speed)
+    stop = threading.Event()
+    parts = say(r.input, v, speed, stop)
     try:
         first = next(parts, None)
     except Exception as e:
@@ -239,5 +274,7 @@ def speech(r: Speech):
         yield first
         yield from parts
     if r.response_format == "pcm":
-        return StreamingResponse((s.tobytes() for s in rest()), media_type=TYPES["pcm"])
+        line = Spoken((s.tobytes() for s in rest()), media_type=TYPES["pcm"])
+        line.stop = stop
+        return line
     return Response(encode(np.concatenate(list(rest())), r.response_format), media_type=TYPES[r.response_format])
