@@ -65,11 +65,14 @@ The cost reports above use the current UTC calendar month by default. To change 
 ```
 GET /api/companies/{companyId}/costs/subscriptions
 GET /api/companies/{companyId}/costs/quota-windows
+GET /api/companies/{companyId}/costs/paid-plans
 ```
 
 `costs/subscriptions` returns the subscription accounts that the caller can see, with their monthly fees. `costs/quota-windows` returns the quota windows that each connected subscription provider reports, with the percent used and the reset time.
 
-Both are board-only. Both are separate from budgets.
+`costs/paid-plans` returns what is left of each paid plan, when it resets, and what will be left over or when it runs out at the last day's pace. It reads `snapshot.json` and `usage-history.jsonl` in the folder that `STAPLE_USAGE_DIR` names, and returns an empty list when that isn't set. It asks no provider and uses no credential.
+
+All three are board-only and separate from budgets.
 
 ## Budget Management
 
