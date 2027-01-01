@@ -7,6 +7,7 @@ tests/  # Paperclip's own; end-to-end suites with their own runners, not set up 
 .github/  # Paperclip's own; tests of its own GitHub workflows, which Staple doesn't use
 scripts/  # Paperclip's own; tests of its build and release scripts, in no vitest project
 tools/  # Paperclip's own; in no vitest project
+server/src/__tests__/heartbeat-process-recovery-part-3.test.ts  # jams now and then, on plain main too (GH-636); it runs in the full run on the Beast and goes back on staple-tests.txt when that is fixed
 server/  # Paperclip's own and unedited; too many to run on each PR, so they run in a full run on the Beast
 ui/  # Paperclip's own and unedited; too many to run on each PR, so they run in a full run on the Beast
 cli/  # Paperclip's own and unedited; too many to run on each PR, so they run in a full run on the Beast

@@ -192,7 +192,6 @@ server/src/__tests__/agent-hire-ai-connections.test.ts
 server/src/__tests__/documents.test.ts
 server/src/__tests__/heartbeat-process-recovery-part-1.test.ts
 server/src/__tests__/heartbeat-process-recovery-part-2.test.ts
-server/src/__tests__/heartbeat-process-recovery-part-3.test.ts
 server/src/__tests__/heartbeat-process-recovery-part-4.test.ts
 server/src/__tests__/interrupted-preparation-hold-settle.test.ts
 server/src/__tests__/issue-detail-statements.test.ts
