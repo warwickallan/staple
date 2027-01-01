@@ -5,7 +5,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, readTar, switchOver, words } from './staple-swap.mjs';
+import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, readTar, switchOver, words, liveNeeds } from './staple-swap.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
 const SHA = `222222222222${'2'.repeat(28)}`;
@@ -164,5 +164,17 @@ test('back goes ahead when the board is down or its card calls fail; swap does n
     assert.match(await checkedAfter('back', broken), /NOT shown working/);
   }
   assert.equal(await checkedBefore('swap', async () => 'fine'), null);
+});
+
+test('live needs its own key, token and, to go back, the owner\'s yes; a test copy needs none of it', () => {
+  const live = { live: true, home: '/home/paperclip', port: '3100', keyFile: 'k', token: 't' };
+  assert.equal(liveNeeds({ command: 'swap', live: false, home: '/x', port: '3200' }), null);
+  assert.equal(liveNeeds({ ...live, command: 'swap' }), null);
+  assert.throws(() => liveNeeds({ ...live, command: 'swap', port: '3200' }), /not by another/);
+  assert.throws(() => liveNeeds({ ...live, command: 'swap', home: '/home/staple-test' }), /not by another/);
+  assert.throws(() => liveNeeds({ ...live, command: 'swap', keyFile: undefined }), /--key-file/);
+  assert.throws(() => liveNeeds({ ...live, command: 'swap', token: '' }), /GitHub token/);
+  assert.throws(() => liveNeeds({ ...live, command: 'back' }), /owner's yes/);
+  assert.equal(liveNeeds({ ...live, command: 'back', token: '', ownerYes: ' "put it back", Mack chat, 02:00Z ' }), '"put it back", Mack chat, 02:00Z');
 });
 
