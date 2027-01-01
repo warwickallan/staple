@@ -406,3 +406,14 @@ test('cockpit split ask and holder names classify the entire wait', async () => 
   assert.ok(lineOf(r, 'Proved', 'TST-31')); assert.equal(lineOf(r, 'Waiting', 'Proved when Warwick'), undefined);
   assert.equal(lineOf(r, 'Blocked', 'TST-31'), undefined); assert.ok(lineOf(r, 'Blocked', 'TST-32'));
 });
+
+
+test('natural-use wait is passive only when it contains no additional action', async () => {
+  const base = 'Warwick using the dashboard and pressing an answer on a real item. Everything built for it is live and checked. Nobody asks Warwick to try it. Looked at again on 3 January 2027, 16:00Z if nothing has happened.';
+  const passive = card(41, { unblockDescriptor: { owner: 'board', action: `Waiting on Warwick: ${base}` } });
+  const action = card(42, { unblockDescriptor: { owner: 'board', action: `Waiting on Warwick: ${base} Warwick must approve the release.` } });
+  const items = [passive, action].map(c => ({ id: c.id, kind: 'blocked', title: c.title, ask: c.unblockDescriptor.action.replace('Waiting on Warwick: ', ''), why: null, card: c.identifier, link: URL_ }));
+  const r = await world({ needs: items, blocked: [passive, action] }).run();
+  assert.ok(lineOf(r, 'Proved', 'TST-41')); assert.equal(lineOf(r, 'Waiting', 'Shed job 41'), undefined);
+  assert.equal(lineOf(r, 'Proved', 'TST-42'), undefined); assert.ok(lineOf(r, 'Waiting', 'Shed job 42'));
+});

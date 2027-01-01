@@ -37,7 +37,13 @@ const CLOSED_CARDS = new Set(['COM-38']);
 const ORDER = /^- \*\*((?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth) in the order\b.*?)\*\*\s*(.*)$/;
 
 // Only a standalone observation is passive; mixed instructions still need attention.
-const passiveProof = (s) => /^(?:to be |will be |is )?(?:proved|proven|verified)(?: when| once) warwick (?:next |subsequently )?(?:uses|tries) (?:it|this)(?:\s*[.!])?$/i.test(flat(s).replace(/^unblock owner:\s*[^.;]+\s*[.;]\s*waiting on warwick:\s*/i, '').replace(/^waiting on warwick:\s*/i, ''));
+const passiveProof = (s) => {
+  const wait = flat(s).replace(/^unblock owner:\s*[^.;]+\s*[.;]\s*waiting on warwick:\s*/i, '').replace(/^waiting on warwick:\s*/i, '');
+  if (/^(?:to be |will be |is )?(?:proved|proven|verified)(?: when| once) warwick (?:next |subsequently )?(?:uses|tries) (?:it|this)(?:\s*[.!])?$/i.test(wait)) return true;
+  // A natural-use wait can say explicitly that nobody is asking Warwick to try it.
+  // Limit the surrounding sentences so an additional instruction is never hidden.
+  return /^warwick (?:using|uses) [^.?!]+[.]\s*(?:everything built for it is live and checked[.]\s*)?nobody asks warwick to try it[.](?:\s*looked at again on [^.?!]+ if nothing has happened[.])?$/i.test(wait);
+};
 const flat = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const clip = (s, n = 220) => { const t = flat(s); return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t; };
 const clock = (t, how) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', ...how }).format(new Date(t)).replace(',', '');
