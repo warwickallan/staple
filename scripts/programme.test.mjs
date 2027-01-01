@@ -106,8 +106,8 @@ test('a release is ready only when finished, tested, on the list and not too soo
 
 // GH-604: skills and agents' instructions are copied into the build as they are, so changing one changes the app.
 test('words that ship in the build are an app change, and an ordinary page is not', () => {
-  const ships = ['app/skills/agentmail/SKILL.md', 'app/server/src/onboarding-assets/ceo/AGENTS.md', 'app/server/src/services/scripts/v9/instructions.md'];
-  const pages = ['app/doc/x.md', 'app/README.md', 'app/skills-releases/paperclip/v0/SKILL.md', 'app/packages/db/README.md', 'app/server/src/modules/README.md', 'app/.agents/skills/a/SKILL.md', 'docs/skills/x.md', 'skills/bank/SKILL.md'];
+  const ships = ['app/skills/agentmail/SKILL.md', 'app/server/src/onboarding-assets/ceo/AGENTS.md', 'app/server/src/services/scripts/v9/instructions.md', 'app/server/src/built-ins/agents/summarizer/routines/a.md', 'app/packages/skills-catalog/catalog/bundled/a/SKILL.md', 'app/packages/adapters/hermes/skills/a/SKILL.md', 'app/ui/public/fonts/LICENSE.md', 'app/packages/shared/src/cliplab/PROVENANCE.md'];
+  const pages = ['app/doc/x.md', 'app/README.md', 'app/skills-releases/paperclip/v0/SKILL.md', 'app/packages/db/README.md', 'app/packages/teams-catalog/catalog/a/TEAM.md', 'app/server/src/modules/README.md', 'app/.agents/skills/a/SKILL.md', 'docs/skills/x.md', 'skills/bank/SKILL.md'];
   for (const f of ships) {
     assert.deepEqual([shipsWords(f), inApp(f), wordsOnly([f])], [true, true, false], f);
     const r = routeOf({ files: [f], issue: feature({ milestone: null }) });
@@ -117,6 +117,7 @@ test('words that ship in the build are an app change, and an ordinary page is no
   }
   for (const f of pages) assert.deepEqual([shipsWords(f), inApp(f), wordsOnly([f])], [false, false, true], f);
   assert.equal(wordsOnly([...pages, ships[0]]), false, 'one that ships is enough');
+  assert.equal(routeOf({ files: ['app/server/src/services/a.ts', ships[0]], issue: feature({ milestone: null }) }).route, 'full', 'a server file beside it changes nothing');
 });
 
 // GH-604: an ordinary card goes live in no release; the script says which cards are ordinary.
