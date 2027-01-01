@@ -1562,7 +1562,10 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     const x = judgeRelease(gh, milestone, sha), problems = [...x.problems, ...disk()];
     if (command === 'may-release') {
       if (problems.length) return say(problems);
-      return approval(x.r, sha).then(({ source, reason }) => say(reason ? [reason] : [], `${x.r.title}: ready, with a yes from ${source}`));
+      return approval(x.r, sha).then(({ source, reason, warnings = [] }) => {
+        for (const warning of warnings) console.log(warning);
+        return say(reason ? [reason] : [], `${x.r.title}: ready, with a yes from ${source}`);
+      });
     }
     console.log(`${x.r.title}\n${x.r.purpose}\nCommit ${sha}, replacing ${x.base.title}\n\nIn it:`);
     for (const i of x.issues) console.log(`  - ${i.title} (#${i.number})`);

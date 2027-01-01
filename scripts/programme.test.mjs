@@ -668,9 +668,12 @@ test('release and may-release check disk; only an original approval can authoriz
   const allowed = await run(['may-release', head], () => [], async () => ({ source: 'Staple App approval release-answer from Warwick' }));
   assert.equal(allowed.code, 0);
   assert.match(allowed.text, /Staple App approval release-answer from Warwick/);
+  const pending = await run(['may-release', head], () => [], async () => ({ source: 'decision from Warwick', warnings: ['The matching App question is still open.'] }));
+  assert.equal(pending.code, 0);
+  assert.match(pending.text, /question is still open[\s\S]*ready, with a yes from decision from Warwick/);
   const question = await run(['release', '6', head], () => []);
   assert.match(question.text, new RegExp(`May Release 6 go live\\?\\nRelease 6, commit ${head}, goes on the live Staple board\\.`));
-  assert.equal(approvalChecks, 2);
+  assert.equal(approvalChecks, 3);
   assert.match(rulesText(), /real free space[\s\S]*plus a 3 GB margin[\s\S]*never counted/);
 });
 

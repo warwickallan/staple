@@ -9,6 +9,7 @@ const release = { number: 13, commit: sha, hotfix: false };
 const company = 'staple', requester = 'marley';
 const approvers = new Map([['warwick-user', 'Warwick'], ['gpt-user', 'GPT'], ['crumpet-user', 'Crumpet']]);
 const approvedAt = '2026-12-31T23:57:41.373Z';
+const later = '2027-01-01T00:02:00.000Z', earlier = '2026-12-31T23:41:00.000Z';
 const question = (over = {}) => ({
   id: 'release-question', type: 'request_board_approval', companyId: company, requestedByAgentId: requester,
   createdAt: '2026-12-31T23:22:01.123Z', decidedAt: approvedAt, status: 'approved', decidedByUserId: 'warwick-user',
@@ -49,6 +50,7 @@ test('GH-619: each non-approval has a plain refusal', async () => {
     [{ decidedByUserId: requester }, /did not come from Warwick, GPT or Crumpet/],
     [{ decidedByUserId: 'other-human' }, /did not come from Warwick, GPT or Crumpet/],
     [{ decidedAt: '2026-12-30T23:57:41.373Z' }, /signed-in person/],
+    [{ decisionNote: 'Yes, but not until tonight.' }, /conditions could not be checked/],
     [{ status: 'cancelled' }, /withdrawn/],
     [{ status: 'revision_requested' }, /passed back/],
     [{ status: 'rejected' }, /answered no/],
@@ -73,6 +75,7 @@ test('GH-619: a verified, exact decision is sufficient and identifies its note',
   for (const [fields, expected] of [
     [{ answer: 'no' }, /records a refusal/],
     [{ proof: 'quoted by an agent' }, /no verified direct yes/],
+    [{ proof: 'quoted by Crumpet, not read in the chat: comment abcdefab-abcd-abcd-abcd-abcdefabcdef' }, /no verified direct yes/],
     [{ proof: 'answered in the Staple App: approval release-question' }, /no verified direct yes/],
     [{ state: 'replaced by 2027-01-01-revoked' }, /no go-live yes/],
     [{ covers: `Release 13, commit ${old}, goes on the live board.` }, /different commit/],
@@ -80,6 +83,30 @@ test('GH-619: a verified, exact decision is sufficient and identifies its note',
     [{ covers: `Release 13, commit ${sha}, never goes on the live board.` }, /no go-live yes/],
     [{ covers: `Putting an older version back after Release 13, commit ${sha}, goes on the live board.` }, /no go-live yes/],
   ]) assert.match((await fixture([], [note(fields)]).run()).reason, expected);
+});
+
+test('GH-619: a later release refusal overrides a yes from either source', async () => {
+  const stop = note({ id: 'hold-13', answer: 'no', state: 'stands', kind: 'direction', date: later,
+    covers: 'Hold release 13 until further notice.', words: 'Do not release this one yet.' });
+  for (const candidate of [fixture([question()], [stop]), fixture([], [note(), stop])]) {
+    assert.match((await candidate.run()).reason, /refusal for this release/);
+    assert.deepEqual(candidate.takenBack, []);
+  }
+  assert.match((await fixture([question()], [note({ ...stop, date: '2026-12-31' })]).run()).reason, /does not say which came last/);
+  assert.match((await fixture([question()], [note({ ...stop, date: earlier })]).run()).source, /Staple App/);
+  assert.match((await fixture([question()], [note({ ...stop, covers: 'Hold release 12 until further notice.' })]).run()).source, /Staple App/);
+  assert.match((await fixture([], [note({ date: later }), note({ ...stop, date: earlier })]).run()).source, /decision .*Warwick/);
+});
+
+test('GH-619: a condition outside the readiness checks never becomes a plain yes', async () => {
+  const conditional = note({ date: later, covers: `Release 13, commit ${sha}, goes on the live board only after Warwick has looked at it.` });
+  assert.match((await fixture([], [conditional]).run()).reason, /conditions .* could not be checked/);
+  assert.match((await fixture([question()], [conditional]).run()).reason, /conditions .* could not be checked/);
+  const twoCommits = note({ covers: `Release 13, commit ${sha}, goes on the live board. The other candidate is ${old}.` });
+  assert.match((await fixture([], [twoCommits]).run()).reason, /conditions .* could not be checked/);
+  const tested = note({ covers: `Release 13, commit ${sha}, goes on the live board once its checks are clean.`, words: 'Release when ready' });
+  assert.match((await fixture([], [tested]).run()).source, /decision .*Warwick/);
+  assert.match((await fixture([question({ decisionNote: 'Decided via paired phone: test handset' })]).run()).source, /Staple App/);
 });
 
 test('GH-619: the existing board client takes back the matching open question and leaves unrelated ones alone', async () => {
@@ -111,14 +138,19 @@ test('GH-619: the existing board client takes back the matching open question an
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
-test('GH-619: an unsuccessful withdrawal or concurrent pass-back refuses the release', async () => {
+test('GH-619: a seat without withdrawal permission keeps the verified yes and reports the pending question', async () => {
   const pending = question({ status: 'pending' });
   const denied = fixture([pending], [note()], { withdraw: async () => { throw Object.assign(new Error('the board answered HTTP 403'), { status: 403 }); } });
-  assert.match((await denied.run()).reason, /open .* could not be withdrawn/);
-  let readings = 0;
-  const race = fixture([pending], [note()], {
-    approval: async () => ++readings === 1 ? pending : { ...pending, status: 'revision_requested' },
-    withdraw: async () => { throw Object.assign(new Error('already answered'), { status: 409 }); },
-  });
-  assert.match((await race.run()).reason, /passed back/);
+  const result = await denied.run();
+  assert.equal(result.source, `decision ${note().id} (Warwick)`);
+  assert.match(result.warnings[0], /release-question is still open.*Already answered in decision 2026-12-31-release-13/);
+  assert.deepEqual(denied.takenBack, []);
+  for (const status of [403, 409]) {
+    let readings = 0;
+    const race = fixture([pending], [note()], {
+      approval: async () => ++readings === 1 ? pending : { ...pending, status: 'revision_requested' },
+      withdraw: async () => { throw Object.assign(new Error('already answered'), { status }); },
+    });
+    assert.match((await race.run()).reason, /passed back/);
+  }
 });
