@@ -1,4 +1,4 @@
-import type { PaidPlanUsage } from "@paperclipai/shared";
+import type { PaidPlanUsage } from "../api/costs";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { formatDateTime, relativeTime } from "../lib/utils";
 import { QuotaBar } from "./QuotaBar";

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from "react-dom/server";
-import type { PaidPlanUsage } from "@paperclipai/shared";
+import type { PaidPlanUsage } from "../api/costs";
 import { expect, it } from "vitest";
 import { PaidPlansPanel, planOutlook } from "./PaidPlansPanel";
 
