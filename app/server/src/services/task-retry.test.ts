@@ -151,26 +151,22 @@ describe("durable task Retry admission", () => {
       outcome: "scheduled", run: { id: first.run.id } });
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId)))
       .toHaveLength(1);
-    // A second transient failure retries from its immediate parent, then the budget ends.
+    // Staple (GH-9): a pressed Retry gets one automatic follow-up too, so a failed retry is not retried: a person is told.
     const later = new Date(f.now.getTime() + 2000);
     const [failedFirst] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed",
       startedAt: later, finishedAt: later, resultJson: f.parent.resultJson }).where(eq(heartbeatRuns.id, first.run.id)).returning();
     await db.update(issues).set({ executionRunId: failedFirst.id }).where(eq(issues.id, f.input.issueId));
     const second = await heartbeat.scheduleBoundedRetry(failedFirst.id, { now: later });
-    expect(second.outcome).toBe("scheduled");
-    if (second.outcome !== "scheduled") return;
-    expect(second.run).toMatchObject({ retryOfRunId: failedFirst.id, scheduledRetryAttempt: 2 });
-    await expect(dispatchRun(f.input, second.run)).resolves.toMatchObject({ interruptedRunId: failedFirst.id });
-    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed",
-      startedAt: later, finishedAt: later }).where(eq(heartbeatRuns.id, second.run.id));
-    await db.update(issues).set({ executionRunId: second.run.id }).where(eq(issues.id, f.input.issueId));
-    expect(await heartbeat.scheduleBoundedRetry(second.run.id, { now: later })).toMatchObject({ outcome: "retry_exhausted" });
+    expect(second).toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, failedFirst.id))).toHaveLength(0);
     // Removing the successor's own receipt reproduces the dispatch refusal.
     const receipts = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId));
-    expect(receipts).toHaveLength(2);
-    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id,
-      receipts.find(row => (row.evidence.explicitUserContinuation as Record<string, unknown>).runId === second.run.id)!.id));
-    await expect(dispatchRun(f.input, second.run)).rejects.toThrow("continuation_user_authorization_missing");
+    expect(receipts).toHaveLength(1);
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, receipts[0]!.id));
+    await expect(dispatchRun(f.input, failedFirst)).rejects.toThrow("continuation_user_authorization_missing");
+    expect(await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.input.companyId, issueId: f.input.issueId }))
+      .toMatchObject({ continuationRequeued: 0, escalated: 1 });
+    expect((await db.select().from(issues).where(eq(issues.id, f.input.issueId)))[0]).toMatchObject({ status: "blocked" });
   });
   it.each(["wrong_actor", "unadmitted", "wrong_generation", "other_run", "chat_retry", "fresh_workspace", "reassigned", "superseded"] as const)(
     "does not lend Retry authority to an automatic retry after %s", async kind => {

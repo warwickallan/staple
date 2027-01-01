@@ -392,17 +392,12 @@ describe("reconstruction after confirmed native workspace loss", () => {
         resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, retry.run.id));
       await accountRunCost(db, retry.run.id);
       const second = await heartbeat.scheduleBoundedRetry(retry.run.id, { now: new Date(), random: () => 0, delayMs: 0 });
-      expect(second.outcome).toBe("scheduled");
-      if (second.outcome !== "scheduled" || !second.run) throw new Error("Expected the second bounded retry");
-      expect(second.run.scheduledRetryAttempt).toBe(2);
-      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, second.run.id));
-      await db.update(issues).set({ executionRunId: second.run.id }).where(eq(issues.id, f.issueId));
-      const secondReservation = await reserveRunBudget(db, f.companyId, second.run.id, null);
-      expect(await createRunDispatch(db).dispatchResolvedInteractionIfCurrent({ companyId: f.companyId,
-        runId: second.run.id, reservationId: secondReservation.id, expectedStatus: "running", dispatch })).toMatchObject({ dispatched: true });
-      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
-        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, second.run.id));
-      expect(await heartbeat.scheduleBoundedRetry(second.run.id)).toMatchObject({ outcome: "retry_exhausted" });
+      // Staple (GH-9): one automatic follow-up, so a failed retry is not retried: a person is told.
+      expect(second).toMatchObject({ outcome: "not_scheduled", reason: "automatic_follow_up_limit" });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, retry.run.id))).toHaveLength(0);
+      expect(await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId }))
+        .toMatchObject({ continuationRequeued: 0, escalated: 1 });
+      expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked" });
     }
   });
   it.each([false, true])("dispatches the assembled bootstrap retry without overwriting a later block: %s", async blockAfterClaim => {

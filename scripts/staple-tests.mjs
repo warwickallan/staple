@@ -4,9 +4,12 @@
 // Why: vitest only runs files that belong to a project in app/vitest.config.ts and silently ignores the rest.
 // On PR 193, CI was given 545 test files and ran 510, and the job was green.
 //
-//   node scripts/staple-tests.mjs ours
-//       Fails, naming each file, when a test Staple wrote or edited (any app test that differs from, or isn't in,
-//       the Paperclip release app/ was last brought in from) is missing from app/staple-tests.txt.
+//   node scripts/staple-tests.mjs ours [--base <branch>]
+//       Compares every test file in app/ with app/staple-tests.txt (GH-631). Fails, naming each file, when a test Staple
+//       wrote or edited (any app test that differs from, or isn't in, the Paperclip release app/ was last brought in
+//       from) is missing from it, or when another test is missing and app/staple-tests-left-out.txt gives no reason.
+//       Prints how many run on every PR and how many don't. With a base (GitHub sets GITHUB_BASE_REF on a PR),
+//       names the left-out tests that import a file this change edits: green here says nothing about those.
 //   node scripts/staple-tests.mjs run --base <branch> --part <n> --parts <m>
 //       Takes the changed and listed test files, keeps every m-th one for job n, runs them with vitest and prints how
 //       many it was given and how many ran. Fails when one didn't run, unless app/staple-tests-not-run.txt excuses
@@ -16,13 +19,14 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, posix as posixPath, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const TEST_FILE = /\.test\.tsx?$/;
+export const TEST_FILE = /\.test\.[cm]?[jt]sx?$/;
 export const LIST = 'staple-tests.txt';
 export const NOT_RUN = 'staple-tests-not-run.txt';
+export const LEFT_OUT = 'staple-tests-left-out.txt';
 
 const posix = p => p.split(sep).join('/');
 
@@ -33,7 +37,7 @@ export function parseList(text) {
 
 // staple-tests-not-run.txt: `<path or folder/>  # reason`. A folder entry ends in / and covers everything under it.
 // Every entry must give its reason, so the list can't quietly grow.
-export function parseExceptions(text) {
+export function parseExceptions(text, name = NOT_RUN) {
   const entries = [], errors = [];
   String(text).split(/\r?\n/).forEach((raw, i) => {
     const line = raw.trim();
@@ -41,7 +45,7 @@ export function parseExceptions(text) {
     const at = line.indexOf('#');
     const path = (at < 0 ? line : line.slice(0, at)).trim();
     const reason = at < 0 ? '' : line.slice(at + 1).trim();
-    if (!path || !reason) errors.push(`${NOT_RUN} line ${i + 1} needs a path and a reason after #: ${line}`);
+    if (!path || !reason) errors.push(`${name} line ${i + 1} needs a path and a reason after #: ${line}`);
     else entries.push({ path, reason });
   });
   return { entries, errors };
@@ -73,6 +77,30 @@ export function oursVerdict(ours, listed) {
   for (const p of missing) lines.push(`NOT ON ${LIST}: ${p}`);
   if (missing.length) lines.push(`Add each to app/${LIST}, so CI always runs it.`);
   return { ok: missing.length === 0, missing, lines };
+}
+
+// tests: every test file. ours: those Staple wrote or edited, which no reason excuses (oursVerdict names them).
+export function leftOutVerdict(tests, ours, listed, entries) {
+  const on = new Set(listed), mine = new Set(ours);
+  const left = tests.filter(p => !on.has(p));
+  const unexplained = left.filter(p => !mine.has(p) && !exceptionFor(p, entries));
+  const lines = [`${tests.length} test files in app/: ${tests.length - left.length} run on every PR, ${left.length} don't`];
+  for (const e of entries) {
+    const n = left.filter(p => !mine.has(p) && exceptionFor(p, entries) === e).length;
+    lines.push(`  left out: ${n} in ${e.path} (${e.reason})`);
+  }
+  for (const p of unexplained) lines.push(`LEFT OUT WITH NO REASON: ${p}`);
+  if (unexplained.length) lines.push(`Add each to app/${LIST}, or to app/${LEFT_OUT} with the reason.`);
+  return { ok: unexplained.length === 0, left, unexplained, lines };
+}
+
+// The test files among `tests` that import one of the edited files by a relative path. read(path) gives a file's text.
+// Direct imports only: a test that reaches the file through another one isn't named.
+export function importersOf(edited, tests, read) {
+  const stem = p => p.replace(/\.[cm]?[jt]sx?$/, '');
+  const stems = new Set(edited.filter(p => !TEST_FILE.test(p) && stem(p) !== p).flatMap(p => [stem(p), stem(p).replace(/\/index$/, '')]));
+  return stems.size ? tests.filter(t => [...read(t).matchAll(/(?:from|import|mock)\s*\(?\s*["'](\.[^"']*)["']/g)]
+    .some(m => stems.has(stem(posixPath.join(posixPath.dirname(t), m[1]))))) : [];
 }
 
 // A vitest file task, reduced to what the check needs.
@@ -140,13 +168,27 @@ function args(argv) {
 
 const readIf = file => (existsSync(file) ? readFileSync(file, 'utf8') : '');
 
-function ours(appDir) {
+function ours(appDir, opts) {
+  const { entries, errors } = parseExceptions(readIf(join(appDir, LEFT_OUT)), LEFT_OUT);
+  if (errors.length) { console.error(errors.join('\n')); return 1; }
+  const base = opts.base ?? process.env.GITHUB_BASE_REF;
+  if (base && !/^[\w./-]+$/.test(base)) throw new Error('bad --base');
   const top = git(['rev-parse', '--show-toplevel'], appDir).trim();
   const prefix = posix(relative(top, appDir));
   const release = releaseCommit(top);
-  const v = oursVerdict(oursTests(treeBlobs('HEAD', top, prefix), treeBlobs(release, top)), parseList(readIf(join(appDir, LIST))));
-  console.log([`Paperclip release tree: ${release}`, ...v.lines, v.ok ? 'ours: PASS' : 'ours: FAIL'].join('\n'));
-  return v.ok ? 0 : 1;
+  const head = treeBlobs('HEAD', top, prefix), listed = parseList(readIf(join(appDir, LIST)));
+  const mine = oursTests(head, treeBlobs(release, top));
+  const v = oursVerdict(mine, listed);
+  const all = leftOutVerdict([...head.keys()].filter(p => TEST_FILE.test(p)).sort(), mine, listed, entries);
+  const near = [];
+  if (base) {
+    const edited = git(['diff', '--name-only', '-z', '--relative', `origin/${base}...HEAD`, '--', '.'], appDir).split('\0').filter(Boolean);
+    const named = importersOf(edited, all.left, p => readFileSync(join(appDir, p), 'utf8'));
+    near.push(`${named.length} left-out test files import a file this change edits, and don't run here`, ...named.map(p => `  not run here: ${p}`));
+  }
+  const ok = v.ok && all.ok;
+  console.log([`Paperclip release tree: ${release}`, ...v.lines, ...all.lines, ...near, ok ? 'ours: PASS' : 'ours: FAIL'].join('\n'));
+  return ok ? 0 : 1;
 }
 
 async function loadVitest(appDir) {
@@ -195,9 +237,9 @@ async function run(appDir, opts) {
 async function main(argv) {
   const opts = args(argv);
   const appDir = resolve(opts.app ?? join(REPO, 'app'));
-  if (opts._[0] === 'ours') return ours(appDir);
+  if (opts._[0] === 'ours') return ours(appDir, opts);
   if (opts._[0] === 'run') return run(appDir, opts);
-  console.error('usage: staple-tests.mjs ours | run --base <branch> --part <n> --parts <m>  [--app <dir>]');
+  console.error('usage: staple-tests.mjs ours [--base <branch>] | run --base <branch> --part <n> --parts <m>  [--app <dir>]');
   return 2;
 }
 
