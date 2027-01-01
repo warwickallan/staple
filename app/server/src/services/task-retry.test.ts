@@ -164,6 +164,7 @@ describe("durable task Retry admission", () => {
     expect(receipts).toHaveLength(1);
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, receipts[0]!.id));
     await expect(dispatchRun(f.input, failedFirst)).rejects.toThrow("continuation_user_authorization_missing");
+    await db.insert(issueRecoveryActions).values(receipts[0]!);
     // The agent is busy, so the next run stays queued here.
     await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.parent.agentId));
     await db.insert(heartbeatRuns).values({ companyId: f.input.companyId, agentId: f.parent.agentId, status: "running" });
