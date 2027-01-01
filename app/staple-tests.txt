@@ -199,3 +199,6 @@ server/src/__tests__/issue-detail-statements.test.ts
 server/src/__tests__/write-path-membership.test.ts
 server/src/services/native-runtime/native-workspace-reconstruction.test.ts
 server/src/services/task-retry.test.ts
+
+# Paperclip's own later fix, taken early (GH-635). Its Runner tests run only where the Runner is built.
+server/src/services/native-runtime/native-session-resume.test.ts
