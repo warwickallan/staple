@@ -1329,7 +1329,7 @@ function between(gh, from, sha, run) {
   return { loose, merged };
 }
 function judgeQuick(gh, live, sha, { testCopy = false, run = exec } = {}) {
-  try { live = run('git', ['rev-parse', '--verify', '--quiet', `${live}^{commit}`]).trim(); run('git', ['merge-base', '--is-ancestor', live, sha]); } catch { return { merged: [], problems: [`the commit on live (${live}) isn't known here as an earlier one than this, so what is new can't be worked out. It takes the full route`] }; }
+  try { run('git', ['merge-base', '--is-ancestor', live, sha]); } catch { return { merged: [], problems: [`the commit on live (${live}) isn't known here as an earlier one than this, so what is new can't be worked out. It takes the full route`] }; }
   const { loose, merged } = between(gh, live, sha, run);
   for (const m of merged) m.problems = [...(m.full.pr.merge_commit_sha === m.at ? [] : ['this commit is not the one GitHub merged']), ...(m.files.some(inApp) ? [...checked(gh, m.full), ...ciProblems(REPO, ciOn(gh, m.full.pr.head.sha))] : [])];
   const files = run('git', ['diff', '--name-only', '--no-renames', '-z', live, sha]).split('\0').filter(Boolean);
