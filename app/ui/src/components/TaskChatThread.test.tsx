@@ -24,6 +24,7 @@ import type {
   IssueThreadInteraction,
   TaskBrowser,
 } from "@paperclipai/shared";
+import { PASSED_BACK_NOTE_METADATA } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
 import * as nativeTranscripts from "./transcript/useNativeRunTranscripts";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
@@ -4642,6 +4643,44 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     await click("Yes");
     await click("Submit answers");
     expect(props.onSubmitInteractionAnswers).toHaveBeenCalledWith(old, [{ questionId: "old-question", optionIds: ["yes"] }]);
+  });
+
+  it("passes the question back from its box, with the reason, and leaves the other one open (GH-504)", async () => {
+    const onPassBackInteraction = vi.fn(async (_question: IssueThreadInteraction, _reason: string | undefined) => {});
+    const show = (comments: ComponentProps<typeof TaskChatThread>["comments"], interactions: IssueThreadInteraction[]) =>
+      act(async () => render(<TaskChatThread {...props} comments={comments} interactions={interactions} onPassBackInteraction={onPassBackInteraction} />));
+    await show([], [old, newer]);
+    expect(takeover()?.textContent).toContain("Which tone?");
+    const named = (within: ParentNode, text: string) =>
+      Array.from(within.querySelectorAll<HTMLButtonElement>("button")).filter(button => button.textContent?.trim() === text);
+    expect(named(takeover()!, "Submit answers")).toHaveLength(1);
+    expect(named(takeover()!, "Pass back")).toHaveLength(1);
+    await act(async () => named(takeover()!, "Pass back")[0]!.click());
+    const box = () => document.querySelector<HTMLElement>("[data-pass-back-dialog]");
+    expect(box()!.textContent).toContain("Which tone?");
+    expect(onPassBackInteraction).not.toHaveBeenCalled();
+    await act(async () => {
+      const field = box()!.querySelector("textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "Say it plainly");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => named(box()!, "Pass back")[0]!.click());
+    expect(onPassBackInteraction.mock.calls).toEqual([[newer, "Say it plainly"]]);
+
+    // The note it leaves is in the person's name, but they haven't moved on from the other question.
+    const typed = { ...movedOn.at(-1)!, authorType: "user" as const, authorAgentId: null, authorUserId: "user-board", createdByRunId: null,
+      createdAt: new Date("2026-08-15T12:06:00Z"), updatedAt: new Date("2026-08-15T12:06:00Z") };
+    const passed = { ...newer, status: "cancelled" as const } as IssueThreadInteraction;
+    await show([{ ...typed, id: "note", metadata: PASSED_BACK_NOTE_METADATA }], [old, passed]);
+    expect(takeover()?.textContent).toContain("Which color?");
+    await show([{ ...typed, id: "typed", metadata: null }], [old, passed]);
+    expect(takeover()).toBeNull();
+  });
+
+  it("offers no Pass back on a question a person asked", () => {
+    render(<TaskChatThread {...props} comments={[]} interactions={[{ ...old, createdByAgentId: null, createdByUserId: "user-2" }]} onPassBackInteraction={vi.fn()} />);
+    expect(takeover()?.textContent).toContain("Submit answers");
+    expect(takeover()?.textContent).not.toContain("Pass back");
   });
 
   it("collapses a displayed question when a new user message arrives", async () => {

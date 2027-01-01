@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Memory routine (GH-71, part of #71). Per-machine runner: checks each local agent's memory folder with
 // memory-check.mjs and posts one count-only line to the agent's home card. No model calls. Node built-ins only.
+// A failure that is still there on a later day is posted again, and printed as "STILL-FAILING <name> since <date>"
+// so the wrapper can tell that agent. A failing agent is re-checked even when its folder has not changed.
 //
 //   STAPLE_URL (default http://localhost:3200) STAPLE_BOARD_KEY [STAPLE_AGENTS_LOCAL]
 //   node scripts/memory-routine.mjs [--live] [--force] [--agents A,B]
@@ -138,8 +140,10 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, now
     const prev = isObj(state.agents[name]) ? state.agents[name] : {};
 
     let hash = null, result;
+    // Older state has no failSince: take it from a FAIL line already posted.
+    const failSince = prev.failSince ?? (prev.lastPosted?.sig?.startsWith('memory-check FAIL') ? prev.lastPosted.at : null);
     try { hash = bankOnly ? fileHash(target) : folderHash(target); } catch { hash = null; }
-    if (hash && !opts.force && prev.hash === hash) { say(bankOnly ? 'unchanged (bank only)' : 'unchanged'); continue; }
+    if (hash && !opts.force && !failSince && prev.hash === hash) { say(bankOnly ? 'unchanged (bank only)' : 'unchanged'); continue; }
     let report;
     try {
       const r = bankOnly ? checkBank(target) : checkMemory(target, { today: date });
@@ -149,8 +153,10 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, now
       result = { result: r.result, errors: r.errors, warnings: r.warnings, rules };
       report = bankOnly ? formatReport(r).replace(/^memory-check:/, 'memory-check (bank only):') : formatReport(r);
     } catch {
-      result = { result: 'FAIL', errors: 1, warnings: 0, rules: { unreadable: 1 } };
-      report = bankOnly ? 'memory-check (bank only): FAIL  the bank file could not be read' : 'memory-check: FAIL  the memory folder could not be read';
+      const none = !bankOnly && !statExists(join(target, 'MEMORY.md')) && !statExists(memory);
+      result = { result: 'FAIL', errors: 1, warnings: 0, rules: { [none ? 'no MEMORY.md here' : 'unreadable']: 1 } };
+      report = bankOnly ? 'memory-check (bank only): FAIL  the bank file could not be read'
+        : none ? 'memory-check: FAIL  no MEMORY.md here' : 'memory-check: FAIL  the memory folder could not be read';
     }
     if (result.result === 'FAIL') anyFail = true;
     const line = cardLine(result, date);
@@ -163,7 +169,10 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, now
       writeAtomic(rf, `${report}\n`, 0o600); bestEffortMode(rf, 0o600);
     } catch { err.push(`${name}: local report not written`); }
 
-    const unchangedLine = prev.lastPosted?.sig === signature(line);
+    const stillFailing = result.result === 'FAIL' && failSince && failSince < date;
+    if (stillFailing) out.push(`STILL-FAILING ${name} since ${failSince}`);
+    const posting = stillFailing ? `${label} | ${name}: still failing since ${failSince}` : label;
+    const unchangedLine = prev.lastPosted?.sig === signature(line) && !(stillFailing && prev.lastPosted.at !== date);
     let recordHash = true, posted = null;
     if (!hasCard) say(`${label} | no post: no card`);
     else if (unchangedLine) say(`${label} | no post: same as the last posted line`);
@@ -175,13 +184,15 @@ export async function run(argv, { env = process.env, fetch: fetcher = fetch, now
       else if (got.status !== 200 || !got.body?.id) { say(`${label} | skipped: board answered HTTP ${got.status}`); configError = true; recordHash = false; }
       else if (CLOSED.includes(got.body.status)) say(`${label} | skipped: home card ${got.body.status}`);
       else {
-        const p = await client.post(`/api/issues/${encodeURIComponent(got.body.id)}/comments`, { body: bankOnly ? `${line} (bank only)` : line });
+        const p = await client.post(`/api/issues/${encodeURIComponent(got.body.id)}/comments`, { body: posting });
         if (p.status >= 200 && p.status < 300) { posted = { sig: signature(line), at: date }; say(`${label} | posted to ${entry.card}`); }
         else { say(`${label} | post failed (HTTP ${p.status || 'no answer'})`); configError = true; recordHash = false; }
       }
     }
     if (opts.live) {
       state.agents[name] = { ...prev, ...(hash && recordHash ? { hash } : {}), ...(posted ? { lastPosted: posted } : {}) };
+      if (result.result === 'FAIL') state.agents[name].failSince = failSince ?? date;
+      else delete state.agents[name].failSince;
       try { writeAtomic(stateFile, JSON.stringify(state, null, 2), 0o600); } catch { err.push('state file not written'); configError = true; }
     }
   }

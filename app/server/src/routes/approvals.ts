@@ -5,6 +5,7 @@ import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
   createApprovalSchema,
+  PASSED_BACK_NOTE_METADATA,
   requestApprovalRevisionSchema,
   resolveApprovalSchema,
   resubmitApprovalSchema,
@@ -384,7 +385,7 @@ export async function passBackApprovalAndNotify(input: {
   let told = 0;
   for (const issue of onPrivate.length > 0 ? onPrivate : linkedIssues) {
     try {
-      await issueService(db).addComment(issue.id, note, { userId });
+      await issueService(db).addComment(issue.id, note, { userId }, { metadata: PASSED_BACK_NOTE_METADATA });
       told += 1;
     } catch (err) {
       logger.warn({ err, approvalId: approval.id, issueId: issue.id }, "failed to put a passed-back approval on its card");

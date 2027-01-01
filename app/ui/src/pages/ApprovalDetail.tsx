@@ -305,7 +305,8 @@ export function ApprovalDetail() {
               }}
             />
           )}
-          {approval.status === "revision_requested" && (
+          {/* GH-504: asking again is the asker's step, so a person only sees it on their own request. */}
+          {approval.status === "revision_requested" && !approval.requestedByAgentId && (
             <Button
               size="sm"
               variant="outline"

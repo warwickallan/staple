@@ -273,6 +273,7 @@ import { StandaloneSchemaBlockList } from "../components/SchemaBlockCard";
 import { IssueReferenceActivitySummary } from "../components/IssueReferenceActivitySummary";
 import { IssueFieldChangeReceipt } from "../components/IssueFieldChangeReceipt";
 import { IssueWriteDenialNotice } from "../components/IssueWriteDenialNotice";
+import type { PassBackInteraction } from "../components/PassBack";
 import { issueWriteDenialForActivity } from "../lib/issue-write-denial-activity";
 import { IssueRelatedWorkPanel } from "../components/IssueRelatedWorkPanel";
 import {
@@ -1367,6 +1368,7 @@ type IssueDetailChatTabProps = {
   onCancelInteraction: (
     interaction: AskUserQuestionsInteraction,
   ) => Promise<void>;
+  onPassBackInteraction: PassBackInteraction;
   onSkipInteraction: (interaction: IssueThreadInteraction) => Promise<void>;
   onDismissInteraction: (interaction: IssueThreadInteraction) => Promise<void>;
   onSubmitInteractionVerdicts: (
@@ -1490,6 +1492,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onRejectInteraction,
   onSubmitInteractionAnswers,
   onCancelInteraction,
+  onPassBackInteraction,
   onSkipInteraction,
   onDismissInteraction,
   onSubmitInteractionVerdicts,
@@ -2873,6 +2876,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               onSubmitInteractionAnswers(interaction, answers)
             }
             onCancelInteraction={onCancelInteraction}
+            onPassBackInteraction={onPassBackInteraction}
             onSkipInteraction={onSkipInteraction}
             onDismissInteraction={onDismissInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
@@ -5703,6 +5707,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  // GH-504. The Pass back box says so itself when this fails, and keeps the reason.
+  const passBackInteraction = useMutation({
+    mutationFn: ({ interaction, reason }: { interaction: AskUserQuestionsInteraction; reason: string | undefined }) =>
+      issuesApi.passBackInteraction(issueId!, interaction.id, reason),
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
+      upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
+      invalidateIssueDetail();
+      invalidateIssueCollections();
+      pushToast({ title: "Question passed back", tone: "success" });
+    },
+  });
+
   const dismissInteraction = useMutation({
     mutationFn: (interaction: IssueThreadInteraction) => issuesApi.dismissInteraction(issueId!, interaction.id),
     onSuccess: (interaction) => {
@@ -7357,6 +7377,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       await cancelInteraction.mutateAsync({ interaction });
     },
     [cancelInteraction],
+  );
+  const handlePassBackInteraction = useCallback<PassBackInteraction>(
+    (interaction, reason) => passBackInteraction.mutateAsync({ interaction, reason }),
+    [passBackInteraction],
   );
   const handleSkipInteraction = useCallback(
     async (interaction: IssueThreadInteraction) => {
@@ -9196,6 +9220,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onRejectInteraction={handleRejectInteraction}
                   onSubmitInteractionAnswers={handleSubmitInteractionAnswers}
                   onCancelInteraction={handleCancelInteraction}
+                  onPassBackInteraction={handlePassBackInteraction}
                   onSkipInteraction={handleSkipInteraction}
                   onDismissInteraction={async interaction => { await dismissInteraction.mutateAsync(interaction); }}
                   onSubmitInteractionVerdicts={handleSubmitInteractionVerdicts}

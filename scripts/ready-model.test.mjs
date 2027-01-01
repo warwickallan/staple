@@ -39,7 +39,7 @@ const send = (url, b, more = {}) => fetch(url, { method: 'POST', headers: { 'Con
 // to go finishes its answer first and takes `unload_s` to leave. `clash` notes every moment when two models were loaded or loading together,
 // not counting the tiny one.
 async function fakeOllama(t) {
-  const o = { load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true, miss: 0, hang: false };
+  const o = { says: {}, load_s: 0.2, unload_s: 0, going: new Map(), loaded: new Map(), loading: [], answering: [], calls: [], clash: [], up: true, miss: 0, hang: false };
   const both = () => { const m = new Set([...o.loaded.keys(), ...o.loading].filter((n) => n !== TINY)); if (m.size > 1) o.clash.push([...m]); };
   const drop = (list, m) => list.splice(list.indexOf(m), 1);
   o.sweep = () => { for (const [m, v] of o.loaded) if (v.until < secs() && !o.answering.includes(m)) o.loaded.delete(m); };
@@ -52,7 +52,8 @@ async function fakeOllama(t) {
     o.sweep();
     if (q.method === 'GET' && o.hang) return;
     if (q.method === 'GET' && o.miss > 0) { o.miss--; return say({}, 503); }
-    if (q.method === 'GET') return say({ models: [...o.loaded.keys()].map((name) => ({ name, size_vram: (SIZE[name] ?? 1000) * 2 ** 20, expires_at: String(o.loaded.get(name).until) })) });
+    if (q.url === '/api/tags') return say({ models: Object.keys(SIZE).map((name) => ({ name, size: SIZE[name] * 2 ** 20 })) });
+    if (q.method === 'GET') return say({ models: [...o.loaded.keys()].map((name) => ({ name, size_vram: (o.says[name] ?? SIZE[name] ?? 1000) * 2 ** 20, expires_at: String(o.loaded.get(name).until) })) });
     const b = JSON.parse(text), m = norm(b.model); o.calls.push({ path: q.url, ...b });
     if (b.keep_alive === 0) { while (o.answering.includes(m)) await sleep(0.01); if (!o.going.has(m)) o.going.set(m, sleep(o.unload_s).then(() => { o.loaded.delete(m); o.going.delete(m); })); await o.going.get(m); return say({}); }
     await o.going.get(m);
@@ -82,7 +83,7 @@ async function setUp(t, { model = READY, times = {} } = {}) {
   after(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   const o = await fakeOllama(t);
   const x = { dir, at, o, other: 700, blind: false, seen: [], dead: false };
-  x.set = (m) => fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: m, needs_mib: 13100, spare_mib: 1500 }));
+  x.set = (m, more = {}) => fs.writeFileSync(at('ready-model.json'), JSON.stringify({ model: m, needs_mib: 13100, spare_mib: 1500, ...more }));
   x.free = async () => (x.blind ? null : 24576 - x.other - [...o.loaded.keys()].reduce((n, m) => n + (SIZE[m] ?? 1000), 0));
   fs.writeFileSync(at('key'), 'k'.repeat(40)); x.set(model);
   x.config = { ollama: o.url, log_dir: at('log'), manage_key_file: at('key'), models_dir: dir, ready_model: at('ready-model.json'), allow_local: true, times: { ...T, ...times } };
@@ -282,6 +283,50 @@ test('calls for a small model go in beside the ready one, which stays', async (t
   for (let i = 0; i < 5; i++) { assert.equal((await x.call(TINY)).status, 200); assert.ok(x.o.has(READY)); await sleep(0.1); }
   assert.ok(!x.seen.includes('job'));
   x.other = 11000; await x.until(() => !x.o.has(READY), 1);
+});
+
+for (const says of [0, 1500]) test(`a big model that Ollama says takes ${says} MiB still takes a turn, and leaves after it`, async (t) => {
+  const x = await setUp(t); x.o.says[CODER] = says; await x.ready();
+  for (let i = 0; i < 2; i++) {                                                                           // the second time its size has been seen
+    x.seen.length = 0; assert.equal((await x.call(CODER)).status, 200); assert.ok(x.seen.includes('job'), `call ${i + 1}`);
+    await x.until(() => !x.o.has(CODER)); await x.ready();
+  }
+  assert.deepEqual(x.o.clash, []);
+});
+
+// The voice and ears take 6,600 MiB here, and leave when the test says so.
+const withVoice = async (t, more) => { const x = await setUp(t, more); x.set(READY, { job_free_mib: 22500 }); x.other = 7300; await x.ready(); return x; };
+
+test('a bigger model is not loaded until the voice and ears have left, and the ready one comes back after', async (t) => {
+  const x = await withVoice(t), call = x.call(CODER);
+  await x.until(() => x.gate.card.show().state === 'job' && !x.o.has(READY));
+  await x.never(() => x.o.loading.includes(CODER) || x.o.has(CODER), 1);
+  assert.match(x.gate.card.show().reason, /waiting for JARVIS's voice and ears to leave/); assert.ok(x.seen.includes('waiting for room'));
+  x.other = 700;
+  assert.equal((await call).status, 200); assert.ok(x.seen.includes('room made'));
+  await x.ready(); assert.ok(!x.o.has(CODER)); assert.deepEqual(x.o.clash, []);
+});
+
+test('a bigger model that never gets the room is refused with the reason, and the ready one comes back', async (t) => {
+  const x = await withVoice(t, { times: { wait: 6 } }), pending = x.call(CODER);
+  await x.until(() => /voice and ears/.test(x.gate.card.show().reason ?? ''));
+  const r = await pending;
+  assert.equal(r.status, 503); assert.match((await r.json()).error, /voice and ears/);
+  assert.equal(x.o.loadsOf(CODER), 0); await x.ready();
+});
+
+test('a job of its own waits for the voice and ears too, and does not hold up the line for ever', async (t) => {
+  const x = await withVoice(t, { times: { wait: 1 } });
+  let asking = true, went = false; after(t, () => { asking = false; }); const job = (async () => { while (asking) { went ||= (await x.turn('job')).go; await sleep(0.1); } })();
+  await x.until(() => x.gate.card.show().state === 'job'); await sleep(0.2);
+  assert.equal((await x.call(TINY)).status, 200);                                 // in line behind it, and small, so needs no room
+  assert.equal(went, false); x.other = 700; await x.until(() => went);
+  asking = false; await job; await x.done('job'); await x.ready();
+});
+
+test('a small model, and one with no job_free_mib set, do not wait for the voice and ears', async (t) => {
+  const x = await withVoice(t); assert.equal((await x.call(TINY)).status, 200); assert.ok(!x.seen.includes('waiting for room'));
+  x.set(READY); await x.ready(); assert.equal((await x.call(CODER)).status, 200); assert.ok(!x.seen.includes('waiting for room'));
 });
 
 test('calls for a small model all day do not keep the ready one away', async (t) => {
@@ -510,6 +555,7 @@ test("the gate's doors: turns are for jobs here that send JSON, managing needs t
   assert.equal(await code('/api/pull', { method: 'POST', headers: key, body: '{"model":"a"}' }), 200);
   assert.equal(await code('/api/delete', { method: 'DELETE', headers: key }), 403);
   x.config.allow_local = false; assert.equal((await x.call(CODER)).status, 403);
+  await x.gate.log.written();
   const log = fs.readdirSync(x.at('log')).map((f) => fs.readFileSync(path.join(x.at('log'), f), 'utf8')).join('');
   assert.match(log, /POST \/api\/pull 200/);
 });

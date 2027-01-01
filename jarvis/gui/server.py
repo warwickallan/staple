@@ -41,8 +41,9 @@ for _p in (str(JARVIS_DIR), str(PLUGIN_DIR)):
 from brain_control import ALLOWED_BRAINS, parse_switch_intent, resolve_brain, unknown_brain_refusal  # noqa: E402
 from character import load_character_state, set_dial  # noqa: E402
 from usage_report import build_daily_report  # noqa: E402
-from voice_client import summarize_for_speech  # noqa: E402
+from voice_client import first_sentence, next_sentences, speech_after, summarize_for_speech  # noqa: E402
 import waiting_questions  # noqa: E402
+from gui.crumpet_relay import KEY_MIN, CrumpetRelay  # noqa: E402
 
 # The only two links the screen takes (#404), matched whole: nothing else in an address is ever passed on.
 OPEN_LINKS = {"open=talk": "?open=talk", "open=new": "?open=new"}
@@ -65,6 +66,22 @@ _RE = __import__("re")
 _URL_RE = _RE.compile(r"(?:https?|file)://[^\s)\]>\"']+")
 _DATE_RE = _RE.compile(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b")
 _BRAIN_TOOL_RE = _RE.compile(r"^mcp__[a-z0-9_]*brain__ask$")
+
+
+# When Gemini's sign-in has run out the chat carries on with Claude's subscription: this one route only, and for this chat only (#321).
+GEMINI_PROVIDER = "google-ai-ultra"
+CLAUDE_MODEL = "claude-sonnet-5-5"
+CLAUDE_ROUTE = f"{CLAUDE_MODEL} --provider claude-subscription-directsdk-experimental --session"
+MOVED_LINE = "Gemini's sign-in has run out, so I'm on Claude."
+NOT_MOVED_LINE = "Gemini's sign-in has run out, and I couldn't move to Claude just now. Please ask me again."
+MODEL_MARKER = "[System: The active model for this chat has changed to "
+FAILED_TURN = "Your request was not processed. Send it again if you still want me to carry it out."   # Hermes saves this as an answer
+
+
+def gemini_signed_out(payload: dict[str, Any]) -> bool:
+    """Hermes's own word for what went wrong, never the text: a slow, busy or used-up Gemini isn't this."""
+    fault = payload.get("error_surface")
+    return isinstance(fault, dict) and fault.get("layer") == "auth" and fault.get("provider") == GEMINI_PROVIDER
 
 
 def is_brain_tool_name(name: str | None) -> bool:
@@ -107,6 +124,15 @@ def step_line(tool_name: str, failed: bool = False, result: Any = None) -> str:
     if t == "memory":
         return "Checking its memory"
     return "Choosing how to find out" if t.startswith("tool_") else "Working on it"
+
+
+def aside_line(tool_name: str) -> str:
+    """What JARVIS says aloud before a look-up that takes a while. Fixed words: nothing it was asked, nothing it found."""
+    t = str(tool_name or "").strip().lower()
+    if is_brain_tool_name(t):
+        name = brain_name_for_tool(t)
+        return f"Let me check {'your Brain' if name.startswith('Warwick') else 'the Brain' if name == 'Brain' else name}."
+    return "Let me check the board." if t.startswith("mcp__staple__") else ""
 
 
 def step_failed(result: Any, is_error: bool = False) -> bool:
@@ -881,7 +907,8 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 else:
                     live_fallback_keys.add((role, unwrapped, ts))
         items: list[dict[str, Any]] = []   # in the order they were said; Hermes may keep the opening ones live too
-        line_at = 0   # just after the last message JARVIS only has a summary of
+        just_moved = False
+        in_full: list[bool] = []   # for each item: does JARVIS still have it in full, or only a summary of it?
         seen_msg_keys: set[tuple[Any, ...]] = set()
         seen_tool_keys: set[tuple[Any, ...]] = set()
         pending_brain_sources: list[dict[str, str]] = []
@@ -913,8 +940,21 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                 continue
             seen_msg_keys.add(m_key)
             in_live = (uid_str in live_uids) if uid_str else ((role, txt, ts) in live_fallback_keys or (int(act or 0) == 1 and int(cmp or 0) == 0))
-            if not in_live:
-                line_at = len(items) + 1
+            if role == "user" and txt.startswith(MODEL_MARKER):   # Hermes's note to the brain, not something Warwick said
+                just_moved = True
+                continue
+            if just_moved and role == "user":   # asked again of Claude when Gemini's sign-in had run out: once is enough to read
+                failed = len(items) > 1 and items[-1]["role"] == "assistant" and items[-1]["text"] == FAILED_TURN
+                asked = items[-2 if failed else -1] if items else {}
+                if asked.get("role") == "user" and asked["text"] == txt:
+                    if failed:
+                        items.pop()
+                        in_full.pop()
+                    in_full[-1] = in_full[-1] or in_live   # either asking will do
+                    just_moved, turn_answer = False, None
+                    continue
+            just_moved = False
+            in_full.append(in_live)
             if role == "user":
                 pending_brain_sources = []
                 pending_brain_names = []
@@ -936,7 +976,8 @@ def _read_shared_thread(hermes_home: Path, limit: int = 40, *, active_session_id
                     item["stopped"] = True
                 turn_answer = item
             items.append(item)
-        if line_at:
+        if False in in_full:   # just after the last message shown that JARVIS only has a summary of
+            line_at = len(in_full) - in_full[::-1].index(False)
             items.insert(line_at, {"role": "note", "kind": "shorten", "text": _SHORTEN_DIVIDER_TEXT})
         if len(items) > limit:
             items = items[-limit:]
@@ -1020,17 +1061,27 @@ class _SharedScreenHub:
         self.pending_futures: dict[int, asyncio.Future] = {}
         self.next_uid: int = 1
         self.last_prompt_ws: WebSocket | None = None
+        self.turn_aside: bool = False   # JARVIS has said it is looking something up, once for each answer
+        self.turn_words: str = ""   # the answer so far, since the last look-up
+        self.turn_said: str = ""   # how much of that has gone to be spoken
+        self.turn_settled: bool = False   # nothing more to say until the answer is finished
         self.turn_in_flight: bool = False
         self.inflight_user_text: str = ""
         self.turn_brain_sources: list[dict[str, str]] = []
         self.turn_brain_names: list[str] = []
         self.turn_stopped: bool = False
+        self.turn_asks: list[str] = []   # what has been asked since the last answer
+        self.last_ask: str = ""
+        self.moving: asyncio.Task | None = None   # Gemini's sign-in has run out, and the chat is on its way to Claude
+        self.move_stopped: bool = False
+        self.moved: bool = False   # once for each question
         self.event_seq: int = 0
         self.recent_events: list[dict[str, Any]] = []
         self.left_sids: set[str] = set()   # chats this connection has moved on from: their late words go nowhere
         self.rpc_sids: dict[int, str] = {}
         self.open_chat: Callable[[str], dict[str, Any] | None] | None = None
         self.is_empty: Callable[[str], bool] | None = None
+        self.crumpet: CrumpetRelay | None = None   # only when its key is set
 
     def _move_to(self, session_id: str) -> None:
         """Another chat is now the shared one. Nothing known about the last one may be taken for this one's."""
@@ -1041,6 +1092,7 @@ class _SharedScreenHub:
         self.revision = None
         self.turn_in_flight = False
         self.turn_stopped = False
+        self.turn_asks, self.last_ask, self.moved = [], "", False
         self.inflight_user_text = ""
         self.turn_brain_sources = []
         self.turn_brain_names = []
@@ -1074,6 +1126,49 @@ class _SharedScreenHub:
         if len(self.recent_events) > 100:
             self.recent_events = self.recent_events[-100:]
         return seq
+
+    async def _say_early(self, payload: dict[str, Any]) -> bool:
+        """Something to say before the answer is finished. Only for the device that asked, as with the answer."""
+        if self.last_prompt_ws not in self.clients:
+            return False
+        try:
+            await self.last_prompt_ws.send_text(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "jarvis.aside", "session_id": self.live_session_id, "payload": payload}}))
+        except Exception:
+            pass
+        return True
+
+    async def _move_to_claude(self, sid: str, text: str) -> None:
+        """Gemini's sign-in has run out: move this chat to Claude, say so, and ask Claude the same question once."""
+        ok = False
+        try:
+            for wait in (0.3, 0.7, 1.5, 0):   # Hermes may still be finishing the turn that failed
+                res = (await self.call_upstream("config.set", {"session_id": sid, "key": "model", "value": CLAUDE_ROUTE})).get("result")
+                ok = isinstance(res, dict) and res.get("value") == CLAUDE_MODEL and not res.get("confirm_required")
+                if ok or self.move_stopped:
+                    break
+                await asyncio.sleep(wait)
+            if ok and not self.move_stopped:
+                await self.broadcast_event("jarvis.moved", {"text": MOVED_LINE}, record=True)
+                await self._say_early({"text": MOVED_LINE, "must": True})
+                self.turn_brain_sources, self.turn_brain_names = [], []
+                self.turn_words, self.turn_said, self.turn_settled = "", "", False
+                self.turn_aside = True   # that line does instead of the look-up one
+                ok = not (await self.call_upstream("prompt.submit", {"session_id": sid, "text": text, "queued": True})).get("error")
+        except Exception:
+            ok = False
+        finally:
+            self.moving = None
+        if self.upstream is None or self.live_session_id != sid or (ok and not self.move_stopped):
+            return
+        self.turn_in_flight = self.turn_stopped = False
+        self.turn_asks, self.inflight_user_text = [], ""
+        if self.move_stopped:
+            await self.broadcast_event("message.complete", {"text": "", "status": "interrupted", "speak": False}, record=True)
+        else:
+            await self.broadcast_event("turn.error", {"message": NOT_MOVED_LINE}, record=True)
+        if not self.clients:
+            asyncio.create_task(self.close_if_idle())
 
     async def ensure_upstream(self, target: str, fwd_headers: dict[str, str], offered: list[str]) -> str | None:
         async with self.connect_lock:
@@ -1123,6 +1218,7 @@ class _SharedScreenHub:
                     if is_submit and msg.get("error"):
                         self.turn_in_flight = False
                         self.inflight_user_text = ""
+                        self.turn_asks = self.turn_asks[:-1]
                     if is_interrupt and not msg.get("error"):
                         self.turn_stopped = True
                         self.turn_in_flight = False
@@ -1194,6 +1290,32 @@ class _SharedScreenHub:
                     self._adopt_meta(params)
                     self._adopt_meta(payload)
                     sid = str(params.get("session_id") or self.live_session_id)
+                    if evt_type in ("error", "message.complete") and gemini_signed_out(payload):
+                        if self.moving is not None or (evt_type == "error" and self.turn_in_flight):
+                            continue   # the end of the turn, which follows, decides
+                        if evt_type == "error":   # found on opening the chat, before anything was asked
+                            payload = {"message": "Gemini's sign-in has run out. Ask me anything and I'll answer on Claude."}
+                        elif self.last_ask and not self.moved and not self.turn_stopped:
+                            self.moved, self.move_stopped = True, False
+                            self.moving = asyncio.create_task(self._move_to_claude(sid, "\n\n".join(self.turn_asks) or self.last_ask))
+                            continue
+                        elif not self.turn_stopped:
+                            evt_type, payload = "turn.error", {"message": NOT_MOVED_LINE}
+                            params = {**params, "type": evt_type}
+                    if evt_type in ("tool.generating", "tool.start", "message.start"):
+                        self.turn_words, self.turn_said, self.turn_settled = "", "", False
+                    if evt_type == "message.delta" and not self.turn_settled and not self.turn_stopped:
+                        self.turn_words += str(payload.get("text") or payload.get("delta") or "")
+                        say = next_sentences(self.turn_words, self.turn_said) if self.turn_said else first_sentence(self.turn_words)
+                        if say:
+                            self.turn_settled = bool(self.turn_said)
+                            self.turn_said = f"{self.turn_said} {say}".strip()
+                            self.turn_aside = True   # words of its own before a look-up do instead of the fixed line
+                            await self._say_early({"text": say, "said": self.turn_said, "start": True})
+                    if evt_type in ("tool.generating", "tool.start") and not self.turn_aside and not self.turn_stopped:   # whichever comes first
+                        aside = aside_line(payload.get("name") or payload.get("tool_name") or "")
+                        if aside and await self._say_early({"text": aside}):
+                            self.turn_aside = True
                     if evt_type in ("tool.start", "tool.complete"):
                         t_name = str(payload.get("name") or payload.get("tool_name") or "")
                         t_result = payload.get("result") if payload.get("result") is not None else payload.get("result_text")
@@ -1216,7 +1338,10 @@ class _SharedScreenHub:
                     elif evt_type in ("message.complete", "turn.error", "session.reset"):
                         self.turn_in_flight = False
                         self.turn_stopped = False
+                        self.turn_aside = self.turn_settled = False
+                        self.turn_words = self.turn_said = ""
                         self.inflight_user_text = ""
+                        self.turn_asks = []
                     if evt_type == "message.complete":
                         attached_srcs = _dedupe_brain_sources(self.turn_brain_sources)
                         payload["brain_sources"] = attached_srcs
@@ -1319,6 +1444,13 @@ class _SharedScreenHub:
         })
         await self.broadcast_raw(frame, skip=skip)
 
+    async def send_event(self, ws: WebSocket | None, evt_type: str, payload: dict[str, Any]) -> None:
+        if ws in self.clients:
+            try:
+                await ws.send_text(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": evt_type, "session_id": self.live_session_id, "payload": payload}}))
+            except Exception:
+                pass
+
     async def replay_since(self, client_ws: WebSocket, after_seq: int) -> None:
         for ev in list(self.recent_events):
             if ev["seq"] > after_seq:
@@ -1353,6 +1485,14 @@ class _SharedScreenHub:
 
         method = msg.get("method")
         orig_id = msg.get("id")
+        if str(method).startswith("crumpet."):   # never passed on to Hermes, whether or not it's set up
+            if self.crumpet is None:
+                await self.send_event(client_ws, "crumpet.state", {"gone": True})
+                why = "Crumpet isn't set up on this screen."
+            else:
+                why = await self.crumpet.handle(client_ws, method, msg.get("params"))
+            await client_ws.send_text(json.dumps({"jsonrpc": "2.0", "id": orig_id, **({"error": {"code": 4090, "message": why}} if why else {"result": {"ok": True}})}))
+            return
         params = dict(msg.get("params") or {})
 
         if method in ("session.create", "session.resume"):
@@ -1456,10 +1596,17 @@ class _SharedScreenHub:
                 }))
             return
 
+        if method == "prompt.submit" and self.crumpet is not None and self.crumpet.on:   # said on a page that hadn't heard yet
+            await client_ws.send_text(json.dumps({"jsonrpc": "2.0", "id": orig_id, "error": {"code": 4090, "message": "The screen is switched to Crumpet, so this wasn't sent to JARVIS."}}))
+            return
+
         if self.live_session_id and method in ("prompt.submit", "session.interrupt", "session.compress", "session.mutate", "session.stats", "session.account_usage"):
             params["session_id"] = self.live_session_id
 
+        if method == "prompt.submit" and self.moving is not None:   # it goes after the question being moved, to Claude as well
+            await asyncio.wait([self.moving])
         if method == "session.interrupt":
+            self.move_stopped = True
             if self.execution_generation is not None:   # every page's calls pass here, so this is never older than the page's own
                 params["execution_generation"] = self.execution_generation
 
@@ -1483,6 +1630,8 @@ class _SharedScreenHub:
                 self.turn_brain_sources = []
                 self.turn_brain_names = []
                 self.turn_stopped = False
+                self.turn_aside = self.turn_settled = False
+                self.turn_words = self.turn_said = ""
             self.last_prompt_ws = client_ws
             await self.broadcast_event(
                 "user.message",
@@ -1507,7 +1656,9 @@ class _SharedScreenHub:
         if method == "prompt.submit":
             self.submit_rpc_uids.add(uid)
             self.turn_in_flight = True
-            self.inflight_user_text = str(params.get("text") or "")
+            self.inflight_user_text = self.last_ask = str(params.get("text") or "")
+            self.turn_asks.append(self.last_ask)
+            self.moved = False
         elif method == "session.interrupt":
             self.interrupt_rpc_uids.add(uid)
         elif method == "session.mutate":
@@ -1618,6 +1769,7 @@ def create_app(
     voice_url: str = "http://127.0.0.1:8463/v1",
     ears_url: str = "http://127.0.0.1:8464/v1",
     card_url: str | None = None,
+    relay_key: str | None = None,
     board_caller: Callable[[str, dict[str, Any]], Any] | None = None,
     auth_checker: Callable[[Request], bool | Awaitable[bool]] | None = None,
     answers_board: str | None = None,
@@ -1635,6 +1787,10 @@ def create_app(
     hub.is_empty = lambda chat_id: _chat_is_empty(home, chat_id)
     hub.on_shortened = lambda stored_id, at: _remember_shortened(home, stored_id, at)
 
+    relay_key = (relay_key if relay_key is not None else env_map.get("JARVIS_RELAY_KEY") or os.environ.get("JARVIS_RELAY_KEY", "")).strip()
+    if len(relay_key) >= KEY_MIN:
+        hub.crumpet = CrumpetRelay(relay_key, hub)
+
     def call_board(tool_name: str, args: dict[str, Any] | None = None, read: Callable[[str], Any] | None = None) -> Any:
         if board_caller is not None:
             return board_caller(tool_name, args or {})
@@ -1646,6 +1802,8 @@ def create_app(
                 raise HTTPException(status_code=403, detail="Cross-origin POST refused")
 
     async def is_authenticated(req: Request) -> bool:
+        if hub.crumpet is not None and hub.crumpet.opens(req.headers):   # Crumpet's key is no sign-in, and isn't shown to Hermes to find out
+            return False
         if auth_checker is not None:
             res = auth_checker(req)
             if asyncio.iscoroutine(res):
@@ -1682,6 +1840,9 @@ def create_app(
         if has_dotdot_path(raw_path) or has_dotdot_path(req.url.path):
             return JSONResponse({"detail": "Invalid path"}, status_code=400)
         return await call_next(req)
+
+    if hub.crumpet is not None:
+        hub.crumpet.add_routes(app)
 
     @app.get("/", response_model=None)
     async def serve_index(req: Request) -> Response:
@@ -2000,7 +2161,7 @@ def create_app(
         return JSONResponse({"spoken": spoken, "remaining": remaining, "has_more": bool(remaining)})
 
     @app.post("/jarvis-api/voice/tts")
-    async def voice_tts(req: Request) -> StreamingResponse:
+    async def voice_tts(req: Request) -> Response:
         asked, began = time.time(), time.monotonic()
         await require_api_auth(req)
         try:
@@ -2014,7 +2175,10 @@ def create_app(
         if body.get("full"):
             spoken, remaining = text, ""
         else:
-            spoken, remaining = summarize_for_speech(text, max_sentences=3, max_chars=240)
+            spoken, remaining = speech_after(text, str(body.get("said") or ""))
+        if not spoken:   # its first sentence was all there was to say
+            return Response(b"", media_type="application/octet-stream", headers={
+                "X-Jarvis-Has-More": "true" if remaining else "false", "X-Jarvis-Spoken-Chars": "0"})
 
         first_s: float | None = None
         result = "stopped"   # unless the sound gets to its own end
@@ -2088,6 +2252,8 @@ def create_app(
             hub.clients.add(ws)   # before connecting, so a page that is leaving doesn't close the shared connection
             sub = await hub.ensure_upstream(target, fwd_headers, offered)
             await ws.accept(subprotocol=sub or accepted_sub)
+            if hub.crumpet is not None:
+                await hub.send_event(ws, "crumpet.state", hub.crumpet.state())
             while True:
                 msg = await ws.receive()
                 mtype = msg.get("type")

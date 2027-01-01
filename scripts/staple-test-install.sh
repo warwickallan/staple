@@ -197,7 +197,8 @@ if [[ $target == live ]]; then
   else
     echo "GitHub route for the release check: read-only (scripts/gh-read.mjs, GET only), with no token: GitHub allows 60 reads an hour, so this may run out."
   fi
-  STAPLE_GH_TOKEN=$gh_token "${gh_read[@]}" node "$repo_root/scripts/programme.mjs" may-release "$requested_sha" || { gh_token=; echo 'The programme check refused this release; nothing changed.' >&2; exit 2; }
+  STAPLE_GH_TOKEN=$gh_token STAPLE_RELEASE_BOARD_KEY_FILE=${STAPLE_RELEASE_BOARD_KEY_FILE:-$login_flag} \
+    "${gh_read[@]}" node "$repo_root/scripts/programme.mjs" may-release "$requested_sha" || { gh_token=; echo 'The programme check refused this release; nothing changed.' >&2; exit 2; }
   gh_token=
 fi
 
@@ -688,7 +689,7 @@ start_unit=$(detect_service_unit)
 if [[ $target == live && -z $start_unit ]]; then
   refuse "Can't tell which service $start_script starts, so can't check that it would start. Live was not stopped."
 fi
-if start_report=$(node "$helper" start-check "$pc" "$instance/config.json" "$start_unit" "$new_dir" "$old_target" 2>&1); then
+if start_report=$(STAPLE_HEALTH_WAIT=$health_timeout node "$helper" start-check "$pc" "$instance/config.json" "$start_unit" "$new_dir" "$old_target" 2>&1); then
   echo "$start_report"
 elif [[ $target == live ]]; then
   refuse "Live was not stopped, and nothing changed: it would not come back up.

@@ -9,3 +9,5 @@ scripts/staple-restore-drill-safety.test.sh text eol=lf
 scripts/staple-restore-drill-pin.test.sh text eol=lf
 scripts/staple-rollback.sh text eol=lf
 scripts/staple-fast-rollback.test.sh text eol=lf
+# JARVIS voice and ears are installed on the Beast (Linux)
+jarvis/voices/**/*.py text eol=lf

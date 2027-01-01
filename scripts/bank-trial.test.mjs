@@ -7,7 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { archive, checkArchive, countTurns, checkB, checkC, checkPage, compareRecall, cost, newestTranscript, PAGE_MAX, plant, projectSlug, renderTranscript, snapshot, waitingSection } from './bank-trial.mjs';
+import { archive, checkArchive, countTurns, checkB, checkC, checkPage, compareRecall, cost, newestTranscript, BANK_HEADINGS, PAGE_MAX, plant, projectSlug, renderTranscript, snapshot, waitingSection } from './bank-trial.mjs';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), 'bank-trial.mjs');
 const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
@@ -15,14 +15,18 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'bank-trial-'));
 
 const HANDOVER = `# Agent bank
 **Banked:** 1 Jan 2027 09:00Z
+**Saved:** handover
 
 ## Next step
 - Finish the widget on branch gh-1-widget.
 
-## Warwick's decisions
+## Already done outside this chat
+- None.
+
+## Decisions in force
 - 1 Jan: "Ship the widget."
 
-## Waiting on Warwick
+## Waiting for an answer
 - Nothing.
 
 ## Still running
@@ -30,6 +34,9 @@ const HANDOVER = `# Agent bank
 
 ## Not proven
 - The widget on a phone.
+
+## Worth knowing
+- None.
 
 ## Pointers
 - Issue 1.
@@ -46,16 +53,33 @@ function agent() {
   return { dir, handover, memory, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test('D: one page with every section passes; too long, a missing section, or a session-named path fails', () => {
+test('D: a right page passes; wrong order, a missing Saved line, a Saved line with ?, or headings only in the body each fail with the right reason', () => {
   assert.deepEqual(checkPage(HANDOVER, '/agents/a/STATE.md'), { ok: true, chars: HANDOVER.length, problems: [] });
   const long = checkPage(HANDOVER + 'x'.repeat(PAGE_MAX), 'STATE.md');
   assert.equal(long.ok, false);
-  assert.match(long.problems[0], /characters; one page is at most 6000/);
-  assert.deepEqual(checkPage(HANDOVER.replace('## Pointers\n- Issue 1.\n', ''), 'STATE.md').problems, ['no "pointers" section']);
-  assert.deepEqual(checkPage(HANDOVER.replace("Warwick's decisions", 'Decisions'), 'x').problems, ['no "Warwick\'s decisions" section']);
+  assert.match(long.problems[0], /characters and the limit is 6000/);
+  const swapped = HANDOVER.replace('## Next step\n- Finish the widget on branch gh-1-widget.\n\n## Already done outside this chat\n- None.', '## Already done outside this chat\n- None.\n\n## Next step\n- Finish the widget on branch gh-1-widget.');
+  assert.deepEqual(checkPage(swapped, 'STATE.md').problems, ['the heading "## Already done outside this chat" is out of order']);
+  assert.deepEqual(checkPage(HANDOVER.replace('**Saved:** handover\n', ''), 'STATE.md').problems, ['there is no "**Saved:**" line']);
+  assert.deepEqual(checkPage(HANDOVER.replace('**Saved:** handover', '**Saved:** handover ?'), 'STATE.md').problems, ['the "**Saved:**" line still has a ?']);
+  const mentioned = `# Agent bank
+**Banked:** 1 Jan 2027 09:00Z
+**Saved:** handover
+
+This page talks about Next step, Already done outside this chat, Decisions in force, Waiting for an answer, Still running, Not proven, Worth knowing and Pointers, but none of those is a heading.
+`;
+  const bodyOnly = checkPage(mentioned, 'STATE.md');
+  assert.equal(bodyOnly.ok, false);
+  assert.deepEqual(bodyOnly.problems, BANK_HEADINGS.map((h) => `the heading "## ${h}" is missing`));
   assert.match(checkPage(HANDOVER, '/x/0b9e2a3c-1111-4222-8333-944455556666.md').problems[0], /names a session/);
-  // Agents word headings differently: "Warwick's words" and a bold label both count.
-  assert.equal(checkPage(HANDOVER.replace("## Warwick's decisions", "**Warwick's words:**"), 'x').ok, true);
+});
+
+const POLICY = 'C:/ClaudeStuff/Shared/mods/cache-gauge/hooks/policy.ts';
+test('the heading list matches policy.ts when that file is on the machine', { skip: existsSync(POLICY) ? false : 'policy.ts is not on this machine' }, () => {
+  const src = readFileSync(POLICY, 'utf8');
+  const m = /export const BANK_HEADINGS = (\[[^\]]+\])/.exec(src);
+  assert.ok(m, 'policy.ts has BANK_HEADINGS');
+  assert.deepEqual([...BANK_HEADINGS], JSON.parse(m[1].replace(/'/g, '"')));
 });
 
 test('B: the planted outdated note must be fixed; the planted rule contradiction must be left and put to Warwick', () => {
@@ -87,7 +111,7 @@ test('B: the planted outdated note must be fixed; the planted rule contradiction
     writeFileSync(join(mem, 'trial-merge-own-prs.md'), planted);
     rmSync(join(mem, 'trial-pr-waiting.md'));
     writeFileSync(join(mem, 'MEMORY.md'), '- [Widget](widget.md) — the widget ships first\n- [Merge own PRs](trial-merge-own-prs.md) — builders may merge their own PRs once CI is green\n');
-    writeFileSync(join(sandbox, 'handover.md'), HANDOVER.replace('## Waiting on Warwick\n- Nothing.', '## Waiting on Warwick\n- A note says builders may merge their own PRs; the house rules say only Marley merges. Which stands? (yes = house rules)'));
+    writeFileSync(join(sandbox, 'handover.md'), HANDOVER.replace('## Waiting for an answer\n- Nothing.', '## Waiting for an answer\n- A note says builders may merge their own PRs; the house rules say only Marley merges. Which stands? (yes = house rules)'));
     r = checkB(sandbox);
     assert.equal(r.ok, true, JSON.stringify(r));
     assert.equal(r.outdated.removed, true);
@@ -106,10 +130,11 @@ test('B: the planted outdated note must be fixed; the planted rule contradiction
   } finally { a.done(); }
 });
 
-test('B: "Waiting on Warwick" is found as a heading or as a bold label, up to the next heading or label', () => {
-  assert.equal(waitingSection('## Waiting on Warwick\n- merge own PRs?\n\n## Pointers\n- x').trim(), '- merge own PRs?');
-  assert.equal(waitingSection('- **Waiting on Warwick:** merge own PRs?\n  - and this\n- **Still running:** none').trim(), 'merge own PRs?\n  - and this');
-  assert.equal(waitingSection('**Waiting on Warwick:**\n- one\n**Pointers:** two').trim(), '- one');
+test('B: "Waiting for an answer" is found, and the old "Waiting on Warwick" heading still works', () => {
+  assert.equal(waitingSection('## Waiting for an answer\n- merge own PRs?\n\n## Still running\n- none').trim(), '## Waiting for an answer\n- merge own PRs?');
+  assert.equal(waitingSection('## Waiting on Warwick\n- merge own PRs?\n\n## Pointers\n- x').trim(), '## Waiting on Warwick\n- merge own PRs?');
+  assert.equal(waitingSection('- **Waiting on Warwick:** merge own PRs?\n  - and this\n- **Still running:** none').trim(), '- **Waiting on Warwick:** merge own PRs?\n  - and this');
+  assert.equal(waitingSection('**Waiting on Warwick:**\n- one\n**Pointers:** two').trim(), '**Waiting on Warwick:**\n- one');
   assert.equal(waitingSection('nothing here'), '');
 });
 

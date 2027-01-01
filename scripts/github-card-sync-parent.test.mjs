@@ -17,6 +17,7 @@ function fixture(issues, cards) {
     let body;
     if (path === '/repos/owner/name/issues') body = issues;
     else if (path === '/api/companies/company/issues' && method === 'GET') body = cards;
+    else if (path.endsWith('/comments') && method === 'GET') body = [];
     else if (path === '/api/companies/company/issues' && method === 'POST') {
       body = { id: `new-${cards.length + 1}`, parentId: null, ...JSON.parse(init.body) };
       cards.push(body);

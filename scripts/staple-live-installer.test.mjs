@@ -76,6 +76,35 @@ test('key mode sends a Bearer header and never signs in with a password; login m
   assert.ok(calls.some(c => c.url.endsWith('/api/companies') && c.auth === `Bearer ${KEY}`));
 });
 
+test('STA-521: key mode reads its own seat when the company list answers 403; password mode never does', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sta521-key-'));
+  const f = join(dir, 'key');
+  writeFileSync(f, KEY, { mode: 0o600 });
+  if (process.platform === 'win32') return;   // mode checks need POSIX; the WSL run covers it
+  const calls = [];
+  const seatFetch = (meStatus = 200, meBody = { id: 'agent-1' }) => async (url, init = {}) => {
+    calls.push({ url: String(url), auth: init.headers?.authorization ?? null });
+    if (String(url).endsWith('/api/companies')) return new Response('forbidden', { status: init.headers ? 403 : 401 });
+    if (String(url).endsWith('/api/agents/me')) return new Response(JSON.stringify(meBody), { status: meStatus });
+    return new Response(JSON.stringify({ status: 'ok' }), { status: 200 });
+  };
+  await smoke(f, seatFetch(), 'key');
+  assert.ok(calls.some(c => c.url.endsWith('/api/agents/me') && c.auth === `Bearer ${KEY}`));
+  assert.ok(!calls.some(c => c.url.includes('/api/auth/sign-in')));
+  await assert.rejects(smoke(f, seatFetch(401, {}), 'key'), /seat read returned HTTP 401/);
+  await assert.rejects(smoke(f, seatFetch(200, {}), 'key'), /did not return an agent/);
+  const login = join(dir, 'login'), asked = [];
+  writeFileSync(login, 'password: made-up\n', { mode: 0o600 });
+  const passwordFetch = async (url) => {
+    asked.push(String(url));
+    if (String(url).includes('/api/auth/sign-in')) return { ok: true, headers: { getSetCookie: () => ['s=1; Path=/'] } };
+    if (String(url).endsWith('/api/companies')) return new Response('forbidden', { status: 403 });
+    return new Response(JSON.stringify({ status: 'ok' }), { status: 200 });
+  };
+  await assert.rejects(smoke(login, passwordFetch, 'password'), /board read returned HTTP 403/);
+  assert.ok(!asked.some(u => u.endsWith('/api/agents/me')));
+});
+
 test('login email: an email: line in the login file is used; without one it is the test user, as before', () => {
   assert.equal(parseLoginEmail('password: x\n'), 'warwick@staple.test');
   assert.equal(parseLoginEmail('email: owner@example.com\npassword: x\n'), 'owner@example.com');

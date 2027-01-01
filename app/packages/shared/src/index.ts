@@ -256,6 +256,7 @@ export {
   DECISION_HISTORY_SCOPES,
 } from "./types/attention.js";
 export { onboardingWelcomeQuestionPayload, questionSetToAskUserQuestionsPayload } from "./question-set.js";
+export { PASSED_BACK_NOTE_METADATA, PASSED_BACK_NOTE_REASON, isPassedBackNote } from "./passed-back.js";
 export type {
   DecisionQueue,
   DecisionQueueItem,

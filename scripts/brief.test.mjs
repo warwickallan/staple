@@ -3,14 +3,18 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { unproved } from './brief.mjs';
 import { join } from 'node:path';
 import {
+  addLogLine,
   extractGitHubIssueRef,
   extractProofRefs,
   findCardLogEntry,
   insertLogEntry,
   issueFingerprint,
   isTestOnlyProof,
+  isAppWork, isToolWork,
   main,
   parseFinishPoints,
   parseSections,
@@ -20,10 +24,13 @@ import {
   runAgentBriefs,
   runBrief,
   runFinish,
+  putOff,
   runServes,
   runUnlogged,
   whoHas,
+  saysShort,
 } from './brief.mjs';
+import { logClosings } from './closed-log.mjs';
 import { doneWhen as countProgrammeDoneWhen } from './programme.mjs';
 
 const SECRET_BOARD_TOKEN = 'pcp_test_super_secret_board_token_987654';
@@ -181,6 +188,12 @@ function makeMockPlatform(initialState = {}) {
         state.posts.push({ cardId: card.id, body: parsed.body });
         return json(201, created);
       }
+    }
+
+    const activityMatch = /^\/api\/issues\/([^/]+)\/activity$/.exec(path);
+    if (req.method === 'GET' && activityMatch && state.activity) {
+      const ref = decodeURIComponent(activityMatch[1]), card = Object.values(state.issues).find(i => i.id === ref || i.identifier === ref);
+      return json(200, state.activity[card.id] ?? []);
     }
 
     const issueMatch = /^\/api\/issues\/([^/]+)$/.exec(path);
@@ -942,6 +955,67 @@ test('Finding 4 & 5: preserves bullets, opening lines, nested steps, ---/bold li
   assert.match(cardOnly.text, /Keep card-only limit visible\./);
 });
 
+test('a ruling written after the comment that says what is next is shown with it, newest first, and stays when the brief is cut', async (t) => {
+  const at = m => `2026-12-25T12:${String(m).padStart(2, '0')}:00.000Z`, say = (m, body, more = {}) => ({ id: `c${m}`, authorAgentId: 'agent-2', createdAt: at(m), body, ...more });
+  const card = (id, words = 0) => ({ id: `uuid-${id}`, identifier: id, companyId: 'comp-a', projectId: 'proj-1', title: 'Water the beds', status: 'in_progress', assigneeAgentId: 'agent-1', updatedAt: at(0), blockedBy: [], description: `## Outcome\nGreen beds.\n\n## Done when\n1. Beds are green ${'word '.repeat(words)}end.\n\n## Limits\n- No hoses.` });
+  const next = say(10, 'My marks are fixed. Next step: water all twenty beds.'), hold = say(20, '**Hold the twenty beds** (ReviewerTwo). Rain is due.\n\nMore below that is not shown.');
+  const overruled = [next, hold, say(30, 'The pack is with BuilderOne.')];
+  const mock = makeMockPlatform({
+    issues: Object.fromEntries([card('CARD-1'), card('CARD-2'), card('CARD-3'), card('CARD-4'), card('CARD-5', 1_500), card('CARD-6', 1_640)].map(c => [c.identifier, c])),
+    comments: {
+      'uuid-CARD-1': overruled,
+      'uuid-CARD-2': [say(5, 'Ruling: no hoses.'), say(10, 'Ruling: use cans. Next step: water all twenty beds.')],
+      'uuid-CARD-3': [next, say(20, 'Hold everything', { deletedAt: at(21) }), say(25, 'The pack is with BuilderOne.\n\nThe ruling was read.')],
+      'uuid-CARD-4': [next, ...Array.from({ length: 7 }, (_, i) => say(20 + i, `Ruling ${i + 1}: bed ${i + 1} ${'x'.repeat(300)}`))],
+      ...Object.fromEntries([5, 6].map(n => [`uuid-CARD-${n}`, [next, ...Array.from({ length: 4 }, (_, i) => say(20 + i, `Ruling ${i + 1}: bed ${i + 1} ${'x'.repeat(300)}`))]])),
+    },
+  });
+  const cfg = await mock.start(); t.after(() => mock.stop());
+  const part = async id => { const r = await runBrief(id, cfg); assert.equal(r.ok, true); return r.text.slice(r.text.indexOf('6. Now, and next')); };
+  const one = await part('CARD-1'), order = [/water all twenty beds/, /OLDER THAN A RULING BELOW/, /Rulings on this card, newest first/, /12:20:00\.000Z agent:ReviewerTwo: Hold the twenty beds \(ReviewerTwo\)\. Rain is due\./, /Newest comment on the card:/, /12:30:00\.000Z .*The pack is with BuilderOne/].map(re => one.search(re));
+  assert.ok(order.every((n, i) => n > (order[i - 1] ?? -1)), `${order}\n${one}`); assert.doesNotMatch(one, /More below/);
+  // An older ruling is still shown, but nothing says it beats what came after it.
+  const two = await part('CARD-2'); assert.match(two, /Ruling: no hoses/); assert.equal(two.match(/use cans/g).length, 1); assert.doesNotMatch(two, /OLDER THAN|Newest comment/);
+  // A comment that only mentions a ruling further down isn't one, and a deleted one is gone.
+  const three = await part('CARD-3'); assert.doesNotMatch(three, /Hold everything|Rulings on/); assert.match(three, /Newest comment on the card:/);
+  const four = await part('CARD-4');
+  assert.deepEqual([...four.matchAll(/: Ruling (\d):/g)].map(m => m[1]), ['7', '6', '5', '4', '3']); assert.match(four, /\[2 more ruling\(s\) on the card, not shown\]/); assert.doesNotMatch(four, /x{230}|Newest comment/);
+  // Too long: the older rulings go first, and the newest stays.
+  const five = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-5' }); assert.ok(five.text.length <= 9500, String(five.text.length)); assert.ok(five.trimmed.includes('rulings'), String(five.trimmed));
+  const kept = [...five.text.matchAll(/: Ruling (\d):/g)].map(m => m[1]), left = Number(/\[(\d) more ruling/.exec(five.text)?.[1]);
+  assert.deepEqual([kept, left], [['4', '3', '2'], 1]); assert.match(five.text, /water all twenty beds/);
+  const six = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-6' }); assert.ok(six.trimmed.includes('last_comment')); assert.match(six.text, /Rulings on this card.*\n.*: Ruling 4:/); assert.doesNotMatch(six.text, /THE COMMENT ABOVE/);
+});
+
+test('a new comment is shown whatever its first words, and every comment can be read in full', async (t) => {
+  const at = m => `2026-12-25T12:${String(m).padStart(2, '0')}:00.000Z`, say = (m, body, more = {}) => ({ id: `c${m}`, authorAgentId: 'agent-2', createdAt: at(m), body, ...more });
+  const card = (id, words = 0) => ({ id: `uuid-${id}`, identifier: id, companyId: 'comp-a', projectId: 'proj-1', title: 'Water the beds', status: 'in_progress', assigneeAgentId: 'agent-1', updatedAt: at(0), blockedBy: [], description: `## Outcome\nGreen beds.\n\n## Done when\n1. Beds are green ${'word '.repeat(words)}end.\n\n## Limits\n- No hoses.` });
+  // The two in the middle change the job, and neither starts with a word that says so.
+  const talk = [say(1, 'First of all.\n\nOldest detail.'), say(2, 'Second.'), say(3, 'Third.'), say(10, 'Ruling: use cans.'), say(20, 'Agreed: one try, with the pump left on.'), say(30, '**Simpler now: the pump just stays on** (ReviewerTwo)\n\nIts states are `full` and `low`.'), say(35, 'Gone', { deletedAt: at(36) }), say(40, 'Next step: water all twenty beds.')];
+  const mock = makeMockPlatform({
+    issues: Object.fromEntries([card('CARD-1'), card('CARD-2', 1_620), card('CARD-3')].map(c => [c.identifier, c])),
+    comments: { 'uuid-CARD-1': talk, 'uuid-CARD-2': talk, 'uuid-CARD-3': [say(1, `old ${'y'.repeat(9_000)}`), say(2, `new ${'z'.repeat(9_000)}`)] },
+  });
+  const cfg = await mock.start(); t.after(() => mock.stop());
+  const { text, brief } = await runBrief('CARD-1', cfg), others = text.slice(text.indexOf('Other new comments'));
+  assert.ok(others.indexOf('Simpler now: the pump just stays on') > 0 && others.indexOf('Agreed: one try') > others.indexOf('Simpler now'), text);
+  assert.doesNotMatch(text, /Gone|Its states|Second\./); assert.equal(text.match(/use cans/g).length, 1); assert.match(text, /brief\.mjs CARD-1 --full --as <you>/);
+  assert.deepEqual(brief.nowAndNext.ruled.recent.map(c => c.id), ['c40', 'c30', 'c20', 'c10', 'c3']);
+
+  const run = async (...argv) => { let said = ''; const w = { write: s => { said += s; } }; const code = await main(argv, cfg, w, w); return { code, said }; };
+  const hand = await run('CARD-1'); assert.equal(hand.code, 0);
+  assert.match(hand.said, /8\. The newest comments in full[\s\S]*Its states are `full` and `low`/); assert.match(hand.said, /\[2 older comment\(s\) not shown/); assert.doesNotMatch(hand.said, /Oldest detail|Gone/);
+  const full = await run('CARD-1', '--full'); assert.match(full.said, /Oldest detail/); assert.doesNotMatch(full.said, /Gone|not shown/);
+  // Too much to give: whole or not at all, and it says what is missing.
+  const long = await run('CARD-3'); assert.ok(long.said.includes('z'.repeat(9_000)) && !long.said.includes('y'.repeat(300))); assert.match(long.said, /\[1 older comment/);
+  await assert.rejects(run('--agent', 'BuilderOne', '--full'), /--full goes with one card/);
+
+  // At start-up there is room for first lines only, and they go before the newest ruling does.
+  const start = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-1' }); assert.match(start.text, /Simpler now/); assert.doesNotMatch(start.text, /Its states/);
+  const tight = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-2' }); assert.ok(tight.text.length <= 9500); assert.ok(tight.trimmed.includes('recent')); assert.match(tight.text, /use cans/); assert.match(tight.text, /more new comment\(s\), not shown/);
+  assert.match((await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-1', maxChars: 1e6 })).text, /Its states are/);
+});
+
 test('9,500-char limit cuts other-cards list and last comment first, while never cutting finish points or limits', async (t) => {
   const longDoneWhen = Array.from({ length: 20 }, (_, i) => `${i + 1}. Verify long acceptance condition ${i + 1} with ${'detail '.repeat(35)}end-${i + 1}.`).join('\n');
   const longLimits = Array.from({ length: 20 }, (_, i) => `- Limit rule ${i + 1}: ${'constraint '.repeat(35)}stop-${i + 1}.`).join('\n');
@@ -1634,7 +1708,7 @@ test('finish --log: closes at the same moment never lose a line, and a failed wr
   rmSync(`${log}.new`);
 
   assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'written');
-  assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'duplicate');
+  assert.equal((await runFinish('WRK-1', cfg)).logStatus, 'present');
   assert.equal((await runFinish('WRK-2', cfg)).logStatus, 'written');
   assert.deepEqual(readdirSync(dir), ['Log.md']);
   assert.equal(readFileSync(log, 'utf8').split('\n').length, 4);
@@ -1877,11 +1951,218 @@ test('a finish line with no separate points is closed the same way, and the card
   assert.match(w.posts[0].body, /The finish line on this card has no separate points to prove one by one/);
 });
 
+// GH-443: merged isn't in use. A skill was merged, parked and unused for nine days.
+test('a tool, skill or guard is not finished until a line on its card says where it was seen in use', async (t) => {
+  const w = await noPoints(t, { title: 'A bank skill' }), no = await w.finish({ proof: SEEN, log: LOG });
+  assert.deepEqual([no.ok, no.reason, w.card().status, w.posts.length, w.read()], [false, 'not_in_use', 'in_progress', 0, w.old]);
+  assert.match(no.text, /CANNOT FINISH: this is a tool, skill or guard, and no line on the card says where it was seen in use.*"In use: <where, and what you saw>"/);
+  for (const body of ['In use: yes', `> In use: ${SEEN}`, 'It is in use now.']) { w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body }]; assert.equal((await w.finish({ proof: SEEN, log: LOG })).reason, 'not_in_use', body); }
+  w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Installed.\n- **In use:** ${SEEN}` }];
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  const own = await noPoints(t, { title: 'A bank skill' }); assert.equal((await own.finish({ proof: `In use: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
+  assert.deepEqual([isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'x' }), isToolWork({ issue: { labels: [{ name: 'type:skill' }] }, title: 'Resume skill' }), isToolWork({ issue: { labels: [] }, title: 'A page for tools' }), isToolWork({ title: 'Garden page' })], [true, true, false, false], 'by its label, or by a title that names a skill, hook or guard');
+  assert.deepEqual([isToolWork({ title: 'Can Codex enforce the cache guard?' }), isToolWork({ title: 'Why did the guard refuse? Fix it' }), isToolWork({ issue: { labels: [{ name: 'type:tool' }] }, title: 'Can the guard do this?' })], [false, true, true], 'a question is answered, not put into use, unless its issue says it is a tool');
+});
+
+// GH-604: working on live is the last step of an app card.
+test('an app card is not finished until a line on it says what was seen working on live', async (t) => {
+  const made = (labels, o = {}) => noPoints(t, { description: 'https://github.com/warwickallan/staple/issues/9', ...o }, { ghIssues: { 'warwickallan/staple#9': { number: 9, title: 'A screen', state: 'closed', updated_at: '2026-12-25T11:00:00.000Z', body: 'A screen.', labels: labels.map(name => ({ name })) } } });
+  const say = (w, body) => { w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body }]; };
+  const w = await made(['type:feature', 'risk:normal']), no = await w.finish({ proof: SEEN, log: LOG });
+  assert.deepEqual([no.ok, no.reason, w.card().status, w.posts.length, w.read()], [false, 'not_on_live', 'in_progress', 0, w.old]);
+  assert.match(no.text, /CANNOT FINISH: this changes the app, and no line on the card says what was seen working on live.*"Seen on live: <where, and what you saw>"/);
+  for (const body of ['Seen on live: yes', `> Seen on live: ${SEEN}`, `In use: ${SEEN}`, 'It was seen on live.', `Seen on live: Partial. ${SEEN}`]) { say(w, body); assert.equal((await w.finish({ proof: SEEN, log: LOG })).reason, 'not_on_live', body); }
+  say(w, `Out.\n- **Seen on live:** ${SEEN}`);
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  const own = await made(['type:upgrade']); assert.equal((await own.finish({ proof: `Seen working on live: ${SEEN}`, log: LOG })).ok, true, 'the proof can be the line');
+  const guard = await made(['type:feature'], { title: 'A guard on the page' }); assert.equal((await guard.finish({ proof: `Seen on live: ${SEEN}`, log: LOG })).ok, true, 'one line answers for both');
+  assert.equal((await (await made(['type:decision'])).finish({ proof: SEEN, log: LOG })).ok, true, 'not app work');
+  for (const [labels, repo, is] of [[['type:feature'], 'warwickallan/staple', true], [['type:hotfix'], 'warwickallan/staple', true], [['type:tool', 'proof-on-live'], 'warwickallan/staple', true], [['type:tool'], 'warwickallan/staple', false], [['type:feature'], 'acme/widget', false]]) assert.equal(isAppWork({ issue: { labels }, repo }), is, `${labels} ${repo}`);
+  assert.equal(isAppWork(), false);
+});
+test('a card whose Staple issue could not be read says it does not know whether live needs proving', async (t) => {
+  const own = repo => noPoints(t, { description: `https://github.com/${repo}/issues/9\n\n## Done when\n1. It loads.` });
+  const proved = async w => { w.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `- Proof 1: ${SEEN}` }]; return w.finish({ log: LOG }); };
+  const r = await proved(await own('warwickallan/staple'));
+  assert.match(r.text, /Its issue warwickallan\/staple#9 couldn't be read, so I don't know whether this is app work/);
+  assert.doesNotMatch((await proved(await own('acme/widget'))).text, /app work/);
+});
+
+// STA-515: a looking-only or research card with no GitHub issue is not a tool, even if the title says tools.
+test('STA-515: a looking-only or research card with no GitHub issue is not asked for an In use line', async (t) => {
+  const looking = '## Limits\n- **Looking only.** Change nothing.\n';
+  assert.equal(isToolWork({ title: 'Are our finished tools really in use?', description: looking }), false);
+  assert.equal(isToolWork({ title: 'A pruning skill', labels: [{ name: 'research' }] }), false);
+  assert.equal(isToolWork({ title: 'One vault for skills (research)' }), false);
+  assert.equal(isToolWork({ title: 'A bank skill' }), true, 'a skill it built is still asked');
+  assert.equal(isToolWork({ issue: { labels: [] }, title: 'Resume skill', description: looking }), true, 'a linked issue still counts');
+  const w = await noPoints(t, { title: 'Are our finished tools really in use?', description: looking });
+  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true);
+  assert.equal(w.card().status, 'done');
+  for (const card of [{ title: 'Audit existing tools', description: looking }, { title: 'Review the pruning skill', labels: [{ name: 'research' }] }]) {
+    const research = await noPoints(t, card);
+    assert.equal((await research.finish({ proof: SEEN, log: LOG })).ok, true, card.title);
+  }
+  for (const title of ['Build the indexing tool', 'Build the pruning skill', 'Build the deletion guard']) {
+    const tool = await noPoints(t, { title, description: '## Outcome\nLooking only was the previous job.' });
+    assert.equal((await tool.finish({ proof: SEEN, log: LOG })).reason, 'not_in_use', title);
+  }
+});
+
+test('STA-515: finish replaces the board check line, and never replaces a line an agent wrote', async (t) => {
+  const auto = '- 2026-12-27 | Job | Closed, with no finish note on the card | Proof: WRK-1 | Still open: not said on the card | Written by the board check from the board\'s record, 27 December 2026, 18:00Z (closing 4, 2026-12-27T17:00:00.000Z)\n';
+  const w = await noPoints(t);
+  const quotation = `> ${auto.trimEnd()} (quoted in an earlier note)\r\n`;
+  writeFileSync(w.log, `${quotation}${auto.trimEnd()}\r\n${auto}${w.old.trimEnd()}`);
+  const replaced = await w.finish({ proof: SEEN, log: LOG });
+  assert.equal(replaced.ok, true, replaced.text);
+  assert.equal(replaced.logStatus, 'replaced');
+  assert.equal(w.read(), `${quotation}${replaced.logLine}\r\n${w.old.trimEnd()}`);
+
+  const done = await noPoints(t, { status: 'done', description: '## Done when\n1. The page looks right.' });
+  done.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Proof #1: ${SEEN}` }];
+  writeFileSync(done.log, `${auto}${done.old}`);
+  const logged = await done.finish({ log: LOG });
+  assert.equal(logged.ok, true, logged.text);
+  assert.equal(logged.logStatus, 'replaced');
+  assert.equal(done.read().split('\n').filter(l => /WRK-1\b/.test(l)).length, 1);
+  assert.doesNotMatch(done.read(), /Written by the board check/);
+
+  const own = await noPoints(t, { status: 'done', description: '## Done when\n1. The page looks right.' });
+  own.mock.state.comments.u1 = [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-28T17:00:00.000Z', body: `Proof #1: ${SEEN}` }];
+  const agent = '- 2026-12-27 | Job | Did it | Proof: WRK-1 | Still open: none\n';
+  writeFileSync(own.log, `${agent}${own.old}`);
+  const refused = await own.finish({ log: LOG });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.logStatus, 'duplicate');
+  assert.match(refused.text, /an agent wrote, and a line an agent wrote is never replaced/);
+  assert.equal(own.read(), `${agent}${own.old}`);
+
+  const matching = '- 2026-12-27 | Tidy page | Tidied | Proof: WRK-1 | Still open: none\r\n';
+  writeFileSync(own.log, `${auto}${matching}${own.old}`);
+  assert.equal((await own.finish({ log: LOG })).logStatus, 'replaced');
+  assert.equal(own.read(), `${matching}${own.old}`);
+});
+
+test('STA-515: if the log changes while it is being written, nothing already in it is lost', async (t) => {
+  const w = await noPoints(t);
+  let once = false;
+  const extra = '- 2026-12-21 | Other job | Done | Proof: WRK-9 | Still open: none\n';
+  const finish = await w.finish({
+    proof: SEEN, log: LOG,
+    writeFile: (p, s, o) => {
+      if (!once && String(p).endsWith('.new') && s) { once = true; writeFileSync(w.log, w.read() + extra); }
+      writeFileSync(p, s, o);
+    },
+  });
+  assert.equal(finish.ok, true, finish.text);
+  assert.match(w.read(), /Proof: WRK-1/);
+  assert.match(w.read(), /Proof: WRK-9/);
+  assert.match(w.read(), /- 2026-12-20 \| old/);
+});
+
+test('STA-515: the board check rechecks under the finish writer’s claim and keeps a finish that wins the race', async (t) => {
+  const w = await noPoints(t, { status: 'done', statusVersion: 4, completedAt: '2026-12-28T17:00:00.000Z' });
+  let attempts = 0;
+  const run = board => logClosings({ board, cards: [w.card()], projects: [{ id: 'proj-1', name: 'Core Workbench' }], agents: [], now: w.cfg.clock.now(), projectsDir: w.cfg.projectsDir, apply: true });
+  const board = await run({ comments: async () => {
+    const finish = await w.finish({ proof: SEEN, log: LOG, writeFile: (path, data, options) => {
+      if (data && path === `${w.log}.new`) {
+        attempts++;
+        assert.throws(() => addLogLine(w.log, () => { assert.fail('a second writer read the claimed log'); }), { code: 'EEXIST' });
+      }
+      writeFileSync(path, data, options);
+    } });
+    assert.equal(finish.logStatus, 'written', finish.text);
+    return [];
+  } });
+  assert.deepEqual([board.wrote, board.found, attempts], [[], [], 1]);
+  assert.equal(w.read(), `- 2026-12-28 | Tidy page | Tidied | Proof: WRK-1, https://example.com/pr/9 | Still open: none\n${w.old}`);
+});
+
+test('STA-515: a different authored line arriving during a write is reported and kept', async (t) => {
+  const w = await noPoints(t), authored = '- 2026-12-28 | Tidy page | A different result | Proof: WRK-1 | Still open: none\n';
+  const finish = await w.finish({ proof: SEEN, log: LOG, writeFile: (path, data, options) => {
+    if (data) writeFileSync(w.log, authored + w.old);
+    writeFileSync(path, data, options);
+  } });
+  assert.deepEqual([finish.ok, finish.logStatus, finish.existingLogLine, w.read()], [false, 'duplicate', authored.trimEnd(), authored + w.old]);
+  assert.deepEqual(readdirSync(join(w.cfg.projectsDir, 'Core Workbench')), ['Log.md']);
+});
+
+test('a finish that says something is still off is refused until an open card, or a reason, is named for it', async (t) => {
+  const at = async (log, proof = SEEN, comments = []) => { const w = await noPoints(t); w.mock.state.comments.u1 = comments.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:00:0${i}.000Z`, body })); const r = await w.finish({ log, proof }); return [r.ok, r.reason ?? null, w.card().status, w.read() === w.old, r.text]; };
+  const no = await at('a gate | built | It stays off until somebody turns it on'); assert.deepEqual(no.slice(0, 4), [false, 'still_off', 'in_progress', true]);
+  assert.match(no[4], /CANNOT FINISH: this says something is still off, and names no open card that switches it on: "It stays off until somebody turns it on"\. Write on it "Switched on by:/);
+  assert.equal((await at(LOG, SEEN, ['Merged. Not live yet.']))[1], 'still_off', 'the last thing on the card counts too');
+  assert.equal((await at('a gate | built | Not live yet, WRK-99 does it'))[1], 'still_off', 'a card that is not there'); assert.equal((await at('a gate | built | Not live yet, WRK-1 does it'))[1], 'still_off', 'the card itself');
+  assert.equal((await at(LOG, SEEN, ['Merged. Not live yet.', 'Switched on by: nobody needed, it is live now']))[0], true);
+  assert.equal((await at('a gate | built | nothing'))[0], true);
+});
+
 test('a card with finish points still needs a proof for each one, whatever --proof says', async (t) => {
   const w = await noPoints(t, { description: '## Done when\n1. The page loads.\n2. It looks right.' }), res = await w.finish({ proof: SEEN, log: LOG });
   assert.equal(res.ok, false); assert.match(res.text, /each one needs its own proof line on the card/);
   assert.match((await w.finish({ log: LOG })).text, /missing proof for point\(s\): #1, #2/);
   assert.deepEqual([w.card().status, w.posts.length, w.read()], ['in_progress', 0, w.old]);
+});
+
+// GH-526: a proof line that began "Partial" and said what was missing was counted as proof, so the close read as a pass.
+test('GH-526: a text that says it falls short is known by its own words, and one that only mentions them is not', () => {
+  for (const t of ['Partial. The gate shuts, the lock is missing', '**Partial:** the gate shuts', 'PARTLY, the search is slow', 'I opened work/a.txt and point 2 is partly met', 'It was only partial.', 'Result: partial', 'Verdict: **partial**', 'The gate works partly.', 'This is partial evidence', 'Partially proven at abc1234', 'https://example.com/run/4 Partial, the lock is missing'])
+    assert.deepEqual(saysShort(t), ['partial'], t);
+  for (const t of ['Inconclusive: two of five runs agreed', 'I ran work/a.mjs and the result was inconclusive']) assert.deepEqual(saysShort(t), ['inconclusive'], t);
+  assert.deepEqual(saysShort('Point 1 is partly met and point 2 is inconclusive').sort(), ['inconclusive', 'partial']);
+  for (const t of ['', null, 'I opened work/a.txt and saw a line that says "partly met" refused', 'I saw “Partial” refused', 'I saw `inconclusive` refused', 'A decision partly replaced by a newer one is shown', 'I ran it and saw that a partial reply is kept', 'It comes partly from the old page', 'None were inconclusive', 'The result was not partial.', "It isn't partly met, it is met", 'I opened work/partial.txt and saw the page'])
+    assert.deepEqual(saysShort(t), [], String(t));
+});
+
+const TWO = { description: '## Done when\n1. The gate shuts.\n2. The lock turns.' }, SHUT = 'Proof 1: I opened https://example.com/gate.png and saw the gate shut';
+const said = (w, ...lines) => { w.mock.state.comments.u1 = lines.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:0${i}:00.000Z`, body })); };
+const HALF = 'Partial. I opened https://example.com/lock.png and saw the lock turn once, not yet twice';
+
+test('GH-526: a proof line that says it is partial or inconclusive proves nothing, and the refusal says how to close it honestly', async (t) => {
+  const w = await noPoints(t, TWO);
+  for (const [line, word] of [[HALF, 'partial'], ['I opened https://example.com/lock.png and saw that this point is partly met', 'partial'], ['I ran https://example.com/run/4 and the result was inconclusive', 'inconclusive']]) {
+    said(w, SHUT, `Proof 2: ${line}`);
+    for (const log of [undefined, LOG]) {
+      const r = await w.finish({ log }); assert.deepEqual([r.ok, r.missingPoints, w.read()], [false, [2], w.old], line);
+      assert.ok(r.text.includes(`MISSING PROOF (point #2): the proof says itself that it is ${word}`), r.text);
+      assert.ok(r.text.includes(`--log "<wanted> | ${word}: <what was done> | <still open>"`), r.text);
+    }
+  }
+  said(w, SHUT, `Proof 2: ${HALF}`, 'Proof 2: I opened https://example.com/lock2.png and saw the lock turn twice'); assert.equal((await w.finish({ log: LOG })).ok, true, 'a later full proof counts');
+});
+
+test('GH-526: a card that really ends partial closes when its log line says so, and the line carries the word', async (t) => {
+  for (const log of ['Lock the gate | Partial: the gate shuts and the lock turns once | the second turn', 'Lock the gate | The gate shuts | point 2 is only partly met']) {
+    const w = await noPoints(t, TWO); said(w, SHUT, `Proof 2: ${HALF}`);
+    const r = await w.finish({ log }), [, done, open] = log.split(' | '); assert.equal(r.ok, true, r.text);
+    assert.equal(w.read(), `- 2026-12-28 | Lock the gate | ${done} | Proof: WRK-1, https://example.com/gate.png, https://example.com/lock.png | Still open: ${open}\n${w.old}`);
+    assert.match(r.text, /NOT PROVEN, closed as partial/); assert.match(r.text, /Not every point is proven: #2 is partial, and this close says so/); assert.doesNotMatch(r.text, /Every point has a proof line/);
+    assert.deepEqual(r.points.map(p => p.proved), [true, false]);
+  }
+});
+
+test('GH-526: the log has to say the same word, about what was done or is still open, and it never stands in for a missing proof', async (t) => {
+  const w = await noPoints(t, TWO), no = async (log, missing, ...lines) => { said(w, SHUT, ...lines); const r = await w.finish({ log }); assert.deepEqual([r.ok, r.missingPoints, w.read()], [false, missing, w.old], log); return r; };
+  await no('A partial lock: is it partly met? | Done | none', [2], `Proof 2: ${HALF}`);
+  await no('Lock | Inconclusive: it turned once | none', [2], `Proof 2: ${HALF}`);
+  await no('Lock | Not partial | none', [2], `Proof 2: ${HALF}`);
+  for (const line of ['no proof here', 'Proof 2: todo', 'Proof 2: partial', 'Proof 2: Partial. The lock turns once']) { const r = await no('Lock | Partial: it turned once | none', [2], line); assert.doesNotMatch(r.text, /close it as that/, line); }
+  const both = await noPoints(t, TWO); said(both, 'Proof 1: I ran https://example.com/run/4 and it was inconclusive', `Proof 2: ${HALF}`);
+  const one = await both.finish({ log: 'Lock | Partial: it turned once | none' }); assert.deepEqual([one.ok, one.missingPoints], [false, [1]]); assert.match(one.text, /<wanted> \| inconclusive and partial: /);
+  assert.equal((await both.finish({ log: 'Lock | Inconclusive and partly done | none' })).ok, true);
+  const newer = await noPoints(t, TWO); said(newer, SHUT, 'Proof 2: I ran https://example.com/run/4 and it was inconclusive', `Proof 2: ${HALF}`);
+  assert.equal((await newer.finish({ log: 'Lock | Partial: it turned once | none' })).ok, true, 'the newest line is the one that counts');
+});
+
+test('GH-526: a card with no finish points is held to the same: partial closes only when the log says so', async (t) => {
+  const w = await noPoints(t), proof = 'Partial. I opened https://example.com/pr/9 and saw the page load, not yet on a phone';
+  for (const log of [LOG, undefined]) { const r = await w.finish({ proof, log }); assert.deepEqual([r.ok, w.card().status, w.posts.length, w.read()], [false, 'in_progress', 0, w.old]); assert.match(r.text, /says itself that it is partial.*--log "<wanted> \| partial: /); }
+  assert.equal((await w.finish({ proof: 'Partial, I think', log: 'Tidy page | Partial: tidied | the phone' })).ok, false, 'it still has to point at something');
+  assert.equal((await w.finish({ proof, log: 'Tidy page | Partial: tidied | the phone' })).ok, true); assert.equal(w.card().status, 'done');
+  assert.match(w.posts[0].body, /> Partial\. I opened/); assert.match(w.read(), /^- 2026-12-28 \| Tidy page \| Partial: tidied \| .* \| Still open: the phone\n/);
 });
 
 test('without a good proof or a log line the card and the log stay as they were', async (t) => {
@@ -1909,16 +2190,31 @@ test('a card already done is noted and logged once, and running it again changes
   const again = await w.finish({ proof: SEEN, log: LOG }); assert.deepEqual([again.ok, again.logStatus, w.posts.length, w.read()], [true, 'present', 1, after]);
 });
 
-test('a card whose log line was written by hand is still closed, and gets no second line', async (t) => {
-  const w = await noPoints(t); writeFileSync(w.log, '- 2026-12-27 | Tidy | Tidied | Proof: WRK-1 | Still open: none\n'); const had = w.read();
-  assert.equal((await w.finish({ proof: SEEN, log: LOG })).ok, true); assert.deepEqual([w.card().status, w.read()], ['done', had]);
+test('STA-515: the same authored content is idempotent with different dates and proof, for either kind of finish', async (t) => {
+  const had = '- 2026-12-27 | Tidy page | Tidied | Proof: WRK-1, https://example.com/other | Still open: none\r\n';
+  const withPoints = await noPoints(t, { status: 'done', description: '## Done when\n1. The page looks right.' });
+  withPoints.mock.state.comments.u1 = [{ body: `Proof #1: ${SEEN}`, authorAgentId: 'agent-1' }];
+  const withoutPoints = await noPoints(t);
+  for (const [w, flags] of [[withPoints, {}], [withoutPoints, { proof: SEEN }]]) {
+    writeFileSync(w.log, had);
+    const r = await w.finish({ ...flags, log: LOG });
+    assert.deepEqual([r.ok, r.logStatus, w.card().status, w.read()], [true, 'present', 'done', had], r.text);
+  }
+});
+
+test('STA-515: a different authored line is identified and holds an open card even with --proof', async (t) => {
+  const w = await noPoints(t);
+  const had = '- 2026-12-27 | Tidy | Tidied | Proof: WRK-1 | Still open: Quoted "Written by the board check from the board\'s record, 27 December 2026, 18:00Z" (closing 4, 2026-12-27T17:00:00.000Z)';
+  writeFileSync(w.log, had);
+  const r = await w.finish({ proof: SEEN, log: LOG });
+  assert.deepEqual([r.ok, r.logStatus, r.existingLogLine, w.card().status, w.posts.length, w.read()], [false, 'duplicate', had, 'in_progress', 0, had], r.text);
 });
 
 // GH-517: "Already known". The asking itself is tested in brief-known.test.mjs; here it is a stand-in.
 async function knownWorld(t, card = {}, known = {}) {
   const description = '## Outcome\nThe ferns are green.\n\n## Done when\n1. The ferns are watered.\n\n## Limits\n- Never the pond.';
   const mock = makeMockPlatform({ issues: { 'STA-7': { id: 'u7', identifier: 'STA-7', companyId: 'comp-a', projectId: 'proj-1', visibility: 'open', title: 'GH-7: Water the ferns', status: 'in_progress', assigneeAgentId: 'agent-1', updatedAt: '2026-12-25T12:00:00.000Z', blockedBy: [], description, ...card } }, comments: { u7: [{ id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-25T12:15:00.000Z', body: 'Next step: fill the can.' }] } });
-  const asked = [], cfg = { ...(await mock.start()), askKnown: async (a) => { asked.push(a); if (known instanceof Error) throw known; return { now: [], found: [], history: [], unread: [], ...known }; } };
+  const asked = [], cfg = { ...(await mock.start()), askKnown: async (a) => { asked.push(a); if (known instanceof Error) throw known; return { now: [], found: [], history: [], unread: [], ...known }; }, knownWords: async () => [] };
   t.after(() => mock.stop());
   return { mock, asked, cfg };
 }
@@ -1940,6 +2236,39 @@ test('a private card\'s brief is the same as it was, with no word of what was le
   }
 });
 
+test('the job brief keeps the full decision mark on forwarded results after truncating quotes or titles', async t => {
+  const words = 'Use the sample timetable for the fixture.', mark = 'QUOTED BY GPT, NOT READ IN THE CHAT';
+  const forwarded = { ...decided(1, words), provenanceMark: mark };
+  const direct = { ...decided(2, words), kind: `Warwick's decision, ${mark}` };
+  const long = { ...decided(3, words.repeat(50)), title: `Decision 3 ${'timetable '.repeat(80)}`, provenanceMark: mark };
+  const history = { ...long, state: 'ended', provenanceMark: 'quoted by Crumpet, not read in the chat' };
+  const known = { now: [forwarded, direct, long], history: [history] };
+  const w = await knownWorld(t, {}, known);
+  const brief = await runBrief('STA-7', w.cfg);
+  const said = brief.text.split('\n').filter(line => line.includes('Warwick said:'));
+  assert.deepEqual(said.slice(0, 2).map(line => line.trim()), [
+    `> Warwick said: "${words}" (${mark})`, `> Warwick said: "${words}"`,
+  ]);
+  assert.ok(said[2].endsWith(`... (${mark})`));
+  assert.match(brief.text, /\(ended\): Decision 3 .*\.\.\. \(quoted by Crumpet, not read in the chat\)/);
+  assert.deepEqual(brief.brief.alreadyKnown.now, known.now);
+  const start = await runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7', keepDecisions: true });
+  const compact = start.decisions(3).split('\n');
+  assert.ok(compact.some(line => line.endsWith(`Decision 1 | note-1 (${mark})`)));
+  assert.ok(compact.some(line => line.endsWith('Decision 2 | note-2')));
+  assert.ok(compact.some(line => line.includes('Decision 3') && line.endsWith(`| note-3 (${mark})`) && line.length < long.title.length));
+});
+
+test('a card made from another open card is told what is known; from a private or unreadable one it is told nothing, with no word of it', async (t) => {
+  const above = (over = {}) => ({ id: 'u6', identifier: 'STA-6', companyId: 'comp-a', visibility: 'open', title: 'SECRET garden', status: 'todo', description: '', ...over });
+  for (const [what, up, asks] of [['open', above(), 1], ['private', above({ visibility: 'private' }), 0], ["another company's", above({ companyId: 'comp-b' }), 0], ['unreadable', null, 0]]) {
+    const w = await knownWorld(t, { privacyParentIssueId: 'u6' }, { now: [decided(1)] }); if (up) w.mock.state.issues.u6 = up;
+    const res = await runBrief('STA-7', w.cfg);
+    assert.equal(res.ok, true, what); assert.equal(w.asked.length, asks, what); assert.equal(/Decision 1/.test(res.text), Boolean(asks), what); assert.doesNotMatch(JSON.stringify(res), /SECRET/, what);
+    if (!asks) assert.doesNotMatch(`${res.text}${JSON.stringify(res.brief)}`, /known|brain/i, what);
+  }
+});
+
 test('a Brain that is off leaves the whole brief, with a line that says so', async (t) => {
   const w = await knownWorld(t, {}, new Error("Staple's Brain didn't answer in time")), res = await runBrief('STA-7', w.cfg);
   assert.equal(res.ok, true); assert.match(res.text, /The ferns are watered\.[\s\S]*Never the pond\.[\s\S]*fill the can[\s\S]*Nothing found in what could be read[\s\S]*didn't answer in time/);
@@ -1957,6 +2286,23 @@ test('what is already known gives way before the last comment, and never costs a
   const over = await go(500); assert.equal(over.overLimit, true); has(over, /end-12\./); has(over, /Never the pond\./); not(over, /Already known/);
 });
 
+test("a start keeps the nearest decisions, a line each, while anything else that may go is left, and gives them alone for a start with no more room", async (t) => {
+  const points = Array.from({ length: 12 }, (_, i) => `${i + 1}. Point ${i + 1} ${'word '.repeat(20)}end-${i + 1}.`).join('\n'), description = `## Outcome\nGreen.\n\n## Done when\n${points}\n\n## Limits\n- Never the pond.`;
+  const w = await knownWorld(t, { description }, new Error('no reply')), knownWords = async () => [decided(1), decided(2), decided(3)];
+  const go = (maxChars, over = {}) => runAgentBriefs('BuilderOne', { ...w.cfg, knownWords, card: 'STA-7', maxChars, keepDecisions: true, ...over }), whole = await go(20_000), bare = whole.text.indexOf('\n7. Already known');
+  assert.match(whole.text, /words alone[\s\S]*Warwick said[\s\S]*Decision 3[\s\S]*no reply/);
+  // The last comment goes before the decisions do; no finish point or limit ever does.
+  let r = whole, sizes = 0;
+  for (let max = whole.text.length - 1; !r.overLimit; max -= 40) {
+    r = await go(max); assert.match(r.text, /end-12\.[\s\S]*Never the pond\./); if (r.overLimit) break;
+    assert.ok(r.text.length <= max); if (/fill the can/.test(r.text)) { sizes++; assert.match(r.text, /Decision 1/, `at ${max}`); assert.match(r.text, /before you start/i); }
+  }
+  assert.ok(sizes > 5); assert.doesNotMatch(r.text, /Decision 1/, 'over the limit by the points alone: the caller has them from decisions()');
+  assert.match(r.decisions(3), /words alone[\s\S]*> 2026-12-20 YES \(stands\): Decision 1 \| note-1[\s\S]*Decision 3[\s\S]*Before you start/); assert.doesNotMatch(r.decisions(1), /Decision 2/);
+  assert.doesNotMatch((await go(bare, { keepDecisions: false })).text, /Decision \d/, 'only a start asks for this');
+  const shut = await knownWorld(t, { visibility: 'private' }, {}); assert.equal((await runAgentBriefs('BuilderOne', { ...shut.cfg, card: 'STA-7', keepDecisions: true })).decisions, null);
+});
+
 test('a brief says who has the card: an agent by name, a person as a person, or nobody', async (t) => {
   for (const [card, owner] of [[{}, 'BuilderOne'], [{ assigneeAgentId: 'agent-2' }, 'ReviewerTwo'], [{ assigneeAgentId: null, assigneeUserId: 'w-secret' }, 'a person'], [{ assigneeAgentId: null }, null], [{ assigneeAgentId: 'gone' }, "an agent whose name I couldn't read"]]) {
     const w = await noPoints(t, card), io = captureIo();
@@ -1965,4 +2311,213 @@ test('a brief says who has the card: an agent by name, a person as a person, or 
     assert.equal(said.brief.card.owner, owner); assert.ok(said.text.includes(`; who has it=${owner ?? 'nobody'}`), said.text); assert.ok(!io.stdout.includes('w-secret'));
   }
   assert.equal(whoHas({ assigneeAgentId: 'a' }, new Map()), "an agent whose name I couldn't read");
+});
+
+// GH-435 point 2: a new chat read "moved to the backlog" among the comments of a card and planned the week's work anyway.
+const MOVED = '2026-12-20T14:52:17.000Z';
+const moved = (from, to, at = MOVED, who = { actorType: 'agent', actorId: 'agent-2' }) => ({ action: 'issue.updated', createdAt: at, ...who, details: { status: to, _previous: { status: from } } });
+const putOffWorld = async (t, { status = 'backlog', activity = [moved('in_progress', 'backlog')], comments, failRoutes = {} } = {}) => {
+  const mock = makeMockPlatform({
+    failRoutes, activity: { 'uuid-off': activity },
+    issues: { 'CARD-OFF': { id: 'uuid-off', identifier: 'CARD-OFF', companyId: 'comp-a', projectId: 'proj-1', title: 'Shared notes', status, assigneeAgentId: 'agent-1', blockedBy: [], description: '## Done when\n1. The notes are shared.' } },
+    comments: { 'uuid-off': comments ?? [
+      { id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-18T09:00:00.000Z', body: 'Next step: finish the trial this week.' },
+      { id: 'c2', authorAgentId: 'agent-2', createdAt: '2026-12-20T14:52:18.000Z', body: 'Moved to backlog. The gardens come first.' },
+      { id: 'c3', authorAgentId: 'agent-1', createdAt: '2026-12-20T14:53:00.000Z', body: 'Somebody else, a minute later.' },
+    ] },
+  });
+  const cfg = await mock.start();
+  t.after(() => mock.stop());
+  return { mock, cfg, name: mock.state.agents.find(a => a.id === 'agent-2').name };
+};
+
+test('GH-435: a card that was put off says so first, with who put it off, when and in their words', async (t) => {
+  const { cfg, name } = await putOffWorld(t), { text } = await runBrief('CARD-OFF', cfg), lines = text.split('\n');
+  assert.equal(lines[2], `THIS CARD WAS PUT OFF. ${name} moved it to the backlog on 20 December 2026, 14:52Z (it was in progress).`);
+  assert.equal(lines[4], '> Moved to backlog. The gardens come first.', 'the words of whoever moved it, nearest the move, not the next comment or an older one');
+  assert.match(lines[5], /^Any plan you write for this card says this first/);
+  assert.match(lines[6], /^1\. Company aim/);
+  const started = await runAgentBriefs('BuilderOne', { ...cfg, card: 'CARD-OFF', maxChars: 900 });
+  assert.match(started.text, /THIS CARD WAS PUT OFF[^]*The gardens come first/, 'never cut for room in a start-up message');
+});
+
+test('GH-435: work recorded for a put-off card says it was put off before it says what is planned', async (t) => {
+  const { mock, cfg } = await putOffWorld(t), res = await runServes('CARD-OFF', '1', 'Share the first ten notes', cfg), said = mock.state.posts[0].body;
+  assert.ok(res.ok && /THIS CARD WAS PUT OFF/.test(res.text));
+  assert.ok(said.startsWith('**[serves #1]') && said.indexOf('THIS CARD WAS PUT OFF') > 0 && said.indexOf('The gardens come first') < said.indexOf('Share the first ten notes'));
+});
+
+test('GH-435: a card taken out of the backlog, or one that never left it, says nothing about being put off', async (t) => {
+  for (const world of [
+    { status: 'in_progress', activity: [moved('in_progress', 'backlog'), moved('backlog', 'in_progress', '2026-12-21T09:00:00.000Z')] },
+    { activity: [{ action: 'issue.created', createdAt: MOVED, actorType: 'agent', actorId: 'agent-2', details: { status: 'backlog' } }] },
+  ]) {
+    const { cfg } = await putOffWorld(t, world);
+    assert.doesNotMatch((await runBrief('CARD-OFF', cfg)).text, /PUT OFF|IN THE BACKLOG/);
+  }
+});
+
+test('GH-435: what could not be read or was never written is said, not guessed', async (t) => {
+  const unread = await putOffWorld(t, { failRoutes: { '/api/issues/CARD-OFF/activity': 500 } });
+  assert.match((await runBrief('CARD-OFF', unread.cfg)).text, /THIS CARD IS IN THE BACKLOG, and the board's record doesn't show whether it was put off or by whom/);
+  // The board writes its record apart from the move, so a row can be missing.
+  for (const activity of [[], [moved('todo', 'in_progress')]]) assert.match((await runBrief('CARD-OFF', (await putOffWorld(t, { activity })).cfg)).text, /THIS CARD IS IN THE BACKLOG, and the board's record doesn't show/);
+  const noComments = await putOffWorld(t, { failRoutes: { '/api/issues/CARD-OFF/comments': 500 } });
+  assert.match((await runBrief('CARD-OFF', noComments.cfg)).text, /PUT OFF[^\n]*\nI couldn't read the comments, so I can't give their words\./);
+  const silent = await putOffWorld(t, { comments: [{ id: 'c1', authorAgentId: 'agent-2', createdAt: '2026-12-20T09:00:00.000Z', body: 'Hours before.' }] });
+  assert.match((await runBrief('CARD-OFF', silent.cfg)).text, /PUT OFF[^\n]*\nNothing was written on the card with it\./);
+});
+
+// GH-568: "Finished when" and "Done means" are finish headings, like "Done when".
+const FOUR = ['The first point holds.', 'The second point holds.', 'The third point holds.', 'The fourth point holds.'];
+const fourPoints = FOUR.map((t, i) => `${i + 1}. ${t}`).join('\n');
+const NEW_HEADINGS = ['Finished when', 'Done means'];
+const headingForms = heading => [
+  `## ${heading}\n${fourPoints}`,
+  `## ${heading}:\n${fourPoints}`,
+  `**${heading}**\n${fourPoints}`,
+  `**${heading}:**\n${fourPoints}`,
+];
+
+test('GH-568: Finished when and Done means count as the finish line in every form the other headings use', () => {
+  for (const heading of NEW_HEADINGS) {
+    for (const md of headingForms(heading)) {
+      const parsed = parseSections(md);
+      assert.equal(parsed.finishPoints.length, 4, md);
+      assert.deepEqual(parsed.finishPoints.map(p => p.text), FOUR);
+      assert.equal(parsed.finishPoints.length, countProgrammeDoneWhen(md), md);
+    }
+    const colon = parseSections(`${heading}: ${FOUR[0]}`);
+    assert.equal(colon.finishPoints.length, 0);
+    assert.equal(colon.doneWhen, FOUR[0]);
+    const mid = parseSections(`Ready to ship. **${heading}.** The retry succeeds.`);
+    assert.equal(mid.finishPoints.length, 0);
+    assert.equal(mid.doneWhen, 'The retry succeeds.');
+  }
+  assert.equal(countProgrammeDoneWhen(`## Done when\n${fourPoints}`), 4);
+  assert.equal(countProgrammeDoneWhen(`## Finished when\n${fourPoints}`), 4);
+  assert.equal(countProgrammeDoneWhen(`**Done means**\n${fourPoints}`), 4);
+});
+
+test('GH-568: a test card with four points under each new heading shows all four, and finish refuses without proof', async (t) => {
+  for (const heading of NEW_HEADINGS) {
+    const mock = makeMockPlatform({
+      issues: {
+        'CARD-H': {
+          id: 'uuid-h', identifier: 'CARD-H', companyId: 'comp-a', projectId: 'proj-1',
+          title: 'Heading card', status: 'in_progress', assigneeAgentId: 'agent-1',
+          updatedAt: '2026-12-30T02:00:00.000Z', blockedBy: [],
+          description: `## Outcome\nThe heading is read.\n\n**${heading}**\n${fourPoints}`,
+        },
+      },
+      comments: {
+        'uuid-h': [
+          { id: 'c1', authorAgentId: 'agent-1', createdAt: '2026-12-30T02:10:00.000Z', body: `Proof #1: opened https://example.com/1 and saw ${FOUR[0]}\nProof #2: opened https://example.com/2 and saw ${FOUR[1]}\nProof #3: opened https://example.com/3 and saw ${FOUR[2]}` },
+        ],
+      },
+    });
+    const cfg = await mock.start();
+    t.after(() => mock.stop());
+    const brief = await runBrief('CARD-H', cfg);
+    assert.equal(brief.brief.finishedWhen.points.length, 4, heading);
+    for (const point of FOUR) assert.match(brief.text, new RegExp(point.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    const finish = await runFinish('CARD-H', cfg);
+    assert.equal(finish.ok, false, heading);
+    assert.match(finish.text, /missing proof for point\(s\): #4/);
+    assert.equal(mock.state.issues['CARD-H'].status, 'in_progress');
+  }
+});
+
+test('GH-568: a sentence that only mentions the words is the finish line, with no separate points', async (t) => {
+  const sentence = 'Finished when a failed delivery is retried';
+  for (const description of [`## Finished when\n${sentence}`, `## Done means\n${sentence}`, `## Done when\n${sentence}`, `Done means: ${sentence}`]) {
+    const parsed = parseSections(description);
+    assert.equal(parsed.finishPoints.length, 0, description);
+    assert.equal(parsed.doneWhen, sentence, description);
+    const mock = makeMockPlatform({
+      issues: {
+        'CARD-SNT': {
+          id: 'uuid-snt', identifier: 'CARD-SNT', companyId: 'comp-a', projectId: 'proj-1',
+          title: 'Sentence card', status: 'in_progress', assigneeAgentId: 'agent-1',
+          updatedAt: '2026-12-30T02:00:00.000Z', blockedBy: [], description,
+        },
+      },
+    });
+    const cfg = await mock.start();
+    t.after(() => mock.stop());
+    const brief = await runBrief('CARD-SNT', cfg);
+    assert.equal(brief.brief.finishedWhen.status, 'ok', description);
+    assert.equal(brief.brief.finishedWhen.points.length, 0, description);
+    assert.equal(brief.brief.finishedWhen.rawText, sentence, description);
+    assert.match(brief.text, /Finished when a failed delivery is retried/);
+    assert.doesNotMatch(brief.text, /This card has no finish line yet/);
+    assert.doesNotMatch(brief.text, /4\. Finished when:\n   1\./);
+  }
+});
+
+test('GH-435: the newest move counts, a deleted comment does not, and a person is never named', () => {
+  const card = { status: 'backlog' }, person = { actorType: 'user', actorId: 'user-9' }, later = '2026-12-22T10:00:00.000Z';
+  const p = putOff({ card, activity: [moved('in_progress', 'backlog'), moved('todo', 'backlog', later, person), moved('backlog', 'todo', '2026-12-21T10:00:00.000Z')],
+    comments: [{ authorUserId: 'user-9', createdAt: later, body: 'Taken back.', deletedAt: later }, { authorUserId: 'user-9', createdAt: '2026-12-22T10:04:00.000Z', body: 'Not this month.' }] });
+  assert.deepEqual(p, { by: 'a person', at: later, from: 'todo', words: 'Not this month.', commentsUnread: false });
+});
+
+test("GH-435: what the card's holder wrote after a request is what is next, and without one the request still is", async (t) => {
+  const c = (id, authorAgentId, createdAt, body) => ({ id, authorAgentId, createdAt, body }), ask = c('c1', 'agent-2', '2026-12-18T09:00:00.000Z', 'Next step: count the pots.');
+  const at = async (comments) => (await runBrief('CARD-OFF', (await putOffWorld(t, { status: 'in_progress', activity: [], comments })).cfg)).brief.nowAndNext.nextComment.body;
+  assert.match(await at([ask, c('c2', 'agent-1', '2026-12-18T10:00:00.000Z', 'Counted: nine.')]), /Counted: nine/);
+  for (const more of [[], [c('c2', 'agent-2', '2026-12-18T10:00:00.000Z', 'Thanks.')]]) assert.match(await at([ask, ...more]), /count the pots/);
+  assert.match(await at([c('c0', 'agent-1', '2026-12-17T09:00:00.000Z', 'Starting.'), ask]), /count the pots/, 'written before the request, so it answers nothing');
+});
+test('GH-435: when a brief is too long, what the card is for goes before a finish point or a limit does, and it says so', async (t) => {
+  const points = Array.from({ length: 12 }, (_, i) => `${i + 1}. Point ${i + 1} ${'word '.repeat(20)}end-${i + 1}.`).join('\n'), description = `## Outcome\nGreen.\n\n## Done when\n${points}\n\n## Limits\n- Never the pond.`;
+  const w = await knownWorld(t, { description }, new Error('no reply')), go = maxChars => runAgentBriefs('BuilderOne', { ...w.cfg, card: 'STA-7', maxChars }), whole = await go(20_000);
+  let r = whole, max = whole.text.length; while (!r.trimmed.includes('why')) r = await go(max -= 20);
+  assert.equal(r.overLimit, false); assert.ok(r.text.length <= max); assert.match(r.text, /Title:\n> [\s\S]*\[cut to fit: the company aim, the project and the outcome\. [\s\S]*end-12\.[\s\S]*Never the pond\./); assert.doesNotMatch(r.text, /1\. Company aim/); assert.match(whole.text, /1\. Company aim/);
+});
+
+test('GH-614: it gives the numbers of the finish points with no proof, none once finish accepted these points, and null when there are no points', () => {
+  const description = '## Done when\n1. The pond is dug.\n2. It holds water.', proof = { body: 'Proof 1: opened https://example.com/pond and saw it dug' }, note = (m, more = {}) => ({ authorAgentId: 'a', body: `Finish check passed: 2 of 2 (points ${m})`, ...more });
+  const mark = createHash('sha256').update('1. The pond is dug.\n2. It holds water.').digest('hex').slice(0, 12);
+  assert.deepEqual(unproved({ description, comments: [] }), [1, 2]); assert.deepEqual(unproved({ description, comments: proof }), [2], 'one comment by itself reads the same');
+  assert.deepEqual(unproved({ description, comments: [{ ...proof, deletedAt: '2026-12-20' }] }), [1, 2], 'a deleted proof is no proof');
+  assert.deepEqual(unproved({ description, comments: [note(mark)] }), []); assert.deepEqual(unproved({ description, comments: [note('0123456789ab')] }), [1, 2], 'accepted for other points');
+  assert.deepEqual(unproved({ description, comments: [note(mark, { authorAgentId: null })] }), [1, 2]);
+  assert.deepEqual(unproved({ description: 'a card', issueBody: description, comments: [proof] }), [2], "its issue's points count"); assert.equal(unproved({ description: '', comments: [proof] }), null);
+});
+
+// GH-620: real lines that were refused, with the names and numbers changed. Each refusal quotes the line and says what it lacks.
+test('GH-620: a refused proof is quoted, with exactly what is missing from it, and the newest one is the one shown', async (t) => {
+  const go = async (...bodies) => { const w = await noPoints(t, { description: '## Done when\n1. The pump runs.' }); w.mock.state.comments.u1 = bodies.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:0${i}:00.000Z`, body })); return w.finish({ log: LOG }); };
+  const RUN = 'https://github.com/acme/widget/actions/runs/1', NO_WORD = /no word for somebody looking, such as "opened", "ran", "saw" or "shows"/;
+  for (const [line, why] of [
+    ['opened the same run and saw "a pump given too little time is refused" and "its words are read" pass. The first needs Linux, so it is skipped here.', /must point to something openable/],
+    [`on the old code the four new tests failed (${RUN}), and with the fix all of them passed (${RUN}2). Moss passed it at \`0a1b2c3d\`.`, NO_WORD],
+    [`opened the record and saw the pump run (${RUN}). The one stop, the yes not yet written on the plan, I wrote myself.`, /unfinished or missing: it says "not yet"\. If that is about something else, write it on a separate line/],
+    [`all tests pass ${RUN}`, /passing tests alone never makes an outcome finished\. Say what the work itself was seen doing/],
+  ]) {
+    const r = await go(`- Proof 1: ${line}`), [, said] = r.text.split('MISSING PROOF (point #1): ');
+    assert.equal(r.ok, false, line); assert.match(said, why); assert.ok(said.includes(`The line: ${line}`), said);
+  }
+  const two = await go('Proof 1: the first try', 'Proof 1: the second try'); assert.match(two.text, /The line: the second try/); assert.doesNotMatch(two.text, /The line: the first try/);
+  const none = await go('Nothing here.'); assert.match(none.text, /no proof found on card/); assert.doesNotMatch(none.text, /The line:/);
+  // One line may hold more than one link.
+  assert.equal((await go(`- Proof 1: I opened both runs. With the fix the pump ran: ${RUN}. On the old code it was refused, which is the fault itself: ${RUN}2.`)).ok, true);
+  assert.equal((await go(`- Proof 1: on the old code the pump stopped (${RUN}), and with the fix I saw it run (${RUN}2, ${RUN}3).`)).ok, true);
+});
+test('GH-620: an "In use:" or "Seen on live:" line that is there and refused is quoted, not called missing', async (t) => {
+  const say = (w, ...bodies) => { w.mock.state.comments.u1 = bodies.map((body, i) => ({ id: `c${i}`, authorAgentId: 'agent-1', createdAt: `2026-12-28T17:0${i}:00.000Z`, body })); return w.finish({ proof: SEEN, log: LOG }); };
+  const tool = await noPoints(t, { title: 'A pump guard' });
+  for (const [line, why] of [
+    ['In use: on the live pump since this afternoon. Its first notice, for the made-up card WRK-8, reached Moss in the room. https://github.com/acme/widget/pull/5', /no word for somebody looking/],
+    ['In use: the pump on live. Moss\'s words on WRK-2 (a1b2c3d4), which I didn\'t see happen: "saw live on 5e6f7a8b by 00:21Z with nobody pressing anything".', /no word for somebody looking.*words in quotes don't count/],
+    ['**In use: `pump ready`, tonight at 22:06Z, for https://github.com/acme/widget/pull/6** (Fern). It asked Moss with the link. Moss passed it and I merged it.', /no word for somebody looking/],
+    ['In use: I saw it run on the pump.', /must point to something openable/],
+  ]) {
+    const r = await say(tool, line); assert.deepEqual([r.ok, r.reason], [false, 'not_in_use'], line);
+    assert.match(r.text, /the "In use:" line on the card doesn't count: /); assert.match(r.text, why); assert.ok(r.text.includes(`The line: ${line}`), r.text); assert.doesNotMatch(r.text, /no line on the card says/);
+  }
+  assert.match((await say(tool, 'In use: the first', 'In use: the second')).text, /The line: In use: the second/);
+  const app = await noPoints(t, { description: 'https://github.com/warwickallan/staple/issues/9' }, { ghIssues: { 'warwickallan/staple#9': { number: 9, title: 'A screen', state: 'closed', updated_at: '2026-12-25T11:00:00.000Z', body: 'A screen.', labels: [{ name: 'type:feature' }] } } });
+  const r = await say(app, 'Seen on live: the page, https://example.com/pr/9'); assert.equal(r.reason, 'not_on_live'); assert.match(r.text, /the "Seen on live:" line on the card doesn't count: .*The line: Seen on live: the page/);
 });

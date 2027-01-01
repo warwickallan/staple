@@ -293,6 +293,15 @@ export async function smoke(loginPath, fetchImpl = fetch, mode = process.env.STA
   await checkHealthUp(fetchImpl);
   const headers = await boardAuthHeaders(loginPath, fetchImpl, readLoginPassword, mode);
   const board = await fetchImpl(`${BASE}/api/companies`, { headers, signal: AbortSignal.timeout(10000) });
+  // STA-521 (the owner's yes, 30 Dec 2026): a release needs no tap. An agent seat key can't list companies,
+  // so it proves the signed-in API by reading itself. The signed-out refusal check above is unchanged.
+  if (mode === 'key' && board.status === 403) {
+    const me = await fetchImpl(`${BASE}/api/agents/me`, { headers, signal: AbortSignal.timeout(10000) });
+    assert.ok(me.ok, `seat read returned HTTP ${me.status}`);
+    assert.ok((await me.json()).id, 'seat read did not return an agent');
+    console.log(`PASS health and authenticated API read with an agent seat key on ${PORT}`);
+    return;
+  }
   assert.ok(board.ok, `board read returned HTTP ${board.status}`);
   assert.ok(Array.isArray(await board.json()), 'board read did not return a company list');
   console.log(`PASS health and authenticated board API read on ${PORT}`);
@@ -304,6 +313,15 @@ export async function smoke(loginPath, fetchImpl = fetch, mode = process.env.STA
 // `paperclipai run` runs `doctor` and won't start the server if anything fails. This runs the same `doctor`, from each
 // install, with the service's own settings. It never repairs anything.
 
+/** Seconds in systemd's own wording ("5min", "1min 30s", "infinity"), or null when it can't be read. */
+export function seconds(text) {
+  const words = String(text ?? '').trim();
+  if (words === 'infinity') return Infinity;
+  const size = { us: 1e-6, ms: 1e-3, s: 1, min: 60, h: 3600, d: 86400, w: 604800 };
+  if (!/^(\d+(us|ms|s|min|h|d|w)( |$))+$/.test(words)) return null;
+  return words.split(' ').reduce((sum, part) => { const [, n, unit] = /^(\d+)([a-z]+)$/.exec(part); return sum + Number(n) * size[unit]; }, 0);
+}
+
 /** What systemd will really start, from `systemctl --user show`. Drop-ins are already applied in its answer. */
 export function readService(text) {
   const all = Object.fromEntries(String(text ?? '').split('\n').filter(l => l.includes('=')).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
@@ -313,10 +331,11 @@ export function readService(text) {
     const pair = quoted === undefined ? plain : quoted.replace(/\\(.)/g, '$1'), at = pair.indexOf('=');
     if (at > 0) env[pair.slice(0, at)] = pair.slice(at + 1);
   }
-  return { loaded: all.LoadState === 'loaded', stale: all.NeedDaemonReload === 'yes', program: start?.[1] ?? null, command: start?.[2] ?? null, env };
+  return { loaded: all.LoadState === 'loaded', stale: all.NeedDaemonReload === 'yes', program: start?.[1] ?? null, command: start?.[2] ?? null, env,
+    startLimit: seconds(all.TimeoutStartUSec) };
 }
 
-export function serviceProblems(service, unit, pc) {
+export function serviceProblems(service, unit, pc, wait = 300) {
   if (!service.loaded || !service.command) return [`${unit}: systemd doesn't know this service or what it starts`];
   const out = [];
   if (service.stale) out.push(`${unit}: its files changed on disk after systemd read them, so a restart may not start what is running now. Check them with "systemctl --user cat ${unit}", then "systemctl --user daemon-reload"`);
@@ -324,6 +343,9 @@ export function serviceProblems(service, unit, pc) {
   try { accessSync(service.program, constants.X_OK); } catch { there = false; }
   if (!there) out.push(`${unit} would start ${service.program}, which isn't there or can't be run. Has the service's override been lost?`);
   if (!service.command.split(' ').includes(`${pc}/node_modules/paperclipai/dist/index.js`)) out.push(`${unit} would not start the version in ${pc}. It would run: ${service.command}`);
+  // STA-521: on 30 Dec 2026 a cold first start passed the service's 90s limit and Release 12 rolled back.
+  if (service.startLimit === null) out.push(`${unit}: how long systemd gives it to start could not be read`);
+  else if (service.startLimit < wait) out.push(`${unit}: systemd stops it if it takes over ${service.startLimit}s to start, but this installer waits ${wait}s for it. A cold first start would be cut off. Set TimeoutStartSec=${wait} or more for the service, then "systemctl --user daemon-reload"`);
   return out;
 }
 
@@ -349,10 +371,10 @@ export function willItStart({ dir, config, node = process.execPath, env = {} }) 
 }
 
 /** Every reason a restart would fail, in plain words. Empty when the service, the new version and the old one are all fine. */
-export function startCheck({ pc, config, unit, show, dirs }) {
+export function startCheck({ pc, config, unit, show, dirs, wait = 300 }) {
   const problems = [];
   let service = { env: {} };
-  if (unit) { service = readService(show(unit)); problems.push(...serviceProblems(service, unit, pc)); }
+  if (unit) { service = readService(show(unit)); problems.push(...serviceProblems(service, unit, pc, wait)); }
   let node = service.program;
   try { accessSync(node, constants.X_OK); } catch { node = null; }
   if (!/(^|\/)node$/.test(node ?? '')) node = process.execPath;
@@ -365,7 +387,7 @@ export function startCheck({ pc, config, unit, show, dirs }) {
 }
 
 const showService = (unit) => {
-  const r = spawnSync('systemctl', ['--user', 'show', '-p', 'LoadState', '-p', 'NeedDaemonReload', '-p', 'Environment', '-p', 'ExecStart', '--', unit],
+  const r = spawnSync('systemctl', ['--user', 'show', '-p', 'LoadState', '-p', 'NeedDaemonReload', '-p', 'Environment', '-p', 'ExecStart', '-p', 'TimeoutStartUSec', '--', unit],
     { encoding: 'utf8', timeout: 30_000, env: { ...process.env, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}` } });
   return r.status === 0 ? r.stdout : '';
 };
@@ -391,7 +413,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (command === 'smoke') await smoke(args[0]);
     else if (command === 'start-check') {
       const [pc, config, unit, ...dirs] = args;
-      const problems = startCheck({ pc, config, unit, show: showService, dirs });
+      const problems = startCheck({ pc, config, unit, show: showService, dirs, wait: Number(process.env.STAPLE_HEALTH_WAIT) || 300 });
       if (problems.length) throw new Error(problems.map(p => `  - ${p}`).join('\n'));
       console.log('PASS the service, the new version and the one it would go back to would all start');
     }
