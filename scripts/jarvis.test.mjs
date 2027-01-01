@@ -6755,6 +6755,51 @@ asyncio.run(run())
   assert.deepEqual(res.reloaded, ['q', 'Claude: a', 'r', 'Claude: b', 't', FAILED, 't', 't', 'u']);   // what he asked twice himself stays
 });
 
+test('jarvis gui: #321 the "shortened" line sits just above what JARVIS still has in full, after a brain change too', { skip: SCREEN_SKIP }, () => {
+  const res = runPythonTest(`
+import json, sqlite3, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "jarvis")
+from gui.server import _read_shared_thread
+MARK = ("user", "[System: The active model for this chat has changed to claude-sonnet-5-5 via provider x.]")
+FAILED = ("assistant", "Your request was not processed. Send it again if you still want me to carry it out.")
+U, A = (lambda t: ("user", t)), (lambda t: ("assistant", "Claude: " + t))
+def shown(rows, live, uids):   # as Hermes shortens: what was said is archived, then its summary, then the kept messages again with their old times
+    with tempfile.TemporaryDirectory() as d:
+        c = sqlite3.connect(Path(d) / "state.db")
+        c.execute("CREATE TABLE sessions (id TEXT, model TEXT, title TEXT, started_at REAL)")
+        c.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, active INTEGER, compacted INTEGER, _compressed_summary INTEGER, message_uid TEXT)")
+        c.execute("INSERT INTO sessions VALUES ('s1', 'x', 'Test', 1.0)")
+        put = lambda i, row, act, summary=0: c.execute("INSERT INTO messages(session_id, role, content, timestamp, active, compacted, _compressed_summary, message_uid) VALUES ('s1', ?, ?, ?, ?, ?, ?, ?)", (*row, float(i), act, 1 - act, summary, f"m{i}" if uids else None))
+        for i, row in enumerate(rows): put(i, row, 0)
+        put(99, ("assistant", "[CONTEXT COMPACTION] So far.\\n--- END OF CONTEXT SUMMARY ---"), 1, 1)
+        for i in live: put(i, rows[i], 1)
+        c.commit(); c.close()
+        return ["LINE" if m.get("kind") == "shorten" else m["text"].removeprefix("Claude: ") for m in _read_shared_thread(Path(d))["messages"]]
+plain = [U("q"), A("a"), U("r"), A("b")]
+switch = [U("q"), A("a"), MARK, U("r"), A("b")]
+again = [U("q"), A("a"), U("r"), MARK, U("r"), A("b"), U("s")]
+failed = [U("q"), A("a"), U("r"), FAILED, MARK, U("r"), A("b"), U("s")]
+first = [U("r"), FAILED, MARK, U("r"), A("b")]
+cases = {
+    "plain": (plain, [2, 3]), "opening kept": (plain, [0, 3]), "all summarised": (plain, []),
+    "switch summarised": (switch, [3, 4]), "switch kept": (switch, [2, 3, 4]), "opening kept, switch summarised": (switch, [0, 1, 3, 4]),
+    "both askings summarised": (again, [5, 6]), "second asking kept": (again, [4, 5, 6]), "both askings kept": (again, [2, 3, 4, 5, 6]),
+    "failed, both summarised": (failed, [6, 7]), "failed, second asking kept": (failed, [5, 6, 7]), "failed, all kept": (failed, [2, 3, 4, 5, 6, 7]),
+    "failed, answer summarised": (failed, [7]), "failed, first thing asked": (first, [3, 4]), "failed, opening kept": (first, [0, 4]),
+}
+print(json.dumps({k: [" ".join(shown(rows, live, uids)) for uids in (True, False)] for k, (rows, live) in cases.items()}))
+`);
+  const want = {
+    'plain': 'q a LINE r b', 'opening kept': 'q a r LINE b', 'all summarised': 'q a r b LINE',
+    'switch summarised': 'q a LINE r b', 'switch kept': 'q a LINE r b', 'opening kept, switch summarised': 'q a r b',   // all he can see, JARVIS still has
+    'both askings summarised': 'q a r LINE b s', 'second asking kept': 'q a LINE r b s', 'both askings kept': 'q a LINE r b s',
+    'failed, both summarised': 'q a r LINE b s', 'failed, second asking kept': 'q a LINE r b s', 'failed, all kept': 'q a LINE r b s',
+    'failed, answer summarised': 'q a r b LINE s', 'failed, first thing asked': 'r b', 'failed, opening kept': 'r b',
+  };
+  for (const [name, line] of Object.entries(want)) for (const i of [0, 1]) assert.equal(res[name][i], line, `${name}, ${i ? 'without' : 'with'} Hermes's message ids`);
+});
+
 test('jarvis gui: #321 Gemini signed out: the page shows and says it before the answer, however quick Claude is', async () => {
   const LINE = "Gemini's sign-in has run out, so I'm on Claude.";
   const open = async (opts) => {
