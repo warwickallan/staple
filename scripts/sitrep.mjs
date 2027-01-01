@@ -37,7 +37,7 @@ const CLOSED_CARDS = new Set(['COM-38']);
 const ORDER = /^- \*\*((?:First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth) in the order\b.*?)\*\*\s*(.*)$/;
 
 // Only a standalone observation is passive; mixed instructions still need attention.
-const passiveProof = (s) => /^(?:to be |will be |is )?(?:proved|proven|verified)(?: when| once) warwick (?:next |subsequently )?(?:uses|tries) (?:it|this)(?:\s*[.!])?$/i.test(flat(s).replace(/^unblock owner:\s*warwick\s*[.;]\s*waiting on warwick:\s*/i, '').replace(/^waiting on warwick:\s*/i, ''));
+const passiveProof = (s) => /^(?:to be |will be |is )?(?:proved|proven|verified)(?: when| once) warwick (?:next |subsequently )?(?:uses|tries) (?:it|this)(?:\s*[.!])?$/i.test(flat(s).replace(/^unblock owner:\s*[^.;]+\s*[.;]\s*waiting on warwick:\s*/i, '').replace(/^waiting on warwick:\s*/i, ''));
 const flat = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const clip = (s, n = 220) => { const t = flat(s); return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t; };
 const clock = (t, how) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', ...how }).format(new Date(t)).replace(',', '');
@@ -211,7 +211,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
     if (theirs?.failed) unknown.push(`Commercial's questions: ${theirs.failed}`);
     else if (theirs) unknown.push(`Commercial: its questions and blocked cards were read, ${theirs.owed.length} waiting for Warwick${theirs.closed ? `, and ${theirs.closed} more on a card that is closed to this report` : ''}. Its blocked cards were read.`);
     const inReview = await reviews.catch((e) => { unknown.push(`Cards in review: ${e.message}`); return []; });
-    const items = [...listed.filter(i => i.kind !== 'blocked' || !passiveProof(i.why)), ...inReview.filter(r => r.his && !passiveProof(r.on?.why)).map(({ c, on, cap }) => ({ id: c.id, kind: 'review', title: cap ? 'A CAP card needs you' : c.title, why: cap ? null : on?.why, who: nameOf(c.assigneeAgentId), card: c.identifier, link: page(c.identifier) }))];
+    const items = [...listed.filter(i => i.kind !== 'blocked' || !passiveProof(i.ask ?? i.why)), ...inReview.filter(r => r.his && !passiveProof(r.on?.why)).map(({ c, on, cap }) => ({ id: c.id, kind: 'review', title: cap ? 'A CAP card needs you' : c.title, why: cap ? null : on?.why, who: nameOf(c.assigneeAgentId), card: c.identifier, link: page(c.identifier) }))];
     const asked = new Map(items.filter(i => i.kind === 'approval').map(i => [i.id, i])), folded = new Map(), fold = (id, fact) => folded.set(id, [...(folded.get(id) ?? []), fact]);
     const lines = await Promise.all(items.map(async (i) => {
       const quiet = i.title === 'A CAP card needs you', base = { text: `${clip(i.title)}${i.about ? ` (${clip(i.about, 120)})` : ''}`, link: i.link, facts: [i.card, i.who && `asked by ${i.who}`, i.since && `since ${when(i.since)}`] };
@@ -308,7 +308,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
   const passive = part('Proved when Warwick next uses it', async (unknown) => {
     const { cards, isCap } = await common, { items, notRead } = await waiting, seen = new Set(), lines = [];
     const add = (id, line) => { if (!seen.has(id)) { seen.add(id); lines.push(line); } };
-    for (const i of items.filter(i => i.kind === 'blocked' && passiveProof(i.why))) add(i.card, { text: `${i.card} ${i.title}`, link: i.link, facts: [clip(i.why)] });
+    for (const i of items.filter(i => i.kind === 'blocked' && passiveProof(i.ask ?? i.why))) add(i.card, { text: `${i.card} ${i.title}`, link: i.link, facts: [clip(i.ask ?? i.why)] });
     for (const c of await cards('blocked')) {
       if (seen.has(c.identifier)) continue;
       try {
@@ -327,7 +327,7 @@ export async function sitrep({ cockpit, settings, keyFile, get, gh = ghFor(), co
 
   const blocked = part('Blocked on somebody else', async () => {
     const { cards, isCap, nameOf } = await common, { items } = await waiting, asks = new Set(items.filter(i => i.kind === 'approval').flatMap(i => [i.card, ...(i.also ?? []).map(a => a.card)]));
-    const above = new Set(items.filter(i => i.kind === 'blocked' && !passiveProof(i.why)).flatMap(i => [i.card, ...(i.also ?? []).map(a => a.card)]));
+    const above = new Set(items.filter(i => i.kind === 'blocked' && !passiveProof(i.ask ?? i.why)).flatMap(i => [i.card, ...(i.also ?? []).map(a => a.card)]));
     return Promise.all((await cards('blocked')).filter(c => !above.has(c.identifier)).map(async (c) => {
       const line = (cap, ...facts) => ({ text: `${c.identifier} ${cap ? CAP_CARD : clip(c.title)}`, link: page(c.identifier), facts: [nameOf(c.assigneeAgentId) && `held by ${nameOf(c.assigneeAgentId)}`, ...facts] });
       try {

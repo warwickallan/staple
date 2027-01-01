@@ -396,3 +396,13 @@ test('holder comment wait-line syntax is classified without hiding a mixed actio
   assert.ok(lineOf(r, 'Proved', 'TST-20')); assert.equal(lineOf(r, 'Blocked', 'TST-20'), undefined);
   assert.equal(lineOf(r, 'Proved', 'TST-21'), undefined); assert.ok(lineOf(r, 'Blocked', 'TST-21'));
 });
+
+
+test('cockpit split ask and holder names classify the entire wait', async () => {
+  const i = { id: 'c31', kind: 'blocked', title: 'Proved when Warwick next uses it', ask: 'Proved when Warwick next uses it', why: null, card: 'TST-31', link: URL_ };
+  const c = card(31), d = card(32);
+  const over = { '/issues/c31/comments': [note(ann, 'Unblock owner: Ann. Waiting on Warwick: Proved when Warwick next uses it')], '/issues/c32/comments': [note(ann, 'Unblock owner: Ann. Waiting on Warwick: Proved when Warwick next uses it; approve first')] };
+  const r = await world({ needs: [i], blocked: [c, d], over }).run();
+  assert.ok(lineOf(r, 'Proved', 'TST-31')); assert.equal(lineOf(r, 'Waiting', 'Proved when Warwick'), undefined);
+  assert.equal(lineOf(r, 'Blocked', 'TST-31'), undefined); assert.ok(lineOf(r, 'Blocked', 'TST-32'));
+});
