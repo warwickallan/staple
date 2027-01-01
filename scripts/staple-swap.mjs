@@ -14,7 +14,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
-import { shipsWords } from './programme.mjs';
+import { inApp, screenCode, serverCode, shipsWords } from './programme.mjs';
 import { boardAuthHeaders, checkInstanceEnv, resolveBackupPaths, verifyArtifact } from './staple-test-install.mjs';
 
 /** Files in an npm tarball, as a Map of path inside the package to { data, mode }. Anything but plain files is refused. */
@@ -79,11 +79,11 @@ export function builtFrom(list, oldVersion, sha) {
   let screens = false;
   for (const path of paths) {
     assert.ok(!shipsWords(path), `${path} is words that ship in the build, which this tool does not place: use the full installer`);
-    if (!path.startsWith('app/') || /\.(test|spec)\.[cm]?[jt]sx?$|\.md$|^app\/staple-tests\.txt$/.test(path)) continue;
-    const server = /^app\/server\/src\/(.+)\.tsx?$/.exec(path);
-    if (server && !/(^|\/)(migrations|__tests__)\//.test(path)) {
-      for (const end of ['.js', '.js.map', '.d.ts', '.d.ts.map']) built.add(`${SERVER}/dist/${server[1]}${end}`);
-    } else if (/^app\/ui\/(src|public)\/|^app\/ui\/index\.html$/.test(path)) screens = true;
+    if (!inApp(path)) continue;
+    const server = serverCode(path);
+    if (server) {
+      for (const end of ['.js', '.js.map', '.d.ts', '.d.ts.map']) built.add(`${SERVER}/dist/${server}${end}`);
+    } else if (screenCode(path)) screens = true;
     else assert.fail(`${path} cannot be put in file by file: use the full installer`);
   }
   assert.ok(built.size || screens, 'no built file comes from these changes; there is nothing to put on');
