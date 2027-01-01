@@ -434,3 +434,13 @@ test('ordinary use waits are passive while a specific remote access action remai
   for (const n of [50, 51, 52]) { assert.ok(lineOf(r, 'Proved', `TST-${n}`)); assert.equal(lineOf(r, 'Waiting', `Shed job ${n}`), undefined); }
   for (const n of [53, 54, 55]) { assert.equal(lineOf(r, 'Proved', `TST-${n}`), undefined); assert.ok(lineOf(r, 'Waiting', `Shed job ${n}`)); }
 });
+
+
+test('cockpit drops ask: full board wait determines passive section and retains follow-up', async () => {
+  const action = 'Waiting on Warwick: Pass back pressed once on a real phone, in ordinary use. It needs app version there first. Nobody chases Warwick for it. Marley tells Keel when one comes in.';
+  const c = card(61, { unblockDescriptor: { owner: 'board', action } });
+  const item = { id: c.id, kind: 'blocked', title: 'Pass back pressed once on a real phone, in ordinary use.', why: 'It needs app version there first.', card: c.identifier, link: URL_ };
+  const r = await world({ needs: [item], blocked: [c] }).run();
+  assert.match(lineOf(r, 'Proved', 'TST-61'), /Marley tells Keel when one comes in/);
+  assert.equal(lineOf(r, 'Waiting', 'Pass back'), undefined); assert.equal(lineOf(r, 'Blocked', 'TST-61'), undefined);
+});
