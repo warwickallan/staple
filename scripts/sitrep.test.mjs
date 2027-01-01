@@ -127,7 +127,7 @@ test('only the asking agent can mark their report entry settled, with the clippe
 
 /** A made-up Commercial board. */
 const shop = ({ pending = [], questions = [], over = {} } = {}) => {
-  const asked = [], answers = { '/agents/me': { companyId: 'shop' }, '/companies/shop/agents': [{ id: ann, name: 'Ann' }], '/companies/shop/approvals?status=pending': pending.map(([id, title]) => ({ id, type: 'x', payload: { title }, requestedByAgentId: ann, createdAt: '2030-01-09T10:00:00Z' })), '/companies/shop/owner-questions': { questions }, ...over };
+  const asked = [], answers = { '/agents/me': { companyId: 'shop' }, '/companies/shop/agents': [{ id: ann, name: 'Ann' }], '/companies/shop/approvals?status=pending': pending.map(([id, title]) => ({ id, type: 'x', payload: { title }, requestedByAgentId: ann, createdAt: '2030-01-09T10:00:00Z' })), '/companies/shop/owner-questions': { questions }, '/companies/shop/issues?status=blocked&limit=1000&offset=0': [], ...over };
   for (const [id, , identifier, notes = []] of pending) { answers[`/approvals/${id}/issues`] ??= [{ identifier, title: 'A shop job' }]; answers[`/approvals/${id}/comments`] ??= notes; }
   return { asked, commercial: { prefix: 'COM', origin: URL_, get: async (path) => { asked.push(path); const v = answers[path]; if (v instanceof Error) throw v; if (v === undefined) throw new Error('the board answered 404'); return v; } } };
 };
@@ -145,7 +145,7 @@ test('STA-436: Commercial\'s questions are listed with an agent\'s own seat ther
 test('STA-436: without a seat there, or when that board fails, the answer says so and Staple\'s own list still stands', async () => {
   const w = world({ needs: [ask('paint')], unread: ['The Commercial board can\'t be read yet.'] }), said = async (commercial) => partOf(await w.run({ commercial }), 'Waiting');
   assert.deepEqual((await said(null)).unknown, ['The Commercial board can\'t be read yet.']);
-  assert.deepEqual((await said(shop().commercial)).unknown, ['Commercial: only its questions were read, 0 waiting for Warwick. Its blocked cards were not.']);
+  assert.deepEqual((await said(shop().commercial)).unknown, ['Commercial: only its questions were read, 0 waiting for Warwick. Its blocked cards were read.']);
   for (const over of [{ '/companies/shop/owner-questions': new Error('the board answered 500') }, { '/approvals/sell/issues': new Error('the board answered 500') }]) {
     const down = await said(shop({ pending: [['sell', 'May we sell?', 'COM-2']], over }).commercial);
     assert.deepEqual(down.unknown, ['Commercial\'s questions: the board answered 500']); assert.equal(down.lines.length, 1);
@@ -326,4 +326,26 @@ test('brief.mjs takes --as for a card and for finish, uses that key and no other
   }
   for (const argv of [['OTH-1'], ['finish', 'OTH-1']]) { assert.match(await run(...argv, '--as', 'Ann'), /^as Ann\n/); assert.equal(asked.at(-1)[1], 'other-made-up', 'the card\'s own letters say which board'); }
   assert.match(await run('STA-1', '--as', 'Ann', '--key', 'k'), /not both/); assert.match(await run('finish', 'STA-1', '--as', '../Ann'), /dashes only/); assert.equal(asked.length, 0);
+});
+
+
+test('GPT resolves only its designated folder', async (t) => {
+  const { root, env, fetchImpl } = folders(t);
+  mkdirSync(join(root, 'GPT-STA')); writeFileSync(join(root, 'GPT-STA', 'staple-key.json'), JSON.stringify({ token: 'good-made-up' }));
+  mkdirSync(join(root, 'GPT')); writeFileSync(join(root, 'GPT', 'staple-key.json'), JSON.stringify({ token: 'other-made-up' }));
+  assert.equal((await ownKey({ me: 'GPT', url: URL_, prefix: 'STA', env, fetchImpl })).keyFile, join(root, 'GPT-STA', 'staple-key.json'));
+});
+
+test('Commercial blocked cards use the seat and omit the excluded card', async () => {
+  const c = { id: 'x', identifier: 'COM-9', title: 'Open shop', unblockDescriptor: { owner: 'board', action: 'Warwick signs' } };
+  const s = shop({ over: { '/companies/shop/issues?status=blocked&limit=1000&offset=0': [c, { id: 'secret', identifier: 'COM-38' }], '/issues/x': c, '/issues/x/comments': [] } });
+  const out = await commercialQuestions(s.commercial);
+  assert.match(out.owed[0].text, /Open shop/); assert.equal(out.closed, 1); assert.ok(!s.asked.some(p => p.includes('secret')));
+});
+
+test('passive proof wording is not a request for Warwick to act', async () => {
+  const passive = { id: 'c1', kind: 'blocked', title: 'Passive', why: 'Proved when Warwick next uses it', card: 'TST-1', link: URL_ };
+  const active = { ...passive, id: 'c2', title: 'Active', why: 'Waiting on Warwick: sign it', card: 'TST-2' };
+  const r = await world({ needs: [passive, active] }).run();
+  assert.equal(lineOf(r, 'Waiting', 'Passive'), undefined); assert.ok(lineOf(r, 'Waiting', 'Active'));
 });
