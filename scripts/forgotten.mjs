@@ -302,7 +302,7 @@ export function report({ chats, unread, board, boardError, orders = null, orders
       : ['', '## What the board check found', "NOT known: the board check's last pass has no list."]),
     ...(unseen ? part('Closed tools, skills and guards never seen in use', unseen.cards.length ? [`${unseen.cards.length}, with nothing on the card that says where it was seen in use (looked at ${time(Date.parse(unseen.at))}): ${unseen.cards.join(', ')}`] : [], 'None.')
       : ['', '## Closed tools, skills and guards never seen in use', "NOT known: the board check's last pass has no list of them."]),
-    ...(unproven ? part('Older cards, closed with no proof for a finish point', unproven.cards.length ? [`${unproven.cards.length}, closed before anybody was told (looked at ${time(Date.parse(unproven.at))}): ${byOwner(unproven.cards, 'card')}`] : [], 'None.')
+    ...(unproven ? part('Older cards, closed with no proof for a finish point', unproven.cards.length ? [`${unproven.cards.length}, closed since proof lines were first asked for on 25 December, but before anybody was told (looked at ${time(Date.parse(unproven.at))}): ${byOwner(unproven.cards, 'card')}`] : [], 'None.')
       : ['', '## Older cards, closed with no proof for a finish point', "NOT known: the board check's last pass has no list of them."]),
     ...(pages ? [
       ...part("Says something needs Warwick, with no source beside it (each line ends with what its owner does)", pages.needs.map(x => `- ${x.where}:${x.line} (${x.owner}): ${PRIVATE.test(x.owner) ? '(words left out)' : clip(x.says)} To do: ${adviceFor(x)}.`), 'None.'),

@@ -190,7 +190,7 @@ test('GH-614: a yes whose card closed without saying it was carried out is liste
   for (const q of ['May agents use the pond?', '(Unprompted.) Who may use the pond?']) assert.deepEqual(await go(note(null, 'standing', q), 'todo'), { found: [], unlinked: [] }, q);
   assert.deepEqual(await go(note('none, it only gives leave', 'standing'), 'todo'), { found: [], unlinked: [] });
   const text = report({ chats: [], unread: [], board: null, boardError: 'off', now, hours: 24, yeses: { found: [], unlinked: [], loose: [{ note: 'b', by: 'Moss' }, { note: 'a', by: 'Fern' }, { note: 'c', by: 'Moss' }] }, unproven: { at: CLOSED, cards: [{ card: 'STA-7', by: 'Moss' }, { card: 'STA-8', by: 'Fern' }] } }).text;
-  assert.match(text, /3 standing yeses ask for something and name no card.*Fern: a; Moss: b, c\)/); assert.match(text, /no proof for a finish point\n2, closed before anybody was told \(looked at 2026-12-20 10:00Z\): Fern: STA-8; Moss: STA-7/);
+  assert.match(text, /3 standing yeses ask for something and name no card.*Fern: a; Moss: b, c\)/); assert.match(text, /no proof for a finish point\n2, closed since proof lines were first asked for on 25 December, but before anybody was told \(looked at 2026-12-20 10:00Z\): Fern: STA-8; Moss: STA-7/);
   assert.match(report({ chats: [], unread: [], board: null, boardError: 'off', now, hours: 24 }).text, /no proof for a finish point\nNOT known/);
   assert.deepEqual(toTell([{ card: 'a' }, { card: 'b', closed: '2026-12-20T09:59:00Z' }, { card: 'c', closed: CLOSED }], CLOSED).map(y => y.card), ['a', 'c'], 'one closed before the check began telling is only listed');
   assert.deepEqual(toTell([{ card: 'a' }, { card: 'c', closed: CLOSED }], undefined).map(y => y.card), ['a'], 'nor one when that time is not known');
