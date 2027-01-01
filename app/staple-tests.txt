@@ -182,3 +182,6 @@ server/src/__tests__/heartbeat-running-followup.test.ts
 
 # Cards owned by process agents show as In progress (GH-555).
 server/src/__tests__/issue-display-status.test.ts
+
+# Paperclip's own later fix, taken early (GH-635). Its Runner tests run only where the Runner is built.
+server/src/services/native-runtime/native-session-resume.test.ts

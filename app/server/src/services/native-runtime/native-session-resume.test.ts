@@ -1552,25 +1552,24 @@ const recoveryFakeCodex = resolve(
         ),
         previousDriverSessionId: checkpoint.sessionId,
       });
-      const [epoch] = await readdir(join(root, "authority-epochs"));
+      // A replacement must retire the whole authority, including prior epochs.
+      expect(await readdir(root)).not.toContain("authority-epochs");
+      const [continuityArchive] = await readdir(join(root, "continuity-breaks"));
+      const retired = join(root, "continuity-breaks", continuityArchive!);
+      const [epoch] = await readdir(join(retired, "authority-epochs"));
       const digest = (value: Buffer) =>
         createHash("sha256").update(value).digest("hex");
       expect(
         digest(
           await readFile(
-            join(root, "authority-epochs", epoch!, "runner-state.json"),
+            join(retired, "authority-epochs", epoch!, "runner-state.json"),
           ),
         ),
       ).toBe(digest(damagedRunnerBytes));
-      const [continuityArchive] = await readdir(
-        join(root, "continuity-breaks"),
-      );
       const archivedProvider = JSON.parse(
         await readFile(
           join(
-            root,
-            "continuity-breaks",
-            continuityArchive!,
+            retired,
             "runner",
             "codex-provider-state.json",
           ),
