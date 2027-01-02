@@ -1,16 +1,16 @@
-// GH-278: a release never starts when the HP is too short of disk to survive it, and the refusal says what is taking the
-// space. Warwick, 19 Dec 2026: every release nearly fills the HP until its backup is deleted. The rule, numbers and
+// GH-278: a full install never starts when the HP is too short of disk to survive it, and the refusal says what is taking the
+// space. Warwick, 19 Dec 2026: every full install nearly fills the HP until its backup is deleted. The rule, numbers and
 // keep-list are Mack's (19 Dec 2026), agreed with Marley.
 //
 // It only reads. It never deletes, moves or writes anything: removing an item stays Warwick's decision.
 //   - Count only the real free space on the drive that holds the WSL disk. WSL usually reuses space freed inside it,
 //     but that isn't guaranteed, so it is shown ("reusable inside WSL, not counted") and never counted.
 //   - Refuse when free < need + margin. Need = the live install + a copy of the live instance + a backup, measured
-//     when they can be read, otherwise DISK.releaseGb.
+//     when they can be read, otherwise DISK.installGb.
 //   - List what Mack's keep-list would remove, with sizes. Anything that can't be read counts as unknown, never 0.
 // Where it runs:
 //   - From Windows: the WSL disk's place comes from the registry, and WSL is measured as root through wsl.exe.
-//   - Inside WSL (the installer runs may-release as paperclip or staple-test, in a systemd user unit): there is no
+//   - Inside WSL (the installer runs may-go-live as paperclip or staple-test, in a systemd user unit): there is no
 //     registry, wsl.exe or root, so the WSL disk's place comes from the user's ~/.staple/disk-local.json
 //     ({ "wslDisk": "<Windows path of ext4.vhdx>" }, written by Mack), the drive is read at /mnt/<letter>, and du runs
 //     as that user.
@@ -21,7 +21,7 @@ import { homedir, userInfo } from 'node:os';
 import { posix, win32 } from 'node:path';
 
 // The one place these are set (Mack, 19 Dec 2026).
-export const DISK = Object.freeze({ releaseGb: 5.5, marginGb: 3, backupGb: 0.05, distro: 'Ubuntu-24.04' });
+export const DISK = Object.freeze({ installGb: 5.5, marginGb: 3, backupGb: 0.05, distro: 'Ubuntu-24.04' });
 const GB = 1e9;
 const gb = (bytes) => (bytes / GB).toFixed(bytes > 0 && bytes < 0.1 * GB ? 2 : 1);
 const run = (cmd, args, input) => execFileSync(cmd, args, { encoding: 'utf8', input, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'ignore'], timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
@@ -100,14 +100,14 @@ const within = (p, dir) => p === dir || p.startsWith(`${dir}/`);
 export const startNeeds = (path) => HOMES.some(h => Object.keys(START_READS).some(r => within(path, `${h}/${r}`) || within(`${h}/${r}`, path)));
 
 const LABELS = {
-  'live-install': 'old live install', 'live-backup': 'old full backup', 'live-pre-backup': 'pre-release backup',
+  'live-install': 'old live install', 'live-backup': 'old full backup', 'live-pre-backup': 'backup from before an install',
   'live-instance-copy': 'old live instance copy', 'test-install': 'old test install', 'test-instance-copy': 'test instance copy',
-  'test-artifact': 'old test artifact', 'test-checkout': 'tool checkout (once the release is done)', 'test-leftover': 'test leftover',
+  'test-artifact': 'old test artifact', 'test-checkout': 'tool checkout (once the install is done)', 'test-leftover': 'test leftover',
 };
 const newestFirst = (xs) => [...xs].sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
 
-/** Mack's keep-list: what a release needs, and what could be removed. An instance's `default` is never listed. */
-export function plan(report, { releaseGb = DISK.releaseGb, backupGb = DISK.backupGb } = {}) {
+/** Mack's keep-list: what a full install needs, and what could be removed. An instance's `default` is never listed. */
+export function plan(report, { installGb = DISK.installGb, backupGb = DISK.backupGb } = {}) {
   const of = (kind) => report.items.filter((i) => i.kind === kind);
   // Keep `n` of a kind: the pinned one (what `pc` points to) if present, then the newest others.
   const beyond = (xs, n, pinned = null) => {
@@ -131,7 +131,7 @@ export function plan(report, { releaseGb = DISK.releaseGb, backupGb = DISK.backu
   const install = of('live-install').find((i) => i.path === report.pc)?.bytes ?? null;
   const instance = of('live-default')[0]?.bytes ?? null;
   const need = install === null || instance === null
-    ? { total: releaseGb * GB, measured: false }
+    ? { total: installGb * GB, measured: false }
     : { install, instance, backup: newestFull?.bytes ?? backupGb * GB, measured: true };
   if (need.measured) need.total = need.install + need.instance + need.backup;
   return { need, removable };
@@ -139,7 +139,7 @@ export function plan(report, { releaseGb = DISK.releaseGb, backupGb = DISK.backu
 
 /** The refusal, if any, from the readings. Pure. */
 export function diskProblems({ error = null, drive, free, reusable = null, need, removable = [], unreadable = [], docker = null, user = null, marginGb = DISK.marginGb }) {
-  if (error) return [`can't read the free space for a release (${error}). Ask Mack before releasing: this check never passes without a reading`];
+  if (error) return [`can't read the free space for a full install (${error}). Ask Mack before installing: this check never passes without a reading`];
   if (free >= need.total + marginGb * GB) return [];
   const needs = need.measured
     ? `${gb(need.total)} GB (install ${gb(need.install)} + live instance copy ${gb(need.instance)} + backup ${gb(need.backup)})`
@@ -152,7 +152,7 @@ export function diskProblems({ error = null, drive, free, reusable = null, need,
   if (unreadable.length) lines.push(`      not readable${user ? ` as ${user}` : ''}, so not measured: ${unreadable.join(', ')}`);
   if (reusable !== null) lines.push(`      ${size(reusable)}  reusable inside WSL (not counted)`);
   if (docker) lines.push(`      ${size(docker)}  Docker's disk on the same drive (for information; not removable)`);
-  return [`only ${gb(free)} GB free on ${drive}; a release needs ${needs} plus a ${marginGb} GB margin. Nothing was deleted. Removable under Mack's keep-list (removing any needs Warwick's yes):\n${lines.join('\n')}`];
+  return [`only ${gb(free)} GB free on ${drive}; a full install needs ${needs} plus a ${marginGb} GB margin. Nothing was deleted. Removable under Mack's keep-list (removing any needs Warwick's yes):\n${lines.join('\n')}`];
 }
 
 export function loadDiskConfig(env, home, read = readFileSync) {
@@ -162,7 +162,7 @@ export function loadDiskConfig(env, home, read = readFileSync) {
   try { const config = JSON.parse(text); return config?.wslDisk ? { config } : { error: `${file} has no "wslDisk"` }; } catch { return { error: `${file} is not JSON` }; }
 }
 
-/** The whole check, as programme.mjs release and may-release run it. Every reading can be faked through deps. */
+/** The whole check, as programme.mjs may-go-live --full-install runs it. Every reading can be faked through deps. */
 export function diskCheck(env = process.env, deps = {}) {
   const exec = deps.exec ?? run, statfs = deps.statfs ?? statfsSync, stat = deps.stat ?? statSync, distro = env.STAPLE_WSL_DISTRO || DISK.distro;
   const inWsl = (deps.platform ?? process.platform) !== 'win32';

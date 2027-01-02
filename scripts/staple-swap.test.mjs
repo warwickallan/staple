@@ -62,8 +62,8 @@ test('GH-604: the rule is asked first, about the commit that is running, and onl
   assert.deepEqual(asked(true).args, ['may-go-live', SHA, '--live', '111111111111'], 'live is never called a test copy');
   assert.ok(!asked(undefined).args.includes('--test-copy'), 'nor is a copy nobody has checked');
   assert.match(asked(false).env.STAPLE_GH_READ, /gh-read\.mjs$/);
-  const no = () => { throw Object.assign(new Error('exit 1'), { stdout: 'REFUSED\n  - PR 5 takes the full route', stderr: '' }); };
-  assert.throws(() => askMayGoLive({ sha: SHA, oldVersion: OLD, live: false }, no), /nothing changed:\nREFUSED\n {2}- PR 5 takes the full route/);
+  const no = () => { throw Object.assign(new Error('exit 1'), { stdout: 'REFUSED\n  - PR 5 takes the careful route', stderr: '' }); };
+  assert.throws(() => askMayGoLive({ sha: SHA, oldVersion: OLD, live: false }, no), /nothing changed:\nREFUSED\n {2}- PR 5 takes the careful route/);
   assert.throws(() => askMayGoLive({ sha: SHA, oldVersion: '2026.1.0', live: false }, () => 'yes'), /does not say which commit is running/);
   const main = readFileSync(new URL('./staple-swap.mjs', import.meta.url), 'utf8').split('async function main()')[1];
   const at = s => { const i = main.indexOf(s); assert.ok(i > 0, s); return i; };

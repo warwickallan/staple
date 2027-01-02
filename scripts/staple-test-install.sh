@@ -19,7 +19,7 @@ repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 helper="$repo_root/scripts/staple-test-install.mjs"
 repro=false
 dry_run=false
-token_stdin=false   # GH-249: read a short-lived read-only GitHub token from stdin for the release check
+token_stdin=false   # GH-249: read a short-lived read-only GitHub token from stdin for the go-live check
 health_timeout=300
 requested_sha=
 artifact_dir=
@@ -176,9 +176,11 @@ if $dry_run; then
   exit 0
 fi
 
-# GH-215: live takes only a commit whose release is finished, tested and has a go-live yes. Nothing has been touched yet.
+# GH-215, GH-639: live takes only a checked and tested change, with a yes where it needs one. Nothing has been touched yet.
 if [[ $target == live ]]; then
-  [[ -n $requested_sha ]] || { echo '--target live needs the release commit typed out; refusing.' >&2; exit 2; }
+  [[ -n $requested_sha ]] || { echo '--target live needs the commit typed out; refusing.' >&2; exit 2; }
+  # What is running now comes from the install itself: its version ends in 12 characters of its commit. The check refuses "unknown".
+  running=$(node -e 'console.log(/\.g([0-9a-f]{12})$/.exec(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)[1])' "$pc/node_modules/paperclipai/package.json" 2>/dev/null) || running=unknown
   # GH-249: say which GitHub route the check reads through. The token, if given, is only ever in this shell's memory and
   # in the check's environment: never an argument, a file or output, and it is dropped as soon as the check is done.
   gh_token=
@@ -189,16 +191,16 @@ if [[ $target == live ]]; then
   fi
   gh_read=(env "STAPLE_GH_READ=node $repo_root/scripts/gh-read.mjs")
   if [[ -n $gh_token ]]; then
-    echo "GitHub route for the release check: read-only (scripts/gh-read.mjs, GET only), with the short-lived token from stdin."
+    echo "GitHub route for the go-live check: read-only (scripts/gh-read.mjs, GET only), with the short-lived token from stdin."
   elif [[ -n ${STAPLE_GH_READ:-} || -n ${STAPLE_GH:-} ]]; then
-    gh_read=(env); echo "GitHub route for the release check: the helper named in $([[ -n ${STAPLE_GH_READ:-} ]] && echo STAPLE_GH_READ || echo STAPLE_GH)."
+    gh_read=(env); echo "GitHub route for the go-live check: the helper named in $([[ -n ${STAPLE_GH_READ:-} ]] && echo STAPLE_GH_READ || echo STAPLE_GH)."
   elif command -v gh >/dev/null; then
-    gh_read=(env); echo "GitHub route for the release check: gh, signed in on this machine."
+    gh_read=(env); echo "GitHub route for the go-live check: gh, signed in on this machine."
   else
-    echo "GitHub route for the release check: read-only (scripts/gh-read.mjs, GET only), with no token: GitHub allows 60 reads an hour, so this may run out."
+    echo "GitHub route for the go-live check: read-only (scripts/gh-read.mjs, GET only), with no token: GitHub allows 60 reads an hour, so this may run out."
   fi
   STAPLE_GH_TOKEN=$gh_token STAPLE_RELEASE_BOARD_KEY_FILE=${STAPLE_RELEASE_BOARD_KEY_FILE:-$login_flag} \
-    "${gh_read[@]}" node "$repo_root/scripts/programme.mjs" may-release "$requested_sha" || { gh_token=; echo 'The programme check refused this release; nothing changed.' >&2; exit 2; }
+    "${gh_read[@]}" node "$repo_root/scripts/programme.mjs" may-go-live "$requested_sha" --live "$running" --full-install || { gh_token=; echo 'The programme check refused this change; nothing changed.' >&2; exit 2; }
   gh_token=
 fi
 
