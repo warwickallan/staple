@@ -73,7 +73,8 @@ function conditionOf(note) {
 }
 
 function chooseApproval(notes, change, appYes, otherYes, appRefusals) {
-  const active = notes.filter(n => !/^(?:replaced by|ended)\b/.test(n.state));
+  // The register's own copy of the App's yes is that yes, not another answer.
+  const active = notes.filter(n => !/^(?:replaced by|ended)\b/.test(n.state) && !(appYes && n.proof === `answered in the Staple App: approval ${appYes.id}`));
   const scoped = active.filter(n => n.kind === 'go live' && n.state === 'for that one time' && !n.partly?.length)
     .filter(n => Number(SCOPE.exec(n.covers)?.[1]) === change.number);
   const exact = scoped.filter(n => covers(`${n.question ?? ''}\n${n.covers}`, change));
@@ -128,7 +129,7 @@ export async function checkGoLiveApproval(change, { board, company, requester, w
   if (answer?.status === 'approved') {
     const result = fromBoard(answer, latest, warwick);
     if (result.reason) return result;
-    appYes = { source: result.source, at: Date.parse(answer.decidedAt) };
+    appYes = { id: latest.id, source: result.source, at: Date.parse(answer.decidedAt) };
   } else if (latest && !['pending', 'cancelled'].includes(answer?.status)) return fromBoard(answer, latest, warwick);
   if (answer?.status === 'cancelled' && !ELSEWHERE.test(answer.decisionNote ?? '')) return fromBoard(answer, latest, warwick);
   const appRefusals = [];

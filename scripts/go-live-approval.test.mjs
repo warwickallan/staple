@@ -72,6 +72,12 @@ test('GH-639: a plain question counts, if it names the change and what it change
   ]) assert.match((await ask(title, summary)).reason, why, summary);
 });
 
+test("GH-639: the list's copy of the App's yes is not a second, unclear answer", async () => {
+  const copy = id => note({ kind: 'direction', state: 'stands', words: 'Yes (pressed, with nothing typed)', covers: 'The key, and PRs 12 and 13 going live by themselves', proof: `answered in the Staple App: approval ${id}` });
+  assert.match((await fixture([question()], [copy('change-question')]).run()).source, /Staple App/);
+  assert.match((await fixture([question()], [copy('another-question')]).run()).reason, /does not give a clear answer/);
+});
+
 test('GH-619: only GPT and Crumpet may say yes on the PR, for this change', async () => {
   for (const who of ['GPT', 'Crumpet']) {
     const yes = `${who}, a chat, 2026-12-31 23:57Z, for PR 13: who can do what`, asked = { ...change, yes };
