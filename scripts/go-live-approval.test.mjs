@@ -61,6 +61,8 @@ test('GH-639: a plain question counts, if it names the change and what it change
   const ask = (title, summary) => fixture([question({ payload: { title, summary } })]).run();
   const plain = 'This is one change by itself (PR 13). Today more than you could answer it. I ask because it changes who can answer. Yes: it goes live by itself once another agent has checked it.';
   assert.match((await ask('May the change that lets only a signed-in person answer go live?', plain)).source, /Staple App/);
+  const two = 'Your browser gets its own key for that. Yes covers the key and both changes (PRs 12 and 13) going live by themselves.';
+  assert.match((await ask("May JARVIS's screen save your answers?", two)).source, /Staple App/, 'one question may cover two changes that only work together');
   for (const [title, summary, why] of [
     ['May it go live?', 'It changes who can answer.', /no go-live yes/],
     ['May it go live?', `${plain.replace('PR 13', 'PR 12')} PR 13 comes later.`, /no go-live yes/],

@@ -10,7 +10,7 @@ const MESSAGE = new RegExp(`^${UUID} ${UUID}$`, 'i');
 const GPT = new RegExp(`^recorded by GPT from ChatGPT, not read in the chat: comment ${UUID}$`, 'i');
 const SCOPE = /^PR (\d+) goes on (?:the )?live\b/;
 /** What a change can need a yes for, in the words people use. The question is a plain one, so no fixed form is asked of it. */
-const KINDS = { 'the database': /\bdatabase\b/i, packages: /\bpackages?\b/i, 'who can do what': /\bwho (?:can|may)\b|\bpermissions?\b/i, "Paperclip's own version": /\bPaperclip['’]s own (?:version|updates?)\b|\b(?:version|update) of Paperclip\b/i };
+const KINDS = { 'the database': /\bdatabase\b/i, packages: /\bpackages?\b/i, 'who can do what': /\bwho (?:can|may)\b|\bpermissions?\b|\baccess\b|\bkeys?\b/i, "Paperclip's own version": /\bPaperclip['’]s own (?:version|updates?)\b|\b(?:version|update) of Paperclip\b/i };
 const ELSEWHERE = /^Already answered in (?:decision |the PR's Yes: line from (?:GPT|Crumpet)\b)/;
 const PR_YES = /^(GPT|Crumpet), (.+), (\d{4}-\d{2}-\d{2} \d{2}:\d{2}Z), for PR (\d+): (.+)$/;
 const CONDITION = /\b(?:only|except|unless|provided|subject to|once|when|if|until|after|before|pending|not yet|tomorrow|but|though|wait|till|later|not (?:tonight|today|now))\b/i;
@@ -21,12 +21,11 @@ const refuse = reason => ({ reason });
 const says = (text, kind) => text.split(/(?<=[.?!])\s|\n/).some(x => KINDS[kind].test(x) && !/\b(?:not|no|nothing|never|without)\b|n['’]t\b/i.test(x));
 const covers = (text, change) => change.needs.every(kind => says(text, kind));
 const words = a => `${a.payload?.title ?? ''}\n${a.payload?.summary ?? ''}`;
-/** The change a question is about is the first PR it names. */
-const asksAbout = (a, change) => Number(/\bPR #?(\d+)/.exec(words(a))?.[1]) === change.number && /\bgo(?:es)?\b[^\n]*\blive\b/i.test(words(a));
-/** However it is written: "PR 14", "PR #14", "PRs 13 and 14" or "#14". */
-const names = (text, change) => new RegExp(`#${change.number}\\b`).test(text)
-  || [...text.matchAll(/\b(?:PRs?|pull requests?)\s*(?:number\s*|no\.?\s*)?((?:#?\d+(?:\s*(?:,|and|or|&|to)\s*)?)+)/gi)]
-    .some(m => m[1].match(/\d+/g).map(Number).includes(change.number));
+/** The PRs a text names, however it is written: "PR 14", "PR #14", "PRs 13 and 14". One list for each place it names any. */
+const named = text => [...text.matchAll(/\b(?:PRs?|pull requests?)\s*(?:number\s*|no\.?\s*)?((?:#?\d+(?:\s*(?:,|and|or|&|to)\s*)?)+)/gi)].map(m => m[1].match(/\d+/g).map(Number));
+const names = (text, change) => new RegExp(`#${change.number}\\b`).test(text) || named(text).flat().includes(change.number);
+/** A question is about the first PR it names, or the first few together ("PRs 13 and 14"). */
+const asksAbout = (a, change) => Boolean(named(words(a))[0]?.includes(change.number)) && /\bgo(?:es|ing)?\b[^\n]*\blive\b/i.test(words(a));
 const quote = words => JSON.stringify(hideKeys([words]).texts[0].slice(0, 240));
 
 /** change: {number, needs: ['the database', ...]}. The asker may word it more plainly, if it still names the PR and what it changes. */
