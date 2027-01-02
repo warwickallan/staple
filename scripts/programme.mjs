@@ -476,7 +476,9 @@ export function issueProblems(issue) {
 const SHIPS = /^app\/(skills|server\/src\/(onboarding-assets|built-ins|services\/scripts)|ui\/public|packages\/(skills-catalog\/catalog|adapters\/[^/]+\/skills))\/.*\.md$|^app\/packages\/shared\/src\/cliplab\/PROVENANCE\.md$/i;
 export const shipsWords = f => SHIPS.test(f);
 export const wordsOnly = files => files.length > 0 && files.every(f => /\.md$/i.test(f) && !shipsWords(f));
-export const inApp = f => shipsWords(f) || (f.startsWith('app/') && !/^app\/staple-tests|(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$|\.md$/.test(f));
+// A test, as written or as built: nothing that runs loads one. The quick install goes by this too.
+export const isTest = f => /(^|\/)(__tests__|tests)\/|\.test\.[cm]?[jt]sx?$/.test(f);
+export const inApp = f => shipsWords(f) || (f.startsWith('app/') && !isTest(f) && !/^app\/staple-tests|\.md$/.test(f));
 
 // What the quick install can put in file by file, and the rule's list of what may go that way: the server's own code and the screens. It uses this too.
 // A .d.ts holds only types: the build makes no file from it, so the install would find nothing to put in.

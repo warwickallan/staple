@@ -14,7 +14,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
-import { inApp, screenCode, serverCode, shipsWords } from './programme.mjs';
+import { inApp, isTest, screenCode, serverCode, shipsWords } from './programme.mjs';
 import { boardAuthHeaders, checkInstanceEnv, resolveBackupPaths, verifyArtifact } from './staple-test-install.mjs';
 
 /** Files in an npm tarball, as a Map of path inside the package to { data, mode }. Anything but plain files is refused. */
@@ -110,7 +110,7 @@ export function planSwap(oldDir, artifactDir, sha, sources) {
   let stampOnly = 0;
   let same = 0;
   for (const { name, file } of release.packages) {
-    const root = join('node_modules', name);
+    const root = `node_modules/${name}`;
     const wanted = readTar(gunzipSync(readFileSync(join(artifactDir, file))));
     for (const [path, { data, mode }] of wanted) {
       const target = join(oldDir, root, path);
@@ -126,8 +126,9 @@ export function planSwap(oldDir, artifactDir, sha, sources) {
       }
       const own = stamp || path === 'package.json' || relative === `${SERVER}/dist/build-info.json`;
       if (!own && !built.has(relative) && !(screens && relative.startsWith(UI))) {
-        // A program file of ours that differs although its source is not in the list means the list is wrong.
-        const ourCode = /^dist\/.*\.[cm]?js$/.test(path) && !path.includes('node_modules/');
+        // A program file of ours that differs although its source is not in the list means the list is wrong. A built test is
+        // never run on an install, so it stays as it is.
+        const ourCode = /^dist\/.*\.[cm]?js$/.test(path) && !path.includes('node_modules/') && !isTest(path);
         assert.ok(!ourCode, `${relative} differs but its source is not in the list: check the list, or use the full installer`);
         assert.ok(!words(path), `${relative} is shipped and changed, and this tool does not place it: use the full installer`);
         left.push(relative);
@@ -357,7 +358,7 @@ async function main() {
     const real = plan.write.filter(entry => !entry.stamp);
     console.log(`${clock()} ${plan.oldVersion} -> ${plan.version}: ${real.length} built files to put in, ${plan.stampOnly} version stamps, ${plan.remove.length} removed, ${plan.same} identical`);
     const libraries = new Set(plan.left.map(path => /^.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(path)?.[1]).filter(name => name && !name.startsWith('@paperclipai/')));
-    console.log(`  left as they are: ${plan.left.length} files that differ only because the build was run again${libraries.size ? ` (includes newer copies of ${[...libraries].join(', ')})` : ''}`);
+    console.log(`  left as they are: ${plan.left.length} files that are tests, or differ only because the build was run again${libraries.size ? ` (includes newer copies of ${[...libraries].join(', ')})` : ''}`);
     for (const entry of real.slice(0, 40)) console.log(`  ${entry.added ? '+' : '~'} ${entry.path}`);
     if (real.length > 40) console.log(`  ... and ${real.length - 40} more`);
     for (const path of plan.remove.slice(0, 20)) console.log(`  - ${path}`);

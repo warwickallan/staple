@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, readTar, switchOver, words, liveNeeds, startWait } from './staple-swap.mjs';
+import { gzipSync } from 'node:zlib';
+import { answersSignedIn, askMayGoLive, buildNext, builtFrom, checkedAfter, checkedBefore, isLive, onlyVersionDiffers, planSwap, readTar, switchOver, words, liveNeeds, startWait } from './staple-swap.mjs';
 import { routeOf } from './programme.mjs';
 
 const OLD = '2026.1.0-staple.g111111111111';
@@ -54,6 +56,42 @@ test('packages are read in memory, and links or paths that climb out are refused
   assert.equal(readTar(tar('package/dist/a.js', 'hello')).get('dist/a.js').data.toString(), 'hello');
   assert.throws(() => readTar(tar('package/dist/a.js', '', '2')), /plain file/);
   assert.throws(() => readTar(tar('package/../a.js', 'x')), /unsafe path/);
+});
+
+// A made-up install and a made-up build of the next commit: each package is { path: [text before, text after] }, null for not there.
+function planFor(packages, ...sources) {
+  const root = mkdtempSync(join(tmpdir(), 'swap-')), old = join(root, 'old'), build = join(root, 'build'), NEW = '2026.1.0-staple.g222222222222';
+  try {
+    mkdirSync(build);
+    const files = Object.entries(packages).map(([name, all], i) => {
+      const parts = [];
+      for (const [path, [before, after]] of Object.entries({ 'package.json': [OLD, NEW].map(version => JSON.stringify({ name, version })), ...all })) {
+        const target = join(old, 'node_modules', name, path);
+        mkdirSync(join(target, '..'), { recursive: true });
+        if (before !== null) writeFileSync(target, before);
+        if (after !== null) parts.push(tar(`package/${path}`, after));
+      }
+      const file = `p${i}.tgz`, data = gzipSync(Buffer.concat(parts));
+      writeFileSync(join(build, file), data);
+      return { name, file, size: data.length, sha256: createHash('sha256').update(data).digest('hex') };
+    });
+    writeFileSync(join(old, 'package-lock.json'), JSON.stringify({ packages: Object.fromEntries(Object.keys(packages).map(name => [`node_modules/${name}`, {}])) }));
+    const sums = Buffer.from(`${files.map(f => `${f.sha256}  ${f.file}`).join('\n')}\n`);
+    writeFileSync(join(build, 'SHA256SUMS'), sums);
+    writeFileSync(join(build, 'manifest.json'), JSON.stringify({ headSha: SHA, stapleSha: SHA, ref: 'refs/heads/main', event: 'push', version: NEW,
+      files: [...files, { file: 'SHA256SUMS', size: sums.length, sha256: createHash('sha256').update(sums).digest('hex') }] }));
+    return planSwap(old, build, SHA, list(...sources));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+test('GH-639: a changed test never stops the quick install, and any other program file nobody listed still does', () => {
+  const app = { paperclipai: {}, '@paperclipai/server': { 'dist/a.js': ['1', '2'], 'dist/b.test.js': ['1', '2'], 'dist/new.test.js': [null, '2'] } };
+  const sources = ['app/server/src/a.ts', 'app/server/src/b.test.ts', 'app/server/src/new.test.ts', 'app/packages/db/src/c.test.ts', 'app/packages/db/src/gone.test.ts'];
+  const plan = planFor({ ...app, '@paperclipai/db': { 'dist/c.test.js': ['1', '2'], 'dist/gone.test.js': ['1', null] } }, ...sources);
+  assert.deepEqual(plan.write.filter(w => !w.stamp).map(w => w.path), [`${SERVER}/dist/a.js`], 'only the changed program is written');
+  assert.deepEqual(plan.remove, []);
+  assert.deepEqual(plan.left.map(path => path.split('/').pop()).sort(), ['b.test.js', 'c.test.js', 'gone.test.js', 'new.test.js']);
+  for (const file of ['dist/c.js', 'dist/test.js', 'dist/latest.js', 'dist/c.test-helper.js']) assert.throws(() => planFor({ ...app, '@paperclipai/db': { [file]: ['1', '2'] } }, ...sources), /its source is not in the list/, file);
 });
 
 test('GH-604: the rule is asked first, about the commit that is running, and only a yes lets it go on', () => {
