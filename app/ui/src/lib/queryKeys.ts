@@ -804,6 +804,8 @@ export const queryKeys = {
   ) => ["finance-events", companyId, from, to, limit] as const,
   usageWindowSpend: (companyId: string) =>
     ["usage-window-spend", companyId] as const,
+  usagePaidPlans: (companyId: string) =>
+    ["usage-paid-plans", companyId] as const,
   usageQuotaWindows: (companyId: string) =>
     ["usage-quota-windows", companyId] as const,
   heartbeats: (companyId: string, agentId?: string) =>

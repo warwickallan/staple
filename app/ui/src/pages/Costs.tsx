@@ -42,6 +42,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
+import { PaidPlansPanel } from "../components/PaidPlansPanel";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -454,6 +455,14 @@ export function Costs({
     staleTime: 60_000,
   });
 
+  const { data: paidPlans, error: paidPlansError } = useQuery({
+    queryKey: queryKeys.usagePaidPlans(companyId),
+    queryFn: () => costsApi.paidPlans(companyId),
+    enabled: !!selectedCompanyId && mainTab === "providers",
+    refetchInterval: 300_000,
+    staleTime: 60_000,
+  });
+
   const byProvider = useMemo(() => {
     const map = new Map<string, CostByProviderModel[]>();
     for (const row of providerData ?? []) {
@@ -548,7 +557,8 @@ export function Costs({
     return map;
   }, [preset, spendData, byProvider]);
 
-  const providers = useMemo(() => Array.from(byProvider.keys()), [byProvider]);
+  // A plan whose limits can be read is worth showing even when no spending was recorded for it.
+  const providers = useMemo(() => [...new Set([...byProvider.keys(), ...quotaWindowsByProvider.keys()])], [byProvider, quotaWindowsByProvider]);
   const billers = useMemo(() => Array.from(byBiller.keys()), [byBiller]);
 
   const effectiveProvider =
@@ -564,7 +574,7 @@ export function Costs({
   }, [effectiveBiller, activeBiller]);
 
   const providerTabItems = useMemo(() => {
-    const providerKeys = Array.from(byProvider.keys());
+    const providerKeys = providers;
     const allTokens = providerKeys.reduce(
       (sum, provider) => sum + (byProvider.get(provider)?.reduce((acc, row) => acc + row.inputTokens + row.cachedInputTokens + row.outputTokens, 0) ?? 0),
       0,
@@ -593,7 +603,7 @@ export function Costs({
         label: <ProviderTabLabel provider={provider} rows={byProvider.get(provider) ?? []} />,
       })),
     ];
-  }, [byProvider]);
+  }, [byProvider, providers]);
 
   const billerTabItems = useMemo(() => {
     const billerKeys = Array.from(byBiller.keys());
@@ -1143,6 +1153,7 @@ export function Costs({
         </TabsContent>
 
         <TabsContent value="providers" className="mt-4 min-w-0 max-w-full space-y-4">
+          <PaidPlansPanel plans={paidPlans} failed={Boolean(paidPlansError)} />
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
           ) : (

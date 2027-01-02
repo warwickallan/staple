@@ -752,11 +752,6 @@ test('the report names the card numbers its key cannot read, and a board that is
   await assert.rejects(unreadable(at(502), cards), /HTTP 502/);
   assert.match(reportText({ found: [], compared: {}, offBoard: [], unreadable: ['STA-1', 'STA-4'] }), /can't read, so nothing here is about them: STA-1, STA-4/);
 });
-test('a release that is live with its milestone still open is found, and one not live yet, closed, or no release is not', async () => {
-  const m = (title, description, x = {}) => ({ title, description, state: 'open', open_issues: 2, ...x }), w = office({ cards: [kept('A')] });
-  w.github.milestones = () => [m('Release 4: Ponds', 'Live: 2026-12-20, abc'), m('Release 5: Gates', 'Purpose: gates'), m('Release 3: Sheds', 'Live: 2026-12-01, abc', { state: 'closed' }), m('Tidying', 'Live: 2026-12-01, abc')];
-  const f = (await w.report()).found; assert.deepEqual(f.map(x => [x.key, x.tell]), [['release Release 4: Ponds', 'Marley']]); assert.match(f[0].says, /is live, but its milestone is still open with 2 open issues/);
-});
 test('merged work parked for three days is found whatever it waits for: Warwick, a numbered release or an agent', async () => {
   const at = async (on, why, merged) => (await office({ cards: [kept('A', { ...parkedAt, description: link(S, 1) }), kept('B')], issues: { [S]: [issue(1)] }, merged: { [S]: [{ number: 5, title: 'GH-1: x', body: '', head: { ref: 'gh-1-x' }, merged_at: hoursAgo(merged) }] }, comments: { A: [says(`Waiting on ${on} until 31 December 2026, 12:00Z: ${why}`)] }, activity: { A: [moved('in_progress', 'backlog', hoursAgo(20))] } }).report()).found.map(f => f.key);
   for (const w of [['Warwick', 'one press'], ['Mack', 'it goes out in Release 4'], ['Mack', 'a review']]) { assert.deepEqual(await at(...w, 73), ['merged A'], w.join()); assert.deepEqual(await at(...w, 71), [], w.join()); }

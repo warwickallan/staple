@@ -40,13 +40,15 @@ expect '--key-file then --login refuses' 2 'alternatives; give one' -- --key-fil
 expect 'live with a password --login refuses (key file only)' 2 'needs --key-file' -- --target live --user "$me" --home "$HOME" --port 3100 --login "$scratch/login" --start-script "$scratch/start" --stop-script "$scratch/stop" --dry-run
 expect 'live with --repro refuses' 2 '--repro .*refused with --target live' -- "${live[@]}" --repro --dry-run
 sha=$(printf 'a%.0s' {1..40})
-expect 'live install without a commit refuses' 2 'needs the release commit typed out' -- "${live[@]}"
+expect 'live install without a commit refuses' 2 'needs the commit typed out' -- "${live[@]}"
 expect 'live install refuses when the programme check is missing' 2 'programme check refused' -- "${live[@]}" "$sha"
 echo 'console.log("stub", ...process.argv.slice(2)); process.exit(1)' > "$scratch/repo/scripts/programme.mjs"
-expect 'live install refuses when the programme check refuses' 2 "stub may-release $sha.*programme check refused" -- "${live[@]}" "$sha"
+expect 'live install refuses when the programme check refuses' 2 "stub may-go-live $sha --live (unknown|[0-9a-f]{12}) --full-install.*programme check refused" -- "${live[@]}" "$sha"
+mkdir -p "$scratch/pc/node_modules/paperclipai"; echo '{"version":"2026.1207.0-staple.gabcdef012345"}' > "$scratch/pc/node_modules/paperclipai/package.json"
+HOME=$scratch expect 'GH-639: the check is told which commit live is running' 2 "stub may-go-live $sha --live abcdef012345 --full-install" -- "${live[@]/#$HOME/$scratch}" "$sha"
 printf '#!/bin/sh\n' > "$scratch/start"; chmod 600 "$scratch/start"; echo 'console.log("stub ok")' > "$scratch/repo/scripts/programme.mjs"
-expect 'live install goes on past an allowed release (stops at the next check)' 2 'stub ok.*(Missing executable|Missing )' -- "${live[@]}" "$sha"
-# GH-249: the release check's GitHub route. The token comes on stdin, reaches the check only through its environment,
+expect 'live install goes on past an allowed change (stops at the next check)' 2 'stub ok.*(Missing executable|Missing )' -- "${live[@]}" "$sha"
+# GH-249: the go-live check's GitHub route. The token comes on stdin, reaches the check only through its environment,
 # and never appears in the output.
 expect_in() {   # expect_in <stdin> <name> <exit code> <output regex> <must-not-appear> -- args...
   local input=$1 name=$2 code=$3 re=$4 never=$5 out rc; shift 6
@@ -55,7 +57,7 @@ expect_in() {   # expect_in <stdin> <name> <exit code> <output regex> <must-not-
 }
 token="ghs_$(printf 'y%.0s' {1..36})"   # synthetic
 echo 'const t = process.env.STAPLE_GH_TOKEN || ""; console.log("stub", process.argv[3], "reader=" + (process.env.STAPLE_GH_READ || "none").split(" ").pop(), "token-length=" + t.length); process.exit(1)' > "$scratch/repo/scripts/programme.mjs"
-expect_in "$token" 'a token on stdin reaches the check, is named as the route, and is never shown' 2 "route for the release check: read-only .*token from stdin.*stub $sha reader=.*gh-read.mjs token-length=40.*programme check refused" "$token" -- "${live[@]}" --github-token-stdin "$sha"
+expect_in "$token" 'a token on stdin reaches the check, is named as the route, and is never shown' 2 "route for the go-live check: read-only .*token from stdin.*stub $sha reader=.*gh-read.mjs token-length=40.*programme check refused" "$token" -- "${live[@]}" --github-token-stdin "$sha"
 long="ghs_$(printf 'a%.0s' {1..200}).$(printf 'b%.0s' {1..100})-$(printf 'c%.0s' {1..40}).$(printf 'd%.0s' {1..43})"   # 390 chars, dotted, like the token GitHub issued on 19 Dec (synthetic)
 expect_in "$long" 'a long dotted token is accepted, reaches the check whole, and is never shown' 2 "token from stdin.*token-length=390.*programme check refused" "$long" -- "${live[@]}" --github-token-stdin "$sha"
 expect_in "ghs_$(printf 'z%.0s' {1..4093})" 'a token over 4096 characters refuses before the check' 2 'no usable token on stdin; nothing changed' 'zzzzzzzzzzzzzzzzzzzz' -- "${live[@]}" --github-token-stdin "$sha"

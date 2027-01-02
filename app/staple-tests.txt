@@ -1,4 +1,5 @@
 # Paperclip tests Staple always runs, because our changes sit near them.
+server/src/__tests__/costs-service.test.ts
 server/src/__tests__/cross-issue-influence-limit.test.ts
 server/src/__tests__/cross-issue-influence-limit-postgres.test.ts
 server/src/__tests__/heartbeat-comment-wake-batching.test.ts
@@ -8,6 +9,7 @@ server/src/__tests__/issues-checkout-wakeup.test.ts
 server/src/__tests__/assigned-work-invariant.test.ts
 server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts
 server/src/__tests__/heartbeat-self-wake-only.test.ts
+server/src/__tests__/paid-plans.test.ts
 server/src/__tests__/preauthorised-peer-wake.test.ts
 server/src/__tests__/agent-write-without-run-routes.test.ts
 server/src/__tests__/heartbeat-follow-up-limit.test.ts
@@ -22,11 +24,13 @@ server/src/__tests__/goal-owner-user-service.test.ts
 server/src/__tests__/project-decision-owner-route.test.ts
 server/src/__tests__/project-goal-validation.test.ts
 server/src/__tests__/goal-parent-company-validation.test.ts
+ui/src/components/PaidPlansPanel.test.tsx
 ui/src/components/ProjectAndGoalOwnership.test.tsx
 ui/src/components/GoalOwnerUser.test.tsx
 server/src/__tests__/gh14-ownership-acceptance-routes.test.ts
 server/src/__tests__/responsibility-goal-links.test.ts
 ui/src/components/ProjectLeadPerson.test.tsx
+ui/src/pages/Costs.test.tsx
 ui/src/pages/GoalDetail.readonly.test.tsx
 ui/src/lib/projectFieldSaveQueue.test.ts
 server/src/__tests__/issue-backlog-close-wake.test.ts
@@ -192,12 +196,16 @@ server/src/__tests__/agent-hire-ai-connections.test.ts
 server/src/__tests__/documents.test.ts
 server/src/__tests__/heartbeat-process-recovery-part-1.test.ts
 server/src/__tests__/heartbeat-process-recovery-part-2.test.ts
+server/src/__tests__/heartbeat-process-recovery-part-3.test.ts
 server/src/__tests__/heartbeat-process-recovery-part-4.test.ts
 server/src/__tests__/interrupted-preparation-hold-settle.test.ts
 server/src/__tests__/issue-detail-statements.test.ts
 server/src/__tests__/write-path-membership.test.ts
 server/src/services/native-runtime/native-workspace-reconstruction.test.ts
 server/src/services/task-retry.test.ts
+
+# Paperclip's own later fix, taken early (GH-635). Its Runner tests run only where the Runner is built.
+server/src/services/native-runtime/native-session-resume.test.ts
 
 # Only a signed-in person can answer a question put to a person (GH-623).
 server/src/__tests__/ask-a-person-authz.test.ts

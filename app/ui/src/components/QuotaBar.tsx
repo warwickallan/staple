@@ -8,6 +8,8 @@ interface QuotaBarProps {
   rightLabel?: string;
   // shows a 2px destructive notch at the fill tip when true
   showDeficitNotch?: boolean;
+  // fills the bar with what is left instead of what is used; the color still follows what is used
+  showLeft?: boolean;
   className?: string;
 }
 
@@ -23,9 +25,11 @@ export function QuotaBar({
   leftLabel,
   rightLabel,
   showDeficitNotch = false,
+  showLeft = false,
   className,
 }: QuotaBarProps) {
   const clampedPct = Math.min(100, Math.max(0, percentUsed));
+  const shownPct = showLeft ? 100 - clampedPct : clampedPct;
   // keep the notch visible even near the edges
   const notchLeft = Math.min(clampedPct, 97);
 
@@ -47,15 +51,15 @@ export function QuotaBar({
         {/* fill */}
         <div
           role="progressbar"
-          aria-valuenow={Math.round(clampedPct)}
+          aria-valuenow={Math.round(shownPct)}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-label={`${label}: ${Math.round(clampedPct)}%`}
+          aria-label={`${label}: ${Math.round(shownPct)}%${showLeft ? " left" : ""}`}
           className={cn(
             "absolute inset-y-0 left-0 transition-(--tp-width-background-color) duration-150",
             fillColor(clampedPct),
           )}
-          style={{ width: `${clampedPct}%` }}
+          style={{ width: `${shownPct}%` }}
         />
         {/* deficit notch — 2px wide, sits at the fill tip */}
         {showDeficitNotch && clampedPct > 0 && (
