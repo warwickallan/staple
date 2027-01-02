@@ -12,7 +12,7 @@
 //   node scripts/programme.mjs dispatch <n|repo#n> [--gap "..."]  show merged PRs and Done-when before handing out work
 //   node scripts/programme.mjs brief <n>            the checker's brief for this PR, or the re-check brief after a FAIL
 //   node scripts/programme.mjs ready <n> --as <you> [--to <checker>] [--dry]   ask a checker whose verdict will count, in Buzz, once a commit
-//   node scripts/programme.mjs merge <n>            the same, plus green gate and checker's PASS, then merge, then tidy this repo's finished worktree
+//   node scripts/programme.mjs merge <n> [--as <you>] [--dry]   the same, plus green gate and checker's PASS, then merge, then tidy this repo's finished worktree
 //   node scripts/programme.mjs pr|brief|ready|merge <owner/name>#<n>   the same for a PR in another repo these rules govern (GH-262)
 //   node scripts/programme.mjs may-go-live <sha> --live <sha> [--full-install] [--test-copy]   may this go live? Both installers run this. Refuses without its checks, and without a yes where one is needed
 //
@@ -1312,13 +1312,13 @@ function parseDispatchArgs(args) {
 }
 
 // `--as` is read by callerEnv, before GitHub is asked anything; here it only has to be well formed.
-function readyArgs(rest) {
+function readyArgs(rest, takes = ['--to', '--as']) {
   const out = {};
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i], name = rest[i + 1];
     if (w === '--dry') out.dry = true;
-    else if ((w === '--to' || w === '--as') && !out[w.slice(2)] && /^[a-z][a-z0-9-]*$/i.test(name ?? '')) { out[w.slice(2)] = name; i++; }
-    else return { bad: true };
+    else if (takes.includes(w) && !out[w.slice(2)] && /^[a-z][a-z0-9-]*$/i.test(name ?? '')) { out[w.slice(2)] = name; i++; }
+    else return { bad: w || '""' };
   }
   return out;
 }
@@ -1445,6 +1445,9 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     return 0;
   }
   if ((command === 'pr' || command === 'merge') && target) {
+    // A merge can't be taken back quietly, so a word it doesn't know stops it before GitHub is asked anything (GH-643).
+    const { dry = false, bad } = command === 'merge' ? readyArgs(argv.slice(2), ['--as']) : {};
+    if (bad) return say([`merge doesn't know "${bad}", or can't use it there, so nothing was merged. Usage: merge <PR> [--as <you>] [--dry]`]);
     const x = judgePr(g, n, gh, ghFor);
     const way = x.repo === REPO ? routeOf(x) : null, held = way && heldBack(way, x.pr);
     if (command === 'pr' && way) console.log(routeText(way));
@@ -1459,6 +1462,7 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     if (g.closing) problems.push(...closingProblems({ pr: x.pr, closing: g.closing(n), repo: x.repo }));   // github() always has it
     problems.push(...commitClosingProblems({ pr: x.pr, commits: g.list(`pulls/${n}/commits`), repo: x.repo }));
     if (problems.length) return say(problems);
+    if (dry) { console.log(`Would merge ${name} at ${x.pr.head.sha}${x.repo === REPO ? ', then remove its work folder if it has nothing unsaved' : ''}. Nothing was merged.`); return 0; }
     g.write(['pr', 'merge', n, '-R', x.repo, '--merge', '--match-head-commit', x.pr.head.sha, ...mergeSubject(n, x.pr.head.ref)]);
     console.log(`${name} merged. The app on live is unchanged${way && way.route !== 'merge' ? ` until this goes on by itself, by the ${way.route} route` : ''}.`);
     if (x.repo === REPO) {
