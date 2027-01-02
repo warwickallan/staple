@@ -579,9 +579,11 @@ const whoOf = body => {
 
 // GH-310: the last FAIL, unless a later PASS counted when it was given. A PASS that was refused, or would have been, changes
 // nothing: until GH-310 it wiped the FAIL out, and the next PASS went through as a first check.
+const UNSAID = 'the PASS has no "Permissions:" line: the checker adds "Permissions: none", or says what changes about who can do what';
+// A PASS that only lacks that line still answers the FAIL before it: the older ones were given before the line was asked for (GH-639).
 export function standingFail(x) {
   const all = verdictsOn(x), at = all.findLastIndex(v => v.verdict === 'FAIL');
-  const counted = p => p.sha && !checkProblems({ ...x, pr: { ...x.pr, head: { ...x.pr.head, sha: p.sha } }, comments: x.comments.slice(0, p.at + 1), compare: x.compare && (sha => x.compare(sha, p.sha)) }).length;
+  const counted = p => p.sha && !checkProblems({ ...x, pr: { ...x.pr, head: { ...x.pr.head, sha: p.sha } }, comments: x.comments.slice(0, p.at + 1), compare: x.compare && (sha => x.compare(sha, p.sha)) }).some(y => y !== UNSAID);
   return at < 0 || all.slice(at + 1).some(counted) ? null : all[at];
 }
 
@@ -640,7 +642,7 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
     if (!rulesFor(repo).ci && !ran(last.body)) return [`${repo} has no CI, so the PASS must state the checker's own test run on a "Ran:" line`];
     // Silence is not "none": on the careful route the checker says it, in the PASS or a comment after it.
     if (routeOf({ pr, files, issue, comments, repo }).route === 'careful' && !comments.slice(last.at).some(c => agentOf(c.user?.login) === last.poster && stated(c.body, 'Permissions')))
-      return ['the PASS has no "Permissions:" line: the checker adds "Permissions: none", or says what changes about who can do what'];
+      return [UNSAID];
     return [];
   }
   if (!BLOCKERS.some(b => last.blocks?.toLowerCase().includes(b))) return [`the FAIL names none of the allowed reasons on a "Blocks:" line (${BLOCKERS.join('; ')}); ask the checker to restate it`];
@@ -914,7 +916,7 @@ const tellVerdict = (pr, repo) => {
 export function whoMayCheck(x, checkers = checkersFor(x.repo ?? REPO)) {
   const builder = family(builtBy(x.pr)), failed = standingFail(x), recheck = Boolean(failed);
   const own = Boolean(rulesFor(x.repo ?? REPO).checkers), now = new Date(clock.now()).toISOString(), same = name => family(name) === builder;
-  const pass = name => ({ created_at: now, user: { login: hasGitHub(name) ? `${name.toLowerCase()}-wa[bot]` : 'marley-wa[bot]' }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : same(name) ? ', fresh' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests` });
+  const pass = name => ({ created_at: now, user: { login: hasGitHub(name) ? `${name.toLowerCase()}-wa[bot]` : 'marley-wa[bot]' }, body: `Cross-family check (${name}${recheck ? ', fresh re-check' : same(name) ? ', fresh' : ''}, at \`${x.pr.head.sha}\`): **PASS**\nRan: the tests\nPermissions: none` });
   const can = checkers.filter(n => builder && (own || !same(n) || relieved(x.repo ?? REPO, n, now)) && !passedOver(x.repo ?? REPO, n, null, x.pr, now) && !checkProblems({ ...x, comments: [...(x.comments ?? []), pass(n)] }).length);
   const before = recheck ? agentsNamed(failed.who)[0] : null;   // whoever failed it knows the blocker: ask them first
   return can.sort((a, b) => (b.toLowerCase() === before) - (a.toLowerCase() === before));
@@ -941,6 +943,7 @@ export function readyPlan({ problems = [], ci, to = null, checkers, full = () =>
   if (wordsOnly(files) || risk === 'low') return { done: `no checker needed: ${wordsOnly(files) ? 'only words change' : 'low risk, so automatic tests are enough'}. Marley can merge it.` };
   const open = checkProblems(x), last = standingFail(x), fails = verdictsOn(x).filter(v => v.verdict === 'FAIL').length;
   if (!open.length) return { done: 'already checked at this commit. Marley can merge it.' };
+  if (open[0] === UNSAID) return { refuse: open };   // passed already: its checker adds the line, and nobody checks it again
   if (last && !last.stale && verdictsOn(x).at(-1).verdict === 'FAIL') return { refuse: open };
   if (last && fails >= RULES.checksBeforeRuling) return { refuse: [`failed ${fails} times: Marley fixes it, drops it, or rules`] };
   if (!family(builtBy(pr))) return { refuse: ['can\'t tell the builder\'s provider; name the model on the "Built by:" line'] };

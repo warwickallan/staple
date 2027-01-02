@@ -168,6 +168,25 @@ test('GH-639: the brief command looks up the answer for this very PR, and says s
   const shut = await brief(async () => { throw new Error('no list'); });
   assert.match(shut, /the list of answers couldn't be read here/); assert.doesNotMatch(shut, /no answer was found/);
 });
+test('GH-639: ready finds a checker for a careful change, whoever built it, and after a FAIL too', () => {
+  const careful = { risk: 'high', files: ['app/server/src/services/recovery/service.ts'], issueOver: { labels: ['type:feature', 'risk:high', 'ready-to-build'] } };
+  for (const built of ['Carbon (Gemini)', 'Keel (Opus)']) for (const comments of [[], [verdict('FAIL', 'Blocks: leak: y', 'Carbon', OLD.slice(0, 8))]]) {
+    const x = readyCase({ ...careful, built, comments }), r = x.go('--as', 'Keel');
+    assert.equal(r.code, 0, `${built}: ${r.text}`); assert.match(x.room.at(-1) ?? '', /^@\w+ ready to check:.*Risk HIGH/, built);
+  }
+  const named = readyCase({ ...careful, built: 'Carbon (Gemini)' }), r = named.go('--as', 'Carbon', '--to', 'Veritas');
+  assert.equal(r.code, 0, r.text); assert.match(named.room.at(-1), /^@Veritas ready to check:/);
+});
+test('GH-639: an older PASS with no "Permissions:" line still answers its FAILs; only the line is missing', () => {
+  const fail = sha => verdict('FAIL', 'Blocks: leak: y', 'Gravity', sha), pass = verdict('PASS', 'Ran: the tests', 'Gravity');
+  const comments = [fail(OLD.slice(0, 8)), fail(OLD.slice(0, 8)), pass];
+  const x = { ...job({ files: SCREEN, issue: plain({ labels: ['type:feature', 'risk:high'] }) }), comments };
+  assert.equal(standingFail(x), null); assert.match(briefText(x), /^CHECK/, 'not a re-check of what was answered');
+  assert.ok(standingFail({ ...x, comments: comments.slice(0, 2) }), 'an unanswered FAIL still stands');
+  const c = readyCase({ risk: 'high', files: SCREEN, comments, issueOver: { labels: ['type:feature', 'risk:high', 'ready-to-build'] } }), r = c.go('--as', 'Keel');
+  assert.equal(r.code, 1); assert.match(r.text, /no "Permissions:" line: the checker adds/); assert.doesNotMatch(r.text, /failed 2 times/); assert.equal(c.room.length, 0);
+  assert.deepEqual(checkProblems({ ...x, comments: [...comments, say('Permissions: none')] }), [], 'the line alone settles it');
+});
 test('GH-639: a careful change always has a checker from another provider', () => {
   for (const f of ['app/package.json', 'app/scripts/build.sh', 'app/skills/a/SKILL.md', 'app/server/src/services/permissions.ts']) {
     assert.equal(riskOf({ files: [f], issue: plain() }), 'high', f);
