@@ -59,9 +59,20 @@ describe("document creation conflicts", () => {
     });
   });
 
+  // Staple (GH-31): two saves racing for the same revision number are an edit clash, not a server error.
+  it("returns a conflict when someone else saved the same revision first", async () => {
+    const error = new Error("Failed query", {
+      cause: { code: "23505", constraint_name: "document_revisions_document_revision_uq" },
+    });
+    await expect(serviceWithTransactionError(error).upsertIssueDocument(input)).rejects.toMatchObject({
+      status: 409,
+      message: "Document was updated by someone else",
+      details: { key: "plan" },
+    });
+  });
+
   it.each([
     { code: "23503", constraint_name: "issue_documents_issue_id_issues_id_fk" },
-    { code: "23505", constraint_name: "document_revisions_document_revision_uq" },
     { code: "23505", constraint_name: "issue_documents_document_uq" },
   ])("preserves unrelated database failures ($constraint_name)", async (cause) => {
     const error = new Error("Failed query", { cause });

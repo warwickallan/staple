@@ -2334,14 +2334,15 @@ export function recoveryService(
           });
           return null;
         }
+        const scheduling: StrandedRecoveryOutcome = {};
+        const retry = await deps.scheduleRecoveryRetry?.(predecessor.id, scheduling);
+        if (retry) return retry;
+        // Only a retry with its own limit follows a follow-up (GH-9), so none here means its one follow-up is spent.
         if (isAutomaticFollowUp(parseObject(predecessor.contextSnapshot))) {
           if (input.outcome) input.outcome.retryExhausted = true;
           return null;
         }
         if (deps.scheduleRecoveryRetry) {
-          const scheduling: StrandedRecoveryOutcome = {};
-          const retry = await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
-          if (retry) return retry;
           if (input.outcome && scheduling.continuationRefused) input.outcome.continuationRefused = true;
           // A spent budget is the one "no retry" the sweeper must not wait
           // out: nothing else will ever queue a successor for this run, so
@@ -4328,7 +4329,10 @@ export function recoveryService(
       issue: current,
     });
     const runContext = parseObject(latestRun?.contextSnapshot);
-    const followUp = isAutomaticFollowUp(runContext);
+    // A follow-up the start gate parked for review never ran, so it isn't spent: one repair, then a person. Skipped here,
+    // the sweep starts a full run first, and with the agent's wake-ups off nothing starts and nobody is told (GH-631).
+    const parkedBeforeStart = latestRun?.status === "cancelled" && latestRun.errorCode === CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE;
+    const followUp = isAutomaticFollowUp(runContext) && !parkedBeforeStart;
     const finishedRepair = readNonEmptyString(runContext.retryReason) === ISSUE_DISPOSITION_REPAIR_RETRY_REASON &&
       latestRun?.status === "succeeded" && Boolean(latestRun.finishedAt);
     if (episode) {

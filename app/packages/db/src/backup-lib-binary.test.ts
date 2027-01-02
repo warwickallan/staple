@@ -17,6 +17,8 @@ vi.mock("postgres", () => ({
     const sql = async (parts: TemplateStringsArray) => {
       const query = parts.join("?");
       if (query.includes("FROM information_schema.tables")) return [{ schema_name: "public", tablename: "binary_fixture" }];
+      // Staple (GH-179): backups first ask whether the database uses anything they can't restore. This one doesn't.
+      if (query.includes("is_generated = 'ALWAYS'")) return [];
       if (query.includes("FROM information_schema.columns")) return columns.map(column => ({ ...column, udt_schema: "pg_catalog", is_nullable: "YES", is_identity: "NO", column_default: null }));
       return [];
     };

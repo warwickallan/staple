@@ -210,6 +210,7 @@ describe("activity routes", () => {
       dashboardUserId: "user-1",
       actorScope: "all",
       limit: 50,
+      personReadCondition: expect.anything(),
     });
     expect(res.body.items[0]).toMatchObject({
       actorType: "plugin",
@@ -260,6 +261,7 @@ describe("activity routes", () => {
       actorScope: "all",
       actorType: "system",
       limit: 50,
+      personReadCondition: expect.anything(),
     });
     expect(res.body.items[0]).toMatchObject({
       agentId: "agent-1",
@@ -285,6 +287,7 @@ describe("activity routes", () => {
       entityId: undefined,
       limit: 100,
       readCondition: expect.anything(),
+      personReadCondition: expect.anything(),
     });
   });
 
@@ -330,6 +333,7 @@ describe("activity routes", () => {
       entityId: undefined,
       limit: 500,
       readCondition: expect.anything(),
+      personReadCondition: expect.anything(),
     });
   });
 

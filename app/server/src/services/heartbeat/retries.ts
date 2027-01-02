@@ -1,6 +1,6 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { isHeartbeatSelfWakeOnly } from "../heartbeat-policy.js";
-import { isAutomaticFollowUp } from "../../automatic-follow-up.js";
+import { isAutomaticFollowUp, isResumptionReason } from "../../automatic-follow-up.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -518,8 +518,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   ) {
     if (isHeartbeatSelfWakeOnly(agent)) return { outcome: "not_scheduled" as const,
       reason: "heartbeat.selfWakeOnly", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
-    if (isAutomaticFollowUp(parseObject(run.contextSnapshot))) return { outcome: "not_scheduled" as const,
-      reason: "automatic_follow_up_limit", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
@@ -545,7 +543,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
-          || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS)) {
+          || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
+          // Our one follow-up (GH-9) ends the quick retries sooner, so the wait starts sooner too, or it never would (GH-631).
+          || isAutomaticFollowUp(parseObject(run.contextSnapshot)))) {
       const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date());
       if (providerWait) opts = { ...providerWait, ...opts };
     }
@@ -593,6 +593,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const retryReason = opts?.retryReason ??
       (usesServerRestartLane(run, interruptedPreparation) ? SERVER_RESTART_RETRY_REASON
         : interruptedPreparation ? INTERRUPTED_PREPARATION_RETRY_REASON : BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON);
+    // One automatic follow-up (GH-9). A retry with its own limit, such as after a restart, isn't one, even when
+    // the run it picks up was a follow-up (GH-631).
+    if (isAutomaticFollowUp(parseObject(run.contextSnapshot)) && !isResumptionReason(retryReason)) return { outcome: "not_scheduled" as const,
+      reason: "automatic_follow_up_limit", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     const wakeReason =
       opts?.wakeReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON;
     // Interrupted preparation spent no provider work: its own lane, bounded

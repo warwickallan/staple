@@ -12,7 +12,8 @@ describe("gitignore: .paperclip-runtime/", () => {
       { cwd: REPO_ROOT, encoding: "utf8" },
     ).trim();
     // Output format: <source>:<line>:<pattern>\t<path>
+    // In Staple the app lives in app/, so its .gitignore is app/.gitignore.
     // Asserts that the rule comes from .gitignore and matches .paperclip-runtime/
-    expect(output).toMatch(/^\.gitignore:\d+:\.paperclip-runtime\//);
+    expect(output).toMatch(/^(?:app\/)?\.gitignore:\d+:\.paperclip-runtime\//);
   });
 });
