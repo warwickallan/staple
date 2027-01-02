@@ -40,6 +40,48 @@ export function formatApprovalDetail(type: string, payload: Record<string, unkno
 }
 
 export const PASSED_BACK_NO_REASON = "Passed back, no reason given";
+export const ASK_A_PERSON_ANSWER_FORBIDDEN =
+  "Only a signed-in person can answer a question put to a person";
+export const ASK_A_PERSON_CANNOT_CHANGE =
+  "A question put to a person can't be changed; ask it again as a new question";
+
+/** GH-623: a stopped-command question put up by `scripts/ask-a-person.mjs`. */
+export function isAskAPersonApproval(approval: {
+  type: string;
+  payload?: Record<string, unknown> | null;
+}): boolean {
+  if (approval.type !== "request_board_approval") return false;
+  const payload = approval.payload;
+  if (!payload || typeof payload !== "object") return false;
+  if (payload.kind === "ask_a_person") return true;
+  if (payload.kind !== undefined && payload.kind !== null) return false;
+  return (
+    typeof payload.requestId === "string" &&
+    /^[\w.:-]{1,128}$/.test(payload.requestId) &&
+    typeof payload.title === "string" &&
+    /^May .+ run this command once\?$/u.test(payload.title) &&
+    typeof payload.summary === "string" &&
+    payload.summary.trim().length > 0
+  );
+}
+
+/** A real person signed in on the web app, never a board key, agent, OAuth tool, or local-board. */
+export function isSignedInBoardPerson(
+  actor:
+    | {
+        type?: string;
+        source?: string;
+        keyId?: string | null;
+        userId?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!actor || actor.type !== "board" || actor.keyId) return false;
+  if (actor.source !== "session" && actor.source !== "cloud_tenant") return false;
+  const userId = typeof actor.userId === "string" ? actor.userId.trim() : "";
+  return userId.length > 0 && userId !== "board" && userId !== "local-board";
+}
 
 /** Text without the case, spacing and punctuation that would make the same words look new. */
 export const plainWords = (text: string) => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");

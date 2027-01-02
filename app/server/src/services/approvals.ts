@@ -1,7 +1,12 @@
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
 import { approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses } from "../lib/approval-records.js";
-import { sameApprovalWords, withoutPassedBack } from "../lib/approval-words.js";
+import {
+  ASK_A_PERSON_CANNOT_CHANGE,
+  isAskAPersonApproval,
+  sameApprovalWords,
+  withoutPassedBack,
+} from "../lib/approval-words.js";
 import { notifyHireApproved } from "./hire-hook.js";
 
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -137,6 +142,9 @@ export function approvalRecords(db: Db) {
         const [phone] = await db.select({ id: phoneDevices.id }).from(phoneDevices).where(eq(phoneDevices.approvalId, id)).limit(1);
         if (phone || existing.payload.kind === "phone_pair") {
           throw unprocessable("A phone's pairing request can't be changed; pair the phone again");
+        }
+        if (isAskAPersonApproval(existing)) {
+          throw unprocessable(ASK_A_PERSON_CANNOT_CHANGE);
         }
       }
 

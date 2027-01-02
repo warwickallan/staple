@@ -3,6 +3,7 @@ import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   approvals,
+  authUsers,
   chatGitHubReviews,
   companies,
   companyMemberships,
@@ -21,7 +22,13 @@ import {
   unprocessable,
   HttpError,
 } from "../errors.js";
-import { formatApprovalDetail, formatApprovalTitle, readTrimmedString } from "../lib/approval-words.js";
+import {
+  ASK_A_PERSON_ANSWER_FORBIDDEN,
+  formatApprovalDetail,
+  formatApprovalTitle,
+  isAskAPersonApproval,
+  readTrimmedString,
+} from "../lib/approval-words.js";
 import { redactEventPayload } from "../redaction.js";
 import { approvalService } from "./approvals.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -463,6 +470,21 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     }
   }
 
+  async function assertSignedInPhoneOwnerForAskAPerson(ownerUserId: string): Promise<void> {
+    const trimmed = ownerUserId.trim();
+    if (!trimmed || trimmed === "board" || trimmed === "local-board") {
+      throw forbidden(ASK_A_PERSON_ANSWER_FORBIDDEN);
+    }
+    const [user] = await db
+      .select({ id: authUsers.id })
+      .from(authUsers)
+      .where(eq(authUsers.id, trimmed))
+      .limit(1);
+    if (!user) {
+      throw forbidden(ASK_A_PERSON_ANSWER_FORBIDDEN);
+    }
+  }
+
   async function getFeed(
     device: typeof phoneDevices.$inferSelect,
     options: { baseUrl?: string | null; ownerUserId: string },
@@ -708,6 +730,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     if (payload.kind === "phone_pair") {
       throw forbidden("Phone pairing approvals must be decided on the board");
     }
+    if (isAskAPersonApproval(existing)) {
+      await assertSignedInPhoneOwnerForAskAPerson(input.ownerUserId);
+    }
     if (existing.status !== "pending") {
       throw unprocessable("Only pending approvals can be decided from the phone");
     }
@@ -757,6 +782,9 @@ export function phoneService(db: Db, opts: PhoneServiceOptions = {}) {
     const existing = await approvalsSvc.getById(input.id);
     if (!existing || existing.companyId !== companyId) throw notFound("Approval not found");
     if (existing.payload?.kind === "phone_pair") throw forbidden("Phone pairing approvals must be decided on the board");
+    if (isAskAPersonApproval(existing)) {
+      await assertSignedInPhoneOwnerForAskAPerson(input.ownerUserId);
+    }
     if (existing.status === "revision_requested") {
       // The phone sends again when it never heard back.
       if (existing.decidedByUserId === input.ownerUserId && existing.decisionNote === input.reason) return { kind: "approval" as const, done: true };

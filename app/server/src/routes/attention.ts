@@ -289,7 +289,7 @@ export function attentionRoutes(
               handledFor,
             });
           } else if (target.sourceKind === "approval") {
-            await cancelApprovalAndNotify({ db, heartbeat, approvalId: sourceId, userId, reason, handledFor });
+            await cancelApprovalAndNotify({ db, heartbeat, approvalId: sourceId, userId, actor: req.actor, reason, handledFor });
           } else {
             await decisions.cancel(sourceId, { actorType: "user", actorId: userId }, {
               reason,
