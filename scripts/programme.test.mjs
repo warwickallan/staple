@@ -1258,6 +1258,38 @@ test('GH-296: merge mabel#5 is refused without a "Ran:" line and merges at the h
   assert.match(ok.logs.at(-1), /^FusionOSv2\/mabel PR 5 merged\./);
 });
 
+test('GH-643: a practice merge checks everything and merges nothing, and a word merge doesn\'t know stops it first', () => {
+  const writes = [];
+  let asked = 0;
+  const pr = { number: 5, title: 'GH-296: first MABEL change', body: 'Built by: Percy / Claude Code / claude-opus-5-5', state: 'open', draft: false, changed_files: 1, created_at: '2026-12-20T18:00:00Z', head: { sha: SHA, ref: 'gh-296-first' }, base: { ref: 'main', repo: { default_branch: 'main' } } };
+  const mabel = comments => ({
+    repo: MABEL,
+    get: p => { asked++; return p === 'pulls/5' ? pr : p === 'issues/296' ? issue({ number: 296 }) : null; },
+    list: p => { asked++; return p.startsWith('pulls/5/files') ? [{ filename: 'src/app.ts' }] : p.startsWith('issues/5/comments') ? comments : /^pulls\?(?!state=all&head=)/.test(p) ? [pr] : []; },
+    write: args => { writes.push(args); return ''; },
+  });
+  const staple = { repo: REPO, get: () => null, list: () => [], write: () => { throw new Error('staple write'); } };
+  const pass = say(`Cross-family check (Carbon, at \`${SHA.slice(0, 8)}\`): **PASS**\nRan: npm test, 12/12 pass`);
+  const merge = (flags, comments = [pass]) => { asked = 0; return quietly(() => main(['merge', 'mabel#5', ...flags], staple, () => mabel(comments))); };
+  for (const flags of [['--dry'], ['--as', 'Marley', '--dry'], ['--dry', '--as', 'Marley']]) {
+    const r = merge(flags);
+    assert.equal(r.code, 0, r.logs.join('\n'));
+    assert.equal(r.logs.at(-1), `Would merge FusionOSv2/mabel PR 5 at ${SHA}. Nothing was merged.`);
+  }
+  const unchecked = merge(['--dry'], []);
+  assert.equal(unchecked.code, 1, 'a practice run still says what would refuse it');
+  assert.match(unchecked.logs.at(-1), /^REFUSED/);
+  for (const [flags, named] of [[['--dry-run'], '--dry-run'], [['--as', 'Marley', '-n'], '-n'], [['--dry', '--force'], '--force'], [['--to', 'Veritas'], '--to'], [['--as'], '--as'], [['dry'], 'dry'], [[''], '""']]) {
+    const r = merge(flags);
+    assert.equal(r.code, 1, flags.join(' '));
+    assert.ok(r.logs.at(-1).includes(`merge doesn't know "${named}"`), r.logs.at(-1));
+    assert.equal(asked, 0, `${flags.join(' ')}: stopped before GitHub was asked anything`);
+  }
+  assert.equal(writes.length, 0, 'nothing was merged');
+  assert.equal(merge(['--as', 'Marley']).code, 0);
+  assert.equal(writes.length, 1, 'without --dry it still merges');
+});
+
 test('GH-296: dispatch mabel#n reads the MABEL issue and its PRs, not staple\'s', () => {
   const client = (repo, issues, prs) => ({
     repo,
