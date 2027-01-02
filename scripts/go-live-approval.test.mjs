@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { client } from './ask-a-person.mjs';
-import { changeQuestion, checkGoLiveApproval } from './go-live-approval.mjs';
+import { answeredYes, changeQuestion, checkGoLiveApproval } from './go-live-approval.mjs';
 
 const change = { number: 13, needs: ['who can do what'] }, other = { ...change, needs: ['the database'] };
 const SAYS = 'PR 13 goes on the live Staple board. It changes who can do what.';
@@ -76,6 +76,12 @@ test("GH-639: the list's copy of the App's yes is not a second, unclear answer",
   const copy = id => note({ kind: 'direction', state: 'stands', words: 'Yes (pressed, with nothing typed)', covers: 'The key, and PRs 12 and 13 going live by themselves', proof: `answered in the Staple App: approval ${id}` });
   assert.match((await fixture([question()], [copy('change-question')]).run()).source, /Staple App/);
   assert.match((await fixture([question()], [copy('another-question')]).run()).reason, /does not give a clear answer/);
+});
+
+test('GH-639: the question Warwick said yes to is found for the checker to read', () => {
+  const asked = note({ question: 'May only a signed-in person answer?', covers: 'PR 13 going live by itself. It changes who can answer' });
+  assert.deepEqual(answeredYes(13, [asked, note({ ...asked, answer: 'no' }), note({ ...asked, state: 'replaced by x' }), note({ ...asked, covers: 'PR 13 is merged' })]), ['May only a signed-in person answer?\nIt covers: PR 13 going live by itself. It changes who can answer']);
+  assert.deepEqual(answeredYes(12, [asked]), []);
 });
 
 test('GH-619: only GPT and Crumpet may say yes on the PR, for this change', async () => {

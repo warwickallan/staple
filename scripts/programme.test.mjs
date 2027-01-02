@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { DISK, WSL_SCRIPT, diskCheck, diskProblems, parseLxss, parseWslReport, plan, toMnt } from './disk-room.mjs';
 import { BLOCKERS, RULES, briefText, builderOf, checkProblems, doneWhen, family, github, heldBack, inApp, issueProblems, modelFamily, liveProblems, prProblems, routeOf, riskOf, rulesText, sameChanges, shipsWords, wordsOnly } from './programme.mjs';
 import { REPO as READ_REPO, get as ghGet, main as ghReadMain, readPath } from './gh-read.mjs';
+import { answeredYes } from './go-live-approval.mjs';
 import { REPO } from './programme.mjs';
 import { meansToClose, closingProblems, commitClosingProblems, mergeSubject, ciOn, clock, REPOS, ISSUE_REPOS, NO_ISSUE_LABELS, cardHasNoIssueMark, findMismatches, formatMismatches, readBoard, compareTo, withoutBase, isTestFile, testsBeside, agentsNamed, buzz, callerEnv, ciProblems, dispatchProblems, dispatchText, issueOf, issueRef, main, mergedForIssue, parseTarget, prNamesIssue, readyPlan, switchOnProblems, stackProblems, whoMayCheck, RULES as PROGRAMME, nextFull, lastBoardPass, standingFail } from './programme.mjs';
 import { listCards, parseBoardUrl, readToken } from './board-read.mjs';
@@ -126,6 +127,7 @@ test('the script says which route a change takes', () => {
 test('GH-639: a permission change no file shows is said on a "Permissions:" line, and then needs a yes', () => {
   const at = (body, comments = []) => routeOf({ pr: pr({ body }), files: SCREEN, issue: plain(), comments });
   for (const none of ['', 'Permissions: none', '**Permissions:** No change', 'Permissions: unchanged']) assert.equal(at(none).route, 'quick', none);
+  for (const change of ['no longer needs a signed-in person', 'None of the old limits apply', 'No: agents may approve']) assert.deepEqual(at(`Permissions: ${change}`).needsYes, ['who can do what'], change);
   const said = at('Permissions: only a person can answer');
   assert.deepEqual([said.route, said.needsYes, said.why], ['careful', ['who can do what'], ['changes who can do what: only a person can answer']]);
   assert.deepEqual(at('Permissions: none', [verdict('PASS', 'Permissions: agents can now close cards')]).needsYes, ['who can do what'], "the builder's none never undoes the checker's");
@@ -133,6 +135,38 @@ test('GH-639: a permission change no file shows is said on a "Permissions:" line
   assert.equal(at('', [say('Permissions: everything', 'stranger')]).route, 'quick', 'a stranger counts for nothing');
   const asks = files => /does it loosen who can do what\?/.test(briefText({ pr: pr(), files, issue: plain() }));
   assert.equal(asks(SCREEN), true); assert.equal(asks(['scripts/a.mjs']), false);
+});
+test('GH-639: on the careful route a PASS says what changes about who can do what, and silence is not "none"', () => {
+  const at = (comments, labels = ['type:feature', 'risk:high']) => checkProblems({ ...job({ files: SCREEN, issue: plain({ labels }) }), comments });
+  has(at([verdict('PASS')]), /no "Permissions:" line/);
+  has(at([say('Permissions: none', 'keel-wa[bot]'), verdict('PASS')]), /no "Permissions:" line/, 'the builder cannot say it for the checker');
+  has(at([verdict('PASS'), say('Permissions: none', 'keel-wa[bot]')]), /no "Permissions:" line/);
+  assert.deepEqual(at([verdict('PASS', 'Permissions: none')]), []);
+  assert.deepEqual(at([verdict('PASS'), say('Permissions: none')]), [], 'the same checker may add it after');
+  assert.deepEqual(at([verdict('PASS')], ['type:feature', 'risk:normal']), [], 'a quick change stays as it was');
+});
+test('GH-639: the brief shows what Warwick said yes to, and asks whether it still describes the change', () => {
+  const x = { pr: pr({ body: 'Permissions: only a person can answer' }), files: SCREEN, issue: plain() }, asked = ['May only a signed-in person answer?'];
+  const brief = briefText({ ...x, asked });
+  for (const t of ['Already answered yes:\nMay only a signed-in person answer?', `Does that still describe this change at \`${SHA.slice(0, 8)}\``, 'FAIL it on "done-when"', 'exactly "Permissions: none"']) assert.ok(brief.includes(t), t);
+  const again = briefText({ ...x, asked, comments: [verdict('FAIL', 'Blocks: leak: y', 'Carbon', OLD.slice(0, 8))], fix: [], ci: [] });
+  assert.match(again, /^RE-CHECK[\s\S]*Already answered yes:/, 'after a fix too');
+  assert.match(briefText(x), /no answer was found here/);
+  assert.doesNotMatch(briefText({ pr: pr(), files: SCREEN, issue: plain() }), /answered yes|no answer was found/);
+});
+test('GH-639: the brief command looks up the answer for this very PR, and says so when it cannot look', async () => {
+  const gh = { repo: REPO, write: () => { throw new Error('no writes'); },
+    get: p => ({ 'pulls/5': { ...pr({ body: 'Built by: Keel\nPart of #9\nPermissions: only a person can answer' }), number: 5, title: 'GH-9: Who answers', changed_files: 1 }, 'issues/9': plain() })[p] ?? null,
+    list: p => (p.endsWith('/files') ? [{ filename: 'app/ui/src/a.tsx' }] : []) };
+  const brief = async answered => {
+    const logs = [], real = console.log; console.log = m => logs.push(String(m));
+    try { assert.equal(await main(['brief', '5'], gh, undefined, undefined, undefined, undefined, null, undefined, undefined, undefined, answered), 0); return logs.join('\n'); } finally { console.log = real; }
+  };
+  const note = { state: 'for that one time', answer: 'yes', question: 'May the change to who answers go live?', covers: 'PR 5 going live by itself' };
+  assert.match(await brief(async number => answeredYes(number, [note])), /Already answered yes:\nMay the change to who answers go live\?/);
+  assert.match(await brief(async () => []), /no answer was found here/);
+  const shut = await brief(async () => { throw new Error('no list'); });
+  assert.match(shut, /the list of answers couldn't be read here/); assert.doesNotMatch(shut, /no answer was found/);
 });
 test('GH-639: a careful change always has a checker from another provider', () => {
   for (const f of ['app/package.json', 'app/scripts/build.sh', 'app/skills/a/SKILL.md', 'app/server/src/services/permissions.ts']) {
@@ -599,7 +633,7 @@ test('GH-639: a full install checks the disk; a change that needs a yes goes now
   try {
     git('init', '-q');
     const live = commit('start', 'README.md'), now = commit('A lock (#5)', 'app/pnpm-lock.yaml'), asked = [];
-    const comments = [verdict('PASS', 'Ran: unit'), tested({ sha: now }), say('Yes: GPT, a chat, 2027-01-02 10:00Z, for PR 5: packages', 'marley-wa[bot]'), say('Yes: GPT, made up', 'keel-wa[bot]')];
+    const comments = [verdict('PASS', 'Ran: unit\nPermissions: none'), tested({ sha: now }), say('Yes: GPT, a chat, 2027-01-02 10:00Z, for PR 5: packages', 'marley-wa[bot]'), say('Yes: GPT, made up', 'keel-wa[bot]')];
     const gh = { repo: REPO, write: () => { throw new Error('no writes'); },
       get: p => ({ 'pulls/5': { number: 5, title: 'GH-9: A lock', body: 'Built by: Keel', changed_files: 1, head: { sha: SHA }, merge_commit_sha: now, created_at: '2026-12-30T00:00:00Z' }, 'issues/9': plain() })[p] ?? null,
       list: p => (p.endsWith('/files') ? [{ filename: 'app/pnpm-lock.yaml' }] : p.endsWith('/comments') ? comments : p.startsWith('commits/') ? ['package', 'gate'].map(name => ({ name, status: 'completed', conclusion: 'success' })) : []) };

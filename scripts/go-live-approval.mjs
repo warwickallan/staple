@@ -25,7 +25,8 @@ const words = a => `${a.payload?.title ?? ''}\n${a.payload?.summary ?? ''}`;
 const named = text => [...text.matchAll(/\b(?:PRs?|pull requests?)\s*(?:number\s*|no\.?\s*)?((?:#?\d+(?:\s*(?:,|and|or|&|to)\s*)?)+)/gi)].map(m => m[1].match(/\d+/g).map(Number));
 const names = (text, change) => new RegExp(`#${change.number}\\b`).test(text) || named(text).flat().includes(change.number);
 /** A question is about the first PR it names, or the first few together ("PRs 13 and 14"). */
-const asksAbout = (a, change) => Boolean(named(words(a))[0]?.includes(change.number)) && /\bgo(?:es|ing)?\b[^\n]*\blive\b/i.test(words(a));
+const LIVE = /\bgo(?:es|ing)?\b[^\n]*\blive\b/i;
+const asksAbout = (a, change) => Boolean(named(words(a))[0]?.includes(change.number)) && LIVE.test(words(a));
 const quote = words => JSON.stringify(hideKeys([words]).texts[0].slice(0, 240));
 
 /** change: {number, needs: ['the database', ...]}. The asker may word it more plainly, if it still names the PR and what it changes. */
@@ -72,9 +73,11 @@ function conditionOf(note) {
   return null;
 }
 
+const over = n => /^(?:replaced by|ended)\b/.test(n.state);
+
 function chooseApproval(notes, change, appYes, otherYes, appRefusals) {
   // The register's own copy of the App's yes is that yes, not another answer.
-  const active = notes.filter(n => !/^(?:replaced by|ended)\b/.test(n.state) && !(appYes && n.proof === `answered in the Staple App: approval ${appYes.id}`));
+  const active = notes.filter(n => !over(n) && !(appYes && n.proof === `answered in the Staple App: approval ${appYes.id}`));
   const scoped = active.filter(n => n.kind === 'go live' && n.state === 'for that one time' && !n.partly?.length)
     .filter(n => Number(SCOPE.exec(n.covers)?.[1]) === change.number);
   const exact = scoped.filter(n => covers(`${n.question ?? ''}\n${n.covers}`, change));
@@ -191,20 +194,27 @@ export async function checkGoLiveApproval(change, { board, company, requester, w
   return warnings.length ? { ...decision, warnings } : decision;
 }
 
+async function listed(env) {
+  const drive = process.platform === 'win32' ? 'C:' : '/mnt/c';
+  try {
+    const { readRegister } = await import(pathToFileURL(`${drive}/ClaudeStuff/Shared/decisions/src/core/decisionRegister.mjs`));
+    return (await readRegister(env.DECISIONS_DIR || `${drive}/Vault/Decisions`)).notes;
+  } catch {
+    throw new Error('the existing decisions list could not be read');
+  }
+}
+
+/** What was asked and answered yes about this PR going live, for its checker to compare with the change. It is no approval. */
+export const answeredYes = (number, notes) => notes.filter(n => !over(n) && n.answer === 'yes' && LIVE.test(`${n.question ?? ''}\n${n.covers ?? ''}`)
+  && named(`${n.question ?? ''}\n${n.covers ?? ''}`).flat().includes(number)).map(n => `${n.question ?? ''}${n.said ? `\n${n.said}` : ''}\nIt covers: ${n.covers ?? ''}`.trim());
+export const readAnsweredYes = async (number, env = process.env) => answeredYes(number, await listed(env));
+
 export async function readGoLiveApproval(change, { env = process.env } = {}) {
   const company = env.STAPLE_RELEASE_COMPANY_ID, requester = env.STAPLE_RELEASE_REQUESTER_ID, warwick = env.STAPLE_RELEASE_WARWICK_ID;
   const keyFile = env.STAPLE_RELEASE_BOARD_KEY_FILE || env.STAPLE_ASK_KEY_FILE;
   const url = env.STAPLE_INSTALL_BASE || env.STAPLE_URL;
   if (!company || !requester || !warwick) throw new Error('set the Staple company, asker and Warwick user IDs before checking a yes');
   const board = client(settings({ STAPLE_URL: url, STAPLE_ASK_KEY_FILE: keyFile }));
-  const drive = process.platform === 'win32' ? 'C:' : '/mnt/c';
-  const decisions = async () => {
-    try {
-      const { readRegister } = await import(pathToFileURL(`${drive}/ClaudeStuff/Shared/decisions/src/core/decisionRegister.mjs`));
-      return (await readRegister(env.DECISIONS_DIR || `${drive}/Vault/Decisions`)).notes;
-    } catch {
-      throw new Error('the existing decisions list could not be read');
-    }
-  };
+  const decisions = () => listed(env);
   return checkGoLiveApproval(change, { board, company, requester, warwick, decisions });
 }

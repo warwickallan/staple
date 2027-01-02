@@ -34,7 +34,7 @@ import { DEFAULT_USAGE_DIR } from './usage-dir.mjs';
 import { saysOff } from './closing-rule.mjs';
 import { formatLeftovers, leftoverMergedWorktrees, tidyMergedWorktree } from './finished-worktree.mjs';
 import { FINISH_HEADING_ALT, isProgrammeFinishHeading } from './finish-headings.mjs';
-import { changeQuestion, readGoLiveApproval } from './go-live-approval.mjs';
+import { changeQuestion, readAnsweredYes, readGoLiveApproval } from './go-live-approval.mjs';
 
 export const REPO = 'warwickallan/staple';
 export const RULES = Object.freeze({
@@ -500,9 +500,10 @@ function carefulReasons(files) {
   return why.length ? why : [some(app.filter(f => !serverCode(f) && !screenCode(f)), "changes a file the quick install can't put in by itself")].filter(Boolean);
 }
 // A file list can't show every permission change, so the builder or the checker says so on a "Permissions:" line (AGENTS.md).
-// Each one's latest line counts, so a builder's "none" never undoes a checker's.
+// Only a whole answer says there is none: "no longer needs a signed-in person" is a change. Each one's latest line counts, so a builder's "none" never undoes a checker's.
+const NO_CHANGE = /^(none|no|no changes?|unchanged|n\/a)\.?$/i;
 const loosens = ({ pr, comments = [] }) => [...new Map([['the PR', pr?.body], ...comments.filter(c => TRUSTED.has(c.user?.login)).map(c => [c.user.login, c.body])]
-  .map(([who, body]) => [who, stated(body, 'Permissions')]).filter(([, l]) => l)).values()].find(l => !/^(none|no|unchanged|n\/a)\b/i.test(l));
+  .map(([who, body]) => [who, stated(body, 'Permissions')]).filter(([, l]) => l)).values()].find(l => !NO_CHANGE.test(l));
 export function routeOf({ pr, files, issue, comments = [], repo = REPO }) {
   if (!rulesFor(repo).released || !files.some(inApp)) return { route: 'merge', why: [], needsYes: [] };
   const said = loosens({ pr, comments });
@@ -637,6 +638,9 @@ export function checkProblems({ pr, files, issue, comments, compare, repo = REPO
   }
   if (last.verdict === 'PASS') {
     if (!rulesFor(repo).ci && !ran(last.body)) return [`${repo} has no CI, so the PASS must state the checker's own test run on a "Ran:" line`];
+    // Silence is not "none": on the careful route the checker says it, in the PASS or a comment after it.
+    if (routeOf({ pr, files, issue, comments, repo }).route === 'careful' && !comments.slice(last.at).some(c => agentOf(c.user?.login) === last.poster && stated(c.body, 'Permissions')))
+      return ['the PASS has no "Permissions:" line: the checker adds "Permissions: none", or says what changes about who can do what'];
     return [];
   }
   if (!BLOCKERS.some(b => last.blocks?.toLowerCase().includes(b))) return [`the FAIL names none of the allowed reasons on a "Blocks:" line (${BLOCKERS.join('; ')}); ask the checker to restate it`];
@@ -979,7 +983,7 @@ export function askText({ name, pr, repo = REPO, risk, recheck, confirm, nobody 
 }
 
 // The checker's whole input, made from the issue and the PR, never from the builder's notes (STA-111).
-export function briefText({ pr, files, issue, comments = [], fix, ci, compare, repo = REPO, issueRepo = REPO }) {
+export function briefText({ pr, files, issue, comments = [], fix, ci, compare, repo = REPO, issueRepo = REPO, asked = [] }) {
   const at = pr.head.sha.slice(0, 8), fail = failToRecheck({ pr, files, issue, comments, compare, repo }), risk = riskOf({ files, issue, comments, repo });
   const where = repo === REPO ? '' : `${repo} `;
   const noCi = rulesFor(repo).ci ? [] : ['', `${repo} has no CI: run its tests yourself and put what ran, with the counts, on a "Ran:" line. A PASS without one doesn't count.`];
@@ -988,12 +992,16 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
   const only = may ? [`Who may check: ${may.length ? `${may.map(n => `${n}${family(n) === family(builtBy(pr)) ? ' (in a fresh chat)' : ''}`).join(' or ')}, never the builder` : 'nobody on this repo\'s list. Marley decides who does'}.`] : [];
   const verdict = re => `Your verdict's first line: Cross-family check (<your name>${re}, at \`${at}\`): **PASS** or **FAIL**`;
   const confirm = fail && testsToConfirm(fail, fix);
+  const way = routeOf({ pr, files, issue, comments, repo }), yes = goLiveYes(comments);
+  const permissions = way.route === 'merge' ? [] : ['', `Ask of this change: does it loosen who can do what? A file list can't show that. ${way.route === 'careful' ? 'A PASS needs a line with the answer' : 'If it does, your verdict needs a line'}: "Permissions: <what changes>"${way.route === 'careful' ? ', or exactly "Permissions: none"' : ''}. A change there needs Warwick's yes before it goes live.${risk === 'high' ? '' : " If it does, its risk must be high: say so first, and its issue gets risk:high."}`,
+    ...(asked?.length || yes ? ['', 'Already answered yes:', ...(asked ?? []), ...(yes ? [`Yes: ${yes}`] : []), `Does that still describe this change at \`${at}\`, above all who can do what? If it doesn't, FAIL it on "done-when": it needs a new question.`]
+      : way.needsYes.length ? ['', `It needs Warwick's yes (${way.needsYes.join(', ')}), and ${asked ? 'no answer was found here' : "the list of answers couldn't be read here"}. If there is one on the PR's card, check that it still describes this change.`] : [])];
   if (fail) return [
     `RE-CHECK of ${where}PR ${pr.number} (${pr.html_url ?? ''}): the fixes since \`${fail.sha}\`, now at \`${at}\`.`,
     '', 'The FAIL being answered:', fail.body.trim(),
     '', 'The fix:', ...(fix ?? []).map(f => `--- ${f.filename}\n${f.patch ?? '(no text diff)'}`),
     '', 'Tests on this commit:', ...(ci ?? []).map(r => `  ${r.status}  ${r.name}`),
-    '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.', ...only, ...noCi,
+    '', 'Rule only on whether each blocker is fixed, and on anything new in the fix. Raise nothing on unchanged code.', ...only, ...noCi, ...permissions,
     ...(confirm ? ['', `Only the checker's own patch and added tests (${confirm.join(', ')}) changed. Whoever failed it can confirm in the same chat, leaving out "fresh re-check": name those tests and put what you ran on a "Ran:" line.`]
       : keepsFresh(repo) ? [] : ['', 'In the same chat that failed it, leave out "fresh": the verdict still counts, unless your provider built this PR.']),
     `FAIL only for: ${BLOCKERS.join('; ')}, on a "Blocks:" line.`, verdict(', fresh re-check'), tellVerdict(pr, repo),
@@ -1008,7 +1016,7 @@ export function briefText({ pr, files, issue, comments = [], fix, ci, compare, r
     '', 'Done when (each point needs a test that proves it; a point with no test is your first finding):', ...done,
     ...(risks.length ? ['', 'Look hardest at:', ...risks] : []),
     '', `Files changed (${files.length}):`, ...files.slice(0, 40).map(f => `  ${f}`), ...(files.length > 40 ? ['  ...'] : []),
-    ...(repo === REPO && files.some(inApp) ? ['', "Ask of this change: does it loosen who can do what? A file list can't show that. If it does, say how on a \"Permissions:\" line in your verdict: it then needs Warwick's yes before it goes live. If the risk above isn't high, it must be: say so first, and its issue gets risk:high."] : []),
+    ...permissions,
     '', 'Run the tests that prove each point and the suites for these files. List what ran, and what you couldn\'t run, on a "Ran:" line.', ...noCi,
     `FAIL only for: ${BLOCKERS.join('; ')}. Each blocker on a "Blocks:" line, saying how it happens, how likely it is and what it costs.`,
     'If a blocker can be fixed in a few lines, attach the exact patch in a ```diff block; applied unchanged, it needs no re-check. If you also ask for a test, you can confirm both in the same chat.',
@@ -1083,6 +1091,7 @@ export function rulesText() {
    asked once by Marley, who holds the merge until then. "programme.mjs pr <PR>" prints it. The install reads the answer in the Staple App or the decisions list,
    or GPT's or Crumpet's own, on the PR: "Yes: <GPT|Crumpet>, <where>, <YYYY-MM-DD HH:MMZ>, for PR <n>: <what needs the yes>".
    A builder or checker says a change loosens who can do what on a "Permissions:" line, which counts as needing one.
+   On the careful route the checker's PASS must have that line, "none" included, and its brief shows what Warwick said yes to, to compare.
    The full installer refuses when the real free space on the WSL disk's drive is less than it needs
    (the live install, a copy of the live instance and a backup, measured, else ${DISK.installGb} GB) plus a ${DISK.marginGb} GB margin,
    and lists what Mack's keep-list would remove, and what a clean-up must never remove because live reads it to start. Space reusable inside WSL is shown, never counted. It only reads:
@@ -1312,7 +1321,7 @@ function readyArgs(rest) {
 // GitHub says 404 for a repo that doesn't exist yet or that this login can't open. Any other failure isn't this.
 const cantOpen = e => /HTTP 404|Not Found/i.test(`${e?.stderr ?? ''} ${e?.stdout ?? ''} ${e?.message ?? ''}`);
 
-export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = null, plan = readPlan, lastPass = lastBoardPass, approval = readGoLiveApproval) {
+export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => github(callerEnv(argv), exec, repo), disk = () => diskCheck(), overnight = () => checkOvernight(), chat = () => buzz(callerEnv(argv)), board = null, plan = readPlan, lastPass = lastBoardPass, approval = readGoLiveApproval, answered = readAnsweredYes) {
   const [command, a, b] = argv;
   const say = (problems, good) => { console.log(problems.length ? `REFUSED\n${problems.map(p => `  - ${p}`).join('\n')}` : good); return problems.length ? 1 : 0; };
   if (command === 'rules') { console.log(rulesText()); return 0; }
@@ -1400,8 +1409,8 @@ export function main(argv = [], gh = github(callerEnv(argv)), ghFor = repo => gi
     const loaded = loadPr(g, n, gh, ghFor), x = { ...loaded, compare: compareTo(g, loaded.pr) }, fail = failToRecheck(x);
     const own = fail ? x.compare(fail.sha) : [];
     const extra = fail ? { fix: own.length ? own : x.compare(fail.sha, undefined, true), ci: ciOn(g, x.pr.head.sha).runs } : {};
-    console.log(briefText({ ...x, ...extra }));
-    return 0;
+    const print = asked => { console.log(briefText({ ...x, ...extra, asked })); return 0; };
+    return x.repo === REPO && routeOf(x).route === 'careful' ? answered(Number(n)).then(print, () => print(null)) : print([]);
   }
   if (command === 'ready' && target) {
     const { to = null, dry = false, bad } = readyArgs(argv.slice(2));
