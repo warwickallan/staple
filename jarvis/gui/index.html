@@ -347,6 +347,10 @@
   .panel-box h3.ask-words { font-size: 15px; line-height: 1.4; white-space: pre-wrap; }
   .ask-choices { margin: 0; padding-left: 18px; font-size: 13.5px; display: flex; flex-direction: column; gap: 5px; }
   .ask-choices span { color: var(--ink-soft); }
+  .ask-note { margin: 0; font-size: 13.5px; white-space: pre-wrap; }
+  .ask-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ask-pick { align-items: flex-start; flex-direction: column; justify-content: flex-start; gap: 2px; color: var(--ink); }
+  .ask-pick span { color: var(--ink-soft); font-size: 13px; }
   .ask-link { align-self: flex-start; text-decoration: none; color: var(--ink); }
   .brain-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
 
@@ -2388,6 +2392,138 @@
     if (app.drawer === "waiting" && JSON.stringify(app.questions) !== before) renderDrawer();   // the same list stays put while it's being read
   }
 
+  // Saving an answer (STA-275). This browser makes its own key. The private half can't be copied out of it, by this page either.
+  // Only a press on "Save this answer", with the question and the answer in view, ever uses it. Nothing said aloud does.
+  const canKeepKey = typeof indexedDB !== "undefined" && typeof crypto !== "undefined" && !!crypto.subtle;
+  const keyStore = (mode, act) => new Promise((done, fail) => {
+    const open = indexedDB.open("jarvis-answers", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("screen");
+    open.onerror = () => fail(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction("screen", mode), asked = act(tx.objectStore("screen"));
+      tx.oncomplete = () => { open.result.close(); done(asked.result); };
+      tx.onerror = tx.onabort = () => { open.result.close(); fail(tx.error); };
+    };
+  });
+  const base64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+  const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const sha256 = async (bytes) => hex(await crypto.subtle.digest("SHA-256", bytes));
+  // A browser signs as two plain numbers, and the board reads them in the standard wrapper.
+  const wrapSignature = (raw) => {
+    const whole = (part) => {
+      let from = 0;
+      while (from < part.length - 1 && part[from] === 0) from += 1;
+      const n = [...part.slice(from)];
+      if (n[0] > 127) n.unshift(0);
+      return [2, n.length, ...n];
+    };
+    const r = new Uint8Array(raw), both = [...whole(r.slice(0, 32)), ...whole(r.slice(32))];
+    return base64([48, both.length, ...both]);
+  };
+  const redrawQuestions = () => { app.questionsDrawn = undefined; if (app.drawer === "waiting") renderDrawer(); };
+  // The board's own reply, a refusal included: what happened to an answer is never put down to "something went wrong".
+  const sendOn = async (what, body, headers = {}) => {
+    const res = await fetch(`/jarvis-api/questions/${what}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body });
+    if (res.status === 401) { toSignIn(); return { status: 401, data: { error: "You need to sign in to JARVIS again" } }; }
+    return { status: res.status, data: (await res.json().catch(() => null)) || {} };
+  };
+  const askNote = (text) => { app.askNote = text; redrawQuestions(); };
+
+  async function readScreenKey() {
+    if (!canKeepKey) return;
+    try { app.screenKey = (await keyStore("readonly", (s) => s.get("key"))) || null; } catch { app.screenKey = null; }
+  }
+
+  async function letThisScreenIn(press) {
+    if (!press || !press.isTrusted || app.askBusy) return;
+    app.askBusy = true; askNote("Asking the board…");
+    let note;
+    try {
+      const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+      const open = await crypto.subtle.exportKey("spki", keys.publicKey);
+      const { data } = await sendOn("screen", JSON.stringify({ screenName: hasStapleApp ? "JARVIS's screen on a phone" : "JARVIS's screen on a computer", publicKey: base64(open) }));
+      if (!data.deviceId) throw new Error(data.error || "The board didn't reply.");
+      const made = { privateKey: keys.privateKey, deviceId: data.deviceId, shown: (await sha256(open)).slice(0, 16).match(/.{4}/g).join(" "), used: false };
+      await keyStore("readwrite", (s) => s.put(made, "key"));
+      app.screenKey = made; note = "";
+    } catch (err) {
+      note = `This screen couldn't ask to be let in: ${err.message || err}`;
+    }
+    app.askBusy = false; askNote(note);
+  }
+
+  const forgetScreenKey = async () => { app.screenKey = null; await keyStore("readwrite", (s) => s.delete("key")).catch(() => {}); };
+
+  async function saveAnswer(press, q, choice) {
+    const key = app.screenKey;
+    if (!press || !press.isTrusted || app.askBusy || !key) return;
+    if (Date.now() - app.askPick.at < 700) return;   // the second half of a double tap on the choice, before he could read it
+    app.askBusy = true; askNote("Saving…");
+    let note, reply = null;
+    try {
+      const path = "/api/phone/screen/answer", time = String(Math.floor(Date.now() / 1000));
+      const body = JSON.stringify({ id: q.id, wording: q.wording, choice: choice.id }), text = new TextEncoder();
+      const signed = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key.privateKey, text.encode(`POST\n${path}\n${time}\n${await sha256(text.encode(body))}`));
+      reply = await sendOn("answer", body, { "X-Staple-Device": key.deviceId, "X-Staple-Time": time, "X-Staple-Signature": wrapSignature(signed) });
+    } catch { /* no reply: said below */ }
+    const { data = {}, status = 0 } = reply || {};
+    if (status === 200 && data.ok === true) {
+      note = `Saved: “${choice.label}”`;
+      if (!key.used) { key.used = true; await keyStore("readwrite", (s) => s.put(key, "key")).catch(() => {}); }
+    } else if (data.code === "screen_switched_off") {
+      note = "This screen was switched off on the board. Nothing was saved."; await forgetScreenKey();
+    } else if (data.code === "screen_not_accepted") {
+      note = "The board didn't accept this screen. Nothing was saved. Check this device's clock is right, or ask to let the screen in again."; await forgetScreenKey();
+    } else if (status === 403 && data.code !== "question_not_ordinary") {
+      note = `Nothing was saved. ${/waiting for approval/.test(data.error || "") ? "Say yes to this screen on the board first." : data.error || "The board said no."}`;
+      if (/rejected or cancelled/.test(data.error || "")) await forgetScreenKey();
+    } else if (status >= 400 && status < 500) {
+      note = `${data.error || "The board said no"}${/nothing was saved/i.test(data.error || "") ? "." : ". Nothing was saved."}`;
+    } else {
+      note = "The board didn't reply, so it may or may not be saved. If the question is still here, it wasn't.";
+    }
+    app.askPick = null; app.askBusy = false;
+    await loadQuestions();
+    askNote(note);
+    $("drawerBody").scrollTop = 0;   // where it says what happened
+  }
+
+  function renderSaving(box, q) {
+    const picked = app.askPick && app.askPick.id === q.id && app.askPick.wording === q.wording ? q.choices.find((c) => c.id === app.askPick.choice) : null;
+    if (!picked) {
+      for (const c of q.choices) {
+        const pick = make("button", "brain-choice ask-pick", "");
+        pick.type = "button";
+        pick.append(make("strong", "", c.label), make("span", "", [c.pick ? "Suggested" : "", c.detail].filter(Boolean).join(": ")));
+        pick.onclick = () => { app.askPick = { id: q.id, wording: q.wording, choice: c.id, at: Date.now() }; askNote(""); };
+        box.appendChild(pick);
+      }
+      return;
+    }
+    box.appendChild(make("p", "ask-note", `Your answer: “${picked.label}”${picked.detail ? `\n${picked.detail}` : ""}`));
+    const row = make("div", "ask-row", ""), save = make("button", "action-btn primary", "Save this answer"), back = make("button", "action-btn", "Go back");
+    save.type = back.type = "button";
+    save.disabled = back.disabled = !!app.askBusy;
+    save.onclick = (press) => saveAnswer(press, q, picked);
+    back.onclick = () => { app.askPick = null; askNote(""); };
+    row.append(save, back);
+    box.appendChild(row);
+  }
+
+  function renderScreenKey(body) {
+    if (app.screenKey && app.screenKey.used) return;
+    const box = make("div", "panel-box", "");
+    if (app.screenKey) {
+      box.append(make("h3", "", "Waiting for your yes"), make("p", "ask-note", `Open the board and say yes to this screen. Check the key there is the same:\n${app.screenKey.shown}`));
+    } else {
+      const ask = make("button", "action-btn", "Ask the board to let this screen in");
+      ask.type = "button"; ask.disabled = !!app.askBusy;
+      ask.onclick = letThisScreenIn;
+      box.append(make("p", "ask-note", "You can answer ordinary questions here once you've said yes to this screen on the board. You can switch it off there at any time."), ask);
+    }
+    body.appendChild(box);
+  }
+
   const make = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text });
   const neededBy = (when) => {
     const d = new Date(when);
@@ -2398,18 +2534,27 @@
   const hasStapleApp = /Android/.test(navigator.userAgent || "") || (/Linux/.test(navigator.userAgent || "") && navigator.maxTouchPoints > 0);
 
   function renderQuestions(body) {
-    const got = app.questions;
+    const got = app.questions, savable = (q) => q.ordinary && q.choices.length > 0 && q.choices.every((c) => c.id);
+    const saving = !!(got && got.ok && got.read_only === false && canKeepKey && got.questions.some(savable));
     body.innerHTML = "";
     const more = (got && got.more) || 0;
-    const note = !got ? "Reading your questions…" : !got.ok ? got.error : got.questions.length ? (hasStapleApp ? "" : "Answer these in the Staple App on your phone.") : more || got.note ? "" : "Nothing is waiting for you here.";
     if (got && got.note) body.appendChild(make("div", "thread-note", got.note));
+    if (app.askNote) {
+      const said = make("div", "panel-box", app.askNote);
+      said.setAttribute("role", "status");
+      body.appendChild(said);
+    }
+    if (saving) renderScreenKey(body);
+    const note = !got ? "Reading your questions…" : !got.ok ? got.error : got.questions.length ? (hasStapleApp || saving ? "" : "Answer these in the Staple App on your phone.") : more || got.note ? "" : "Nothing is waiting for you here.";
     if (note) body.appendChild(make("div", "thread-note", note));
     for (const q of (got && got.questions) || []) {
       const box = make("div", "panel-box", "");
       box.dataset.question = q.id;
       box.appendChild(make("h3", "ask-words", q.question));
       if (q.because) box.appendChild(make("p", "ask-because", q.because));
-      if (q.choices.length) {
+      const here = saving && savable(q) && app.screenKey;
+      if (here) renderSaving(box, q);
+      else if (q.choices.length) {
         const list = make("ul", "ask-choices", "");
         for (const c of q.choices) {
           const li = make("li", "", "");
@@ -2420,6 +2565,7 @@
       }
       const asked = `${q.asked_by ? `Asked by ${q.asked_by}` : "Asked"}${q.card ? ` on ${q.card}` : ""}`;
       box.appendChild(make("p", "ask-foot", [asked, neededBy(q.needed_by)].filter(Boolean).join(" · ")));
+      if (saving && !savable(q) && !hasStapleApp) box.appendChild(make("p", "ask-foot", "Answer this one in the Staple App on your phone."));
       if (hasStapleApp) {
         const link = make("a", "action-btn ask-link", "Answer in the Staple App");
         // The app's links reach question cards only, so an approval just opens the app.
@@ -3152,9 +3298,10 @@
   };
   $("btnOpenWaiting").onclick = () => {
     app.drawer = app.drawer === "waiting" ? null : "waiting";
-    app.questions = null;
+    app.questions = null; app.askPick = null;
+    if (!app.askBusy) app.askNote = "";
     render();
-    if (app.drawer) loadQuestions();
+    if (app.drawer) readScreenKey().then(loadQuestions);
   };
   $("btnBackToCurrent").onclick = backToCurrent;
   $("btnOpenSources").onclick = openSourcesDrawer;

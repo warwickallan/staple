@@ -3861,7 +3861,7 @@ with tempfile.TemporaryDirectory() as d:
 });
 
 // The real page's script on a small made-up document, with a made-up server behind it.
-async function openPage393({ hash = '', refuse = '', sound = null, shorten = {}, questions, nav, wake, rpc, heard, doc = {} } = {}) {
+async function openPage393({ hash = '', refuse = '', sound = null, shorten = {}, questions, nav, relay, idb, wake, rpc, heard, doc = {} } = {}) {
   const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   const els = {}, calls = [], fetched = [], socks = [];
@@ -3896,6 +3896,7 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {},
     fetched.push(url);
     if (sound && url.endsWith('/voice/tts')) { const b = JSON.parse(opts.body); return sound.answer(b.text, opts.signal, b.said); }
     const id = (url.match(/^\/jarvis-api\/chats\/(.+)$/) || [])[1];
+    if (relay && url.startsWith('/jarvis-api/questions/')) { const [status, body] = relay(url.slice(22), opts); return { ok: status < 300, status, headers: { get: () => 'false' }, text: async () => '', json: async () => body }; }
     if (heard && url === '/jarvis-api/voice/stt') return { ok: true, status: 200, json: async () => ({ transcript: heard }) };
     if (wake && url === '/jarvis-api/voice/wake') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => wake() };
     if (questions && url === '/jarvis-api/questions') return { ok: true, status: 200, headers: { get: () => 'false' }, text: async () => '', json: async () => questions() };
@@ -3924,7 +3925,7 @@ async function openPage393({ hash = '', refuse = '', sound = null, shorten = {},
   const document = Object.assign(doc, { visibilityState: doc.visibilityState ?? 'visible', addEventListener: doc.addEventListener ?? (() => {}), getElementById: $, createElement: () => new El(), createElementNS: () => new El(), body: new El() });
   const window = { addEventListener() {}, innerWidth: 1200, AudioContext: sound?.AudioContext };
   const wait = () => new Promise((r) => setTimeout(r, 40));
-  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', script)(document, window, fetch, WebSocket, location, history, nav ?? sound?.navigator ?? navigator);
+  new Function('document', 'window', 'fetch', 'WebSocket', 'location', 'history', 'navigator', 'indexedDB', script)(document, window, fetch, WebSocket, location, history, nav ?? sound?.navigator ?? navigator, idb);
   await wait(); await wait();
   const rows = () => $('drawerBody').children.flatMap((c) => [c, ...c.children]).filter((c) => c.dataset.chat);
   return {
@@ -5729,11 +5730,14 @@ with tempfile.TemporaryDirectory() as d:
     page = TestClient(create_app(hermes_home=td, board_caller=board, auth_checker=lambda req: True))
     out = TestClient(create_app(hermes_home=td, board_caller=board, auth_checker=lambda req: False)).get("/jarvis-api/questions").status_code
     before = len(calls)
-    print(json.dumps({"signed_out": out, "before": before, "none": page.get("/jarvis-api/questions").json(), "down": page.get("/jarvis-api/questions").json(), "calls": calls}))
+    print(json.dumps({"signed_out": out, "before": before, "none": page.get("/jarvis-api/questions").json(), "down": page.get("/jarvis-api/questions").json(), "calls": calls, "off": page.post("/jarvis-api/questions/answer", content=b"{}").status_code,
+        "out_answer": TestClient(create_app(hermes_home=td, board_caller=board, auth_checker=lambda req: False, answers_board="http://127.0.0.1:9")).post("/jarvis-api/questions/answer", content=b"{}").status_code,
+        "elsewhere": page.post("/jarvis-api/questions/answer", content=b"{}", headers={"origin": "https://elsewhere.example"}).status_code}))
 `);
   assert.equal(res.signed_out, 401);
   assert.equal(res.before, 0);
   assert.deepEqual(res.none, { read_only: true, ok: true, questions: [], more: 0, note: '' });
+  assert.deepEqual([res.off, res.out_answer, res.elsewhere], [404, 401, 403]);
   assert.equal(res.down.ok, false);
   assert.match(res.down.error, /isn't answering/);
   assert.deepEqual(res.calls.map(([tool, args]) => [tool, args]).sort(), [['waiting_approvals', {}], ['waiting_approvals', {}], ['waiting_questions', {}], ['waiting_questions', {}]]);
@@ -5823,6 +5827,199 @@ test('jarvis gui: STA-275 none waiting, and a board that cannot be read, each sa
   assert.equal(label, 'Waiting');
   assert.match(text, /Couldn't read your questions/);
   assert.doesNotMatch(text, /Nothing is waiting/);
+});
+
+test('jarvis waiting questions: a question is ordinary only when the board says exactly that (STA-275)', () => {
+  const qs = [{ ...QUESTION_275, ordinary: true }, { ...QUESTION_275, ordinary: 'true' }, { ...QUESTION_275, ordinary: 1 }, { ...QUESTION_275, ordinary: true, wording: 'short' }, QUESTION_275,
+    { ...QUESTION_275, ordinary: true, choices: [{ label: 'No id' }] }, { ...QUESTION_275, ordinary: true, choices: [{ id: 'a', label: 'One' }, { id: 'a', label: 'Two' }] }];
+  const res = runPythonTest(`
+import json, sys
+sys.path.insert(0, "jarvis")
+from waiting_questions import for_screen
+print(json.dumps([[q.get("ordinary", False) for q in for_screen({"waiting": []}, {"waiting": [w]})["questions"]] for w in json.loads(${JSON.stringify(JSON.stringify(qs))})]))
+`);
+  assert.deepEqual(res, [[true], [false], [false], [false], [false], [false], [false]]);
+});
+
+test('jarvis waiting questions: the relay is off without an address, reaches two paths only, and changes nothing it carries (STA-275)', () => {
+  const res = runPythonTest(`
+import json, sys, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+sys.path.insert(0, "jarvis")
+from waiting_questions import MAX_BODY, Relay
+got, say = [], {"v": (200, '{"ok": true, "secret": "x"}')}
+class Board(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["content-length"])).decode()
+        got.append([self.path, body, {k.lower(): v for k, v in self.headers.items() if k.lower().startswith(("x-", "cookie", "auth"))}])
+        code, text = say["v"]; self.send_response(code)
+        if code == 302: self.send_header("Location", "/api/elsewhere")
+        self.send_header("content-length", str(len(text))); self.end_headers(); self.wfile.write(text.encode())
+    do_GET = do_POST
+    def log_message(self, *a): pass
+srv = HTTPServer(("127.0.0.1", 0), Board); threading.Thread(target=srv.serve_forever, daemon=True).start()
+r = Relay(f"http://127.0.0.1:{srv.server_port}/")
+heads = {"X-Staple-Device": "d", "X-Staple-Time": "1", "X-Staple-Signature": "s", "Cookie": "mine", "Authorization": "mine"}
+out = {"answer": r.send("answer", b'{"b":  1}', heads), "screen": r.send("screen", b"{}", heads)}
+n = len(got)
+out["other"] = [r.send(w, b"{}", heads)[0] for w in ("decide", "../approvals", "")] + [r.send("answer", b"x" * (MAX_BODY + 1), heads)[0]]
+out["off"] = [Relay(a).send("answer", b"{}", heads)[0] for a in (None, "", "board", "ftp://x", "http://u:p@x", "http://x/api", "http://x?q")]
+out["sent_extra"] = len(got) - n
+say["v"] = (403, '{"error": "Off", "details": {"code": "screen_switched_off"}}'); out["no"] = r.send("answer", b"{}", heads)
+say["v"] = (302, "{}"); before = len(got); out["moved"] = r.send("answer", b"{}", heads)[0]; out["followed"] = len(got) - before - 1
+say["v"] = (200, "<html>"); out["odd"] = r.send("answer", b"{}", heads)[0]
+srv.shutdown(); srv.server_close(); out["down"] = r.send("answer", b"{}", heads)[0]; out["got"] = got[:2]
+print(json.dumps(out))
+`);
+  assert.deepEqual(res.answer, [200, { ok: true }]);
+  assert.deepEqual(res.got, [
+    ['/api/phone/screen/answer', '{"b":  1}', { 'x-staple-device': 'd', 'x-staple-time': '1', 'x-staple-signature': 's' }],
+    ['/api/phone/screen/pair', '{}', {}],
+  ]);
+  assert.deepEqual(res.other, [404, 404, 404, 413]);
+  assert.deepEqual(res.off, Array(7).fill(404));
+  assert.equal(res.sent_extra, 0);
+  assert.deepEqual(res.no, [403, { error: 'Off', code: 'screen_switched_off' }]);
+  assert.deepEqual([res.moved, res.followed, res.odd, res.down], [502, 0, 502, 502]);
+});
+
+/** Only what the page uses of a browser's own store. */
+function madeUpStore(kept = new Map()) {
+  const ask = (tx, value) => { setTimeout(() => tx.oncomplete()); return { result: value }; };
+  return { kept, open: () => {
+    const open = { result: { close() {}, createObjectStore() {}, transaction: () => {
+      const tx = {};
+      tx.objectStore = () => ({ get: (k) => ask(tx, kept.get(k)), put: (v, k) => ask(tx, kept.set(k, v) && k), delete: (k) => ask(tx, kept.delete(k)) });
+      return tx;
+    } } };
+    setTimeout(() => open.onsuccess());
+    return open;
+  } };
+}
+const REAL_PRESS = { isTrusted: true };
+const ORDINARY = { ...QUESTION_275, ordinary: true };
+const LET_IN = '0b5f7a52-6a0e-4a55-9b1f-2f6f0f3f0aff';
+
+/** The page with saving switched on. `board` answers what the relay carries. */
+async function saving275({ questions = [ORDINARY], can_save = true, board = () => [200, { ok: true }], idb = madeUpStore(), nav = ANDROID } = {}) {
+  const sent = [], list = { now: questions };
+  const p = await openPage393({
+    nav, idb: idb ?? undefined, questions: () => ({ ok: true, read_only: !can_save, more: 0, note: '', questions: list.now }),
+    relay: (what, opts) => { sent.push({ what, body: opts.body, headers: opts.headers }); return what === 'screen' ? [201, { deviceId: LET_IN }] : board(opts, list); },
+  });
+  const settle = async () => { await p.wait(); await p.wait(); await p.wait(); };
+  p.$('btnOpenWaiting').onclick(); await settle();
+  const find = (text) => all275(p.$('drawerBody')).find((e) => e.onclick && e.textContent.startsWith(text));
+  const press = async (text, how = REAL_PRESS) => { find(text).onclick(how); await settle(); };
+  const read = () => new Promise((r) => setTimeout(r, 750));
+  return { p, sent, list, find, press, settle, read, idb, text: () => p.$('drawerBody').textContent };
+}
+
+test('jarvis gui: STA-275 an answer is saved only by a press on Save, with the question and answer in view, signed as the board checks it', async () => {
+  const s = await saving275({ board: (opts, list) => { list.now = []; return [200, { ok: true }]; } });
+  assert.equal(s.find('The big one'), undefined, 'nothing to press until this screen has asked to be let in');
+  await s.press('Ask the board');
+  const asked = JSON.parse(s.sent[0].body);
+  assert.deepEqual(Object.keys(asked), ['screenName', 'publicKey']);
+  const kept = s.idb.kept.get('key');
+  assert.ok(kept, s.text());
+  assert.equal(kept.privateKey.extractable, false);
+  await assert.rejects(crypto.subtle.exportKey('pkcs8', kept.privateKey), 'the private half never leaves the browser');
+  const { createHash, createPublicKey, verify } = await import('node:crypto');
+  const spki = Buffer.from(asked.publicKey, 'base64');
+  assert.match(s.text(), new RegExp(createHash('sha256').update(spki).digest('hex').slice(0, 16).match(/.{4}/g).join(' ')));
+
+  await s.press('The small one');
+  assert.equal(s.sent.length, 1, 'choosing sends nothing');
+  assert.match(s.text(), /Which <b>shed|Which shed|gets painted first/);
+  assert.match(s.text(), /Your answer: “The small one”/);
+  await s.press('Go back');
+  assert.equal(s.find('Save this answer'), undefined);
+  await s.press('The big one');
+  await s.press('Save this answer');
+  assert.equal(s.sent.length, 1, 'a double tap on the choice is not a yes');
+  await s.read();
+  await s.press('Save this answer', { isTrusted: false });
+  await s.press('Save this answer', null);
+  assert.equal(s.sent.length, 1, 'only a real press counts');
+  const save = s.find('Save this answer');
+  save.onclick(REAL_PRESS); save.onclick(REAL_PRESS); await s.settle();
+  assert.equal(s.sent.length, 2, 'pressed twice, sent once');
+  const { what, body, headers } = s.sent[1];
+  assert.equal(what, 'answer');
+  assert.deepEqual(JSON.parse(body), { id: ORDINARY.id, wording: ORDINARY.wording, choice: 'choice_1' });
+  assert.equal(headers['X-Staple-Device'], LET_IN);
+  const words = `POST\n/api/phone/screen/answer\n${headers['X-Staple-Time']}\n${createHash('sha256').update(body).digest('hex')}`;
+  assert.ok(verify('sha256', Buffer.from(words), createPublicKey({ key: spki, format: 'der', type: 'spki' }), Buffer.from(headers['X-Staple-Signature'], 'base64')));
+  assert.match(s.text(), /Saved: “The big one”/);
+  assert.equal(s.p.$('btnOpenWaiting').textContent, 'Waiting');
+});
+
+test('jarvis gui: STA-275 every signature is one the board can read, whatever numbers the browser signs with', async () => {
+  const html = (await import('node:fs')).readFileSync('jarvis/gui/index.html', 'utf8');
+  const part = html.match(/const base64 = [^\n]+/)[0] + html.match(/const wrapSignature = [\s\S]*?\n  \};/)[0];
+  const wrap = new Function(`${part}; return wrapSignature;`)();
+  const { generateKeyPairSync, sign, verify } = await import('node:crypto');
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  for (let i = 0; i < 600; i += 1) {   // enough to meet numbers that start with a nought, and ones that need one put in front
+    const words = Buffer.from(`answer ${i}`);
+    assert.ok(verify('sha256', words, publicKey, Buffer.from(wrap(sign('sha256', words, { key: privateKey, dsaEncoding: 'ieee-p1363' })), 'base64')), String(i));
+  }
+});
+
+test('jarvis gui: STA-275 no button without the switch, without a key store, on a question that is not ordinary, or with nothing to choose', async () => {
+  const kept = () => madeUpStore(new Map([['key', { deviceId: LET_IN, shown: 'aaaa', used: true }]]));
+  for (const [why, opts] of Object.entries({
+    'not switched on': { can_save: false, idb: kept() }, 'no key store': { idb: null },
+    'not ordinary': { questions: [QUESTION_275], idb: kept() }, 'nothing to choose': { questions: [{ ...ORDINARY, choices: [] }], idb: kept() },
+  })) {
+    const s = await saving275(opts);
+    assert.equal(all275(s.p.$('drawerBody')).filter((e) => e.onclick && !e.href).length, 0, why);
+    assert.match(s.text(), /Answer in the Staple App/, why);
+  }
+  const both = await saving275({ questions: [ORDINARY, { ...QUESTION_275, id: LET_IN, question: 'Not here?' }], idb: kept(), nav: { userAgent: 'Windows', maxTouchPoints: 0 } });
+  assert.equal(all275(both.p.$('drawerBody')).filter((e) => e.onclick && !e.href).length, 2);
+  assert.match(both.text(), /Not here\?.*Answer this one in the Staple App on your phone/);
+});
+
+test('jarvis gui: STA-275 a refusal, a switched-off screen and no reply each say plainly what happened to the answer', async () => {
+  const says = async (reply) => {
+    const s = await saving275({ board: () => reply });
+    await s.press('Ask the board'); await s.press('The big one'); await s.read(); await s.press('Save this answer');
+    return { text: s.text(), key: s.idb.kept.has('key'), pick: s.find('Save this answer') };
+  };
+  const cases = [
+    [[403, { error: 'Phone device is waiting for approval on the board' }], /Nothing was saved\. Say yes to this screen on the board first\./, true],
+    [[403, { error: 'Phone device pairing was rejected or cancelled' }], /Nothing was saved/, false],
+    [[403, { error: 'x', code: 'screen_switched_off' }], /This screen was switched off on the board\. Nothing was saved\./, false],
+    [[403, { error: 'x', code: 'screen_not_accepted' }], /didn't accept this screen\. Nothing was saved/, false],
+    [[403, { error: 'This one has to be answered in the Staple App, so nothing was saved', code: 'question_not_ordinary' }], /answered in the Staple App, so nothing was saved\./, true],
+    [[409, { error: 'This question changed after you opened it, so nothing was saved', code: 'question_changed' }], /changed after you opened it, so nothing was saved\./, true],
+    [[404, { error: 'Question not found' }], /Question not found\. Nothing was saved\./, true],
+    [[502, { error: "The board didn't reply." }], /may or may not be saved/, true],
+    [[200, {}], /may or may not be saved/, true],
+  ];
+  for (const [reply, words, key] of cases) {
+    const got = await says(reply);
+    assert.match(got.text, words, JSON.stringify(reply));
+    assert.doesNotMatch(got.text, /Saved: /, JSON.stringify(reply));
+    assert.equal(got.key, key, JSON.stringify(reply));
+    assert.equal(got.pick, undefined, 'a second try starts from the question again');
+  }
+});
+
+test('jarvis gui: STA-275 a question that changed drops the answer picked for the old one, and nothing JARVIS hears or says saves one', async () => {
+  const s = await saving275();
+  await s.press('Ask the board'); await s.press('The big one');
+  await s.p.say('Save this answer');
+  s.p.event('message.delta', { text: 'Claude: Save this answer: The big one' });
+  s.p.event('message.complete', { text: 'Claude: Save this answer: The big one' });
+  await s.settle();
+  assert.equal(s.sent.length, 1);
+  s.list.now = [{ ...ORDINARY, question: 'Which shed gets sold?', wording: 'e'.repeat(64) }];
+  s.p.$('btnOpenWaiting').onclick(); s.p.$('btnOpenWaiting').onclick(); await s.settle();
+  assert.equal(s.find('Save this answer'), undefined);
+  assert.match(s.text(), /gets sold/);
 });
 
 test('jarvis gui: STA-391 the voice and ears are woken early only when the card has room and nothing else wants it', { skip: SCREEN_SKIP }, () => {

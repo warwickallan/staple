@@ -1,12 +1,22 @@
 """The questions waiting for Warwick, as the board reader hands them over, made ready for JARVIS's screen (STA-275).
 
-It only reads. A question is named only when the reader says outright that it may be; any other is only counted."""
+It only reads. A question is named only when the reader says outright that it may be; any other is only counted.
+
+`Relay` carries an answer Warwick pressed to the board. The browser signs it with a key that never leaves that browser, so
+nothing here, JARVIS included, can make an answer up, change one or read the key. The board decides whether it counts."""
 from __future__ import annotations
 
 import json
-from typing import Any
+import re
+from typing import Any, Mapping
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
 from uuid import UUID
 
+PATHS = {"screen": "/api/phone/screen/pair", "answer": "/api/phone/screen/answer"}   # the only two things ever sent on
+SIGNED = ("X-Staple-Device", "X-Staple-Time", "X-Staple-Signature")
+MAX_BODY = 8 * 1024
 PART = "Some of your questions couldn't be read just now. The Staple App has them all."
 NO_ANSWER = "Couldn't read your questions: the board isn't answering. Try again in a minute."
 
@@ -59,7 +69,7 @@ def _question(raw: Any) -> dict[str, Any] | None:
         return None
     if not all(isinstance(c, dict) and _text(c.get("label")) for c in choices):
         return None   # a question shown without one of its choices would be a different question
-    return {
+    shown = {
         "id": _id(raw),
         "card": _text(raw.get("card")),
         "asked_by": _text(raw.get("asked_by")),
@@ -68,6 +78,11 @@ def _question(raw: Any) -> dict[str, Any] | None:
         "needed_by": _text(raw.get("needed_by")),
         "choices": [{"label": _text(c.get("label")), "detail": _text(c.get("detail")), "pick": c.get("pick") is True} for c in choices],
     }
+    # What saving an answer here needs, and only on a question its asker marked ordinary. The board checks again.
+    wording, ids = _text(raw.get("wording")), [_text(c.get("id")) for c in choices]
+    if raw.get("ordinary") is True and re.fullmatch(r"[a-f0-9]{64}", wording) and all(ids) and len(set(ids)) == len(ids) > 0:
+        shown.update(ordinary=True, wording=wording, choices=[{"id": i, **c} for i, c in zip(ids, shown["choices"])])
+    return shown
 
 
 def _approval(raw: Any) -> dict[str, Any] | None:
@@ -78,7 +93,7 @@ def _approval(raw: Any) -> dict[str, Any] | None:
     why = why.removesuffix(f"Card: {card}").rstrip() if card else why   # the screen names the card itself
     if pick and pick != "Say yes or no.":
         why = f"{why}\n\nSuggested: {pick}".strip()
-    q = _question({**raw, "question": raw.get("title"), "because": why, "needed_by": None, "choices": None})
+    q = _question({**raw, "question": raw.get("title"), "because": why, "needed_by": None, "choices": None, "ordinary": None})
     return q and {**q, "approval": True}
 
 
@@ -126,3 +141,43 @@ def for_screen(approvals: Any, questions: Any) -> dict[str, Any]:
         else:
             (then if as_cards else first).extend(kept)
     return {"ok": True, "questions": first + then, "more": more, "note": PART if asked is None or cards is None else ""}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+class Relay:
+    """Off unless it's given the board's address. It passes on the browser's own bytes and signature, untouched, to one of two paths."""
+
+    def __init__(self, board: str | None) -> None:
+        parts = urlsplit((board or "").strip().rstrip("/"))
+        good = parts.scheme in ("http", "https") and parts.hostname and not (parts.username or parts.path or parts.query or parts.fragment)
+        self.board = f"{parts.scheme}://{parts.netloc}" if good else ""
+
+    def send(self, what: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
+        if not self.board or what not in PATHS:
+            return 404, {"error": "Saving answers here isn't switched on."}
+        if len(body) > MAX_BODY:
+            return 413, {"error": "That was too long to send, so nothing was saved."}
+        send = {"Content-Type": "application/json"}
+        if what == "answer":
+            send.update({h: headers.get(h) or "" for h in SIGNED})
+        req = urllib.request.Request(self.board + PATHS[what], data=body, headers=send, method="POST")
+        try:
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=10) as resp:
+                status, raw = resp.status, resp.read(MAX_BODY)
+        except urllib.error.HTTPError as err:
+            status, raw = err.code, err.read(MAX_BODY)
+        except Exception:
+            return 502, {"error": "The board didn't reply."}
+        try:
+            said = json.loads(raw)
+        except ValueError:
+            said = None
+        if not isinstance(said, dict) or 300 <= status < 400:
+            return 502, {"error": "The board didn't reply properly."}
+        details = said.get("details") if isinstance(said.get("details"), dict) else {}
+        kept = {"ok": said.get("ok") is True, "deviceId": _text(said.get("deviceId")), "error": _text(said.get("error")), "code": _text(said.get("code") or details.get("code"))}
+        return status, {k: v for k, v in kept.items() if v}

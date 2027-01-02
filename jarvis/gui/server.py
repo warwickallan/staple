@@ -1772,11 +1772,13 @@ def create_app(
     relay_key: str | None = None,
     board_caller: Callable[[str, dict[str, Any]], Any] | None = None,
     auth_checker: Callable[[Request], bool | Awaitable[bool]] | None = None,
+    answers_board: str | None = None,
 ) -> FastAPI:
     home = Path(hermes_home or os.environ.get("JARVIS_HERMES_HOME") or (Path.home() / ".hermes" / "profiles" / "jarvis"))
     hermes_origin = resolve_hermes_public_origin(home, explicit=hermes_public_origin)
     env_map = _load_env_map(home)
     board_token = env_map.get("STAPLE_READ_TOKEN") or os.environ.get("STAPLE_READ_TOKEN", "")
+    relay = waiting_questions.Relay(answers_board or env_map.get("JARVIS_ANSWERS_BOARD") or os.environ.get("JARVIS_ANSWERS_BOARD"))
     card_url = card_url if card_url is not None else os.environ.get("JARVIS_CARD_URL") or env_map.get("JARVIS_CARD_URL", "")
     dials_path = home / "plugin-data" / "jarvis-guard" / "dials.json"
     upstream_ws_base = (ws_upstream_url or _http_to_ws_url(webapp_url)).rstrip("/")
@@ -2047,14 +2049,27 @@ def create_app(
 
     @app.get("/jarvis-api/questions")
     async def questions_waiting(req: Request) -> JSONResponse:
-        """The questions waiting for Warwick. Reading only: Warwick answers in the Staple App."""
+        """The questions waiting for Warwick. Reading only."""
         await require_api_auth(req)
         asked, cards = await asyncio.gather(
             asyncio.to_thread(call_board, "waiting_approvals", {}, waiting_questions.read_result),
             asyncio.to_thread(call_board, "waiting_questions", {}, waiting_questions.read_result),
             return_exceptions=True,
         )
-        return JSONResponse({"read_only": True, **waiting_questions.for_screen(asked, cards)})
+        return JSONResponse({"read_only": not relay.board, **waiting_questions.for_screen(asked, cards)})
+
+    @app.post("/jarvis-api/questions/{what}")
+    async def pass_on_answer(req: Request, what: str) -> JSONResponse:
+        """Carries what the browser signed to the board, and the board's reply back. Nothing here can sign."""
+        await require_api_auth(req)
+        body = b""
+        async for part in req.stream():
+            body += part
+            if len(body) > waiting_questions.MAX_BODY:
+                break
+        status, said = await asyncio.to_thread(relay.send, what, body, req.headers)
+        # A 401 from the board is about this screen's key. The page takes a plain 401 to mean signed out of JARVIS.
+        return JSONResponse(said if status != 401 else {**said, "code": "screen_not_accepted"}, status_code=403 if status == 401 else status)
 
     @app.get("/jarvis-api/card/{card_id}")
     async def read_board_card(req: Request, card_id: str) -> JSONResponse:
