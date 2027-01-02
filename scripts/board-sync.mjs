@@ -32,7 +32,7 @@
 import { mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, releaseOf, roomFor, standingFail } from './programme.mjs';
+import { ISSUE_REPOS, REPO, REPOS, askStart, builderOf, buzz, ciOn, github, issueRef, names, roomFor, standingFail } from './programme.mjs';
 import { approvalDecisionAt, listCards, parseBoardUrl, readToken } from './board-read.mjs';
 import { acceptedFinish, extractPointProofs, isToolWork, notSeen, parseSections, pointsFor, seenInUse, unproved } from './brief.mjs';
 import { logClosings } from './closed-log.mjs';
@@ -384,7 +384,7 @@ const LEAD = 'Marley'; // Who a finding is for when it has nobody else to go to.
 
 /** Everything an audit of issues, cards and projects would find. Pure, and no model reads anything. Each finding says which check, what,
  *  and who it is for: the card's owner, else the project's lead. A card a person holds is for the project's lead too. */
-export function audit({ issuesByRepo, cards, projects, agents, refused = {}, notes = {}, repos = ISSUE_REPOS, now = Date.now(), questions = [], releases = [] }) {
+export function audit({ issuesByRepo, cards, projects, agents, refused = {}, notes = {}, repos = ISSUE_REPOS, now = Date.now(), questions = [] }) {
   const name = id => agents.find(a => a.id === id)?.name ?? null, project = new Map(projects.map(p => [p.id, p])), found = [];
   const owner = c => name(c.assigneeAgentId), owned = c => Boolean(c.assigneeAgentId || c.assigneeUserId), lead = p => name(p?.leadAgentId);
   const live = cards.filter(c => !finished.has(c.status)), teller = c => (c && owner(c)) ?? lead(project.get(c?.projectId)) ?? LEAD;
@@ -429,7 +429,6 @@ export function audit({ issuesByRepo, cards, projects, agents, refused = {}, not
     if (active && !p.goalId && !p.goalIds?.length) say('goal', 'has no goal');
   }
   for (const q of questions ?? []) add('question', q.id, `Question ${q.id} is still open for Warwick, but ${q.cards.join(' and ')} ${q.cards.length > 1 ? 'are' : 'is'} finished. Take it back, or say why it still matters`, name(q.by) ?? LEAD);
-  for (const m of releases) if (m.state === 'open' && releaseOf(m)?.live) add('release', m.title, `${m.title} is live, but its milestone is still open${m.open_issues ? ` with ${m.open_issues} open issue${m.open_issues > 1 ? 's' : ''}` : ''}`, LEAD);
   const issues = repos.flatMap(r => issuesByRepo[r] ?? []).filter(i => !i.pull_request), open = issues.filter(i => i.state !== 'closed'), carded = new Set(cards.map(c => homeOf(c.description, repos)).filter(Boolean).map(h => refOf(h.repo, h.number)));
   return { found, ...(questions ? {} : { unasked: true }), compared: { cards: cards.length, live: live.length, issues: issues.length, open: open.length, projects: projects.length },
     offBoard: repos.flatMap(r => (issuesByRepo[r] ?? []).filter(i => i.state !== 'closed' && !i.pull_request && !wantsCard(i)).map(i => refOf(r, i.number))).filter(x => !carded.has(x)) };
@@ -647,7 +646,7 @@ export async function putRight({ board, cards, projects, agents, issuesByRepo = 
   return { fixed, refused: no };
 }
 
-const CHECKS = { issue: 'Issues and cards that disagree', title: 'Cards with an old title', owner: 'Open cards with no owner', project: 'Open cards in no project, or the wrong one', parked: 'Parked, without saying why or what brings it back', merged: 'Not started, or parked, but work for it has merged', off: 'Closed, but something is still off, or not seen in use', proof: 'Closed, with no proof for a finish point', unseen: 'Closed tools, skills and guards with no line that says where they were seen in use', stays: 'Issues that closed, but were to stay open', ended: 'Waits that have ended', asked: 'Waiting on Warwick, with no question in the Staple App', lost: 'Waiting on a name nobody knows', quiet: 'Nothing written for a day, and no wait given', blocked: 'Blocked, without saying on whom', proven: 'Finished, but not closed', state: 'Projects in the wrong state', lead: 'Projects with no lead', goal: 'Projects with no goal', question: 'Questions for Warwick whose cards are all finished', release: 'Releases that are live with their milestone still open' };
+const CHECKS = { issue: 'Issues and cards that disagree', title: 'Cards with an old title', owner: 'Open cards with no owner', project: 'Open cards in no project, or the wrong one', parked: 'Parked, without saying why or what brings it back', merged: 'Not started, or parked, but work for it has merged', off: 'Closed, but something is still off, or not seen in use', proof: 'Closed, with no proof for a finish point', unseen: 'Closed tools, skills and guards with no line that says where they were seen in use', stays: 'Issues that closed, but were to stay open', ended: 'Waits that have ended', asked: 'Waiting on Warwick, with no question in the Staple App', lost: 'Waiting on a name nobody knows', quiet: 'Nothing written for a day, and no wait given', blocked: 'Blocked, without saying on whom', proven: 'Finished, but not closed', state: 'Projects in the wrong state', lead: 'Projects with no lead', goal: 'Projects with no goal', question: 'Questions for Warwick whose cards are all finished' };
 export function reportText({ found, compared: n, offBoard, unreadable: hidden = [], unasked = false }) {
   const lines = [`Compared ${n.cards} cards (${n.live} open), ${n.issues} issues (${n.open} open) and ${n.projects} projects.`];
   for (const [check, title] of Object.entries(CHECKS)) { const f = found.filter(x => x.check === check); lines.push('', `${title}: ${f.length || 'none'}`, ...f.map(x => `- ${x.says}`)); }
@@ -719,7 +718,7 @@ export async function report({ board, github: gh = null, readIssues, refused = {
   const cards = await board.cards(), projects = await board.projects(), agents = await board.agents();
   if (!cards.length || !projects.length) throw new Error(`the board listed no ${cards.length ? 'projects' : 'cards'} at all`);
   const { notes: left } = await notInUse({ board, github: gh, issuesByRepo, cards, repos }), { notes: open } = gh ? await closeIssues({ board, github: gh, issuesByRepo, cards, agents, repos, log: () => {} }) : {}, notes = { ...left, ...open };
-  const r = audit({ issuesByRepo, notes, cards: await lookCloser({ board, github: gh, issuesByRepo, cards, agents, repos, told, ...(now ? { now } : {}) }), projects, agents, refused, repos, questions: await deadQuestions(board, cards), releases: gh?.milestones?.(REPO) ?? [], ...(now ? { now } : {}) });
+  const r = audit({ issuesByRepo, notes, cards: await lookCloser({ board, github: gh, issuesByRepo, cards, agents, repos, told, ...(now ? { now } : {}) }), projects, agents, refused, repos, questions: await deadQuestions(board, cards), ...(now ? { now } : {}) });
   return { ...r, found: [...r.found, ...await neverSeen({ board, cards, agents, issuesByRepo })], unreadable: await unreadable(board, cards) };
 }
 
@@ -740,7 +739,7 @@ export async function pass({ board, readIssues, github: gh = null, repos = ISSUE
   const audited = async (cards, projects, agents, refused) => {
     const { closed, notes: open } = gh ? await closeIssues({ board, github: gh, issuesByRepo, cards, agents, repos, apply, log }) : {}, notes = { ...(await notInUse({ board, github: gh, issuesByRepo, cards, repos })).notes, ...open };
     const closer = await lookCloser({ board, github: gh, issuesByRepo, cards, agents, repos, told, ...(now ? { now } : {}) });
-    return { closed, endedTold: closer.flatMap(c => c.over ?? []), lines: outOfStep(planAll({ issuesByRepo, cards, repos })), found: audit({ issuesByRepo, notes, cards: closer, projects, agents, refused, repos, questions: await deadQuestions(board, cards), releases: gh?.milestones?.(REPO) ?? [], ...(now ? { now } : {}) }).found, closer, agents, issuesByRepo, cards, projects };
+    return { closed, endedTold: closer.flatMap(c => c.over ?? []), lines: outOfStep(planAll({ issuesByRepo, cards, repos })), found: audit({ issuesByRepo, notes, cards: closer, projects, agents, refused, repos, questions: await deadQuestions(board, cards), ...(now ? { now } : {}) }).found, closer, agents, issuesByRepo, cards, projects };
   };
   if (!apply) return { made: [], finished: [], ...await started(cards), ...await audited(cards, await board.projects(), await board.agents(), refused) };
   if (create.length > MAX_NEW) throw new Error(`${create.length} new cards in one pass is more than ${MAX_NEW}, so none were made`);
@@ -779,7 +778,6 @@ export function branchReader(open, known = [], room = null) {
     tests: (repo, sha) => ciOn(open(repo), sha),
     /** An issue or a PR, by its number. */
     item(repo, n) { const k = `${repo}#${n}`; if (!items.has(k)) items.set(k, open(repo).get(`issues/${n}`)); return items.get(k); },
-    milestones: repo => open(repo).list('milestones?state=open'),
     /** What was written on an issue. */
     said: (repo, n) => open(repo).list(`issues/${n}/comments`),
     /** An issue as it is this moment, never one read earlier in the pass. */

@@ -3,11 +3,11 @@
 // nothing else: GET only, only paths under repos/warwickallan/staple/, no flags. programme.mjs uses it for reads when
 // STAPLE_GH_READ names it; writes still need STAPLE_GH, so this can never merge, comment or label.
 //
-//   STAPLE_GH_READ="node scripts/gh-read.mjs" node scripts/programme.mjs may-release <sha>
+//   STAPLE_GH_READ="node scripts/gh-read.mjs" node scripts/programme.mjs may-go-live <sha> --live <sha>
 //
 // A token, if any, comes only from the STAPLE_GH_TOKEN environment variable (the installer reads it from stdin; it is
 // never an argument, never written to a file and never printed). It should be a short-lived GitHub App token made
-// read-only; without one GitHub allows 60 reads an hour, and a release check needs more than that.
+// read-only; without one GitHub allows 60 reads an hour, and a go-live check needs more than that.
 export const REPO = 'warwickallan/staple';
 export const API = 'https://api.github.com/';
 
